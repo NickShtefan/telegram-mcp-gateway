@@ -73,6 +73,11 @@ export class Approvals {
     this.ttlMs = options.ttlMs ?? APPROVAL_TTL_MS;
   }
 
+  /** Lifetime of a new request in milliseconds. */
+  get ttl(): number {
+    return this.ttlMs;
+  }
+
   register(kind: string, run: ApprovalExecutor, options: { editable?: boolean } = {}): void {
     this.executors.set(kind, { run, editable: options.editable ?? false });
   }

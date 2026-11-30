@@ -23,6 +23,8 @@ import { contentEdit, postApprovalResult, linkEdit, locatePost, mediaEdit, previ
 import { formatAuthor, formatDate } from '../format.js';
 import { defineTool, type ToolContext, type ToolDef } from '../tool.js';
 import { accountArg, chatArg, chatLabel, locateMessage, type MessageLocation } from './shared.js';
+import { SEND_INTENT, sendOps } from '../../services/sendPayload.js';
+import { sendApprovalResult, structuredSend } from './send.js';
 
 const STATE_TEXT: Record<ApprovalRecord['state'], string> = {
   pending: 'waiting for a decision',
@@ -145,18 +147,27 @@ const tgSend = defineTool({
   toolset: 'write',
   title: 'Send a message',
   description:
-    'Prepares a message to a chat and returns a preview with an approval_id; nothing is sent until tg_confirm, which you call after the owner agrees. "chat" is a group, a channel where the account may post, or a person. Messages to people work only if the owner has opened that chat or allowed private messages for this account (tg_status shows the mode); in "send" mode you can write to a person but cannot read the conversation.',
+    'Prepares a message and returns a preview; nothing is sent until tg_confirm, called after the owner agrees. Plain text: chat and text. Formatting, link cards, scheduling and silent delivery: op=prepare with content and request_json; op=capabilities returns the fields on demand. "chat" is a group, a channel where the account may post, or a person. People can be messaged only if the owner opened that chat or allowed private messages (tg_status shows the mode).',
+  strictInputWhen: 'op',
   input: {
-    chat: chatArg,
-    text: z.string().describe('Message text, plain text, up to 4096 characters.'),
-    reply_to: z.number().int().positive().max(2_147_483_647).optional().describe('Id of a message in this chat to reply to.'),
+    chat: z.string().optional().describe(chatArg.description!),
+    text: z.string().optional().describe('Without op: plain message text, up to 4096 characters.'),
+    op: z.enum(sendOps).optional().describe('prepare, preview, status or capabilities. Omit "text" with op.'),
+    content: z.string().optional().describe('op=prepare: the message text, Markdown by default.'),
+    request_json: z.string().optional().describe('JSON object of settings for op. See op=capabilities.'),
+    reply_to: z.number().int().positive().max(2_147_483_647).optional().describe('Without op: id of a message in this chat to reply to.'),
     link_preview: linkPreviewArg,
     account: accountArg,
   },
   readOnly: false,
   handler: async (args, ctx) => {
+    if (args.op !== undefined) return structuredSend(ctx, { ...args, op: args.op });
+    if (args.content !== undefined || args.request_json !== undefined) {
+      throw new GatewayError('INVALID_ARGUMENT', 'content and request_json need op. For plain text pass "text".');
+    }
     const { writeGate, history } = ctx.services;
     const text = assertMessageText(args.text);
+    if (!args.chat) throw new GatewayError('INVALID_ARGUMENT', 'Pass "chat": the destination.');
     const accountId = ctx.account(args.account);
     const { chat } = await ctx.openChat(args.chat, accountId, 'write');
     writeGate.write.assertCanMessage(accountId, chat);
@@ -431,6 +442,7 @@ const tgConfirm = defineTool({
     if (args.action === 'reject' && before.state === 'pending') {
       if (args.text !== undefined) throw new GatewayError('INVALID_ARGUMENT', '"text" makes sense only with action=approve.');
       const rejected = approvals.reject(before.id, userId);
+      if (before.kind === SEND_INTENT) ctx.services.writeGate.sendPlans.rejected(before.id);
       return { ...audit, text: `Request ${rejected.id} is ${STATE_TEXT[rejected.state]}. Nothing was done in Telegram.` };
     }
 
@@ -438,6 +450,7 @@ const tgConfirm = defineTool({
       throw new GatewayError('ACCESS_DENIED', 'This account is no longer granted to your profile.');
     }
     if (args.action === 'status' && args.text !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Status never changes the request.');
+    if (before.kind === SEND_INTENT) return { ...audit, ...await sendApprovalResult(ctx, before, args) };
     if (before.kind === LINK_EDIT || before.kind === CONTENT_EDIT || before.kind === CARD_EDIT || before.kind === MEDIA_EDIT || before.kind === SPECIAL_EDIT) return { ...audit, ...await postApprovalResult(ctx, before, args) };
     if (args.action === 'status') {
       const current = approvals.readStatus(before.id, userId);

@@ -18,7 +18,12 @@ import { CONTENT_EDIT, type ContentPlan } from '../services/contentEdit.js';
 import { LINK_EDIT, type LinkPlan } from '../services/linkEdit.js';
 import type { EntityRecord } from '../storage/port.js';
 import { SqliteStorage } from '../storage/sqlite.js';
+import { DEFAULT_SCHEDULE_LEAD_SECONDS } from '../core/config.js';
+import { SendService } from '../services/send.js';
+import { SEND_INTENT } from '../services/sendPayload.js';
+import { SendPlans } from '../services/sendPlan.js';
 import { Approvals } from './approvals.js';
+import { SendStore } from './sendStore.js';
 import { WriteStore } from './store.js';
 
 export interface WriteGate {
@@ -27,6 +32,10 @@ export interface WriteGate {
   write: WriteService;
   media: PostMediaService;
   special: SpecialPostService;
+  /** Structured publishing: immutable intents, their previews and delivery journal. */
+  sendPlans: SendPlans;
+  send: SendService;
+  sendStore: SendStore;
 }
 
 export interface WriteGateDeps {
@@ -58,9 +67,10 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     return chat;
   };
 
+  const profileCanWrite = (userId: string): boolean => !deps.ownerToolsets || storage.users.get(userId)?.managedWrites === true;
   const write = new WriteService({ tg: runtime.tg, store, comments: deps.comments, history: deps.history,
     mentionUser: (accountId, id) => storage.entities.get(accountId, id),
-    profileCanWrite: userId => !deps.ownerToolsets || storage.users.get(userId)?.managedWrites === true,
+    profileCanWrite,
     postChat: (context, key) => chatOf(context, context.accountId, key, 'read'),
     limits: runtime.config.writeLimits, now, log: log.child('write') });
 
@@ -143,5 +153,19 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     return { summary: `${what}.`, data: { bot_answer: pressed.answer, bot_alert: pressed.alert, bot_url: pressed.url } };
   });
 
-  return { store, approvals, write, media, special };
+  const sendStore = new SendStore(storage, now);
+  const send = new SendService({ tg: runtime.tg, store: sendStore, journal: store, write, history: deps.history, profileCanWrite, now,
+    chat: (userId, accountId, chatKey, action) => chatOf({ userId }, accountId, chatKey, action),
+    mentionUser: (accountId, id) => storage.entities.get(accountId, id),
+    minLeadSeconds: runtime.config.scheduleMinLeadSeconds ?? DEFAULT_SCHEDULE_LEAD_SECONDS, log: log.child('send') });
+  const sendPlans = new SendPlans({ send, store: sendStore, approvals, tg: runtime.tg, history: deps.history, now, log: log.child('send'),
+    transaction: fn => storage.transaction(fn),
+    accountLabel: accountId => {
+      const account = storage.accounts.get(accountId);
+      return `account ${accountId}${account?.username ? ` (@${account.username})` : ''}`;
+    } });
+  // The approval carries identifiers only; the plan and its text cannot be replaced at confirmation.
+  approvals.register(SEND_INTENT, approval => sendPlans.execute(approval.id, approval.userId));
+
+  return { store, approvals, write, media, special, sendPlans, send, sendStore };
 }

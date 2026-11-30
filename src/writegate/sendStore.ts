@@ -1,0 +1,204 @@
+/**
+ * Publishing intents and their delivery journal. An intent row is written once by
+ * `prepare`: its plan and digest never change. Runtime observations (state, IDs,
+ * evidence) live in separate columns and in `send_steps`.
+ */
+import type { SqliteStorage } from '../storage/sqlite.js';
+
+type Row = Record<string, unknown>;
+const str = (v: unknown): string => (v === null || v === undefined ? '' : String(v));
+const strOrNull = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
+const num = (v: unknown): number => (typeof v === 'bigint' ? Number(v) : Number(v ?? 0));
+const numOrNull = (v: unknown): number | null => (v === null || v === undefined ? null : num(v));
+function json<T>(v: unknown, fallback: T): T {
+  if (typeof v !== 'string' || v === '') return fallback;
+  try { return JSON.parse(v) as T; } catch { return fallback; }
+}
+
+/**
+ * prepared: previewed, nothing sent. executing: claimed by one confirmation.
+ * not_sent: definite refusal with no delivery. acknowledged_unverified: Telegram accepted it, read-back
+ * is missing or differs. verified / scheduled_verified: the exact message or queue entry was read back.
+ * unknown: the request may or may not have reached Telegram.
+ */
+export type IntentState = 'prepared' | 'executing' | 'not_sent' | 'acknowledged_unverified' | 'verified'
+  | 'scheduled_verified' | 'unknown' | 'rejected' | 'expired';
+
+/** planned: never submitted. submitting: durable uncertain network boundary. */
+export type StepState = 'planned' | 'submitting' | 'acknowledged' | 'verified' | 'not_sent' | 'unknown';
+
+export interface IntentRecord {
+  id: string;
+  userId: string;
+  accountId: string;
+  telegramUserId: string;
+  chatKey: string;
+  kind: string;
+  contract: number;
+  digest: string;
+  idemKey: string;
+  idemAuto: boolean;
+  /** Canonical approved plan; null once private content has been pruned. */
+  plan: Record<string, unknown> | null;
+  preview: string[] | null;
+  pages: number;
+  pagesIssued: number;
+  approvalId: string | null;
+  state: IntentState;
+  result: Record<string, unknown> | null;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
+}
+
+export interface StepRecord {
+  intentId: string;
+  step: number;
+  member: number;
+  randomId: string;
+  state: StepState;
+  messageId: number | null;
+  namespace: 'published' | 'scheduled' | null;
+  evidence: Record<string, unknown> | null;
+  updatedAt: number;
+}
+
+export type NewIntent = Pick<IntentRecord, 'id' | 'userId' | 'accountId' | 'telegramUserId' | 'chatKey' | 'kind' | 'contract'
+  | 'digest' | 'idemKey' | 'idemAuto' | 'expiresAt'> & { plan: Record<string, unknown>; preview: string[]; randomIds: string[][] };
+
+export class SendStore {
+  constructor(private readonly db: SqliteStorage, private readonly now: () => number = () => Date.now()) {}
+
+  private mapIntent(r: Row): IntentRecord {
+    return {
+      id: str(r.id), userId: str(r.user_id), accountId: str(r.account_id), telegramUserId: str(r.tg_user_id),
+      chatKey: str(r.chat_key), kind: str(r.kind), contract: num(r.contract), digest: str(r.digest),
+      idemKey: str(r.idem_key), idemAuto: num(r.idem_auto) === 1,
+      plan: json<Record<string, unknown> | null>(r.plan, null), preview: json<string[] | null>(r.preview, null),
+      pages: num(r.pages), pagesIssued: num(r.pages_issued), approvalId: strOrNull(r.approval_id),
+      state: str(r.state) as IntentState, result: json<Record<string, unknown> | null>(r.result, null),
+      createdAt: num(r.created_at), updatedAt: num(r.updated_at), expiresAt: num(r.expires_at),
+    };
+  }
+
+  private mapStep(r: Row): StepRecord {
+    return {
+      intentId: str(r.intent_id), step: num(r.step), member: num(r.member), randomId: str(r.random_id),
+      state: str(r.state) as StepState, messageId: numOrNull(r.message_id),
+      namespace: strOrNull(r.namespace) as StepRecord['namespace'], evidence: json<Record<string, unknown> | null>(r.evidence, null),
+      updatedAt: num(r.updated_at),
+    };
+  }
+
+  /** Write the intent and every step identity in one transaction. `randomIds[step][member]`. */
+  create(intent: NewIntent): IntentRecord {
+    const ts = this.now();
+    this.db.transaction(() => {
+      this.db.prepare(
+        `INSERT INTO send_intents (id, user_id, account_id, tg_user_id, chat_key, kind, contract, digest, idem_key, idem_auto,
+           plan, preview, pages, pages_issued, state, created_at, updated_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'prepared', ?, ?, ?)`,
+      ).run(intent.id, intent.userId, intent.accountId, intent.telegramUserId, intent.chatKey, intent.kind, intent.contract,
+        intent.digest, intent.idemKey, Number(intent.idemAuto), JSON.stringify(intent.plan), JSON.stringify(intent.preview),
+        intent.preview.length, ts, ts, intent.expiresAt);
+      intent.randomIds.forEach((members, step) => members.forEach((randomId, member) => {
+        this.db.prepare(`INSERT INTO send_steps (intent_id, step, member, random_id, state, updated_at) VALUES (?, ?, ?, ?, 'planned', ?)`)
+          .run(intent.id, step, member, randomId, ts);
+      }));
+    });
+    return this.get(intent.id)!;
+  }
+
+  get(id: string): IntentRecord | null {
+    const row = this.db.prepare('SELECT * FROM send_intents WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.mapIntent(row) : null;
+  }
+
+  byApproval(approvalId: string): IntentRecord | null {
+    const row = this.db.prepare('SELECT * FROM send_intents WHERE approval_id = ?').get(approvalId) as Row | undefined;
+    return row ? this.mapIntent(row) : null;
+  }
+
+  byKey(userId: string, accountId: string, chatKey: string, idemKey: string): IntentRecord | null {
+    const row = this.db.prepare('SELECT * FROM send_intents WHERE user_id = ? AND account_id = ? AND chat_key = ? AND idem_key = ?')
+      .get(userId, accountId, chatKey, idemKey) as Row | undefined;
+    return row ? this.mapIntent(row) : null;
+  }
+
+  /** Newest gateway-keyed intent with the same approved content for this destination. */
+  latestAuto(userId: string, accountId: string, chatKey: string, digest: string, sinceTs: number): IntentRecord | null {
+    const row = this.db.prepare(
+      `SELECT * FROM send_intents WHERE user_id = ? AND account_id = ? AND chat_key = ? AND digest = ? AND idem_auto = 1
+         AND created_at >= ? ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+    ).get(userId, accountId, chatKey, digest, sinceTs) as Row | undefined;
+    return row ? this.mapIntent(row) : null;
+  }
+
+  steps(intentId: string): StepRecord[] {
+    return (this.db.prepare('SELECT * FROM send_steps WHERE intent_id = ? ORDER BY step, member').all(intentId) as Row[]).map(r => this.mapStep(r));
+  }
+
+  /** Record that preview pages up to `page` reached the client. Never moves backwards. */
+  issuePage(id: string, page: number): void {
+    this.db.prepare('UPDATE send_intents SET pages_issued = MAX(pages_issued, ?), updated_at = ? WHERE id = ?').run(page + 1, this.now(), id);
+  }
+
+  /** Bind the single approval of this intent; false when another call already bound one. */
+  bindApproval(id: string, approvalId: string, expiresAt: number): boolean {
+    const result = this.db.prepare('UPDATE send_intents SET approval_id = ?, expires_at = ?, updated_at = ? WHERE id = ? AND approval_id IS NULL')
+      .run(approvalId, expiresAt, this.now(), id);
+    return num(result.changes) > 0;
+  }
+
+  /** Atomic state change; true only when the intent was in one of the expected states. */
+  transition(id: string, from: IntentState[], to: IntentState, result?: Record<string, unknown>): boolean {
+    const marks = from.map(() => '?').join(', ');
+    const outcome = result === undefined
+      ? this.db.prepare(`UPDATE send_intents SET state = ?, updated_at = ? WHERE id = ? AND state IN (${marks})`).run(to, this.now(), id, ...from)
+      : this.db.prepare(`UPDATE send_intents SET state = ?, result = ?, updated_at = ? WHERE id = ? AND state IN (${marks})`)
+        .run(to, JSON.stringify(result), this.now(), id, ...from);
+    return num(outcome.changes) > 0;
+  }
+
+  updateStep(intentId: string, step: number, member: number, patch: Partial<Pick<StepRecord, 'state' | 'messageId' | 'namespace' | 'evidence'>>): void {
+    const current = this.steps(intentId).find(s => s.step === step && s.member === member);
+    if (!current) return;
+    const evidence = patch.evidence === undefined ? current.evidence : patch.evidence;
+    this.db.prepare('UPDATE send_steps SET state = ?, message_id = ?, namespace = ?, evidence = ?, updated_at = ? WHERE intent_id = ? AND step = ? AND member = ?')
+      .run(patch.state ?? current.state, patch.messageId === undefined ? current.messageId : patch.messageId,
+        patch.namespace === undefined ? current.namespace : patch.namespace, evidence === null ? null : JSON.stringify(evidence),
+        this.now(), intentId, step, member);
+  }
+
+  inState(state: IntentState): IntentRecord[] {
+    return (this.db.prepare('SELECT * FROM send_intents WHERE state = ? ORDER BY created_at').all(state) as Row[]).map(r => this.mapIntent(r));
+  }
+
+  /** Previews that were never approved in time. Returns the number of expired intents. */
+  expire(): number {
+    return num(this.db.prepare("UPDATE send_intents SET state = 'expired', updated_at = ? WHERE state = 'prepared' AND expires_at <= ?")
+      .run(this.now(), this.now()).changes);
+  }
+
+  /** Drop private bodies of settled intents; keep digest, key, state and result. */
+  pruneContent(olderThanTs: number): number {
+    return num(this.db.prepare(
+      "UPDATE send_intents SET plan = NULL, preview = NULL WHERE plan IS NOT NULL AND state NOT IN ('prepared', 'executing') AND updated_at < ?",
+    ).run(olderThanTs).changes);
+  }
+
+  /**
+   * Delete compact rows past the duplicate-protection horizon. Unresolved outcomes and schedule
+   * queue bindings are kept: the first still protect against a resend, the second identify a queue entry.
+   */
+  pruneTombstones(olderThanTs: number): number {
+    return num(this.db.prepare(
+      "DELETE FROM send_intents WHERE state NOT IN ('prepared', 'executing', 'unknown', 'acknowledged_unverified', 'scheduled_verified') AND created_at < ?",
+    ).run(olderThanTs).changes);
+  }
+
+  /** Compact rows currently held, for the advertised quota. */
+  count(userId: string): number {
+    return num((this.db.prepare('SELECT COUNT(*) AS n FROM send_intents WHERE user_id = ?').get(userId) as Row).n);
+  }
+}

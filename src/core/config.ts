@@ -22,6 +22,8 @@ export interface GatewayConfig {
   apiHash: string | null;
   /** Owner-configured daily write limits. Missing values use defaults. */
   writeLimits: WriteLimitsConfig;
+  /** Seconds a schedule date must be ahead when a structured send is submitted. Default 30. */
+  scheduleMinLeadSeconds?: number;
 }
 
 /** Per-account daily write limits; 0 removes a limit. */
@@ -100,6 +102,19 @@ function parseWriteLimits(env: NodeJS.ProcessEnv = process.env): WriteLimitsConf
   return limits;
 }
 
+/** Telegram publishes at once when a schedule date is under 10 seconds away. The guard must stay above that. */
+export const DEFAULT_SCHEDULE_LEAD_SECONDS = 30;
+const MIN_SCHEDULE_LEAD_SECONDS = 11;
+
+function parseScheduleLead(env: NodeJS.ProcessEnv): number {
+  const raw = (env.TG_MCP_SCHEDULE_MIN_LEAD ?? '').trim();
+  if (raw === '') return DEFAULT_SCHEDULE_LEAD_SECONDS;
+  if (!/^\d{1,5}$/.test(raw) || Number(raw) < MIN_SCHEDULE_LEAD_SECONDS) {
+    throw new GatewayError('INVALID_ARGUMENT', `TG_MCP_SCHEDULE_MIN_LEAD must be a whole number of seconds, at least ${MIN_SCHEDULE_LEAD_SECONDS}, got "${raw}".`);
+  }
+  return Number(raw);
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
   const home = resolveHome(env);
   mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -122,6 +137,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     apiId,
     apiHash,
     writeLimits: parseWriteLimits(env),
+    scheduleMinLeadSeconds: parseScheduleLead(env),
   };
 }
 

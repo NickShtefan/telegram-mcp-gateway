@@ -32,6 +32,11 @@ export function sanitizeOutgoing(text: string): string {
   return text.replace(HIDING, '').replace(/\r\n?/g, '\n');
 }
 
+/** The characters sanitizeOutgoing would remove. A preview that keeps them must disclose them instead. */
+export function hidingCharacters(text: string): string[] {
+  return text.match(HIDING) ?? [];
+}
+
 /** Single-line text for names, titles, and brief mode. */
 export function oneLine(text: string, maxChars: number): string {
   const flat = sanitizeText(text).replace(/\s+/g, ' ').trim();
