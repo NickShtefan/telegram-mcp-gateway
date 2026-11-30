@@ -218,8 +218,9 @@ export function uploadedMedia(spec: MediaSpec, file: Api.TypeInputFile): Api.Typ
     if (spec.width && spec.height) attributes.push(new Api.DocumentAttributeImageSize({ w: spec.width, h: spec.height }));
   }
   return new Api.InputMediaUploadedDocument({ file, mimeType: spec.mime, attributes, spoiler, ttlSeconds,
-    // Without this flag Telegram may present an image or a soundless video differently than approved.
-    forceFile: spec.as === 'document' || undefined, nosoundVideo: (spec.as === 'animation' && spec.mime !== 'image/gif') || undefined });
+    // forceFile keeps an image or a video a plain file. nosoundVideo keeps a video without an audio track a video:
+    // without it Telegram shows such a file as a GIF animation, which is what an MP4 animation asks for by leaving the flag out.
+    forceFile: spec.as === 'document' || undefined, nosoundVideo: spec.as === 'video' || undefined });
 }
 
 type Attribute = Api.TypeDocumentAttribute;

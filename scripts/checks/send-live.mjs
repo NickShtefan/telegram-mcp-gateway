@@ -6,6 +6,8 @@
 // content of this scenario. Published fixtures stay in the channel; the queue entry is removed again.
 // A candidate with a newer database schema upgrades the profile while it runs; the tables it added are
 // dropped afterwards so builds of the previous schema keep working on the same profile.
+// An optional second argument names the sections or single rows to publish, for example "media" or
+// "text,schedule" or "video_soundless"; without it everything runs, which is what a qualification records.
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -27,13 +29,18 @@ import { buildServices } from '../../dist/services/index.js';
 import { MIGRATIONS } from '../../dist/storage/migrations.js';
 import { openStorage } from '../../dist/storage/sqlite.js';
 
-const [sha] = process.argv.slice(2);
+const [sha, only = ''] = process.argv.slice(2);
+const SECTIONS = ['text', 'media', 'schedule'];
+const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audio_mp3', 'video_mp4', 'video_soundless', 'animation_mp4', 'voice_opus'];
+const selected = only === '' ? SECTIONS : only.split(',');
+/** Whether a section runs, or one named row of it. */
+const section = (name, row) => selected.includes(name) || (row !== undefined && selected.includes(row));
 const root = join(homedir(), '.tg-mcp-live');
 const state = join(root, 'state');
 const channel = { handle: '@devwip', id: '-1002659288352' };
 const accountId = 'devwip_test';
 const userId = 'live_owner';
-const scenario = 'send-text-media-v3';
+const scenario = 'send-text-media-v4';
 const consent = { policy: 'devwip-channel-tests-v2', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 const receiptPath = join(state, 'send-result.json');
 const journalPath = join(state, 'send-in-progress.json');
@@ -137,13 +144,14 @@ function schemaVersion() {
 }
 
 process.umask(0o077);
-check(process.getuid && process.argv.length === 3 && /^[a-f0-9]{40}$/.test(sha ?? ''), 'Usage: node scripts/checks/send-live.mjs FULL_COMMIT_SHA');
+check(process.getuid && [3, 4].includes(process.argv.length) && /^[a-f0-9]{40}$/.test(sha ?? '') && selected.every(name => SECTIONS.includes(name) || MEDIA_ROWS.includes(name)),
+  'Usage: node scripts/checks/send-live.mjs FULL_COMMIT_SHA [' + [...SECTIONS, ...MEDIA_ROWS].join(',') + ']');
 for (const dir of [root, state]) privatePath(dir, true);
 for (const file of ['.env', 'session.key', 'gateway.sqlite', 'approval.json']) privatePath(join(state, file), false);
 check(!existsSync(journalPath), 'A previous run was interrupted. Inspect ' + journalPath + ' and the channel before sending anything new.');
 
 let runtime, storage, lock, services, server, sdk;
-const receipt = { sha, scenario, channel, stage: 'starting', rows: [] };
+const receipt = { sha, scenario, sections: selected, channel, stage: 'starting', rows: [] };
 const versionBefore = schemaVersion();
 try {
   lock = await acquireLock(state);
@@ -251,6 +259,7 @@ try {
   check((await call('tg_send', { op: 'prepare', account: accountId, chat: channel.handle, content: 'x', text: 'x' })).error, 'Legacy text was accepted together with op.');
   receipt.rows.push({ row: 'contract', text_limit: limit });
 
+  if (section('text')) {
   // Row 1: styled text compiled from Markdown.
   const markdown = '**' + tag + ' formatted send**\n*italic* __underline__ ~~strike~~ ||spoiler|| `code`\n> quoted line\n```ts\nconst live = true;\n```\nLink: [Telegram](https://telegram.org/) 🎉';
   const plainOfMarkdown = tag + ' formatted send\nitalic underline strike spoiler code\nquoted line\nconst live = true;\nLink: Telegram 🎉';
@@ -291,6 +300,8 @@ try {
   save(receiptPath, receipt);
   check(card.result.state === 'verified', 'link_card stayed unverified: ' + JSON.stringify(card.result));
 
+  }
+
   // Media rows: generated files, each staged, previewed with its digest, uploaded after the approval and read back.
   const { assets } = services.writeGate;
   const stagedAssets = [];
@@ -313,38 +324,59 @@ try {
 
   // A photo with a formatted caption, then the same bytes as an original document.
   const image = pngImage(640, 400, tag);
-  const photo = await media('photo_caption', 'pr-live-' + marker + '.png', image, 'png', '**' + tag + ' photo**\nSource: [Telegram](https://telegram.org/)', {}, tag + ' photo\nSource: Telegram',
-    r => r.media?.className === 'InputMediaUploadedPhoto' && r.entities?.length === 2);
-  check(photo.prepared.text.includes('Attachment: photo'), 'The preview does not name the presentation.');
-  await media('document_original', 'pr-live-' + marker + '-original.png', image, 'png', tag + ' original file', { as: 'document' }, tag + ' original file',
-    r => r.media?.className === 'InputMediaUploadedDocument' && r.media.forceFile === true && r.media.mimeType === 'image/png');
-  // Staging the same bytes under the same name again transfers nothing and returns the same asset.
-  const restaged = await assets.begin(userId, accountId, { filename: 'pr-live-' + marker + '.png', bytes: image.length, sha256: createHash('sha256').update(image).digest('hex') });
-  check(restaged.reused === true && restaged.record.id === stagedAssets[0], 'An identical file was staged a second time.');
+  if (section('media', 'photo_caption')) {
+    const photo = await media('photo_caption', 'pr-live-' + marker + '.png', image, 'png', '**' + tag + ' photo**\nSource: [Telegram](https://telegram.org/)', {}, tag + ' photo\nSource: Telegram',
+      r => r.media?.className === 'InputMediaUploadedPhoto' && r.entities?.length === 2);
+    check(photo.prepared.text.includes('Attachment: photo'), 'The preview does not name the presentation.');
+    // Staging the same bytes under the same name again transfers nothing and returns the same asset.
+    const restaged = await assets.begin(userId, accountId, { filename: 'pr-live-' + marker + '.png', bytes: image.length, sha256: createHash('sha256').update(image).digest('hex') });
+    check(restaged.reused === true && restaged.record.id === stagedAssets[0], 'An identical file was staged a second time.');
+  }
+  if (section('media', 'document_original')) {
+    await media('document_original', 'pr-live-' + marker + '-original.png', image, 'png', tag + ' original file', { as: 'document' }, tag + ' original file',
+      r => r.media?.className === 'InputMediaUploadedDocument' && r.media.forceFile === true && r.media.mimeType === 'image/png');
+  }
 
   // A GIF, which Telegram stores as a silent MP4, and music with tags.
-  await media('gif_animation', 'pr-live-' + marker + '.gif', gifImage(96, 64, 3, tag), 'gif', tag + ' animation', {}, tag + ' animation',
-    r => r.media?.className === 'InputMediaUploadedDocument' && r.media.mimeType === 'image/gif' && !!attributeOf(r, 'DocumentAttributeAnimated'));
-  await media('audio_mp3', 'pr-live-' + marker + '.mp3', mp3Audio(200, tag), 'mp3', tag + ' audio', { title: 'Live tone ' + marker, performer: 'Gateway check' }, tag + ' audio',
-    r => r.media?.mimeType === 'audio/mpeg' && attributeOf(r, 'DocumentAttributeAudio')?.title === 'Live tone ' + marker && attributeOf(r, 'DocumentAttributeAudio').duration === 6);
+  if (section('media', 'gif_animation')) {
+    await media('gif_animation', 'pr-live-' + marker + '.gif', gifImage(96, 64, 3, tag), 'gif', tag + ' animation', {}, tag + ' animation',
+      r => r.media?.className === 'InputMediaUploadedDocument' && r.media.mimeType === 'image/gif' && !!attributeOf(r, 'DocumentAttributeAnimated'));
+  }
+  if (section('media', 'audio_mp3')) {
+    await media('audio_mp3', 'pr-live-' + marker + '.mp3', mp3Audio(200, tag), 'mp3', tag + ' audio', { title: 'Live tone ' + marker, performer: 'Gateway check' }, tag + ' audio',
+      r => r.media?.mimeType === 'audio/mpeg' && attributeOf(r, 'DocumentAttributeAudio')?.title === 'Live tone ' + marker && attributeOf(r, 'DocumentAttributeAudio').duration === 6);
+  }
 
-  // A video and a voice message need an encoder: they run when ffmpeg is installed on this machine.
-  const clip = encoded(['-f', 'lavfi', '-i', 'testsrc=duration=3:size=320x240:rate=15', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
-    '-c:a', 'aac', '-shortest', '-movflags', '+faststart'], 'clip.mp4', tag);
-  if (clip) {
-    await media('video_mp4', 'pr-live-' + marker + '.mp4', clip, 'mp4', tag + ' video', {}, tag + ' video',
-      r => r.media?.mimeType === 'video/mp4' && attributeOf(r, 'DocumentAttributeVideo')?.w === 320 && attributeOf(r, 'DocumentAttributeVideo').h === 240 && r.media.forceFile === undefined);
-  } else receipt.rows.push({ row: 'video_mp4', skipped: 'ffmpeg with libx264 is not available' });
-  const speech = encoded(['-f', 'lavfi', '-i', 'sine=frequency=330:duration=3', '-c:a', 'libopus', '-b:a', '24k', '-ac', '1'], 'voice.ogg', tag);
-  if (speech) {
-    await media('voice_opus', 'pr-live-' + marker + '.ogg', speech, 'ogg', '', { as: 'voice' }, '',
-      r => r.media?.mimeType === 'audio/ogg' && attributeOf(r, 'DocumentAttributeAudio')?.voice === true);
-  } else receipt.rows.push({ row: 'voice_opus', skipped: 'ffmpeg with libopus is not available' });
+  // Videos and a voice message need an encoder: they run when ffmpeg is installed on this machine.
+  const picture = ['-f', 'lavfi', '-i', 'testsrc=duration=3:size=320x240:rate=15'];
+  const h264 = ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart'];
+  const encodedRow = async (row, name, args, run) => {
+    if (!section('media', row)) return;
+    const bytes = encoded(args, name, tag + ' ' + row);
+    if (bytes) await run(bytes);
+    else receipt.rows.push({ row, skipped: 'ffmpeg with the needed encoder is not available' });
+  };
+  const size = (r, w, h) => attributeOf(r, 'DocumentAttributeVideo')?.w === w && attributeOf(r, 'DocumentAttributeVideo').h === h;
+  await encodedRow('video_mp4', 'clip.mp4', [...picture, '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3', ...h264, '-c:a', 'aac', '-shortest'], bytes =>
+    media('video_mp4', 'pr-live-' + marker + '.mp4', bytes, 'mp4', tag + ' video', {}, tag + ' video',
+      r => r.media?.mimeType === 'video/mp4' && size(r, 320, 240) && r.media.forceFile === undefined));
+  // A recording without a sound track stays a video only because the request says so: read-back proves Telegram kept it one.
+  await encodedRow('video_soundless', 'mute.mp4', [...picture, ...h264, '-an'], bytes =>
+    media('video_soundless', 'pr-live-' + marker + '-mute.mp4', bytes, 'mp4', tag + ' video without sound', {}, tag + ' video without sound',
+      r => r.media?.nosoundVideo === true && size(r, 320, 240) && !attributeOf(r, 'DocumentAttributeAnimated')));
+  // The same kind of file sent as an animation is shown as a GIF.
+  await encodedRow('animation_mp4', 'loop.mp4', [...picture, ...h264, '-an'], bytes =>
+    media('animation_mp4', 'pr-live-' + marker + '-loop.mp4', bytes, 'mp4', tag + ' MP4 animation', { as: 'animation' }, tag + ' MP4 animation',
+      r => r.media?.nosoundVideo === undefined && !!attributeOf(r, 'DocumentAttributeAnimated') && size(r, 320, 240)));
+  await encodedRow('voice_opus', 'voice.ogg', ['-f', 'lavfi', '-i', 'sine=frequency=330:duration=3', '-c:a', 'libopus', '-b:a', '24k', '-ac', '1'], bytes =>
+    media('voice_opus', 'pr-live-' + marker + '.ogg', bytes, 'ogg', '', { as: 'voice' }, '',
+      r => r.media?.mimeType === 'audio/ogg' && attributeOf(r, 'DocumentAttributeAudio')?.voice === true));
 
   // Delivered files lapse on their own an hour later; this run removes its staging at once.
   for (const id of stagedAssets) await assets.abort(userId, id);
   receipt.rows.push({ row: 'staging_removed', assets: stagedAssets.length });
 
+  if (section('schedule')) {
   // Row 6: a queue entry a week ahead, read back in the queue and then removed.
   const date = clock.date + 7 * 86_400;
   const queuedText = tag + ' scheduled send, removed after the check';
@@ -361,6 +393,7 @@ try {
   check('messages' in gone && !gone.messages.some(m => m.className === 'Message' && m.id === queued.result.message_id && peerKeyOfPeer(m.peerId) === channel.id), 'The queue entry is still present.');
   unlinkSync(journalPath);
   receipt.rows.push({ row: 'remove_queue_entry', removed: true });
+  }
 
   storage.users.update(userId, { managedWrites: hadWrites });
   receipt.stage = 'verified';

@@ -64,6 +64,11 @@ async function deliveredMedia(media: any): Promise<Api.TypeMessageMedia> {
   }
   const video = attributes.find(a => a.className === 'DocumentAttributeVideo') as Api.DocumentAttributeVideo | undefined;
   const audio = attributes.find(a => a.className === 'DocumentAttributeAudio') as Api.DocumentAttributeAudio | undefined;
+  // A video file without an audio track is shown as a GIF animation unless the request says it is a video.
+  if (video && !video.roundMessage && media.nosoundVideo !== true && !attributes.some(a => a.className === 'DocumentAttributeAnimated')
+    && (await sniffMedia(async (offset, length) => bytes.subarray(offset, offset + length), bytes.length)).hasAudio !== true) {
+    attributes = [...attributes, new Api.DocumentAttributeAnimated()];
+  }
   return new Api.MessageMediaDocument({ spoiler: media.spoiler, ttlSeconds: media.ttlSeconds, video: !!video && !video.roundMessage, round: video?.roundMessage, voice: audio?.voice,
     document: new Api.Document({ id: bigInt(8), accessHash: bigInt(1), fileReference: Buffer.from('r'), date: 1, dcId: 2, mimeType: media.mimeType, size: bigInt(bytes.length), attributes }) });
 }
@@ -213,6 +218,12 @@ describe('presentations', () => {
     expect((await confirm(video)).text).toContain('verified');
     expect(attribute('DocumentAttributeVideo')).toMatchObject({ w: 1280, h: 720, duration: 61, supportsStreaming: true });
     expect(sent().media.forceFile).toBeUndefined();
+    // A screen recording has no sound: it stays a video only because the request says so, and the read-back proves it did.
+    const mute = await prepare({ media: await stage(mp4({ video: [1280, 720], seconds: 9 }), 'screen.mp4') }, 'A recording');
+    expect(mute.text).toContain('Attachment: video, "screen.mp4"');
+    expect((await confirm(mute)).structured).toMatchObject({ state: 'verified', differences: [] });
+    expect(sent().media.nosoundVideo).toBe(true);
+    expect((posts.get(101)!.media as Api.MessageMediaDocument).document).not.toMatchObject({ attributes: expect.arrayContaining([expect.objectContaining({ className: 'DocumentAttributeAnimated' })]) });
 
     const voice = await prepare({ media: await stage(opus(7), 'note.ogg'), as: 'voice' });
     expect((await confirm(voice)).text).toContain('verified');
@@ -242,8 +253,10 @@ describe('presentations', () => {
 
     const silent = await prepare({ media: await stage(mp4({ video: [480, 480], seconds: 4 }), 'loop.mp4'), as: 'animation' });
     expect((await confirm(silent)).text).toContain('verified');
-    expect(sent().media.nosoundVideo).toBe(true);
+    // An MP4 animation leaves the soundless-video flag out: with it Telegram would show the file as a video.
+    expect(sent().media.nosoundVideo).toBeUndefined();
     expect(attribute('DocumentAttributeVideo')).toMatchObject({ nosound: true });
+    expect(attribute('DocumentAttributeAnimated')).toBeDefined();
 
     const round = await stage(mp4({ video: [384, 384], seconds: 12 }), 'round.mp4');
     const note = await prepare({ media: round, as: 'video_note' });
@@ -322,8 +335,10 @@ describe('limits, large files and long uploads', () => {
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     let seen = 0;
+    let arrive!: () => void;
+    const reached = new Promise<void>(resolve => { arrive = resolve; });
     gw.tg.on('upload.SaveBigFilePart', async (req: { fileId: { toString(): string }; filePart: number; bytes: Buffer }) => {
-      if (++seen === 9) await gate;
+      if (++seen === 9) { arrive(); await gate; }
       const parts = uploaded.get(req.fileId.toString()) ?? [];
       parts[req.filePart] = Buffer.from(req.bytes);
       uploaded.set(req.fileId.toString(), parts);
@@ -333,8 +348,10 @@ describe('limits, large files and long uploads', () => {
     const early = await confirm(reply);
     expect(early.isError, early.text).toBe(false);
     expect(early.text).toContain('Confirmed and still running: intent');
-    expect(early.text).toContain('being executed: uploaded 8 of 21 file parts, about 1 min left; tg_confirm action=reject stops it before the message is sent. Read it again with op=status; do not confirm or prepare it again.');
     expect(early.structured).toMatchObject({ state: 'executing' });
+    // The count is read once the upload has reached its pause, however fast or slow this machine is.
+    await reached;
+    expect((await status(reply)).text).toContain('being executed: uploaded 8 of 21 file parts, about 1 min left; tg_confirm action=reject stops it before the message is sent. Read it again with op=status; do not confirm or prepare it again.');
     // A second confirmation and a repeated preparation both find the running plan; neither starts another upload.
     expect((await confirm(reply)).text).toContain('being executed');
     expect((await prepare({ media: (sendStore().get(intentOf(reply))!.plan as { media: { asset: string } }).media.asset })).text).toContain('Nothing new was prepared');
