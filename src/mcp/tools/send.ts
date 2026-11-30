@@ -92,6 +92,7 @@ function intentOutput(operation: SendOp, intent: IntentRecord, lead: string, now
       ...(typeof result.link === 'string' ? { link: result.link } : {}),
       ...(Array.isArray(result.links) ? { links: result.links } : {}),
       ...(Array.isArray(result.differences) ? { differences: result.differences } : {}),
+      ...(typeof result.dice_value === 'number' ? { dice_value: result.dice_value } : {}),
       ...(intent.state === 'not_sent' && typeof result.code === 'string' ? { code: result.code } : {}),
       ...(intent.state === 'not_sent' && typeof result.retry_after === 'number' ? { retry_after: result.retry_after } : {}),
     }),
@@ -141,12 +142,16 @@ export async function structuredSend(ctx: ToolContext, args: SendArgs): Promise<
     const identity = { account: accountId, telegram_user_id: (await ctx.services.runtime.tg.whoami(accountId)).tgUserId };
     const broadcast = chat.kind === 'channel' && chat.meta.broadcast === true;
     const limits = kind === 'media' || kind === 'album' ? await write.mediaLimits(accountId, identity.telegram_user_id) : null;
+    const special = kind === 'poll' || kind === 'dice' ? await write.specialLimits(accountId, identity.telegram_user_id) : null;
     parts.push(destinationReference({
       destination: destinationLabel(chat), account: `account ${accountId}, Telegram ID ${identity.telegram_user_id}`,
       // Only a broadcast channel has a posting right the gateway can read in advance.
       canPost: broadcast ? await send.canPost(identity, chat) : null, canVerify: send.canVerify(userId, { account: accountId, chat: chat.peerKey }),
       ...(limits ? { media: { caption: limits.caption, uploadBytes: limits.parts * PART_BYTES, premium: limits.premium,
-        stagingFileBytes: assets.policy.fileMaxBytes, stagingQuotaBytes: assets.policy.quotaBytes } } : { textLimit: await send.textLimit(identity) }),
+        stagingFileBytes: assets.policy.fileMaxBytes, stagingQuotaBytes: assets.policy.quotaBytes } }
+        : kind === 'poll' || kind === 'contact' || kind === 'location' || kind === 'dice' ? {} : { textLimit: await send.textLimit(identity) }),
+      ...(special && kind === 'poll' ? { poll: { answers: special.pollAnswers, closeSeconds: special.pollClosePeriod, countries: special.pollCountries } } : {}),
+      ...(special && kind === 'dice' ? { dice: special.dice } : {}),
       minLeadSeconds: send.minLeadSeconds, newDialogsLeft: write.newDialogsLeft(accountId, chat),
     }));
     return { accountId, peerKey: chat.peerKey, text: parts.join('\n'), structuredContent: markers('capabilities') };

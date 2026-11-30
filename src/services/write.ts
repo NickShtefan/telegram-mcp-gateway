@@ -527,6 +527,16 @@ export class WriteService {
     return { caption: limits.length, premium, parts: appInteger(limits.app!, premium ? 'upload_max_fileparts_premium' : 'upload_max_fileparts_default', premium ? 8000 : 4000) };
   }
 
+  /** Limits of polls and the dice Telegram rolls for this account, from its configuration. Telegram's documented defaults apply to a missing key. */
+  async specialLimits(accountId: string, expectedTelegramUserId: string): Promise<{ pollAnswers: number; pollClosePeriod: number; pollCountries: number; dice: string[] }> {
+    const app = await this.deps.tg.invoke(accountId, new Api.help.GetAppConfig({ hash: 0 }), { expectedTelegramUserId });
+    const entries = app.className === 'help.AppConfig' && app.config.className === 'JsonObject' ? app.config.value : [];
+    const listed = entries.find(entry => entry.key === 'emojies_send_dice')?.value;
+    const dice = listed?.className === 'JsonArray' ? listed.value.flatMap(item => (item.className === 'JsonString' ? [item.value] : [])) : [];
+    return { pollAnswers: appInteger(app, 'poll_answers_max', 10), pollClosePeriod: appInteger(app, 'poll_close_period_max', 600), pollCountries: appInteger(app, 'poll_countries_max', 12),
+      dice: dice.length ? dice : ['\u{1F3B2}', '\u{1F3AF}', '\u{1F3C0}', '\u{26BD}', '\u{1F3B3}', '\u{1F3B0}'] };
+  }
+
   /** EditMessage resends the entire vector, including emoji that another administrator originally posted. */
   async checkOutgoingEntities(target: { accountId: string; telegramUserId: string }, value: string, spans: Span[], limits?: ContentLimits, subject = 'edit') {
     checkEntityRules(spans, subject);

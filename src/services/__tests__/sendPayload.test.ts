@@ -64,7 +64,7 @@ describe('prepare request', () => {
     expect(failure(() => parsePrepareRequest('{"reply_to":"5"}'))).toContain('request_json.reply_to:');
     expect(failure(() => parsePrepareRequest('{"entities":[{"type":"url","offset":0,"length":1}],"format":"plain"}'))).toContain('request_json.entities.0.type:');
     expect(failure(() => parsePrepareRequest('{"schema_version":2}'))).toContain('request_json.schema_version:');
-    expect(failure(() => parsePrepareRequest('{"kind":"dice"}'))).toContain('request_json.kind:');
+    expect(failure(() => parsePrepareRequest('{"kind":"rich"}'))).toContain('request_json.kind:');
     expect(failure(() => parsePrepareRequest('[1]'))).toContain('request_json must be a JSON object');
   });
 
@@ -230,6 +230,62 @@ describe('album requests', () => {
     expect(requestFingerprint({ ...base, request: { album: [{ media: a }, { media: b, spoiler: true }] }, album: items })).not.toBe(first);
     expect(requestFingerprint({ ...base, request: { album: [{ media: a }, { media: b }] }, album: [items[0]!, { ...items[1]!, text: 'Second' }] })).not.toBe(first);
     expect(requestFingerprint({ ...base, request: { album: [{ media: a }, { media: b }], caption_above: true }, album: items })).not.toBe(first);
+  });
+});
+
+describe('requests without text or file', () => {
+  const base = { account: 'agent', telegramUserId: '1001', chat: '-1000000000500', text: 'Question?', entities: [] };
+
+  it('selects the kind by its key and keeps the kinds apart', () => {
+    expect(parsePrepareRequest('{"poll":{"answers":["Yes","No"]}}')).toMatchObject({ kind: 'poll' });
+    expect(parsePrepareRequest('{"contact":{"phone":"+15550100","first_name":"Ann"}}')).toMatchObject({ kind: 'contact' });
+    expect(parsePrepareRequest('{"location":{"lat":1.5,"lon":-2.5}}')).toMatchObject({ kind: 'location' });
+    expect(parsePrepareRequest(JSON.stringify({ dice: String.fromCodePoint(0x1f3b2) }))).toMatchObject({ kind: 'dice' });
+    expect(failure(() => parsePrepareRequest('{"poll":{"answers":["Yes","No"]},"contact":{"phone":"+15550100","first_name":"Ann"}}'))).toContain('request_json names "poll" and "contact": a message is one of them.');
+    expect(failure(() => parsePrepareRequest('{"kind":"media","media":"as_0123456789ab","poll":{"answers":["Yes","No"]}}'))).toContain('request_json.poll belongs to "kind":"poll".');
+    expect(failure(() => parsePrepareRequest('{"kind":"contact"}'))).toContain('"kind":"contact" needs "contact", for example {"phone":"+15550100","first_name":"Ann"}.');
+    expect(failure(() => parsePrepareRequest('{"location":{"lat":1,"lon":1},"format":"html"}'))).toContain('request_json.format does not apply to "kind":"location".');
+    expect(failure(() => parsePrepareRequest('{"location":{"lat":"1","lon":1}}'))).toContain('request_json.location.lat:');
+    expect(failure(() => parsePrepareRequest('{"poll":{"answers":["Yes","No"],"countries":["DE","DE"]}}'))).toContain('request_json.poll.countries names a country twice.');
+    expect(failure(() => parsePrepareRequest('{"poll":{"answers":["Yes","No"],"correct":[1,1],"multiple":true}}'))).toContain('request_json.poll.correct names an answer twice.');
+  });
+
+  it('fingerprints a poll, a contact, a location and a dice by their approved form, and leaves other requests as they were', () => {
+    const of = (special: unknown, text = '') => requestFingerprint({ ...base, text, request: {}, special: special as never });
+    const poll = { question: 'Q?', answers: ['Yes', 'No'], correct: [0] };
+    expect(of(poll)).toBe(of({ answers: ['Yes', 'No'], correct: [0], question: 'Q?' }));
+    expect(of(poll)).not.toBe(of({ ...poll, answers: ['No', 'Yes'] }));
+    expect(of(poll)).not.toBe(of({ ...poll, question: 'Another?' }));
+    expect(new Set([of(poll), of({ phone: '+15550100', first_name: 'Ann', last_name: '', vcard: '' }), of({ lat: 1, lon: 2 }), of(String.fromCodePoint(0x1f3b2))]).size).toBe(4);
+    // A request of another kind carries no trace of these kinds: its fingerprint is the one earlier builds computed.
+    const text = requestFingerprint({ ...base, request: { silent: true } });
+    expect(requestFingerprint({ ...base, request: { silent: true }, special: undefined })).toBe(text);
+    expect(text).toBe('20d6efeacebce71592991f341d362dff7b410cf57b7deb5e9dbbef9717ce8d40');
+  });
+
+  it('answers a mistaken key with the keys that exist where it stands', () => {
+    expect(failure(() => parsePrepareRequest('{"poll":{"question":"Q?","answers":["Yes","No"]}}')))
+      .toContain('request_json.poll: unknown key "question". Keys: answers, multiple, public_voters, correct, solution, open_answers, revoting_disabled, shuffle, hide_results, subscribers_only, countries, close_in, close_at. The question of a poll is the "content" of the request.');
+    expect(failure(() => parsePrepareRequest('{"contact":{"phone":"+15550100","first_name":"Ann","email":"a@example.org"}}'))).toContain('unknown key "email". Keys: phone, first_name, last_name, vcard.');
+    expect(failure(() => parsePrepareRequest('{"location":{"lat":1,"lon":1,"altitude":5}}'))).toContain('unknown key "altitude". Keys: lat, lon, accuracy, title, address, live_for, heading, proximity_radius.');
+    // The kind is known before a key is judged: no answer sends the model to a key the kind does not take.
+    const poll = '"poll":{"answers":["Yes","No"]}';
+    expect(failure(() => parsePrepareRequest(`{${poll},"entities":[]}`))).toContain('request_json.entities does not apply to "kind":"poll".');
+    expect(failure(() => parsePrepareRequest(`{${poll},"preview_size":"large"}`))).toContain('request_json.preview_size does not apply to "kind":"poll".');
+    expect(failure(() => parsePrepareRequest(`{${poll},"link_preview":"auto"}`))).toContain('request_json.link_preview does not apply to "kind":"poll".');
+    expect(parsePrepareRequest(`{${poll},"link_preview":"off"}`)).toMatchObject({ kind: 'poll' });
+    // A timer of up to a month is naturally written in minutes or hours.
+    expect(parsePrepareRequest('{"poll":{"answers":["Yes","No"],"close_in":"10080m"}}')).toMatchObject({ kind: 'poll' });
+    expect(failure(() => parsePrepareRequest('{"contact":{"phone":"15550100","first_name":"Ann"}}'))).toContain('expected a phone number in international form with its plus sign');
+    expect(failure(() => parsePrepareRequest('{"contact":{"phone":"+15550100","first_name":"  "}}'))).toContain('request_json.contact.first_name is a name, not blank space.');
+    expect(failure(() => parsePrepareRequest('{"location":{"lat":1,"lon":1,"title":" ","address":"x"}}'))).toContain('request_json.location.title is a text, not blank space.');
+    const nfc = 'Caf' + String.fromCharCode(0xe9);
+    const nfd = 'Cafe' + String.fromCharCode(0x301);
+    expect(failure(() => parsePrepareRequest(JSON.stringify({ poll: { answers: [nfc, nfd] } })))).toContain('request_json.poll.answers.1 repeats an earlier answer.');
+    for (const code of [0x2028, 0x202e, 0x85, 9]) {
+      expect(failure(() => parsePrepareRequest(JSON.stringify({ poll: { answers: ['Yes', 'No' + String.fromCharCode(code) + 'x'] } }))), code.toString(16))
+        .toContain('request_json.poll.answers.1 is one line without control characters, line breaks or directional marks.');
+    }
   });
 });
 

@@ -1,0 +1,316 @@
+/**
+ * Messages whose content is neither text nor a file: a poll or quiz, a contact, a location and a
+ * dice. Each is one message built from typed fields of the approved plan. Limits that Telegram
+ * publishes in the account configuration are read from there; nothing here guesses a value.
+ */
+import bigInt from 'big-integer';
+import { Api } from 'teleproto';
+import { GatewayError } from '../core/errors.js';
+import { hidingCharacters } from '../policy/envelope.js';
+import type { EntityRecord } from '../storage/port.js';
+import { coverageEntities } from './postEntities.js';
+import { entityFingerprints } from './linkEdit.js';
+import type { LocationSpec, PollSpec, SpecialPlan } from './sendPayload.js';
+
+function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
+
+/** Limits of polls and the dice the account may roll, from Telegram's configuration for it. */
+export interface SpecialLimits {
+  pollAnswers: number;
+  /** Longest time, in seconds, a poll may stay open by a timer. */
+  pollClosePeriod: number;
+  pollCountries: number;
+  dice: string[];
+}
+
+/** A user account writes a poll question of up to 255 characters and answers of up to 100 (TDLib `inputMessagePoll`). */
+export const POLL_QUESTION_MAX = 255;
+export const POLL_SOLUTION_MAX = 200;
+/** Shortest timer Telegram accepts for a poll. */
+const POLL_CLOSE_MIN = 5;
+/** Telegram shows a location as live for one minute to one day. */
+const LIVE_MIN = 60;
+const LIVE_MAX = 86_400;
+/**
+ * Telegram keeps a point on a grid of its own: test points came back 0.5 and 1.6 meters from where they
+ * were sent. A delivered point within this many meters of the approved one is the approved point.
+ */
+const GEO_TOLERANCE_METERS = 5;
+
+/** Meters between two points that lie close to each other. */
+function metersBetween(a: { lat: number; lon: number }, b: { lat: number; lon: number }): number {
+  const radians = Math.PI / 180;
+  // The shorter way round, so that two points on either side of the 180th meridian are neighbours.
+  const turn = ((b.lon - a.lon + 540) % 360) - 180;
+  return Math.hypot(turn * radians * Math.cos(((a.lat + b.lat) / 2) * radians), (b.lat - a.lat) * radians) * 6_371_000;
+}
+/** Control characters other than a line break, line and paragraph separators, and directional marks: none of them belongs in a question or an explanation. */
+const DISGUISING_TEXT = /[\u0000-\u0009\u000B-\u001F\u007F-\u009F\u2028\u2029\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/;
+
+const plain = (emoji: string): string => emoji.replace(/\uFE0F/g, '');
+
+/** A length of time, exactly: "2 d 1 h", "90 min" is "1 h 30 min". */
+export function span(seconds: number): string {
+  const parts: string[] = [];
+  let rest = Math.max(0, Math.floor(seconds));
+  for (const [unit, size] of [['d', 86_400], ['h', 3600], ['min', 60]] as const) {
+    if (rest >= size) { parts.push(`${Math.floor(rest / size)} ${unit}`); rest %= size; }
+  }
+  if (rest > 0 || parts.length === 0) parts.push(`${rest} s`);
+  return parts.join(' ');
+}
+
+/** The English name of a country code, or null when the code names no country. Telegram reads "FT" as the anonymous numbers it sells. */
+function country(code: string): string | null {
+  if (code === 'FT') return 'anonymous numbers';
+  const name = new Intl.DisplayNames(['en'], { type: 'region', fallback: 'none' }).of(code);
+  return name && name !== 'Unknown Region' ? name : null;
+}
+
+/** The spelling of a dice emoji Telegram lists for the account, or null when it rolls none like it. */
+export function listedDice(dice: string, limits: SpecialLimits): string | null {
+  return limits.dice.find(emoji => plain(emoji) === plain(dice)) ?? null;
+}
+
+/**
+ * Everything about a special message that can be refused before it is sent. `now` is Unix seconds.
+ * `limits` are needed for a poll and a dice only.
+ */
+export function checkSpecial(plan: SpecialPlan, limits: SpecialLimits | null, chat: EntityRecord, now: number): void {
+  if (plan.kind === 'poll') {
+    const poll = plan.poll;
+    const length = [...poll.question].length;
+    if (length === 0 || length > POLL_QUESTION_MAX) invalid(`The question of a poll is 1 to ${POLL_QUESTION_MAX} characters; this one has ${length}.`);
+    if (DISGUISING_TEXT.test(poll.question)) invalid('The question of a poll takes no control characters or directional marks.');
+    if (poll.question.replace(/\s/g, '').length === hidingCharacters(poll.question).length) invalid('The question of a poll has no visible character.');
+    if (limits && poll.answers.length > limits.pollAnswers) invalid(`This account may give a poll up to ${limits.pollAnswers} answers; the request has ${poll.answers.length}.`);
+    if (limits && poll.countries.length > limits.pollCountries) invalid(`A poll may be limited to at most ${limits.pollCountries} ${limits.pollCountries === 1 ? 'country' : 'countries'}; the request names ${poll.countries.length}.`);
+    const unknown = poll.countries.find(code => country(code) === null);
+    if (unknown) invalid(`request_json.poll.countries: "${unknown}" is not a country code of ISO 3166-1, such as "DE".`);
+    // A poll in a channel is anonymous, and only there can voting be limited to subscribers or to countries (Bot API: members_only, country_codes).
+    const broadcast = chat.kind === 'channel' && chat.meta.broadcast === true;
+    if (poll.open_answers && broadcast) invalid(`Voters cannot add answers to a poll in a channel: it is anonymous. Omit open_answers${poll.public_voters ? ' and public_voters' : ''}.`);
+    if (poll.public_voters && broadcast) invalid('A poll in a channel is anonymous: Telegram shows no voters there. Omit public_voters.');
+    if (poll.subscribers_only && !broadcast) invalid('subscribers_only applies to a poll in a channel: there only those who have been subscribers for more than 24 hours vote.');
+    if (poll.countries.length && !broadcast) invalid('countries applies to a poll in a channel.');
+    if (poll.solution !== null) {
+      if ([...poll.solution].length > POLL_SOLUTION_MAX || poll.solution.split('\n').length > 3) invalid(`The explanation of a quiz is up to ${POLL_SOLUTION_MAX} characters with at most 2 line breaks.`);
+      if (DISGUISING_TEXT.test(poll.solution)) invalid('The explanation of a quiz takes no control characters or directional marks.');
+    }
+    // A poll has to be open for a moment after it is published: for a scheduled poll that is its schedule date.
+    const start = plan.schedule_at ?? now;
+    const open = poll.close_period ?? (poll.close_date !== null ? poll.close_date - start : null);
+    const longest = limits ? span(limits.pollClosePeriod) : 'the account limit';
+    if (open !== null && (open < POLL_CLOSE_MIN || (limits && open > limits.pollClosePeriod))) {
+      invalid(`A poll closes by timer between ${POLL_CLOSE_MIN} seconds and ${longest} after it is ${plan.schedule_at === null ? 'sent' : 'published'}; `
+        + `this one would close ${open < 0 ? `${span(-open)} before that` : `after ${span(open)}`}.`);
+    }
+    // Telegram counts the longest timer from the request, also for a scheduled poll, and shortens a later closing date without a refusal.
+    if (limits && poll.close_date !== null && poll.close_date - now > limits.pollClosePeriod) {
+      invalid(`Telegram closes a poll at most ${longest} from now, also when it is scheduled, and would shorten this timer without saying so: this poll would close ${span(poll.close_date - now)} from now.`);
+    }
+    return;
+  }
+  if (plan.kind === 'dice') {
+    if (limits && listedDice(plan.dice, limits) === null) invalid(`Telegram rolls these: ${limits.dice.join(' ')}. "dice" is one of them.`);
+    return;
+  }
+  if (plan.kind === 'location' && plan.location.live_period !== null && (plan.location.live_period < LIVE_MIN || plan.location.live_period > LIVE_MAX)) {
+    invalid(`A live location is shown for ${span(LIVE_MIN)} to ${span(LIVE_MAX)}; live_for asks for ${span(plan.location.live_period)}.`);
+  }
+}
+
+/**
+ * The timer of a poll as it is sent. Telegram counts a delay from the request, also for a scheduled poll:
+ * one queued for tomorrow with a delay of an hour would be published closed. A scheduled poll therefore
+ * carries the moment its timer ends, the schedule date plus the delay, which Telegram keeps as it is.
+ */
+export function timedFrom(poll: PollSpec, scheduleAt: number | null): PollSpec {
+  return scheduleAt === null || poll.close_period === null ? poll : { ...poll, close_period: null, close_date: scheduleAt + poll.close_period };
+}
+
+/** Texts of the author in a special message, for the note about invisible characters. */
+export function specialTexts(plan: SpecialPlan): string[] {
+  if (plan.kind === 'poll') return [plan.poll.question, ...plan.poll.answers, plan.poll.solution ?? ''];
+  if (plan.kind === 'contact') return [plan.contact.first_name, plan.contact.last_name, plan.contact.vcard];
+  if (plan.kind === 'location') return [plan.location.title ?? '', plan.location.address ?? ''];
+  return [];
+}
+
+function geoPoint(location: LocationSpec): Api.InputGeoPoint {
+  return new Api.InputGeoPoint({ lat: location.lat, long: location.lon, accuracyRadius: location.accuracy ?? undefined });
+}
+
+/** The media object of the send request. `solution` are the ranges of a quiz explanation as Telegram takes them. */
+export function specialMedia(plan: SpecialPlan, solution: Api.TypeMessageEntity[] = []): Api.TypeInputMedia {
+  if (plan.kind === 'poll') {
+    const poll = plan.poll;
+    const text = (value: string) => new Api.TextWithEntities({ text: value, entities: [] });
+    return new Api.InputMediaPoll({
+      // Telegram assigns the poll its ID and hash and every answer its identifier. An answer of a new poll is named by its position.
+      poll: new Api.Poll({
+        id: bigInt.zero, hash: bigInt.zero, question: text(poll.question),
+        answers: poll.answers.map(answer => new Api.InputPollAnswer({ text: text(answer) })),
+        publicVoters: poll.public_voters || undefined, multipleChoice: poll.multiple || undefined, quiz: poll.quiz || undefined,
+        openAnswers: poll.open_answers || undefined, revotingDisabled: poll.revoting_disabled || undefined, shuffleAnswers: poll.shuffle || undefined,
+        hideResultsUntilClose: poll.hide_results || undefined, subscribersOnly: poll.subscribers_only || undefined,
+        countriesIso2: poll.countries.length ? poll.countries : undefined, closePeriod: poll.close_period ?? undefined, closeDate: poll.close_date ?? undefined,
+      }),
+      correctAnswers: poll.quiz ? poll.correct : undefined,
+      solution: poll.solution ?? undefined, solutionEntities: poll.solution !== null ? solution : undefined,
+    });
+  }
+  if (plan.kind === 'contact') {
+    const { phone, first_name: firstName, last_name: lastName, vcard } = plan.contact;
+    return new Api.InputMediaContact({ phoneNumber: phone, firstName, lastName, vcard });
+  }
+  if (plan.kind === 'dice') return new Api.InputMediaDice({ emoticon: plan.dice });
+  const location = plan.location;
+  if (location.live_period !== null) {
+    return new Api.InputMediaGeoLive({ geoPoint: geoPoint(location), period: location.live_period, heading: location.heading ?? undefined,
+      proximityNotificationRadius: location.proximity_radius ?? undefined });
+  }
+  if (location.title !== null) {
+    return new Api.InputMediaVenue({ geoPoint: geoPoint(location), title: location.title, address: location.address ?? '', provider: '', venueId: '', venueType: '' });
+  }
+  return new Api.InputMediaGeoPoint({ geoPoint: geoPoint(location) });
+}
+
+const quoted = (value: string): string => JSON.stringify(value);
+
+function pollOptions(poll: PollSpec, utc: (unix: number) => string): string {
+  return [
+    poll.quiz ? 'quiz' : 'poll', poll.public_voters ? 'votes are public' : 'anonymous', poll.multiple ? 'several answers per voter' : 'one answer per voter',
+    ...(poll.open_answers ? ['voters can add answers'] : []), ...(poll.revoting_disabled ? ['a vote cannot be changed'] : []),
+    ...(poll.shuffle ? ['answers in a random order for each voter'] : []), ...(poll.hide_results ? ['results hidden until it closes'] : []),
+    ...(poll.subscribers_only ? ['only subscribers of more than 24 hours vote'] : []),
+    ...(poll.countries.length ? [`only voters from ${poll.countries.map(code => `${country(code) ?? code} (${code})`).join(', ')}`] : []),
+    ...(poll.close_period !== null ? [`closes ${span(poll.close_period)} after it is sent`] : []), ...(poll.close_date !== null ? [`closes at ${utc(poll.close_date)} UTC`] : []),
+    ...(poll.close_period === null && poll.close_date === null ? ['open until it is closed by hand'] : []),
+  ].join(', ');
+}
+
+/**
+ * Preview lines of a special message. A short text of the author (an answer, a name, an address) is one
+ * line without control characters and is shown quoted. A text that may span lines (the question, a
+ * vCard) is shown by the caller between the markers. `solution` is the explanation of a quiz as it is displayed.
+ */
+export function describeSpecial(plan: SpecialPlan, utc: (unix: number) => string, solution: { shown: string; ranges: number } | null): string[] {
+  if (plan.kind === 'poll') {
+    const poll = plan.poll;
+    return [
+      `Poll: ${pollOptions(poll, utc)}.`,
+      `Answers, ${poll.answers.length}: ${poll.answers.map((answer, index) => `${index + 1}. ${quoted(answer)}`).join('  ')}`,
+      ...(poll.quiz ? [`Correct: answer ${poll.correct.map(index => index + 1).join(' and ')}.`] : []),
+      ...(poll.solution !== null && solution ? [`Explanation shown after an answer, ${[...poll.solution].length} characters, ${
+        solution.ranges ? `${solution.ranges} formatted ranges shown as HTML tags` : 'no formatting'}: ${quoted(solution.shown)}`] : []),
+    ];
+  }
+  if (plan.kind === 'contact') {
+    const { phone, first_name: first, last_name: last, vcard } = plan.contact;
+    return [`Contact: ${quoted([first, last].filter(Boolean).join(' '))}, phone ${phone}. The message shares these details as written${vcard ? ', with the vCard shown below' : ''}.`];
+  }
+  if (plan.kind === 'dice') return [`Dice: ${plan.dice}. Telegram rolls the value when the message is sent; it is not known before.`];
+  const location = plan.location;
+  const point = `${location.lat.toFixed(6)}, ${location.lon.toFixed(6)}${location.accuracy !== null ? ` (accuracy ${location.accuracy} m)` : ''}`;
+  if (location.live_period !== null) {
+    return [`Live location: ${point}, shown as live for ${span(location.live_period)}${location.heading !== null ? `, heading ${location.heading} degrees` : ''}`
+      + `${location.proximity_radius !== null ? `, proximity alert at ${location.proximity_radius} m` : ''}. The gateway does not move it: the point stays where it was sent.`];
+  }
+  if (location.title !== null) return [`Venue: ${quoted(location.title)}, ${quoted(location.address ?? '')}, at ${point}.`];
+  return [`Location: ${point}.`];
+}
+
+const ranges = (entities: Api.TypeMessageEntity[] | undefined | null): string => JSON.stringify(entityFingerprints(coverageEntities(entities ?? [])).sort());
+
+/**
+ * Names of fields in which the delivered message differs from the approved poll, contact, location or
+ * dice. `solution` are the approved ranges of a quiz explanation. A field Telegram left out arrives as
+ * null or as undefined, and a flag that is not set as false: all of them mean "absent".
+ */
+export function specialDifferences(plan: SpecialPlan, media: Api.TypeMessageMedia | undefined, solution: Api.TypeMessageEntity[] = []): string[] {
+  const diff: string[] = [];
+  if (plan.kind === 'poll') {
+    if (media?.className !== 'MessageMediaPoll') return ['poll'];
+    const poll = plan.poll;
+    const sent = media.poll;
+    if (sent.question.text !== poll.question) diff.push('question');
+    // Voters may have added answers to a poll that allows it: the approved ones still come first, in order.
+    const answers = sent.answers.map(answer => answer.text.text);
+    const same = poll.open_answers ? answers.length >= poll.answers.length : answers.length === poll.answers.length;
+    if (!same || poll.answers.some((answer, index) => answers[index] !== answer)) diff.push('answers');
+    const flags: Array<[string, boolean, boolean | undefined]> = [['public_voters', poll.public_voters, sent.publicVoters], ['multiple', poll.multiple, sent.multipleChoice],
+      ['quiz', poll.quiz, sent.quiz], ['open_answers', poll.open_answers, sent.openAnswers], ['revoting_disabled', poll.revoting_disabled, sent.revotingDisabled],
+      ['shuffle', poll.shuffle, sent.shuffleAnswers], ['hide_results', poll.hide_results, sent.hideResultsUntilClose], ['subscribers_only', poll.subscribers_only, sent.subscribersOnly]];
+    for (const [name, approved, delivered] of flags) if (approved !== (delivered === true)) diff.push(name);
+    if ((sent.countriesIso2 ?? []).join(',') !== poll.countries.join(',')) diff.push('countries');
+    // Telegram answers a timer with the period, the moment it ends, or both, and a poll without one with neither.
+    const period = sent.closePeriod ?? null;
+    const date = sent.closeDate ?? null;
+    const timed = poll.close_period !== null || poll.close_date !== null;
+    if (poll.close_period !== null && period !== poll.close_period) diff.push('close_in');
+    if (poll.close_date !== null && date !== poll.close_date) diff.push('close_at');
+    if (!timed && (period !== null || date !== null)) diff.push('close_in');
+    // A poll with a timer closes by itself; without one, a closed poll is not what was approved.
+    if (!timed && sent.closed === true) diff.push('closed');
+    // The author of a quiz sees its key and explanation; they are compared when Telegram returns them.
+    const results = media.results;
+    const key = (results.results ?? []).flatMap((voters, index) => (voters.correct ? [index] : []));
+    if (poll.quiz && results.results?.length && key.join(',') !== poll.correct.join(',')) diff.push('correct');
+    if (poll.solution !== null && results.solution != null) {
+      if (results.solution !== poll.solution) diff.push('solution');
+      else if (ranges(results.solutionEntities) !== ranges(solution)) diff.push('solution_formatting');
+    }
+    return diff;
+  }
+  if (plan.kind === 'contact') {
+    if (media?.className !== 'MessageMediaContact') return ['contact'];
+    const digits = (value: string): string => value.replace(/\D/g, '');
+    if (digits(media.phoneNumber) !== digits(plan.contact.phone)) diff.push('phone');
+    if (media.firstName !== plan.contact.first_name) diff.push('first_name');
+    if (media.lastName !== plan.contact.last_name) diff.push('last_name');
+    if ((media.vcard ?? '') !== plan.contact.vcard) diff.push('vcard');
+    return diff;
+  }
+  if (plan.kind === 'dice') {
+    if (media?.className !== 'MessageMediaDice') return ['dice'];
+    return plain(media.emoticon) === plain(plan.dice) ? [] : ['dice'];
+  }
+  const location = plan.location;
+  const expected = location.live_period !== null ? 'MessageMediaGeoLive' : location.title !== null ? 'MessageMediaVenue' : 'MessageMediaGeo';
+  if (media?.className !== expected) return ['location'];
+  const geo = (media as Api.MessageMediaGeo | Api.MessageMediaVenue | Api.MessageMediaGeoLive).geo;
+  if (geo.className !== 'GeoPoint' || !(metersBetween(location, { lat: geo.lat, lon: geo.long }) <= GEO_TOLERANCE_METERS)) diff.push('coordinates');
+  else if ((geo.accuracyRadius ?? null) !== location.accuracy) diff.push('accuracy');
+  if (media.className === 'MessageMediaVenue' && (media.title !== location.title || media.address !== location.address)) diff.push('venue');
+  if (media.className === 'MessageMediaGeoLive') {
+    if (media.period !== location.live_period) diff.push('live_for');
+    if ((media.heading ?? null) !== location.heading) diff.push('heading');
+    if ((media.proximityNotificationRadius ?? null) !== location.proximity_radius) diff.push('proximity_radius');
+  }
+  return diff;
+}
+
+/** What a refusal of Telegram means for a poll, contact, location or dice, where its code alone would not tell. */
+const HINTS: Record<string, string> = {
+  POLL_QUESTION_INVALID: 'Telegram does not accept this poll question. Keep it to one short text without unusual characters.',
+  POLL_ANSWERS_INVALID: 'Telegram does not accept this number of answers for the poll.',
+  POLL_ANSWER_INVALID: 'Telegram does not accept one of the answers. Keep each to 1 to 100 characters.',
+  POLL_OPTION_INVALID: 'Telegram does not accept one of the answers. Keep each to 1 to 100 characters.',
+  POLL_OPTION_DUPLICATE: 'Telegram found two equal answers in the poll.',
+  POLL_UNSUPPORTED: 'This chat does not take polls of this kind.',
+  QUIZ_MULTIPLE_INVALID: 'Telegram does not accept a quiz with several answers per voter here. Name one correct answer and leave "multiple" out.',
+  QUIZ_CORRECT_ANSWERS_EMPTY: 'Telegram wants a correct answer for the quiz.',
+  QUIZ_CORRECT_ANSWERS_TOO_MUCH: 'Telegram accepts fewer correct answers for this quiz. Name one.',
+  QUIZ_CORRECT_ANSWER_INVALID: 'Telegram does not accept the correct answer of the quiz.',
+  BROADCAST_PUBLIC_VOTERS_FORBIDDEN: 'A poll in a channel is anonymous. Omit public_voters.',
+  CHAT_SEND_POLL_FORBIDDEN: 'This chat does not let the account send polls.',
+  ANONYMOUS_OPEN_INVALID: 'Voters cannot add answers to an anonymous poll. Omit open_answers.',
+  EMOTICON_INVALID: 'Telegram does not roll this emoji.',
+  PHONE_NUMBER_INVALID: 'Telegram does not accept this phone number for a contact.',
+  MEDIA_INVALID: 'Telegram does not accept this poll, contact, location or dice in this chat.',
+};
+
+export function specialHint(telegramCode: string | undefined): string | undefined {
+  return telegramCode ? HINTS[telegramCode] : undefined;
+}

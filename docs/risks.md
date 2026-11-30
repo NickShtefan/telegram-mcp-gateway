@@ -42,6 +42,8 @@ Ordered from highest impact to lower impact.
 
 **Personal data.** Listings can include seller names/phones. Exports hash authors and mask phones unless explicitly requested. `tg_index` stores chat text and author names in the daemon-owned database, which must be protected from agent shells; remove indexes by command or account deletion.
 
+**Contacts and locations.** A contact message shares a phone number, a name and, when given, a vCard with everyone who can read the chat, and a location or venue shows a place there. The gateway does not judge whose details these are: the preview shows every field that is sent, the vCard in full, and the owner decides. A live location is sent once and never updated, so it keeps showing the point where it was sent for the time asked. A poll can be limited by country or to members, but its question and answers are public to the chat like any text.
+
 **Missed posts.** The gateway does not watch channels. Agents should compare post IDs to the last read ID rather than rely on time, so schedule gaps do not lose posts.
 
 **Hung MTProto requests.** Network failures can leave calls unresolved indefinitely, blocking an account queue for days without deadlines. Every gateway call is time-bounded; hangs exit/restart the process. Treat teleproto behavior as inherited from GramJS until proven otherwise.

@@ -14,7 +14,7 @@ export const SEND_CONTRACT = 1;
 export const SEND_INTENT = 'send_intent';
 export const sendOps = ['prepare', 'preview', 'status', 'capabilities', 'upload_status', 'upload_abort'] as const;
 export type SendOp = typeof sendOps[number];
-export const sendKinds = ['text', 'media', 'album'] as const;
+export const sendKinds = ['text', 'media', 'album', 'poll', 'contact', 'location', 'dice'] as const;
 export type SendKind = typeof sendKinds[number];
 /** How one attachment is presented in Telegram. `document` delivers the original file. */
 export const mediaPresentations = ['photo', 'video', 'animation', 'document', 'audio', 'voice', 'video_note', 'sticker'] as const;
@@ -137,6 +137,8 @@ function parseObject(json: string | undefined, what = 'request_json'): Record<st
 
 /** Keys of one album item, for the message about an unknown one. Filled where the item schema is declared. */
 const ALBUM_ITEM_KEYS: string[] = [];
+/** Keys of the objects that hold a poll, a contact or a location, by the key they stand under. */
+const NESTED_KEYS: Record<string, string[]> = {};
 
 /** One compact line a model can act on: where the problem is and which keys exist. */
 function check<T extends z.ZodType>(schema: T, data: unknown, what: string): z.infer<T> {
@@ -147,8 +149,11 @@ function check<T extends z.ZodType>(schema: T, data: unknown, what: string): z.i
   if (issue.code === 'unrecognized_keys') {
     // The keys that exist at the place of the unknown one: of the request, or of an album item.
     const item = issue.path.length === 2 && issue.path[0] === 'album';
-    const shape = item ? ALBUM_ITEM_KEYS : schema instanceof z.ZodObject && !issue.path.length ? Object.keys(schema.shape) : [];
-    invalid(`${path}: unknown key ${issue.keys.map(k => `"${k}"`).join(', ')}.${shape.length ? ` Keys: ${shape.join(', ')}.` : ''}`);
+    const nested = issue.path.length === 1 ? NESTED_KEYS[String(issue.path[0])] : undefined;
+    const shape = item ? ALBUM_ITEM_KEYS : nested ?? (schema instanceof z.ZodObject && !issue.path.length ? Object.keys(schema.shape) : []);
+    // The likeliest first mistake with a poll is to write its question next to its answers.
+    const hint = issue.path[0] === 'poll' && issue.keys.includes('question') ? ' The question of a poll is the "content" of the request.' : '';
+    invalid(`${path}: unknown key ${issue.keys.map(k => `"${k}"`).join(', ')}.${shape.length ? ` Keys: ${shape.join(', ')}.` : ''}${hint}`);
   }
   return invalid(`${path}: ${issue.message}.`);
 }
@@ -189,6 +194,46 @@ const albumItemSchema = z.strictObject({
 export type AlbumItemRequest = z.infer<typeof albumItemSchema>;
 ALBUM_ITEM_KEYS.push(...Object.keys(albumItemSchema.shape));
 
+const moment = z.union([z.string().min(1).max(40), z.number().int().positive()]);
+/** A poll or a quiz. The question is the content of the request. */
+const pollSchema = z.strictObject({
+  answers: z.array(z.string().min(1).max(100)).min(2, 'a poll has at least 2 answers').max(32),
+  multiple: z.boolean().optional(),
+  public_voters: z.boolean().optional(),
+  correct: z.array(z.number().int().min(1).max(32)).min(1).max(32).optional(),
+  solution: z.string().min(1).max(1024).optional(),
+  open_answers: z.boolean().optional(),
+  revoting_disabled: z.boolean().optional(),
+  shuffle: z.boolean().optional(),
+  hide_results: z.boolean().optional(),
+  subscribers_only: z.boolean().optional(),
+  countries: z.array(z.string().regex(/^[A-Z]{2}$/, 'expected a two-letter country code in capitals, such as "DE"')).min(1).max(32).optional(),
+  close_in: z.string().min(2).max(12).optional(),
+  close_at: moment.optional(),
+});
+const contactSchema = z.strictObject({
+  phone: z.string().regex(/^\+[0-9][0-9 ()-]{3,30}$/, 'expected a phone number in international form with its plus sign, such as "+15550100"')
+    .refine(value => { const digits = value.replace(/\D/g, '').length; return digits >= 5 && digits <= 15; }, 'expected a phone number of 5 to 15 digits, such as "+15550100"'),
+  first_name: z.string().min(1).max(64),
+  last_name: z.string().min(1).max(64).optional(),
+  vcard: z.string().min(1).max(2048).optional(),
+});
+/** A point on the map; with a title and an address a venue; with live_for a live location. */
+const locationSchema = z.strictObject({
+  lat: z.number().min(-90).max(90),
+  lon: z.number().min(-180).max(180),
+  accuracy: z.number().int().min(1).max(1500).optional(),
+  title: z.string().min(1).max(128).optional(),
+  address: z.string().min(1).max(256).optional(),
+  live_for: z.string().min(2).max(12).optional(),
+  heading: z.number().int().min(1).max(360).optional(),
+  proximity_radius: z.number().int().min(1).max(100_000).optional(),
+});
+
+NESTED_KEYS.poll = Object.keys(pollSchema.shape);
+NESTED_KEYS.contact = Object.keys(contactSchema.shape);
+NESTED_KEYS.location = Object.keys(locationSchema.shape);
+
 const prepareSchema = z.strictObject({
   schema_version: z.literal(SEND_CONTRACT).optional(),
   kind: z.enum(sendKinds).optional(),
@@ -212,11 +257,19 @@ const prepareSchema = z.strictObject({
   ttl_seconds: z.number().int().min(1).max(60).optional(),
   // kind=album
   album: z.array(albumItemSchema).min(ALBUM_MIN, `an album has ${ALBUM_MIN} to ${ALBUM_MAX} items`).max(ALBUM_MAX, `an album has ${ALBUM_MIN} to ${ALBUM_MAX} items`).optional(),
+  // kinds without a file: each key selects its kind
+  poll: pollSchema.optional(),
+  contact: contactSchema.optional(),
+  location: locationSchema.optional(),
+  dice: z.string().min(1).max(16).optional(),
 });
 export type PrepareRequest = z.infer<typeof prepareSchema>;
 /** Options of one attachment: the keys a media request and an album item share. */
 export type MediaOptions = Pick<PrepareRequest, 'spoiler' | 'caption_above' | 'filename' | 'mime' | 'title' | 'performer' | 'width' | 'height' | 'duration' | 'ttl_seconds'> & { as?: MediaPresentation };
 const MEDIA_KEYS = ['media', 'as', 'spoiler', 'caption_above', 'filename', 'mime', 'title', 'performer', 'width', 'height', 'duration', 'ttl_seconds'] as const;
+/** Kinds that carry no file and no text of their own: a key of the same name holds what they send. */
+export const specialKinds = ['poll', 'contact', 'location', 'dice'] as const;
+export type SpecialKind = typeof specialKinds[number];
 /** Keys that describe one file: in an album they belong to an item, not to the request. */
 const ITEM_KEYS = ['media', 'as', 'spoiler', 'filename', 'mime', 'title', 'performer', 'width', 'height', 'duration'] as const;
 
@@ -229,19 +282,73 @@ function checkNames(what: string, value: { filename?: string; title?: string; pe
   }
 }
 
+/** Rules of a poll, contact, location or dice that need no network. */
+function checkSpecial(request: PrepareRequest, kind: SpecialKind): PrepareRequest {
+  if (request[kind] === undefined) {
+    const examples: Record<SpecialKind, string> = { poll: '{"answers":["Yes","No"]}', contact: '{"phone":"+15550100","first_name":"Ann"}', location: '{"lat":52.52,"lon":13.405}', dice: '"🎲"' };
+    invalid(`"kind":"${kind}" needs "${kind}", for example ${examples[kind]}.`);
+  }
+  const stray = [...MEDIA_KEYS, 'album' as const, 'format' as const, 'entities' as const, 'link_preview' as const, 'preview_size' as const, 'preview_position' as const]
+    .find(key => request[key] !== undefined && !(key === 'link_preview' && request.link_preview === 'off'));
+  if (stray) invalid(`request_json.${stray} does not apply to "kind":"${kind}".`);
+  const poll = request.poll;
+  if (poll) {
+    const seen = new Set<string>();
+    for (const [index, answer] of poll.answers.entries()) {
+      const text = answer.trim();
+      const problem = labelProblem(answer);
+      if (text === '' || problem) invalid(`request_json.poll.answers.${index} is ${problem ?? 'one line of text'}.`);
+      // Two spellings of the same characters look alike in the preview and in the poll.
+      const shape = text.normalize('NFC');
+      if (seen.has(shape)) invalid(`request_json.poll.answers.${index} repeats an earlier answer. Each answer is different.`);
+      seen.add(shape);
+    }
+    if (poll.correct) {
+      const beyond = poll.correct.find(index => index > poll.answers.length);
+      if (beyond !== undefined) invalid(`request_json.poll.correct names answer ${beyond}; the poll has ${poll.answers.length} answers, counted from 1.`);
+      if (new Set(poll.correct).size !== poll.correct.length) invalid('request_json.poll.correct names an answer twice.');
+      if (poll.correct.length > 1 && poll.multiple !== true) invalid('request_json.poll.correct names several answers: add "multiple":true, or name one.');
+      if (poll.correct.length === poll.answers.length) invalid('request_json.poll.correct names every answer: a quiz needs at least one wrong answer.');
+    } else if (poll.solution !== undefined) {
+      invalid('request_json.poll.solution explains the correct answer of a quiz: add "correct", for example [1].');
+    }
+    // Telegram lets voters add answers only where their names show, and never to a quiz (ANONYMOUS_OPEN_INVALID; Bot API, allow_adding_options).
+    if (poll.open_answers === true && poll.correct) invalid('request_json.poll.open_answers does not apply to a quiz. Omit it, or omit "correct".');
+    if (poll.open_answers === true && poll.public_voters !== true) invalid('request_json.poll.open_answers needs "public_voters":true: voters cannot add answers to an anonymous poll.');
+    if (poll.close_in !== undefined && poll.close_at !== undefined) invalid('request_json.poll takes one of "close_in" (a delay such as "1h") or "close_at" (a date-time), not both.');
+    if (poll.countries && new Set(poll.countries).size !== poll.countries.length) invalid('request_json.poll.countries names a country twice.');
+  }
+  if (request.contact && request.contact.first_name.trim() === '') invalid('request_json.contact.first_name is a name, not blank space.');
+  const location = request.location;
+  if (location) {
+    if ((location.title === undefined) !== (location.address === undefined)) invalid('request_json.location: a venue needs both "title" and "address".');
+    for (const key of ['title', 'address'] as const) if (location[key] !== undefined && location[key].trim() === '') invalid(`request_json.location.${key} is a text, not blank space.`);
+    const live = location.live_for !== undefined;
+    if (live && location.title !== undefined) invalid('request_json.location: a live location has no title or address.');
+    if (!live && (location.heading !== undefined || location.proximity_radius !== undefined)) invalid('request_json.location: heading and proximity_radius apply to a live location; add "live_for", for example "1h".');
+    if (live && request.schedule) invalid('A live location cannot be scheduled.');
+  }
+  return request;
+}
+
 export function parsePrepareRequest(json: string | undefined): PrepareRequest {
   const raw = parseObject(json);
   // An item written as a bare asset ID is an item without options.
   if (Array.isArray(raw.album)) raw.album = raw.album.map(item => (typeof item === 'string' ? { media: item } : item));
   const request = check(prepareSchema, raw, 'request_json');
+  if (request.schedule && (request.schedule.at === undefined) === (request.schedule.in === undefined)) {
+    invalid('request_json.schedule takes exactly one of "at" (a date-time) or "in" (a delay such as "2h").');
+  }
+  const special = specialKinds.filter(key => request[key] !== undefined);
+  if (special.length > 1) invalid(`request_json names ${special.map(key => `"${key}"`).join(' and ')}: a message is one of them.`);
+  const kind = request.kind ?? special[0] ?? (request.album !== undefined ? 'album' : request.media !== undefined ? 'media' : 'text');
+  for (const key of specialKinds) if (request[key] !== undefined && key !== kind) invalid(`request_json.${key} belongs to "kind":"${key}".`);
+  // The kind is known before any key is judged, so no refusal points to a key the kind does not take.
+  if ((specialKinds as readonly string[]).includes(kind)) return { ...checkSpecial(request, kind as SpecialKind), kind };
   if (request.entities && request.format !== 'plain') invalid('request_json.entities needs "format":"plain". Markdown and HTML carry their own formatting.');
   if (request.link_preview === undefined || request.link_preview === 'off') {
     if (request.preview_size || request.preview_position) invalid('preview_size and preview_position need link_preview set to "auto" or a URL.');
   }
-  if (request.schedule && (request.schedule.at === undefined) === (request.schedule.in === undefined)) {
-    invalid('request_json.schedule takes exactly one of "at" (a date-time) or "in" (a delay such as "2h").');
-  }
-  const kind = request.kind ?? (request.album !== undefined ? 'album' : request.media !== undefined ? 'media' : 'text');
   if (kind === 'text') {
     const stray = [...MEDIA_KEYS, 'album' as const].find(key => request[key] !== undefined);
     if (stray) invalid(`request_json.${stray} belongs to "kind":"${stray === 'album' ? 'album' : 'media'}".`);
@@ -300,13 +407,13 @@ export function parseCapabilitiesRequest(json: string | undefined): { kind?: str
 /** Telegram accepts schedule dates up to this far ahead. */
 export const SCHEDULE_HORIZON_SECONDS = 367 * 86_400;
 /** Lowercase units only: an uppercase M could as well mean months. */
-const DELAY = /^(\d{1,4})\s*(m|min|h|d|w)$/;
+const DELAY = /^(\d{1,6})\s*(m|min|h|d|w)$/;
 const DELAY_SECONDS: Record<string, number> = { m: 60, min: 60, h: 3600, d: 86_400, w: 604_800 };
 
-/** Seconds of a relative schedule such as "2h". */
-export function delaySeconds(value: string): number {
+/** Seconds of a delay such as "2h". `what` names the key in a refusal. */
+export function delaySeconds(value: string, what = 'schedule.in'): number {
   const delay = DELAY.exec(value.trim());
-  if (!delay) invalid('schedule.in is a delay in lowercase units: "30m", "2h", "3d" or "1w".');
+  if (!delay) invalid(`${what} is a delay in lowercase units: "30m", "2h", "3d" or "1w".`);
   return Number(delay[1]) * DELAY_SECONDS[delay[2]!]!;
 }
 
@@ -314,16 +421,20 @@ export function delaySeconds(value: string): number {
 export function resolveSchedule(schedule: NonNullable<PrepareRequest['schedule']>, nowMs: number): number {
   const now = Math.floor(nowMs / 1000);
   if (schedule.in !== undefined) return now + delaySeconds(schedule.in);
-  const at = schedule.at!;
+  return resolveMoment(schedule.at!, 'schedule.at');
+}
+
+/** A date-time or Unix seconds as Unix seconds. `what` names the key in a refusal. */
+export function resolveMoment(at: string | number, what: string): number {
   const seconds = (value: number): number => {
-    if (value >= 100_000_000_000) invalid('schedule.at looks like milliseconds. Use Unix seconds or a date-time such as "2030-01-15T09:00:00Z".');
+    if (value >= 100_000_000_000) invalid(`${what} looks like milliseconds. Use Unix seconds or a date-time such as "2030-01-15T09:00:00Z".`);
     return value;
   };
   if (typeof at === 'number') return seconds(at);
   const text = at.trim();
   if (/^\d{9,16}$/.test(text)) return seconds(Number(text));
   const iso = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(text);
-  const fail = () => invalid('schedule.at is a date-time such as "2030-01-15T09:00:00Z" (no zone means UTC) or Unix seconds.');
+  const fail = () => invalid(`${what} is a date-time such as "2030-01-15T09:00:00Z" (no zone means UTC) or Unix seconds.`);
   if (!iso) return fail();
   const zone = iso[7] ?? 'Z';
   const normalized = `${iso[1]}-${iso[2]}-${iso[3]}T${iso[4]}:${iso[5]}:${iso[6] ?? '00'}${zone.length === 5 ? `${zone.slice(0, 3)}:${zone.slice(3)}` : zone}`;
@@ -394,7 +505,47 @@ export interface AlbumPlan extends Omit<TextPlan, 'kind' | 'link_preview' | 'tex
   items: AlbumItem[];
   caption_above: boolean;
 }
-export type SendPlan = TextPlan | MediaPlan | AlbumPlan;
+/** A poll or quiz as approved. Answers are identified by their position; `correct` holds positions counted from 0. */
+export interface PollSpec {
+  question: string;
+  answers: string[];
+  multiple: boolean;
+  public_voters: boolean;
+  quiz: boolean;
+  correct: number[];
+  solution: string | null;
+  solution_entities: Span[];
+  open_answers: boolean;
+  revoting_disabled: boolean;
+  shuffle: boolean;
+  hide_results: boolean;
+  subscribers_only: boolean;
+  countries: string[];
+  /** Seconds the poll stays open after it is sent, or null. */
+  close_period: number | null;
+  /** Unix seconds at which the poll closes, or null. */
+  close_date: number | null;
+}
+export interface ContactSpec { phone: string; first_name: string; last_name: string; vcard: string }
+export interface LocationSpec {
+  lat: number;
+  lon: number;
+  accuracy: number | null;
+  title: string | null;
+  address: string | null;
+  /** Seconds a live location is shown as live, or null for a point or venue. */
+  live_period: number | null;
+  heading: number | null;
+  proximity_radius: number | null;
+}
+/** One message without text of its own: its content is the poll, contact, location or dice. */
+type SpecialBase = Omit<TextPlan, 'kind' | 'link_preview'>;
+export interface PollPlan extends SpecialBase { kind: 'poll'; poll: PollSpec }
+export interface ContactPlan extends SpecialBase { kind: 'contact'; contact: ContactSpec }
+export interface LocationPlan extends SpecialBase { kind: 'location'; location: LocationSpec }
+export interface DicePlan extends SpecialBase { kind: 'dice'; dice: string }
+export type SpecialPlan = PollPlan | ContactPlan | LocationPlan | DicePlan;
+export type SendPlan = TextPlan | MediaPlan | AlbumPlan | SpecialPlan;
 
 /** The messages a plan creates, in order: one for text and media, one per item for an album. */
 export function planMessages(plan: SendPlan): Array<{ text: string; entities: Span[]; media: MediaSpec | null }> {
@@ -435,10 +586,12 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
   /** The staged file by content: staging the same bytes again is the same request. */
   file?: { sha256: string; bytes: number; filename: string };
   /** The items of an album in order, each with its file by content and its compiled caption. */
-  album?: Array<{ file: { sha256: string; bytes: number; filename: string }; text: string; entities: Span[] }> }): string {
+  album?: Array<{ file: { sha256: string; bytes: number; filename: string }; text: string; entities: Span[] }>;
+  /** The poll, contact, location or dice in its approved form: two spellings of one message are one request. */
+  special?: PollSpec | ContactSpec | LocationSpec | string }): string {
   const r = input.request;
   return sha256Hex(canonicalJson({
-    contract: SEND_CONTRACT, kind: r.kind ?? (r.album !== undefined ? 'album' : r.media !== undefined ? 'media' : 'text'), account: input.account, telegram_user_id: input.telegramUserId, chat: input.chat,
+    contract: SEND_CONTRACT, kind: r.kind ?? specialKinds.find(key => r[key] !== undefined) ?? (r.album !== undefined ? 'album' : r.media !== undefined ? 'media' : 'text'), account: input.account, telegram_user_id: input.telegramUserId, chat: input.chat,
     text: input.text, entities: input.entities, link_preview: r.link_preview ?? 'off', preview_size: r.preview_size ?? null,
     preview_position: r.preview_position ?? null, reply_to: r.reply_to ?? null, topic: r.topic ?? null, silent: r.silent === true,
     clear_draft: r.clear_draft === true, verify: r.verify ?? 'required',
@@ -446,6 +599,8 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
     media: r.media === undefined ? null : { sha256: input.file?.sha256 ?? null, bytes: input.file?.bytes ?? null, as: r.as ?? null, spoiler: r.spoiler === true,
       caption_above: r.caption_above === true, filename: r.filename ?? input.file?.filename ?? null, mime: r.mime ?? null, title: r.title ?? null,
       performer: r.performer ?? null, width: r.width ?? null, height: r.height ?? null, duration: r.duration ?? null, ttl_seconds: r.ttl_seconds ?? null },
+    // Present only for a poll, contact, location or dice, so the fingerprint of every other request is what it was.
+    special: input.special,
     album: !r.album ? null : { caption_above: r.caption_above === true, items: r.album.map((item, index) => {
       const staged = input.album?.[index];
       return { sha256: staged?.file.sha256 ?? null, bytes: staged?.file.bytes ?? null, text: staged?.text ?? '', entities: staged?.entities ?? [], as: item.as ?? null,
