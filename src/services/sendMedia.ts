@@ -11,7 +11,7 @@ import { GatewayError } from '../core/errors.js';
 import type { Tg, TgCallOptions } from '../core/tg.js';
 import type { AssetRecord } from '../writegate/assetStore.js';
 import type { RandomRead } from './mediaSniff.js';
-import type { MediaPresentation, MediaSpec, PrepareRequest } from './sendPayload.js';
+import type { MediaOptions, MediaPresentation, MediaSpec } from './sendPayload.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
@@ -34,9 +34,17 @@ const TGS_MAX_BYTES = 64 * 1024;
 /** Upload parts per minute the account queue gives a transfer: the limiter keeps the rest of the minute for agent calls. */
 export const UPLOAD_PARTS_PER_MINUTE = 48;
 
-/** Whole minutes the upload of a file takes at the pace of the account queue. */
-export function uploadMinutes(bytes: number): number {
-  return Math.ceil(Math.ceil(bytes / PART_BYTES) / UPLOAD_PARTS_PER_MINUTE);
+/** Whole minutes the upload of one file, or of several files one after another, takes at the pace of the account queue. */
+export function uploadMinutes(bytes: number | number[]): number {
+  // Every file is cut into parts of its own, so the parts are counted per file.
+  const parts = (Array.isArray(bytes) ? bytes : [bytes]).reduce((total, size) => total + Math.ceil(size / PART_BYTES), 0);
+  return Math.ceil(parts / UPLOAD_PARTS_PER_MINUTE);
+}
+
+/** A presentation with its article, for a sentence: "a photo", "an animation". */
+export function named(as: MediaPresentation): string {
+  const word = as.replace('_', ' ');
+  return `${/^[aeiou]/.test(word) ? 'an' : 'a'} ${word}`;
 }
 
 /** The presentation a file gets when the request names none. Stated in the preview, never applied silently. */
@@ -62,7 +70,7 @@ export interface MediaContext {
  * The approved description of one attachment. Refuses a presentation the file's content cannot
  * have and options that do not apply to it, so nothing is dropped or degraded later.
  */
-export function mediaSpec(record: AssetRecord, request: PrepareRequest, context: MediaContext): { spec: MediaSpec; notes: string[] } {
+export function mediaSpec(record: AssetRecord, request: MediaOptions, context: MediaContext): { spec: MediaSpec; notes: string[] } {
   const sniffed = record.sniffed ?? { type: 'unknown' as const, mime: 'application/octet-stream' };
   const as = request.as ?? defaultPresentation(record);
   const type = sniffed.type;
@@ -225,6 +233,33 @@ export function uploadedMedia(spec: MediaSpec, file: Api.TypeInputFile): Api.Typ
 
 type Attribute = Api.TypeDocumentAttribute;
 const find = <T extends Attribute['className']>(attributes: Attribute[], name: T) => attributes.find(a => a.className === name) as Extract<Attribute, { className: T }> | undefined;
+
+/**
+ * The media of an album item: what Telegram stored for an uploaded file, named again by its ID.
+ * An album cannot take an upload directly, and storing a file sends no message.
+ */
+export function heldMedia(spec: MediaSpec, stored: Api.TypeMessageMedia, item: number): Api.TypeInputMedia {
+  const spoiler = spec.spoiler || undefined;
+  // Telegram decides what an upload becomes. An album is sent only when that is what the owner approved for the item.
+  const refuse = (kept: string): never => {
+    throw new GatewayError('TELEGRAM_ERROR', `Item ${item}: Telegram stored this file as ${kept}, not as the approved ${spec.as.replace('_', ' ')}. Nothing was sent. `
+      + 'Give the item another "as", or send the file on its own.');
+  };
+  if (stored.className === 'MessageMediaPhoto' && stored.photo?.className === 'Photo') {
+    if (spec.as !== 'photo') refuse('a photo');
+    const { id, accessHash, fileReference } = stored.photo;
+    return new Api.InputMediaPhoto({ id: new Api.InputPhoto({ id, accessHash, fileReference }), spoiler });
+  }
+  if (stored.className === 'MessageMediaDocument' && stored.document?.className === 'Document') {
+    if (spec.as === 'photo') refuse('a file');
+    // A video that Telegram turned into a GIF animation cannot be an album item.
+    if (spec.as === 'video' && find(stored.document.attributes, 'DocumentAttributeAnimated')) refuse('a GIF animation');
+    const { id, accessHash, fileReference } = stored.document;
+    return new Api.InputMediaDocument({ id: new Api.InputDocument({ id, accessHash, fileReference }), spoiler });
+  }
+  throw new GatewayError('UNAVAILABLE', `Item ${item}: Telegram did not return the file it stored. Nothing was sent.`);
+}
+
 
 /**
  * Names of attachment properties in which the delivered message differs from the plan. Telegram

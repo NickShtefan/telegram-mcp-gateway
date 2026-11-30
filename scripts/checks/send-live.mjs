@@ -7,7 +7,7 @@
 // A candidate with a newer database schema upgrades the profile while it runs; the tables it added are
 // dropped afterwards so builds of the previous schema keep working on the same profile.
 // An optional second argument names the sections or single rows to publish, for example "media" or
-// "text,schedule" or "video_soundless"; without it everything runs, which is what a qualification records.
+// "album" or "text,schedule" or "video_soundless"; without it everything runs, which is what a qualification records.
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -30,7 +30,7 @@ import { MIGRATIONS } from '../../dist/storage/migrations.js';
 import { openStorage } from '../../dist/storage/sqlite.js';
 
 const [sha, only = ''] = process.argv.slice(2);
-const SECTIONS = ['text', 'media', 'schedule'];
+const SECTIONS = ['text', 'media', 'album', 'schedule'];
 const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audio_mp3', 'video_mp4', 'video_soundless', 'animation_mp4', 'voice_opus'];
 const selected = only === '' ? SECTIONS : only.split(',');
 /** Whether a section runs, or one named row of it. */
@@ -40,7 +40,7 @@ const state = join(root, 'state');
 const channel = { handle: '@devwip', id: '-1002659288352' };
 const accountId = 'devwip_test';
 const userId = 'live_owner';
-const scenario = 'send-text-media-v4';
+const scenario = 'send-text-media-album-v5';
 const consent = { policy: 'devwip-channel-tests-v2', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 const receiptPath = join(state, 'send-result.json');
 const journalPath = join(state, 'send-in-progress.json');
@@ -175,15 +175,15 @@ try {
   tg.whoami = id => { check(id === accountId, 'Account switch refused.'); return realIdentity(id); };
   const reads = new Set(['contacts.ResolveUsername', 'channels.GetMessages', 'channels.GetParticipant', 'help.GetConfig', 'help.GetAppConfig', 'users.GetUsers',
     'messages.GetScheduledMessages', 'messages.GetScheduledHistory', 'messages.GetWebPagePreview', 'messages.GetHistory', 'updates.GetState']);
-  /** File parts of a media row. They are no message; they are allowed only while that row's send is the open step. */
-  const parts = new Set(['upload.SaveFilePart', 'upload.SaveBigFilePart']);
-  const writes = new Set(['messages.SendMessage', 'messages.SendMedia', 'messages.DeleteScheduledMessages']);
+  /** File parts of a media row and the storing of an album file. They are no message; they are allowed only while that row's send is the open step. */
+  const parts = new Set(['upload.SaveFilePart', 'upload.SaveBigFilePart', 'messages.UploadMedia']);
+  const writes = new Set(['messages.SendMessage', 'messages.SendMedia', 'messages.SendMultiMedia', 'messages.DeleteScheduledMessages']);
   let permitted = null;
   const channelOf = peer => (peer?.className === 'InputPeerChannel' || peer?.className === 'InputChannel' ? String(BigInt(String(peer.channelId)) + 1000000000000n) : '');
   tg.invoke = (id, request, options = {}) => {
     check(id === accountId, 'Account switch refused.');
     const method = request.className;
-    check(reads.has(method) || writes.has(method) || (parts.has(method) && permitted?.method === 'messages.SendMedia' && permitted.upload === true),
+    check(reads.has(method) || writes.has(method) || (parts.has(method) && permitted?.upload === true && (method !== 'messages.UploadMedia' || permitted.method === 'messages.SendMultiMedia')),
       'Method outside the live scenario: ' + method);
     if (method === 'contacts.ResolveUsername') check(request.username?.toLowerCase() === channel.handle.slice(1), 'Only ' + channel.handle + ' may be resolved.');
     if (request.peer || request.channel) check(channelOf(request.peer ?? request.channel) === channel.id.slice(1), 'Request to another numeric chat refused.');
@@ -234,17 +234,19 @@ try {
     receipt.stage = row;
     await room();
     const prepared = await ok('tg_send', send(content, request));
-    check(prepared.data.operation === 'prepare' && prepared.data.contract_version === 1 && prepared.data.kind === (request.media ? 'media' : 'text') && prepared.data.approval_id,
+    check(prepared.data.operation === 'prepare' && prepared.data.contract_version === 1 && prepared.data.kind === (request.album ? 'album' : request.media ? 'media' : 'text') && prepared.data.approval_id,
       row + ': the preparation lacks the contract markers or its approval.');
     check(prepared.text.includes('To: ' + channel.handle + ' (channel, ID ' + channel.id + ')') && prepared.text.includes('Telegram ID ' + actor.tgUserId),
       row + ': the preview names another destination or sender.');
     console.log(JSON.stringify({ row, intent: prepared.data.intent_id, digest: prepared.data.digest, preview_bytes: Buffer.byteLength(prepared.text), authorization: consent.policy }));
     save(journalPath, { sha, marker, row, intent_id: prepared.data.intent_id });
-    permit(method, r => r.message === expectText && r.silent === true && extra(r), upload);
+    // An album request carries its texts in its items: the row checks them itself.
+    permit(method, r => (expectText === null || r.message === expectText) && r.silent === true && extra(r), upload);
     const done = await call('tg_confirm', { approval_id: prepared.data.approval_id });
     unlinkSync(journalPath);
     const result = { row, state: done.data.state ?? 'error', message_id: done.data.message_id ?? null, namespace: done.data.namespace ?? null,
-      link: done.data.link ?? null, differences: done.data.differences ?? null, ...(done.error ? { error: done.text.split('\n')[0] } : {}) };
+      link: done.data.link ?? null, differences: done.data.differences ?? null, ...(done.data.message_ids ? { message_ids: done.data.message_ids, links: done.data.links ?? null } : {}),
+      ...(done.error ? { error: done.text.split('\n')[0] } : {}) };
     receipt.rows.push(result);
     save(receiptPath, receipt);
     return { prepared, done, result };
@@ -371,6 +373,39 @@ try {
   await encodedRow('voice_opus', 'voice.ogg', ['-f', 'lavfi', '-i', 'sine=frequency=330:duration=3', '-c:a', 'libopus', '-b:a', '24k', '-ac', '1'], bytes =>
     media('voice_opus', 'pr-live-' + marker + '.ogg', bytes, 'ogg', '', { as: 'voice' }, '',
       r => r.media?.mimeType === 'audio/ogg' && attributeOf(r, 'DocumentAttributeAudio')?.voice === true));
+
+
+  if (section('album')) {
+  // Albums: three photos with one caption, which Telegram shows under the group, and two documents with a caption each.
+  const album = async (row, names, files, type, content, items, texts, accept) => {
+    const staged = [];
+    for (const [index, bytes] of files.entries()) staged.push(await stage(names[index], bytes, type));
+    const sent = await publish(row, content, { album: staged.map((asset, index) => ({ media: asset, ...items[index] })), silent: true }, null, 'messages.SendMultiMedia',
+      r => r.multiMedia?.length === files.length && r.multiMedia.every((single, index) => single.message === texts[index]) && new Set(r.multiMedia.map(single => String(single.randomId))).size === files.length && accept(r), true);
+    check(sent.prepared.text.includes('Attachments: ' + files.length + ', shown in this order.'), row + ': the preview does not list the attachments.');
+    check(sent.result.state === 'verified' && sent.result.message_ids?.length === files.length && sent.result.message_ids.every(Number.isSafeInteger),
+      row + ' was not verified: ' + JSON.stringify(sent.result));
+    return sent;
+  };
+  const views = [0, 1, 2].map(index => pngImage(480 + index * 16, 320, tag + ' view ' + index));
+  const photos = await album('album_photos', views.map((_, index) => 'pr-live-' + marker + '-view' + index + '.png'), views, 'png', '**' + tag + ' album**', [{}, {}, {}],
+    [tag + ' album', '', ''], r => r.multiMedia.every(single => single.media?.className === 'InputMediaPhoto') && r.multiMedia[0].entities?.length === 1);
+  check(photos.prepared.text.includes('One item has a caption: Telegram shows it under the whole album.'), 'The preview does not say where the caption shows.');
+  const sheets = [0, 1].map(index => Buffer.from('%PDF-1.4\n% ' + tag + ' sheet ' + index + '\n%%EOF\n', 'latin1'));
+  await album('album_documents', sheets.map((_, index) => 'pr-live-' + marker + '-sheet' + index + '.pdf'), sheets, 'pdf', '', [{ caption: tag + ' first sheet' }, { caption: tag + ' second sheet' }],
+    [tag + ' first sheet', tag + ' second sheet'], r => r.multiMedia.every(single => single.media?.className === 'InputMediaDocument'));
+  // A photo next to a recording without sound: Telegram must keep the recording a video, or the album is not sent.
+  const recording = encoded(['-f', 'lavfi', '-i', 'testsrc=duration=3:size=320x240:rate=15', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-an'], 'mute.mp4', tag + ' album');
+  if (recording) {
+    const cover = pngImage(320, 240, tag + ' cover');
+    const names = ['pr-live-' + marker + '-cover.png', 'pr-live-' + marker + '-recording.mp4'];
+    const staged = [await stage(names[0], cover, 'png'), await stage(names[1], recording, 'mp4')];
+    const mixed = await publish('album_mixed', tag + ' photo and video', { album: staged, silent: true }, null, 'messages.SendMultiMedia',
+      r => r.multiMedia?.length === 2 && r.multiMedia[0].media?.className === 'InputMediaPhoto' && r.multiMedia[1].media?.className === 'InputMediaDocument' && r.multiMedia[0].message === tag + ' photo and video', true);
+    check(mixed.result.state === 'verified' && mixed.result.message_ids?.length === 2, 'album_mixed was not verified: ' + JSON.stringify(mixed.result));
+  } else receipt.rows.push({ row: 'album_mixed', skipped: 'ffmpeg with libx264 is not available' });
+
+  }
 
   // Delivered files lapse on their own an hour later; this run removes its staging at once.
   for (const id of stagedAssets) await assets.abort(userId, id);

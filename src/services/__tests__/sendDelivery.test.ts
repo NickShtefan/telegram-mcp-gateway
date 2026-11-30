@@ -12,7 +12,7 @@ import { SendStore, type IntentRecord } from '../../writegate/sendStore.js';
 import { WriteStore } from '../../writegate/store.js';
 import type { HistoryService } from '../history.js';
 import { SendService } from '../send.js';
-import { planDigest, type MediaPlan, type TextPlan } from '../sendPayload.js';
+import { planDigest, type AlbumPlan, type MediaPlan, type TextPlan } from '../sendPayload.js';
 import type { WriteService } from '../write.js';
 
 /**
@@ -204,5 +204,58 @@ describe('send executor on the real account lane', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+  it('sends an album as one request on the account lane: every file uploaded and stored first, one request ID per item, no retry', async () => {
+    const { link_preview: _card, text: _text, entities: _entities, ...shared } = plan;
+    const file = (asset: string, filename: string): AlbumPlan['items'][number] => ({ text: '', entities: [], media: { asset, sha256: 'a'.repeat(64), bytes: 1000, filename,
+      as: 'document', mime: 'application/octet-stream', width: null, height: null, duration: null, spoiler: false, title: null, performer: null, ttl_seconds: null } });
+    const album: AlbumPlan = { ...shared, kind: 'album', verify: 'receipt_only', caption_above: false, items: [file('as_0123456789ab', 'one.bin'), file('as_ba9876543210', 'two.bin')] };
+    const deps = (send as unknown as { deps: ConstructorParameters<typeof SendService>[0] }).deps;
+    const service = new SendService({ ...deps,
+      write: { ...deps.write, mediaLimits: async () => ({ caption: 1024, parts: 4000, premium: false }) } as unknown as WriteService,
+      assets: { resolve: () => album.items.map(item => ({ sha256: item.media.sha256, bytes: item.media.bytes })),
+        openForSend: async () => ({ read: async (offset: number, length: number) => Buffer.alloc(Math.min(length, 1000 - offset)), verify: () => undefined, close: async () => undefined }),
+      } as unknown as ConstructorParameters<typeof SendService>[0]['assets'] });
+    let kept = 0;
+    invoke.mockImplementation(async (request: any) => {
+      if (request.className === 'upload.SaveFilePart') return true;
+      if (request.className === 'messages.UploadMedia') {
+        return new Api.MessageMediaDocument({ document: new Api.Document({ id: bigInt(900 + kept++), accessHash: bigInt(1), fileReference: Buffer.from('r'), date: 1, dcId: 2,
+          mimeType: 'application/octet-stream', size: bigInt(1000), attributes: [] }) });
+      }
+      return { className: 'Updates', chats: [], users: [], updates: request.multiMedia.map((single: { randomId: unknown }, index: number) => ({ className: 'UpdateMessageID', id: 70 + index, randomId: single.randomId })) };
+    });
+    const intent = store.create({ id: 'in_a1b2c3d4e5f6', userId: 'user_a', accountId: 'agent', telegramUserId: '1001', chatKey: GROUP, kind: 'album', contract: 1,
+      digest: planDigest(album), requestDigest: 'a'.repeat(64), idemKey: 'k1:album', idemAuto: true, expiresAt: Date.now() + 60_000,
+      plan: album as unknown as Record<string, unknown>, preview: ['preview'], randomIds: [['111', '222']] });
+    store.transition(intent.id, ['prepared'], 'executing');
+
+    const outcome = await service.execute(intent, album);
+    expect(outcome).toMatchObject({ state: 'acknowledged_unverified', result: { message_id: 70, message_ids: [70, 71], reason: 'receipt_only' } });
+    expect(invoke.mock.calls.map(call => call[0].className)).toEqual(['upload.SaveFilePart', 'messages.UploadMedia', 'upload.SaveFilePart', 'messages.UploadMedia', 'messages.SendMultiMedia']);
+    const [request, , options] = invoke.mock.calls[4]!;
+    expect(request.multiMedia.map((single: { randomId: { toString(): string } }) => single.randomId.toString())).toEqual(['111', '222']);
+    expect(request.multiMedia.map((single: { media: { id: { id: { toString(): string } } } }) => single.media.id.id.toString())).toEqual(['900', '901']);
+    // The album request is submitted once; the store requests before it may be retried by the lane because they send nothing.
+    expect(options).toMatchObject({ maxRetryCount: 0 });
+    expect(invoke.mock.calls[1]![2]).not.toMatchObject({ maxRetryCount: 0 });
+    expect(store.steps(intent.id).map(step => [step.state, step.messageId])).toEqual([['acknowledged', 70], ['acknowledged', 71]]);
+    expect(journal.writesSince('agent', 'send', 0)).toBe(2);
+
+    // A refusal of the album request is definite for every item and counts nothing.
+    invoke.mockImplementation(async (request: any) => {
+      if (request.className === 'messages.SendMultiMedia') throw rpc(403, 'CHAT_WRITE_FORBIDDEN');
+      if (request.className === 'upload.SaveFilePart') return true;
+      return new Api.MessageMediaDocument({ document: new Api.Document({ id: bigInt(950), accessHash: bigInt(1), fileReference: Buffer.from('r'), date: 1, dcId: 2,
+        mimeType: 'application/octet-stream', size: bigInt(1000), attributes: [] }) });
+    });
+    const second = store.create({ id: 'in_a1b2c3d4e5f7', userId: 'user_a', accountId: 'agent', telegramUserId: '1001', chatKey: GROUP, kind: 'album', contract: 1,
+      digest: planDigest(album), requestDigest: 'b'.repeat(64), idemKey: 'k1:album2', idemAuto: true, expiresAt: Date.now() + 60_000,
+      plan: album as unknown as Record<string, unknown>, preview: ['preview'], randomIds: [['333', '444']] });
+    store.transition(second.id, ['prepared'], 'executing');
+    expect((await service.execute(second, album)).state).toBe('not_sent');
+    expect(store.steps(second.id).map(step => step.state)).toEqual(['not_sent', 'not_sent']);
+    expect(journal.writesSince('agent', 'send', 0)).toBe(2);
+    expect(onFatal).not.toHaveBeenCalled();
   });
 });

@@ -57,8 +57,9 @@ function pageOutput(operation: SendOp, page: PreviewPage): ToolOutput {
   };
 }
 
-const SETTLED: IntentState[] = ['verified', 'scheduled_verified', 'acknowledged_unverified', 'unknown', 'not_sent'];
-const DELIVERED: IntentState[] = ['verified', 'scheduled_verified', 'acknowledged_unverified'];
+const SETTLED: IntentState[] = ['verified', 'scheduled_verified', 'acknowledged_unverified', 'partial', 'unknown', 'not_sent'];
+/** States in which Telegram holds at least one message of the plan. */
+const DELIVERED: IntentState[] = ['verified', 'scheduled_verified', 'acknowledged_unverified', 'partial'];
 
 function stateLine(intent: IntentRecord, now: number, steps: StepRecord[] = []): string {
   if (intent.state === 'executing') {
@@ -85,7 +86,11 @@ function intentOutput(operation: SendOp, intent: IntentRecord, lead: string, now
     structuredContent: markers(operation, intent, {
       ...(intent.approvalId ? { approval_id: intent.approvalId } : {}),
       ...(typeof result.message_id === 'number' ? { message_id: result.message_id, namespace: result.namespace } : {}),
+      // An album: one ID per item in the order of the plan, null for an item Telegram returned no ID for.
+      ...(Array.isArray(result.message_ids) ? { message_ids: result.message_ids } : {}),
+      ...(Array.isArray(result.missing_items) ? { missing_items: result.missing_items } : {}),
       ...(typeof result.link === 'string' ? { link: result.link } : {}),
+      ...(Array.isArray(result.links) ? { links: result.links } : {}),
       ...(Array.isArray(result.differences) ? { differences: result.differences } : {}),
       ...(intent.state === 'not_sent' && typeof result.code === 'string' ? { code: result.code } : {}),
       ...(intent.state === 'not_sent' && typeof result.retry_after === 'number' ? { retry_after: result.retry_after } : {}),
@@ -135,7 +140,7 @@ export async function structuredSend(ctx: ToolContext, args: SendArgs): Promise<
     const { chat } = await ctx.openChat(args.chat, accountId, 'write');
     const identity = { account: accountId, telegram_user_id: (await ctx.services.runtime.tg.whoami(accountId)).tgUserId };
     const broadcast = chat.kind === 'channel' && chat.meta.broadcast === true;
-    const limits = kind === 'media' ? await write.mediaLimits(accountId, identity.telegram_user_id) : null;
+    const limits = kind === 'media' || kind === 'album' ? await write.mediaLimits(accountId, identity.telegram_user_id) : null;
     parts.push(destinationReference({
       destination: destinationLabel(chat), account: `account ${accountId}, Telegram ID ${identity.telegram_user_id}`,
       // Only a broadcast channel has a posting right the gateway can read in advance.

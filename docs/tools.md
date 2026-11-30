@@ -78,7 +78,7 @@ Full files are limited to 20 MiB by default, checked against available metadata,
 | Tool | Behavior | MTProto methods |
 |---|---|---|
 | `tg_reply` | Draft post/comment reply (`...?comment=N`), as the account or a channel. `link_preview=true` enables cards | messages.getDiscussionMessage, messages.sendMessage |
-| `tg_send` | Draft group/channel/person message; `reply_to` targets a chat message; `link_preview=true` enables cards. With `op`: formatted text, a chosen link card, one attachment from a staged file, silent and scheduled delivery with read-back. Private send requires `scope allow`, `send`, or `open` | messages.sendMessage, messages.sendMedia, upload.saveFilePart, upload.saveBigFilePart, messages.getWebPagePreview, help.getConfig, help.getAppConfig, users.getUsers, channels.getParticipant, messages.getForumTopicsByID, channels.getMessages, messages.getMessages, messages.getScheduledMessages |
+| `tg_send` | Draft group/channel/person message; `reply_to` targets a chat message; `link_preview=true` enables cards. With `op`: formatted text, a chosen link card, one attachment or an album from staged files, silent and scheduled delivery with read-back. Private send requires `scope allow`, `send`, or `open` | messages.sendMessage, messages.sendMedia, messages.sendMultiMedia, messages.uploadMedia, upload.saveFilePart, upload.saveBigFilePart, messages.getWebPagePreview, help.getConfig, help.getAppConfig, users.getUsers, channels.getParticipant, messages.getForumTopicsByID, channels.getMessages, messages.getMessages, messages.getScheduledMessages |
 | `tg_edit_post` | Replace one hidden link destination with `op=replace_link_url`, or use legacy `text` to replace the complete text of a broadcast channel post or its photo/document caption. Pass `link` or `chat` and `id`. The preview identifies the account, channel, original text and proposed replacement. Confirmation reloads the original before editing it in place. | channels.getMessages, channels.getParticipant, messages.editMessage |
 | `tg_confirm` | Confirm, reject or check a prepared action. Text override is available for legacy editable actions | Executes the prepared action |
 | `tg_join` | Join request: joined, pending admin approval, already a member. Joining does not solve gatekeeper-bot challenges | channels.joinChannel, messages.importChatInvite |
@@ -123,6 +123,7 @@ Preparation checks the profile, the account grant, the chat scope, the daily new
 | `verified` | The delivered message was read back by its ID and matches the plan: text, the author's formatting, link card, reply target and topic, notification mode and, outside broadcast channels, the sender. |
 | `scheduled_verified` | The queue entry was read back and matches, including its date. It is not published yet, and queue IDs are not post IDs. After that date `status` says the time has passed; the gateway does not follow the entry to its published post. |
 | `acknowledged_unverified` | Telegram accepted the message; the read-back was declined (`receipt_only`), failed, or differs in the listed fields. `link_preview_pending` means Telegram is still resolving the card. `status` reads the message again. |
+| `partial` | An album only: Telegram returned message IDs for some of its items. The delivered items are read back and compared; an item without an ID may or may not exist. Nothing is resent, `status` reads the delivered items again, and the record keeps matching a repeated request for as long as it is kept. Check the chat, or the schedule queue for a scheduled album. |
 | `not_sent` | A definite refusal before delivery, with the Telegram error code when there is one. The same content can be prepared again. |
 | `unknown` | The reply was lost. The gateway cannot tell whether Telegram received the request and never resends it. Check the chat first. |
 
@@ -175,6 +176,27 @@ Read-back compares the presentation, size, type, name, video and audio attribute
 The owner sets the largest staged file with `TG_MCP_UPLOAD_MAX_FILE_MB` (default 2000) and the staged total per profile with `TG_MCP_UPLOAD_QUOTA_MB` (default 4096) in the daemon `.env`. Telegram's own limit per file comes from the account configuration: 4000 parts, 8000 with Premium.
 
 Example: `{"op":"prepare","chat":"@fixture_channel","content":"**Chart of the week**","request_json":"{\"media\":\"as_1a2b3c4d5e6f\"}"}`.
+
+### Send an album
+
+An album is 2 to 10 staged files that Telegram shows as one grouped post. Each item is a message of its own with its own ID. Naming `album` in `request_json` selects `"kind":"album"`.
+
+| Key of `request_json` | Meaning |
+| --- | --- |
+| `album` | The items in the order shown. An item is an asset ID, or an object `{"media":"as_...", ...}` with its own `as`, `caption`, `spoiler`, `filename`, `mime`, `title`, `performer`, `width`, `height`, `duration`, each meaning what it means for one attachment. With `"format":"plain"` an item takes its own `entities`. |
+| `caption_above` | Put the caption above an album of photos and videos. |
+
+Telegram groups photos with videos, or only documents, or only audio files. `as` is `photo`, `video`, `document` or `audio`; a GIF animation, a voice message, a video note or a sticker goes on its own, and a mixed album is refused with the two items that do not fit. An asset appears in an album once. Keys that describe one file belong in its item and are refused at the top of the request. An album has no `ttl_seconds` and no link card. An unknown key in an item is answered with the keys an item has.
+
+`content` is the caption of the first item; it can also be written as `caption` in that item, not in both. With `"format":"plain"` the ranges of a caption written in `content` stand in the first item's `entities`. Where a caption shows depends on how many items carry one, and the preview says which case applies: one caption in an album of photos and videos shows under the whole album, with several each shows when its item is opened, and documents and audio show each caption below its file. The account's caption limit holds for every item. `reply_to`, `topic`, `silent`, `clear_draft`, `schedule`, `verify` and `idempotency_key` work as for text.
+
+The preview lists every attachment with its presentation, name, size, type and SHA-256 prefix in the approved order, then the captions, each opened by a marker line that names its item and says whether the caption is shown with its formatting as HTML tags or as the literal characters that will be sent. After `tg_confirm` the gateway uploads every file, lets Telegram store each one without a message (`messages.uploadMedia`), and sends the album in one `messages.sendMultiMedia` request with one journaled request ID per item. Upload progress counts the parts of all files, and `action=reject` stops the upload until the album request has left.
+
+Read-back reads every returned ID and compares each message with its item, names a difference with its item (`item 2: text`), and checks that the messages share one group (`grouping`) and stand in the approved order (`order`). The result carries `message_ids` in the order of the items and, in a channel, `links` in the same order; an item without an ID has `null` in both. When Telegram returns IDs for some items only, the state is `partial` with `missing_items`: the delivered items are compared as usual, the missing one may or may not exist, and nothing is sent again. Like an `unknown` outcome, such a record answers a repeated request for as long as it is kept, not only for a day. Each item counts as one write of the day, also when its journal row could not be written afterwards.
+
+Before the album request the gateway checks what Telegram made of each stored file: a file that Telegram kept as something other than the approved kind, for example a video that became a GIF animation, stops the album with the item named and nothing sent. A video without an audio track is marked as a video for that reason. An error in one caption names its item.
+
+Example: `{"op":"prepare","chat":"@fixture_channel","content":"**Three charts**","request_json":"{\"album\":[\"as_1a2b3c4d5e6f\",\"as_2b3c4d5e6f7a\",{\"media\":\"as_3c4d5e6f7a8b\",\"spoiler\":true}]}"}`.
 
 ### Replace a hidden link
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { autoKey, canonicalJson, fileNameProblem, idempotencyLookups, labelProblem, NAMESPACE_MS, namespaceOf, parseAssetRequest, parseLookupRequest, parsePrepareRequest,
-  parseStrictJson, planDigest, requestFingerprint, resolveSchedule, retainedSince, type MediaPlan, type TextPlan } from '../sendPayload.js';
+  parseStrictJson, planDigest, planMessages, requestFingerprint, resolveSchedule, retainedSince, type AlbumPlan, type MediaPlan, type TextPlan } from '../sendPayload.js';
 
 const failure = (run: () => unknown): string => {
   try { run(); } catch (err) { return `${(err as { code?: string }).code}: ${(err as Error).message}`; }
@@ -178,6 +178,58 @@ describe('request fingerprint', () => {
       { width: 10 }, { height: 10 }, { duration: 1 }, { ttl_seconds: 5 }]) {
       expect(requestFingerprint({ ...base, file, request: { media: 'as_0123456789ab', ...option } }), JSON.stringify(option)).not.toBe(first);
     }
+  });
+});
+
+describe('album requests', () => {
+  const a = 'as_0123456789ab';
+  const b = 'as_ba9876543210';
+
+  it('reads an item as an asset ID or as an object with its own options', () => {
+    expect(parsePrepareRequest(JSON.stringify({ album: [a, { media: b, caption: 'Second', spoiler: true }] }))).toEqual({
+      kind: 'album', album: [{ media: a }, { media: b, caption: 'Second', spoiler: true }] });
+    expect(failure(() => parsePrepareRequest(JSON.stringify({ album: [a] })))).toContain('request_json.album: an album has 2 to 10 items.');
+    expect(failure(() => parsePrepareRequest(JSON.stringify({ album: Array.from({ length: 11 }, () => a) })))).toContain('an album has 2 to 10 items');
+    expect(failure(() => parsePrepareRequest(JSON.stringify({ album: [a, { media: b, as: 'sticker' }] })))).toContain('request_json.album.1.as:');
+    expect(failure(() => parsePrepareRequest(JSON.stringify({ album: [a, { media: b, ttl_seconds: 3 }] })))).toContain('request_json.album.1: unknown key "ttl_seconds"');
+    expect(failure(() => parsePrepareRequest(JSON.stringify({ album: [a, { caption: 'x' }] })))).toContain('request_json.album.1.media:');
+    expect(failure(() => parsePrepareRequest(JSON.stringify({ album: [a, a] })))).toContain(`asset ${a} is already item 1`);
+    expect(failure(() => parsePrepareRequest(JSON.stringify({ album: [a, { media: b, filename: 'x/y.png' }] })))).toContain('request_json.album.1.filename is a file name without path separators.');
+    expect(failure(() => parsePrepareRequest(JSON.stringify({ album: [a, b], as: 'photo' })))).toContain('request_json.as describes one file: in an album it goes into the item');
+    expect(failure(() => parsePrepareRequest(JSON.stringify({ album: 'x' })))).toContain('request_json.album:');
+    expect(failure(() => parsePrepareRequest(JSON.stringify({ kind: 'text', album: [a, b] })))).toContain('request_json.album belongs to "kind":"album".');
+  });
+
+  it('identifies an album by the content, order, presentation and caption of its items', () => {
+    const spec = (asset: string, sha: string, filename: string): MediaPlan['media'] => ({ asset, sha256: sha.repeat(64), bytes: 5000, filename, as: 'photo', mime: 'image/png',
+      width: 640, height: 400, duration: null, spoiler: false, title: null, performer: null, ttl_seconds: null });
+    const plan: AlbumPlan = { contract: 1, kind: 'album', account: 'agent', telegram_user_id: '1001', chat: '-1000000000500', reply_to: null, topic: null, silent: false,
+      clear_draft: false, schedule_at: null, verify: 'required', max_stars: 0, caption_above: false,
+      items: [{ media: spec(a, 'a', 'one.png'), text: 'First', entities: [] }, { media: spec(b, 'b', 'two.png'), text: '', entities: [] }] };
+    expect(planMessages(plan).map(message => message.media?.filename)).toEqual(['one.png', 'two.png']);
+    // Other staging handles for the same files are the same album.
+    const restaged: AlbumPlan = { ...plan, items: plan.items.map((item, index) => ({ ...item, media: { ...item.media, asset: `as_${String(index).repeat(12)}` } })) };
+    expect(planDigest(restaged)).toBe(planDigest(plan));
+    const changes: AlbumPlan[] = [
+      { ...plan, items: [...plan.items].reverse() }, { ...plan, caption_above: true },
+      { ...plan, items: [plan.items[0]!, { ...plan.items[1]!, text: 'Second' }] },
+      { ...plan, items: [plan.items[0]!, { ...plan.items[1]!, media: { ...plan.items[1]!.media, spoiler: true } }] },
+      { ...plan, items: [plan.items[0]!, { ...plan.items[1]!, media: { ...plan.items[1]!.media, sha256: 'c'.repeat(64) } }] },
+      { ...plan, items: [...plan.items, { media: spec('as_cccccccccccc', 'c', 'three.png'), text: '', entities: [] }] },
+    ];
+    const digests = new Set(changes.map(planDigest));
+    expect(digests.size).toBe(changes.length);
+    expect(digests.has(planDigest(plan))).toBe(false);
+
+    const base = { account: 'agent', telegramUserId: '1001', chat: '-1000000000500', text: '', entities: [] };
+    const file = (sha: string, filename: string) => ({ sha256: sha.repeat(64), bytes: 5000, filename });
+    const items = [{ file: file('a', 'one.png'), text: 'First', entities: [] }, { file: file('b', 'two.png'), text: '', entities: [] }];
+    const first = requestFingerprint({ ...base, request: { album: [{ media: a }, { media: b }] }, album: items });
+    expect(requestFingerprint({ ...base, request: { album: [{ media: 'as_111111111111' }, { media: 'as_222222222222' }] }, album: items })).toBe(first);
+    expect(requestFingerprint({ ...base, request: { album: [{ media: b }, { media: a }] }, album: [...items].reverse() })).not.toBe(first);
+    expect(requestFingerprint({ ...base, request: { album: [{ media: a }, { media: b, spoiler: true }] }, album: items })).not.toBe(first);
+    expect(requestFingerprint({ ...base, request: { album: [{ media: a }, { media: b }] }, album: [items[0]!, { ...items[1]!, text: 'Second' }] })).not.toBe(first);
+    expect(requestFingerprint({ ...base, request: { album: [{ media: a }, { media: b }], caption_above: true }, album: items })).not.toBe(first);
   });
 });
 

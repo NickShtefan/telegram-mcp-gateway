@@ -14,11 +14,15 @@ export const SEND_CONTRACT = 1;
 export const SEND_INTENT = 'send_intent';
 export const sendOps = ['prepare', 'preview', 'status', 'capabilities', 'upload_status', 'upload_abort'] as const;
 export type SendOp = typeof sendOps[number];
-export const sendKinds = ['text', 'media'] as const;
+export const sendKinds = ['text', 'media', 'album'] as const;
 export type SendKind = typeof sendKinds[number];
 /** How one attachment is presented in Telegram. `document` delivers the original file. */
 export const mediaPresentations = ['photo', 'video', 'animation', 'document', 'audio', 'voice', 'video_note', 'sticker'] as const;
 export type MediaPresentation = typeof mediaPresentations[number];
+/** What Telegram groups into one album: photos with videos, or only documents, or only audio. */
+export const albumPresentations = ['photo', 'video', 'document', 'audio'] as const;
+export const ALBUM_MIN = 2;
+export const ALBUM_MAX = 10;
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
@@ -131,6 +135,9 @@ function parseObject(json: string | undefined, what = 'request_json'): Record<st
   return parsed as Record<string, unknown>;
 }
 
+/** Keys of one album item, for the message about an unknown one. Filled where the item schema is declared. */
+const ALBUM_ITEM_KEYS: string[] = [];
+
 /** One compact line a model can act on: where the problem is and which keys exist. */
 function check<T extends z.ZodType>(schema: T, data: unknown, what: string): z.infer<T> {
   const result = schema.safeParse(data);
@@ -138,8 +145,10 @@ function check<T extends z.ZodType>(schema: T, data: unknown, what: string): z.i
   const issue = result.error.issues[0]!;
   const path = issue.path.length ? `${what}.${issue.path.join('.')}` : what;
   if (issue.code === 'unrecognized_keys') {
-    const shape = schema instanceof z.ZodObject ? Object.keys(schema.shape) : [];
-    invalid(`${path}: unknown key ${issue.keys.map(k => `"${k}"`).join(', ')}.${shape.length && !issue.path.length ? ` Keys: ${shape.join(', ')}.` : ''}`);
+    // The keys that exist at the place of the unknown one: of the request, or of an album item.
+    const item = issue.path.length === 2 && issue.path[0] === 'album';
+    const shape = item ? ALBUM_ITEM_KEYS : schema instanceof z.ZodObject && !issue.path.length ? Object.keys(schema.shape) : [];
+    invalid(`${path}: unknown key ${issue.keys.map(k => `"${k}"`).join(', ')}.${shape.length ? ` Keys: ${shape.join(', ')}.` : ''}`);
   }
   return invalid(`${path}: ${issue.message}.`);
 }
@@ -158,6 +167,28 @@ const entitySchema = z.strictObject({
   date: z.number().int().min(-2147483648).max(2147483647).optional(), flags: z.array(dateFlag).optional(),
 });
 
+const assetId = z.string().regex(/^as_[0-9a-f]{12}$/, 'expected an asset ID such as as_1a2b3c4d5e6f, printed by tg-mcp upload');
+const mediaOptions = {
+  spoiler: z.boolean().optional(),
+  filename: z.string().min(1).max(255).optional(),
+  mime: z.string().regex(/^[a-z0-9][a-z0-9.+-]{0,62}\/[a-z0-9][a-z0-9.+-]{0,62}$/, 'expected a MIME type such as application/pdf').optional(),
+  title: z.string().min(1).max(128).optional(),
+  performer: z.string().min(1).max(128).optional(),
+  width: z.number().int().positive().max(100_000).optional(),
+  height: z.number().int().positive().max(100_000).optional(),
+  duration: z.number().int().nonnegative().max(86_400 * 7).optional(),
+};
+/** One file of an album, with its own presentation and caption. */
+const albumItemSchema = z.strictObject({
+  media: assetId,
+  as: z.enum(albumPresentations).optional(),
+  caption: z.string().min(1).max(32_768).optional(),
+  entities: z.array(entitySchema).max(200).optional(),
+  ...mediaOptions,
+});
+export type AlbumItemRequest = z.infer<typeof albumItemSchema>;
+ALBUM_ITEM_KEYS.push(...Object.keys(albumItemSchema.shape));
+
 const prepareSchema = z.strictObject({
   schema_version: z.literal(SEND_CONTRACT).optional(),
   kind: z.enum(sendKinds).optional(),
@@ -174,24 +205,35 @@ const prepareSchema = z.strictObject({
   verify: z.enum(['required', 'receipt_only']).optional(),
   idempotency_key: z.string().min(1).max(96).optional(),
   // kind=media
-  media: z.string().regex(/^as_[0-9a-f]{12}$/, 'expected an asset ID such as as_1a2b3c4d5e6f, printed by tg-mcp upload').optional(),
+  media: assetId.optional(),
   as: z.enum(mediaPresentations).optional(),
-  spoiler: z.boolean().optional(),
   caption_above: z.boolean().optional(),
-  filename: z.string().min(1).max(255).optional(),
-  mime: z.string().regex(/^[a-z0-9][a-z0-9.+-]{0,62}\/[a-z0-9][a-z0-9.+-]{0,62}$/, 'expected a MIME type such as application/pdf').optional(),
-  title: z.string().min(1).max(128).optional(),
-  performer: z.string().min(1).max(128).optional(),
-  width: z.number().int().positive().max(100_000).optional(),
-  height: z.number().int().positive().max(100_000).optional(),
-  duration: z.number().int().nonnegative().max(86_400 * 7).optional(),
+  ...mediaOptions,
   ttl_seconds: z.number().int().min(1).max(60).optional(),
+  // kind=album
+  album: z.array(albumItemSchema).min(ALBUM_MIN, `an album has ${ALBUM_MIN} to ${ALBUM_MAX} items`).max(ALBUM_MAX, `an album has ${ALBUM_MIN} to ${ALBUM_MAX} items`).optional(),
 });
 export type PrepareRequest = z.infer<typeof prepareSchema>;
+/** Options of one attachment: the keys a media request and an album item share. */
+export type MediaOptions = Pick<PrepareRequest, 'spoiler' | 'caption_above' | 'filename' | 'mime' | 'title' | 'performer' | 'width' | 'height' | 'duration' | 'ttl_seconds'> & { as?: MediaPresentation };
 const MEDIA_KEYS = ['media', 'as', 'spoiler', 'caption_above', 'filename', 'mime', 'title', 'performer', 'width', 'height', 'duration', 'ttl_seconds'] as const;
+/** Keys that describe one file: in an album they belong to an item, not to the request. */
+const ITEM_KEYS = ['media', 'as', 'spoiler', 'filename', 'mime', 'title', 'performer', 'width', 'height', 'duration'] as const;
+
+function checkNames(what: string, value: { filename?: string; title?: string; performer?: string }): void {
+  const name = value.filename === undefined ? null : fileNameProblem(value.filename);
+  if (name) invalid(`${what}.filename is ${name}.`);
+  for (const key of ['title', 'performer'] as const) {
+    const problem = value[key] === undefined ? null : labelProblem(value[key]);
+    if (problem) invalid(`${what}.${key} is ${problem}.`);
+  }
+}
 
 export function parsePrepareRequest(json: string | undefined): PrepareRequest {
-  const request = check(prepareSchema, parseObject(json), 'request_json');
+  const raw = parseObject(json);
+  // An item written as a bare asset ID is an item without options.
+  if (Array.isArray(raw.album)) raw.album = raw.album.map(item => (typeof item === 'string' ? { media: item } : item));
+  const request = check(prepareSchema, raw, 'request_json');
   if (request.entities && request.format !== 'plain') invalid('request_json.entities needs "format":"plain". Markdown and HTML carry their own formatting.');
   if (request.link_preview === undefined || request.link_preview === 'off') {
     if (request.preview_size || request.preview_position) invalid('preview_size and preview_position need link_preview set to "auto" or a URL.');
@@ -199,20 +241,33 @@ export function parsePrepareRequest(json: string | undefined): PrepareRequest {
   if (request.schedule && (request.schedule.at === undefined) === (request.schedule.in === undefined)) {
     invalid('request_json.schedule takes exactly one of "at" (a date-time) or "in" (a delay such as "2h").');
   }
-  const kind = request.kind ?? (request.media !== undefined ? 'media' : 'text');
+  const kind = request.kind ?? (request.album !== undefined ? 'album' : request.media !== undefined ? 'media' : 'text');
   if (kind === 'text') {
-    const stray = MEDIA_KEYS.find(key => request[key] !== undefined);
-    if (stray) invalid(`request_json.${stray} belongs to "kind":"media".`);
-  } else {
+    const stray = [...MEDIA_KEYS, 'album' as const].find(key => request[key] !== undefined);
+    if (stray) invalid(`request_json.${stray} belongs to "kind":"${stray === 'album' ? 'album' : 'media'}".`);
+    return { ...request, kind };
+  }
+  if (request.link_preview !== undefined && request.link_preview !== 'off') invalid(`A${kind === 'album' ? 'n album' : ' media message'} carries no link card. Omit link_preview.`);
+  if (kind === 'media') {
+    if (request.album !== undefined) invalid('request_json.album belongs to "kind":"album".');
     if (request.media === undefined) invalid('"kind":"media" needs "media": the asset ID printed by tg-mcp upload.');
-    if (request.link_preview !== undefined && request.link_preview !== 'off') invalid('A media message carries no link card. Omit link_preview.');
-    const name = request.filename === undefined ? null : fileNameProblem(request.filename);
-    if (name) invalid(`request_json.filename is ${name}.`);
-    for (const key of ['title', 'performer'] as const) {
-      const problem = request[key] === undefined ? null : labelProblem(request[key]);
-      if (problem) invalid(`request_json.${key} is ${problem}.`);
-    }
+    checkNames('request_json', request);
     if (request.ttl_seconds !== undefined && request.schedule) invalid('Self-destructing media cannot be scheduled.');
+    return { ...request, kind };
+  }
+  if (request.album === undefined) invalid(`"kind":"album" needs "album": ${ALBUM_MIN} to ${ALBUM_MAX} asset IDs, or objects such as {"media":"as_...","caption":"..."}.`);
+  if (request.ttl_seconds !== undefined) invalid('An album has no ttl_seconds: a self-destruct timer applies to one photo or video sent on its own.');
+  const stray = ITEM_KEYS.find(key => request[key] !== undefined);
+  if (stray) invalid(`request_json.${stray} describes one file: in an album it goes into the item, for example {"media":"as_...","${stray === 'media' ? 'caption' : stray}":...}.`);
+  if (request.entities) invalid('request_json.entities describes one caption: in an album it goes into the item, next to its "caption".');
+  const seen = new Set<string>();
+  for (const [index, item] of request.album.entries()) {
+    if (seen.has(item.media)) invalid(`request_json.album.${index}: asset ${item.media} is already item ${[...seen].indexOf(item.media) + 1}. Each item is a file of its own.`);
+    seen.add(item.media);
+    checkNames(`request_json.album.${index}`, item);
+    if (item.entities && request.format !== 'plain') invalid(`request_json.album.${index}.entities needs "format":"plain". Markdown and HTML carry their own formatting.`);
+    // The caption of the first item may be written in content, so its ranges may stand without a caption here.
+    if (item.entities && item.caption === undefined && index > 0) invalid(`request_json.album.${index}.entities needs a "caption" in the same item.`);
   }
   return { ...request, kind };
 }
@@ -326,7 +381,26 @@ export interface MediaPlan extends Omit<TextPlan, 'kind' | 'link_preview'> {
   media: MediaSpec;
   caption_above: boolean;
 }
-export type SendPlan = TextPlan | MediaPlan;
+/** One file of an album with the caption that belongs to it. */
+export interface AlbumItem {
+  media: MediaSpec;
+  text: string;
+  entities: Span[];
+}
+
+/** Several messages that Telegram shows as one grouped post. Each item is a message of its own with its own ID. */
+export interface AlbumPlan extends Omit<TextPlan, 'kind' | 'link_preview' | 'text' | 'entities'> {
+  kind: 'album';
+  items: AlbumItem[];
+  caption_above: boolean;
+}
+export type SendPlan = TextPlan | MediaPlan | AlbumPlan;
+
+/** The messages a plan creates, in order: one for text and media, one per item for an album. */
+export function planMessages(plan: SendPlan): Array<{ text: string; entities: Span[]; media: MediaSpec | null }> {
+  if (plan.kind === 'album') return plan.items;
+  return [{ text: plan.text, entities: plan.entities, media: plan.kind === 'media' ? plan.media : null }];
+}
 
 /** Stable serialization: object keys sorted, arrays in order. */
 export function canonicalJson(value: unknown): string {
@@ -343,9 +417,10 @@ export function canonicalJson(value: unknown): string {
  * it is read from is left out, so staging the same bytes again does not make a different plan.
  */
 export function planDigest(plan: SendPlan): string {
-  if (plan.kind !== 'media') return sha256Hex(canonicalJson(plan));
-  const { asset: _handle, ...media } = plan.media;
-  return sha256Hex(canonicalJson({ ...plan, media }));
+  const content = ({ asset: _handle, ...media }: MediaSpec) => media;
+  if (plan.kind === 'media') return sha256Hex(canonicalJson({ ...plan, media: content(plan.media) }));
+  if (plan.kind === 'album') return sha256Hex(canonicalJson({ ...plan, items: plan.items.map(item => ({ ...item, media: content(item.media) })) }));
+  return sha256Hex(canonicalJson(plan));
 }
 
 /** Longest `content` accepted for one text message before it is compiled: the text limit with room for markup. */
@@ -358,10 +433,12 @@ export const MAX_TEXT_CONTENT = 32_768;
  */
 export function requestFingerprint(input: { account: string; telegramUserId: string; chat: string; text: string; entities: Span[]; request: PrepareRequest;
   /** The staged file by content: staging the same bytes again is the same request. */
-  file?: { sha256: string; bytes: number; filename: string } }): string {
+  file?: { sha256: string; bytes: number; filename: string };
+  /** The items of an album in order, each with its file by content and its compiled caption. */
+  album?: Array<{ file: { sha256: string; bytes: number; filename: string }; text: string; entities: Span[] }> }): string {
   const r = input.request;
   return sha256Hex(canonicalJson({
-    contract: SEND_CONTRACT, kind: r.kind ?? (r.media !== undefined ? 'media' : 'text'), account: input.account, telegram_user_id: input.telegramUserId, chat: input.chat,
+    contract: SEND_CONTRACT, kind: r.kind ?? (r.album !== undefined ? 'album' : r.media !== undefined ? 'media' : 'text'), account: input.account, telegram_user_id: input.telegramUserId, chat: input.chat,
     text: input.text, entities: input.entities, link_preview: r.link_preview ?? 'off', preview_size: r.preview_size ?? null,
     preview_position: r.preview_position ?? null, reply_to: r.reply_to ?? null, topic: r.topic ?? null, silent: r.silent === true,
     clear_draft: r.clear_draft === true, verify: r.verify ?? 'required',
@@ -369,6 +446,12 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
     media: r.media === undefined ? null : { sha256: input.file?.sha256 ?? null, bytes: input.file?.bytes ?? null, as: r.as ?? null, spoiler: r.spoiler === true,
       caption_above: r.caption_above === true, filename: r.filename ?? input.file?.filename ?? null, mime: r.mime ?? null, title: r.title ?? null,
       performer: r.performer ?? null, width: r.width ?? null, height: r.height ?? null, duration: r.duration ?? null, ttl_seconds: r.ttl_seconds ?? null },
+    album: !r.album ? null : { caption_above: r.caption_above === true, items: r.album.map((item, index) => {
+      const staged = input.album?.[index];
+      return { sha256: staged?.file.sha256 ?? null, bytes: staged?.file.bytes ?? null, text: staged?.text ?? '', entities: staged?.entities ?? [], as: item.as ?? null,
+        spoiler: item.spoiler === true, filename: item.filename ?? staged?.file.filename ?? null, mime: item.mime ?? null, title: item.title ?? null,
+        performer: item.performer ?? null, width: item.width ?? null, height: item.height ?? null, duration: item.duration ?? null };
+    }) },
   }));
 }
 
