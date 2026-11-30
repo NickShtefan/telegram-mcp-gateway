@@ -19,7 +19,7 @@ function fixture(running = true) {
     begin: async value => { journal = structuredClone(value); events.push(value.phase); },
     discardStaging: async () => { events.push('discard staging'); },
     finish: async () => { journal = null; events.push('finish'); },
-    inspectPrevious: async () => ({ legacyOwner: true, coreOnly: true }),
+    inspectPrevious: async () => ({ legacyOwner: true, coreOnly: true, legacyAgent: true }),
     stage: async () => { events.push('stage'); },
     stop: async () => { events.push('stop'); return { wasRunning: running,
       restore: async (_activate, verify) => { events.push('restore'); await verify?.(); } }; },
@@ -124,6 +124,17 @@ describe('managed macOS application update', () => {
     await expect(applyMacUpdate(good, f.ops, () => {})).rejects.toThrow('mixed files');
     f.ops.inspectPrevious = inspectPrevious; f.ops.verify = verify; f.ops.listener = listener;
     expect(await applyMacUpdate(good, f.ops, () => {})).toBe('updated');
+  });
+
+  it('records the form of the previous agent command and refuses a repair over files in another form', async () => {
+    const f = fixture();
+    f.ops.stage = async () => { throw new Error('staging interrupted'); };
+    await expect(f.run()).rejects.toThrow('staging interrupted');
+    // The agent command of releases before the upload subcommand is one of the two texts an update accepts.
+    expect(await f.ops.journal()).toMatchObject({ legacyOwner: true, coreOnly: true, legacyAgent: true });
+    f.ops.inspectPrevious = async () => ({ legacyOwner: true, coreOnly: true, legacyAgent: false });
+    await expect(applyMacUpdate({ ...target, source_sha: 'd'.repeat(40) }, f.ops, () => {})).rejects.toThrow('protection_unverified');
+    expect(f.events).not.toContain('switch');
   });
 
 });

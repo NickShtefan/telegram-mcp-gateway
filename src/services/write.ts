@@ -519,6 +519,14 @@ export class WriteService {
     return limits;
   }
 
+  /** Caption length and upload size this account may use: both depend on its Premium status. */
+  async mediaLimits(accountId: string, expectedTelegramUserId: string): Promise<{ caption: number; parts: number; premium: boolean }> {
+    const limits = await this.contentLimits(accountId, expectedTelegramUserId, true);
+    const premium = limits.premium === true;
+    // Telegram's documented defaults apply when the configuration omits the key.
+    return { caption: limits.length, premium, parts: appInteger(limits.app!, premium ? 'upload_max_fileparts_premium' : 'upload_max_fileparts_default', premium ? 8000 : 4000) };
+  }
+
   /** EditMessage resends the entire vector, including emoji that another administrator originally posted. */
   async checkOutgoingEntities(target: { accountId: string; telegramUserId: string }, value: string, spans: Span[], limits?: ContentLimits, subject = 'edit') {
     checkEntityRules(spans, subject);

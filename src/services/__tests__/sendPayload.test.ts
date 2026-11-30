@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { autoKey, canonicalJson, idempotencyLookups, NAMESPACE_MS, namespaceOf, parseLookupRequest, parsePrepareRequest, parseStrictJson,
-  planDigest, requestFingerprint, resolveSchedule, retainedSince, type TextPlan } from '../sendPayload.js';
+import { autoKey, canonicalJson, fileNameProblem, idempotencyLookups, labelProblem, NAMESPACE_MS, namespaceOf, parseAssetRequest, parseLookupRequest, parsePrepareRequest,
+  parseStrictJson, planDigest, requestFingerprint, resolveSchedule, retainedSince, type MediaPlan, type TextPlan } from '../sendPayload.js';
 
 const failure = (run: () => unknown): string => {
   try { run(); } catch (err) { return `${(err as { code?: string }).code}: ${(err as Error).message}`; }
@@ -43,8 +43,10 @@ describe('strict request JSON', () => {
 
 describe('prepare request', () => {
   it('accepts an absent request and every documented key', () => {
-    expect(parsePrepareRequest(undefined)).toEqual({});
-    expect(parsePrepareRequest('  ')).toEqual({});
+    expect(parsePrepareRequest(undefined)).toEqual({ kind: 'text' });
+    expect(parsePrepareRequest('  ')).toEqual({ kind: 'text' });
+    // Naming an asset selects the media kind.
+    expect(parsePrepareRequest('{"media":"as_0123456789ab","spoiler":true}')).toEqual({ kind: 'media', media: 'as_0123456789ab', spoiler: true });
     const full = { schema_version: 1, kind: 'text', format: 'plain', entities: [{ type: 'bold', offset: 0, length: 2 }], link_preview: 'https://example.org/a',
       preview_size: 'large', preview_position: 'top', reply_to: 5, topic: 7, silent: true, clear_draft: true, schedule: { in: '2h' },
       verify: 'receipt_only', idempotency_key: 'post-1' };
@@ -64,6 +66,17 @@ describe('prepare request', () => {
     expect(failure(() => parsePrepareRequest('{"schema_version":2}'))).toContain('request_json.schema_version:');
     expect(failure(() => parsePrepareRequest('{"kind":"dice"}'))).toContain('request_json.kind:');
     expect(failure(() => parsePrepareRequest('[1]'))).toContain('request_json must be a JSON object');
+  });
+
+  it('keeps the keys of each kind apart', () => {
+    expect(failure(() => parsePrepareRequest('{"spoiler":true}'))).toContain('request_json.spoiler belongs to "kind":"media"');
+    expect(failure(() => parsePrepareRequest('{"kind":"text","media":"as_0123456789ab"}'))).toContain('request_json.media belongs to "kind":"media"');
+    expect(failure(() => parsePrepareRequest('{"kind":"media"}'))).toContain('"kind":"media" needs "media"');
+    expect(failure(() => parsePrepareRequest('{"media":"chart.png"}'))).toContain('expected an asset ID such as as_1a2b3c4d5e6f, printed by tg-mcp upload');
+    expect(failure(() => parsePrepareRequest('{"media":"as_0123456789ab","link_preview":"auto"}'))).toContain('A media message carries no link card');
+    expect(failure(() => parsePrepareRequest('{"media":"as_0123456789ab","filename":"a/b.pdf"}'))).toContain('file name without path separators');
+    expect(failure(() => parsePrepareRequest('{"media":"as_0123456789ab","ttl_seconds":10,"schedule":{"in":"2h"}}'))).toContain('Self-destructing media cannot be scheduled');
+    expect(failure(() => parsePrepareRequest('{"media":"as_0123456789ab","as":"gif"}'))).toContain('request_json.as:');
   });
 
   it('refuses combinations that would be silently ignored', () => {
@@ -119,6 +132,20 @@ describe('plan digest', () => {
     expect(digests.size).toBe(variants.length);
     expect(digests.has(planDigest(plan))).toBe(false);
   });
+
+  it('identifies a file by its content and presentation, not by the staging handle it is read from', () => {
+    const { link_preview: _card, ...common } = plan;
+    const media: MediaPlan = { ...common, kind: 'media', caption_above: false, media: { asset: 'as_0123456789ab', sha256: 'a'.repeat(64), bytes: 5000, filename: 'chart.png',
+      as: 'photo', mime: 'image/png', width: 640, height: 400, duration: null, spoiler: false, title: null, performer: null, ttl_seconds: null } };
+    // The same bytes staged again get another handle: that is where the file is read from, not what was approved.
+    expect(planDigest({ ...media, media: { ...media.media, asset: 'as_ba9876543210' } })).toBe(planDigest(media));
+    const changes: Array<Partial<MediaPlan['media']>> = [{ sha256: 'b'.repeat(64) }, { bytes: 5001 }, { filename: 'other.png' }, { as: 'document' }, { mime: 'image/jpeg' },
+      { width: 641 }, { height: 401 }, { duration: 3 }, { spoiler: true }, { title: 'T' }, { performer: 'P' }, { ttl_seconds: 10 }];
+    const digests = new Set(changes.map(change => planDigest({ ...media, media: { ...media.media, ...change } })));
+    digests.add(planDigest({ ...media, caption_above: true }));
+    expect(digests.size).toBe(changes.length + 1);
+    expect(digests.has(planDigest(media))).toBe(false);
+  });
 });
 
 describe('request fingerprint', () => {
@@ -136,6 +163,54 @@ describe('request fingerprint', () => {
     for (const request of [{ silent: true }, { reply_to: 5 }, { topic: 2 }, { link_preview: 'auto' }, { verify: 'receipt_only' as const }, { clear_draft: true }]) {
       expect(requestFingerprint({ ...base, request })).not.toBe(requestFingerprint({ ...base, request: {} }));
     }
+  });
+
+  it('follows the content of the staged file: another handle for the same bytes is the same request', () => {
+    const file = { sha256: 'a'.repeat(64), bytes: 5000, filename: 'chart.png' };
+    const first = requestFingerprint({ ...base, file, request: { media: 'as_0123456789ab' } });
+    expect(requestFingerprint({ ...base, file, request: { media: 'as_ba9876543210' } })).toBe(first);
+    // The staged name is what the reader sees unless the request names another one.
+    expect(requestFingerprint({ ...base, file, request: { media: 'as_0123456789ab', filename: 'chart.png' } })).toBe(first);
+    for (const other of [{ ...file, sha256: 'b'.repeat(64) }, { ...file, bytes: 5001 }, { ...file, filename: 'other.png' }]) {
+      expect(requestFingerprint({ ...base, file: other, request: { media: 'as_0123456789ab' } })).not.toBe(first);
+    }
+    for (const option of [{ as: 'document' as const }, { spoiler: true }, { caption_above: true }, { filename: 'new.png' }, { mime: 'image/x-png' }, { title: 'T' }, { performer: 'P' },
+      { width: 10 }, { height: 10 }, { duration: 1 }, { ttl_seconds: 5 }]) {
+      expect(requestFingerprint({ ...base, file, request: { media: 'as_0123456789ab', ...option } }), JSON.stringify(option)).not.toBe(first);
+    }
+  });
+});
+
+describe('names of files and audio tags', () => {
+  const c = (code: number) => String.fromCharCode(code);
+
+  it('accepts ordinary names in any script and refuses what could forge or disguise a preview line', () => {
+    for (const name of ['chart.png', 'Отчёт за ноябрь.pdf', '报告 (final).docx', 'my "quoted" name.pdf', 'a'.repeat(255), 'emoji 👩‍💻.txt', 'می' + c(0x200c) + 'خواهم.txt']) {
+      expect(fileNameProblem(name), name).toBeNull();
+    }
+    for (const name of ['', '.', '..', 'a/b', 'a' + c(92) + 'b', 'я'.repeat(128), 'line' + c(10) + 'break', 'tab' + c(9), 'nul' + c(0), 'sep' + c(0x2028), 'par' + c(0x2029),
+      'rlo' + c(0x202e) + 'fdp.exe', 'isolate' + c(0x2066), 'mark' + c(0x200f), 'alm' + c(0x061c), c(0xd800), 42, null, undefined]) {
+      expect(fileNameProblem(name), JSON.stringify(name)).toEqual(expect.any(String));
+    }
+    expect(labelProblem('A "live" take, part 2')).toBeNull();
+    expect(labelProblem('Song"' + c(10) + 'To: @other')).toContain('one line');
+    expect(labelProblem('Band' + c(0x202e))).toContain('directional marks');
+  });
+
+  it('applies them to the request, with the type of a document as an optional key', () => {
+    const request = (extra: Record<string, unknown>) => JSON.stringify({ media: 'as_0123456789ab', ...extra });
+    expect(parsePrepareRequest(request({ filename: 'Отчёт.pdf', mime: 'application/pdf', title: 'T', performer: 'P' }))).toMatchObject({ kind: 'media', mime: 'application/pdf' });
+    expect(failure(() => parsePrepareRequest(request({ filename: '..' })))).toContain('request_json.filename is a single file name of up to 255 bytes.');
+    expect(failure(() => parsePrepareRequest(request({ title: 'a' + c(0x2028) + 'b' })))).toContain('request_json.title is one line without control characters, line breaks or directional marks.');
+    expect(failure(() => parsePrepareRequest(request({ performer: 'x' + c(0x202e) })))).toContain('request_json.performer is one line');
+    for (const mime of ['PDF', 'application/', 'text/plain; charset=utf-8', 'a b/c', 'image/png' + c(10)]) {
+      expect(failure(() => parsePrepareRequest(request({ mime }))), JSON.stringify(mime)).toContain('expected a MIME type such as application/pdf');
+    }
+    expect(failure(() => parsePrepareRequest('{"mime":"application/pdf"}'))).toContain('request_json.mime belongs to "kind":"media"');
+    // upload_status lists the staged files when no asset is named.
+    expect(parseAssetRequest(undefined)).toEqual({});
+    expect(parseAssetRequest('{"asset_id":"as_0123456789ab"}')).toEqual({ asset_id: 'as_0123456789ab' });
+    expect(failure(() => parseAssetRequest('{"asset_id":"chart.png"}'))).toContain('expected an asset ID such as as_1a2b3c4d5e6f');
   });
 });
 

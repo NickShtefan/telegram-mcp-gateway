@@ -404,4 +404,34 @@ export const MIGRATIONS: string[] = [
     PRIMARY KEY (intent_id, step, member)
   );
   `,
+
+  // 11: files staged by an authenticated client for publishing, and the plans that hold them.
+  `
+  CREATE TABLE send_assets (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL,
+    -- declared by the client: a display name, never a path
+    filename TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    received INTEGER NOT NULL DEFAULT 0,
+    -- uploading: chunks still arriving; finalized: size and digest verified by the gateway
+    state TEXT NOT NULL,
+    -- media type and container facts read from the bytes at finalization
+    sniffed TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+  CREATE INDEX send_assets_user ON send_assets(user_id, state);
+
+  -- A plan that names an asset holds it: staged bytes are never removed beneath a plan that may still run.
+  CREATE TABLE send_asset_refs (
+    asset_id TEXT NOT NULL REFERENCES send_assets(id) ON DELETE CASCADE,
+    intent_id TEXT NOT NULL REFERENCES send_intents(id) ON DELETE CASCADE,
+    PRIMARY KEY (asset_id, intent_id)
+  );
+  CREATE INDEX send_asset_refs_intent ON send_asset_refs(intent_id);
+  `,
 ];

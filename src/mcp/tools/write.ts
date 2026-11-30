@@ -153,7 +153,7 @@ const tgSend = defineTool({
   input: {
     chat: z.string().optional().describe(chatArg.description!),
     text: z.string().optional().describe('Without op: plain message text, up to 4096 characters.'),
-    op: z.enum(sendOps).optional().describe('prepare, preview, status or capabilities. Omit "text" with op.'),
+    op: z.enum(sendOps).optional().describe('Structured operation. Omit "text" with op.'),
     content: z.string().optional().describe('op=prepare: the message text, Markdown by default.'),
     request_json: z.string().optional().describe('Settings for op: a JSON object written as a string. See op=capabilities.'),
     reply_to: z.number().int().positive().max(2_147_483_647).optional().describe('Without op: id of a message in this chat to reply to.'),

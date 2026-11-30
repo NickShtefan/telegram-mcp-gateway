@@ -24,6 +24,8 @@ export interface GatewayConfig {
   writeLimits: WriteLimitsConfig;
   /** Seconds a schedule date must be ahead when a structured send is submitted. Default 30. */
   scheduleMinLeadSeconds?: number;
+  /** Owner limits for files staged by clients. Missing values use the defaults of the staging service. */
+  uploads?: { fileMaxBytes?: number; quotaBytes?: number };
 }
 
 /** Per-account daily write limits; 0 removes a limit. */
@@ -118,6 +120,19 @@ function parseScheduleLead(env: NodeJS.ProcessEnv): number {
   return Number(raw);
 }
 
+const MIB = 1024 * 1024;
+
+/** Staging limits in MiB. An invalid number must not silently lift or restore a limit. */
+function parseUploadLimits(env: NodeJS.ProcessEnv): NonNullable<GatewayConfig['uploads']> {
+  const read = (name: string): number | undefined => {
+    const raw = (env[name] ?? '').trim();
+    if (raw === '') return undefined;
+    if (!/^[1-9]\d{0,6}$/.test(raw)) throw new GatewayError('INVALID_ARGUMENT', `${name} must be a whole number of mebibytes, at least 1, got "${raw}".`);
+    return Number(raw) * MIB;
+  };
+  return { fileMaxBytes: read('TG_MCP_UPLOAD_MAX_FILE_MB'), quotaBytes: read('TG_MCP_UPLOAD_QUOTA_MB') };
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
   const home = resolveHome(env);
   mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -141,6 +156,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     apiHash,
     writeLimits: parseWriteLimits(env),
     scheduleMinLeadSeconds: parseScheduleLead(env),
+    uploads: parseUploadLimits(env),
   };
 }
 

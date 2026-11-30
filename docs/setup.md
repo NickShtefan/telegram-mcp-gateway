@@ -1,6 +1,6 @@
 # Setup preflight and setup lease
 
-`tg-mcp setup preflight` is a read-only inspection command. It does not install a service or replace the development/lab workflow. From the source build it requires that build's Node runtime; the installed POSIX agent command `<prefix>/bin/tg-mcp` allows it as its only `setup` subcommand. Installation, owner administration and client connection are described in [install-owner.md](install-owner.md), [owner-setup.md](owner-setup.md) and [client-adapters.md](client-adapters.md).
+`tg-mcp setup preflight` is a read-only inspection command. It does not install a service or replace the development/lab workflow. From the source build it requires that build's Node runtime; the installed POSIX agent command `<prefix>/bin/tg-mcp` allows it as its only `setup` subcommand, next to `help`, `version`, `stdio` and `upload`. Installation, owner administration and client connection are described in [install-owner.md](install-owner.md), [owner-setup.md](owner-setup.md) and [client-adapters.md](client-adapters.md).
 
 ## Read-only preflight
 

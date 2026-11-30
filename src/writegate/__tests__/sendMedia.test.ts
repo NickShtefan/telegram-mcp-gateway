@@ -1,0 +1,919 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import bigInt from 'big-integer';
+import { Api } from 'teleproto';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
+import { rawChannel, rawUser } from '../../__tests__/helpers/fakeTg.js';
+import { GatewayError } from '../../core/errors.js';
+import { writePrivateMode } from '../../policy/scopes.js';
+import { ebml, gif, isoImage, jpeg, mp3, mp4, opus, png, vorbis } from '../../__tests__/helpers/mediaFiles.js';
+import { sniffMedia } from '../../services/mediaSniff.js';
+import { PART_BYTES } from '../../services/sendMedia.js';
+
+const CHANNEL = 500;
+const ALL = ['core', 'write'];
+const START = Date.UTC(2026, 10, 30, 12, 0, 0);
+
+let gw: TestGateway;
+let agent: TestClient;
+let clock: number;
+let posts: Map<number, Api.Message>;
+let queue: Map<number, Api.Message>;
+let uploaded: Map<string, Buffer[]>;
+let nextId: number;
+let appConfig: Array<{ key: string; value: number }>;
+let premium: boolean;
+
+const channel = () => rawChannel(CHANNEL, { username: 'fixture_channel', title: 'Fixture Channel' });
+const json = (value: unknown) => JSON.stringify(value);
+const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex');
+const assets = () => gw.services.writeGate.assets;
+const callsOf = (prefix: string) => gw.tg.calls.filter(c => c.className.startsWith(prefix));
+const sendStore = () => gw.services.writeGate.sendStore;
+
+/** Stage a file as the upload helper would: declare, send the bytes, finalize. */
+async function stage(data: Buffer, filename: string, user = 'user_a', account = 'agent'): Promise<string> {
+  const id = (await assets().begin(user, account, { filename, bytes: data.length, sha256: sha(data) })).record.id;
+  for (let offset = 0; offset < data.length; offset += assets().policy.chunkBytes) {
+    await assets().append(user, id, offset, data.subarray(offset, offset + assets().policy.chunkBytes));
+  }
+  await assets().finalize(user, id);
+  return id;
+}
+
+/** What Telegram stores for an uploaded file that was sent as media. */
+async function deliveredMedia(media: any): Promise<Api.TypeMessageMedia> {
+  const bytes = Buffer.concat(uploaded.get(media.file.id.toString()) ?? []);
+  if (media.className === 'InputMediaUploadedPhoto') {
+    const { width = 100, height = 100 } = await sniffMedia(async (offset, length) => bytes.subarray(offset, offset + length), bytes.length);
+    // Telegram scales a photo down and keeps its proportions.
+    return new Api.MessageMediaPhoto({ spoiler: media.spoiler, ttlSeconds: media.ttlSeconds, photo: new Api.Photo({ id: bigInt(9), accessHash: bigInt(1), fileReference: Buffer.from('r'), date: 1, dcId: 2,
+      sizes: [new Api.PhotoSize({ type: 'x', w: Math.round(width / 2), h: Math.round(height / 2), size: 100 })] }) });
+  }
+  let attributes = media.attributes as Api.TypeDocumentAttribute[];
+  if (media.mimeType === 'image/gif' && attributes.some(a => a.className === 'DocumentAttributeAnimated')) {
+    // Telegram stores a GIF animation as a silent MP4: another size, type and name, and a video attribute.
+    const { width = 0, height = 0 } = await sniffMedia(async (offset, length) => bytes.subarray(offset, offset + length), bytes.length);
+    const name = (attributes.find(a => a.className === 'DocumentAttributeFilename') as Api.DocumentAttributeFilename).fileName;
+    attributes = [new Api.DocumentAttributeFilename({ fileName: `${name}.mp4` }), new Api.DocumentAttributeAnimated(),
+      new Api.DocumentAttributeVideo({ w: width, h: height, duration: 0, nosound: true })];
+    return new Api.MessageMediaDocument({ spoiler: media.spoiler, video: true,
+      document: new Api.Document({ id: bigInt(8), accessHash: bigInt(1), fileReference: Buffer.from('r'), date: 1, dcId: 2, mimeType: 'video/mp4', size: bigInt(bytes.length + 321), attributes }) });
+  }
+  const video = attributes.find(a => a.className === 'DocumentAttributeVideo') as Api.DocumentAttributeVideo | undefined;
+  const audio = attributes.find(a => a.className === 'DocumentAttributeAudio') as Api.DocumentAttributeAudio | undefined;
+  return new Api.MessageMediaDocument({ spoiler: media.spoiler, ttlSeconds: media.ttlSeconds, video: !!video && !video.roundMessage, round: video?.roundMessage, voice: audio?.voice,
+    document: new Api.Document({ id: bigInt(8), accessHash: bigInt(1), fileReference: Buffer.from('r'), date: 1, dcId: 2, mimeType: media.mimeType, size: bigInt(bytes.length), attributes }) });
+}
+
+async function deliver(req: any, peer: Api.TypePeer, change: (message: Api.Message) => void = () => undefined) {
+  const id = nextId++;
+  const scheduled = req.scheduleDate !== undefined;
+  const message = new Api.Message({ id, peerId: peer, date: scheduled ? req.scheduleDate : Math.floor(clock / 1000), message: req.message, entities: req.entities ?? [],
+    out: true, post: peer.className === 'PeerChannel', silent: req.silent, media: await deliveredMedia(req.media) });
+  (message as { invertMedia?: boolean }).invertMedia = req.invertMedia;
+  change(message);
+  (scheduled ? queue : posts).set(id, message);
+  return { className: 'Updates', chats: [], users: [], updates: [{ className: 'UpdateMessageID', id, randomId: req.randomId },
+    { className: scheduled ? 'UpdateNewScheduledMessage' : 'UpdateNewChannelMessage', message }] };
+}
+const channelPeer = () => new Api.PeerChannel({ channelId: bigInt(CHANNEL) });
+
+beforeEach(async () => {
+  clock = START;
+  posts = new Map();
+  queue = new Map();
+  uploaded = new Map();
+  nextId = 100;
+  premium = false;
+  appConfig = [];
+  gw = makeTestGateway({ now: () => clock });
+  gw.config.toolsets = ALL;
+  agent = await gw.client('user_a', ALL);
+  const people: Record<string, Record<string, unknown>> = { ann_user: rawUser(42, { username: 'ann_user', firstName: 'Ann' }),
+    helper_bot: rawUser(43, { username: 'helper_bot', firstName: 'Helper', bot: true }), own_account: rawUser(1001, { username: 'own_account', firstName: 'Me' }) };
+  gw.tg.on('contacts.ResolveUsername', (req: { username: string }) => people[req.username]
+    ? { peer: { className: 'PeerUser', userId: people[req.username]!.id }, chats: [], users: [people[req.username]] }
+    : { peer: { className: 'PeerChannel', channelId: BigInt(CHANNEL) }, chats: [channel()], users: [] });
+  gw.tg.on('help.GetConfig', () => ({ messageLengthMax: 4096, captionLengthMax: 1024 }));
+  gw.tg.on('help.GetAppConfig', () => ({ className: 'help.AppConfig', hash: 0, config: { className: 'JsonObject', value: appConfig.map(e => ({ key: e.key, value: { className: 'JsonNumber', value: e.value } })) } }));
+  gw.tg.on('users.GetUsers', () => [{ className: 'User', id: bigInt(1001), premium }]);
+  gw.tg.on('channels.GetParticipant', () => ({ participant: { className: 'ChannelParticipantCreator' } }));
+  const savePart = (req: { fileId: { toString(): string }; filePart: number; bytes: Buffer }) => {
+    const parts = uploaded.get(req.fileId.toString()) ?? [];
+    parts[req.filePart] = Buffer.from(req.bytes);
+    uploaded.set(req.fileId.toString(), parts);
+    return true;
+  };
+  gw.tg.on('upload.SaveFilePart', savePart);
+  gw.tg.on('upload.SaveBigFilePart', savePart);
+  gw.tg.on('messages.SendMedia', req => deliver(req, channelPeer()));
+  gw.tg.on('channels.GetMessages', (req: { id: Array<{ id: number }> }) => ({ messages: req.id.flatMap(i => (posts.has(i.id) ? [posts.get(i.id)!] : [])), chats: [channel()], users: [] }));
+  gw.tg.on('messages.GetScheduledMessages', (req: { id: number[] }) => ({ messages: req.id.flatMap(id => (queue.has(id) ? [queue.get(id)!] : [])), chats: [channel()], users: [] }));
+});
+
+afterEach(async () => {
+  await agent.close();
+  gw.cleanup();
+  vi.restoreAllMocks();
+});
+
+const prepare = (request: Record<string, unknown>, content?: string, extra: Record<string, unknown> = {}) =>
+  agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', ...(content !== undefined ? { content } : {}), request_json: json(request), ...extra });
+const confirm = (reply: ToolReply) => agent.call('tg_confirm', { approval_id: reply.structured!.approval_id });
+const intentOf = (reply: ToolReply) => String(reply.structured!.intent_id);
+const status = (reply: ToolReply) => agent.call('tg_send', { op: 'status', request_json: json({ intent_id: intentOf(reply) }) });
+const sent = () => gw.tg.last('messages.SendMedia').request;
+const attribute = (name: string) => (sent().media.attributes as Api.TypeDocumentAttribute[]).find(a => a.className === name) as any;
+
+describe('a photo post with a formatted caption', () => {
+  it('uploads nothing before confirmation, then sends the approved bytes and verifies the post', async () => {
+    const image = Buffer.concat([png(1200, 800), randomBytes(700_000)]);
+    const asset = await stage(image, 'chart.png');
+    const reply = await prepare({ media: asset, silent: true }, '**Chart of the week**\nSource: [report](https://example.org/report)');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.structured).toMatchObject({ operation: 'prepare', contract_version: 1, kind: 'media', pages: 1, all_pages_issued: true });
+    expect(reply.text).toContain('When: immediately after confirmation. Result: 1 message with 1 attachment.');
+    expect(reply.text).toContain(`Attachment: photo, "chart.png", ${(image.length / 1024).toFixed(1)} KB, image/png, 1200x800, Telegram recompresses photos, SHA-256 ${sha(image).slice(0, 16)}, asset ${asset}. The file is uploaded to Telegram only after confirmation.`);
+    expect(reply.text).toContain('Options: caption below the attachment; silent.');
+    expect(reply.text).toMatch(/Caption, 32 characters, 2 formatted ranges shown as HTML tags\./);
+    expect(reply.text).toContain('<b>Chart of the week</b>\nSource: <a href="https://example.org/report">report</a>');
+    expect(callsOf('upload.')).toHaveLength(0);
+    expect(callsOf('messages.Send')).toHaveLength(0);
+
+    // The plan holds its file: it cannot be removed beneath a preview the owner may still approve.
+    expect((await agent.call('tg_send', { op: 'upload_status', request_json: json({ asset_id: asset }) })).text).toContain(`Asset ${asset}: referenced, held by ${intentOf(reply)}.`);
+    const held = await agent.call('tg_send', { op: 'upload_abort', request_json: json({ asset_id: asset }) });
+    // The refusal names the call that releases it: the approval of the waiting plan.
+    expect(held.text).toContain(`Error: ASSET_IN_USE\nAsset ${asset} is held by 1 plan(s) that can still run. Decline the waiting ones first: tg_confirm approval_id ${reply.structured!.approval_id} action=reject.`);
+
+    const done = await confirm(reply);
+    expect(done.isError, done.text).toBe(false);
+    expect(done.text).toContain('verified. Message 100 https://t.me/fixture_channel/100 was read back and matches the approved plan.');
+    expect(sent().media.className).toBe('InputMediaUploadedPhoto');
+    expect(sent()).toMatchObject({ message: 'Chart of the week\nSource: report', silent: true });
+    expect(sent().entities.map((e: Api.TypeMessageEntity) => e.className)).toEqual(['MessageEntityBold', 'MessageEntityTextUrl']);
+    // Exactly the staged bytes went up, in parts of at most 512 KiB, each through the account lane.
+    const parts = callsOf('upload.SaveFilePart');
+    expect(parts).toHaveLength(Math.ceil(image.length / PART_BYTES));
+    expect(parts.every(c => c.request.bytes.length <= PART_BYTES && c.options?.expectedTelegramUserId === '1001' && c.options?.priority === 'background')).toBe(true);
+    expect(sha(Buffer.concat(uploaded.get(sent().media.file.id.toString())!))).toBe(sha(image));
+    expect(sent().media.file).toMatchObject({ className: 'InputFile', name: 'chart.png', parts: parts.length, md5Checksum: createHash('md5').update(image).digest('hex') });
+    expect(gw.tg.last('messages.SendMedia').options).toMatchObject({ write: true, singleAttempt: true });
+
+    // A settled plan releases the file; the owner can remove it or let it lapse.
+    expect((await agent.call('tg_send', { op: 'upload_status', request_json: json({ asset_id: asset }) })).text).toContain(`Asset ${asset}: finalized.`);
+    expect((await agent.call('tg_send', { op: 'upload_abort', request_json: json({ asset_id: asset }) })).text).toContain('was removed from the gateway staging');
+    // The removed handle is gone, and the answer says how to go on.
+    const gone = await prepare({ media: asset, silent: true }, '**Chart of the week**\nSource: [report](https://example.org/report)');
+    expect(gone.text).toContain(`Error: NOT_FOUND\nAsset "${asset}" not found: it was removed, or lapsed 24 hours after staging. Run tg-mcp upload for the file again;`);
+    // Staging the same bytes again gives a new handle, and the same request is still the same plan, not a second post.
+    const again = await stage(image, 'chart.png');
+    expect(again).not.toBe(asset);
+    const repeat = await prepare({ media: again, silent: true }, '**Chart of the week**\nSource: [report](https://example.org/report)');
+    expect(repeat.text).toContain('Nothing new was prepared');
+    expect(repeat.structured).toMatchObject({ intent_id: intentOf(reply), state: 'verified' });
+    expect(callsOf('messages.SendMedia')).toHaveLength(1);
+  });
+
+  it('sends without a caption and places a caption above on request', async () => {
+    const asset = await stage(jpeg(800, 600), 'photo.jpg');
+    const bare = await prepare({ media: asset });
+    expect(bare.text).toContain('No caption.');
+    expect(bare.text).not.toContain('<<<');
+    expect((await confirm(bare)).text).toContain('verified');
+    expect(sent().message).toBe('');
+
+    const above = await prepare({ media: asset, caption_above: true, spoiler: true }, 'Above');
+    expect(above.text).toContain('hidden behind a spoiler');
+    expect(above.text).toContain('Options: caption above the attachment.');
+    expect((await confirm(above)).text).toContain('verified');
+    expect(sent()).toMatchObject({ invertMedia: true, media: { spoiler: true } });
+  });
+});
+
+describe('presentations', () => {
+  it('delivers the original file as a document without turning it into a photo', async () => {
+    const image = Buffer.concat([png(640, 480), randomBytes(2000)]);
+    const reply = await prepare({ media: await stage(image, 'scan.png'), as: 'document', filename: 'Scan 01.png' }, 'Original scan');
+    expect(reply.text).toContain('Attachment: document, "Scan 01.png"');
+    expect(reply.text).toContain('original file, not recompressed');
+    expect((await confirm(reply)).text).toContain('verified');
+    expect(sent().media).toMatchObject({ className: 'InputMediaUploadedDocument', forceFile: true, mimeType: 'image/png' });
+    expect(attribute('DocumentAttributeFilename').fileName).toBe('Scan 01.png');
+    expect(sha(Buffer.concat(uploaded.get(sent().media.file.id.toString())!))).toBe(sha(image));
+  });
+
+  it('reads video, audio and voice attributes from the file and takes the rest from the request', async () => {
+    const video = await prepare({ media: await stage(mp4({ video: [1280, 720], audio: true, seconds: 61 }), 'clip.mp4') }, 'A clip');
+    expect(video.text).toContain('Attachment: video, "clip.mp4"');
+    expect(video.text).toContain('1280x720, 61 s');
+    expect((await confirm(video)).text).toContain('verified');
+    expect(attribute('DocumentAttributeVideo')).toMatchObject({ w: 1280, h: 720, duration: 61, supportsStreaming: true });
+    expect(sent().media.forceFile).toBeUndefined();
+
+    const voice = await prepare({ media: await stage(opus(7), 'note.ogg'), as: 'voice' });
+    expect((await confirm(voice)).text).toContain('verified');
+    expect(attribute('DocumentAttributeAudio')).toMatchObject({ voice: true, duration: 7 });
+    expect(sent().media.mimeType).toBe('audio/ogg');
+
+    const song = await prepare({ media: await stage(mp4({ audio: true, seconds: 185 }), 'song.m4a'), title: 'Song', performer: 'Band' });
+    expect(song.text).toContain('Attachment: audio, "song.m4a"');
+    expect(song.text).toContain('title "Song", performer "Band"');
+    expect((await confirm(song)).text).toContain('verified');
+    expect(attribute('DocumentAttributeAudio')).toMatchObject({ duration: 185, title: 'Song', performer: 'Band' });
+
+    // A container that does not state its size: the request has to, nothing is guessed.
+    const bare = await stage(mp4({ video: [0, 0], seconds: 5 }), 'raw.mp4');
+    expect((await prepare({ media: bare })).text).toContain('The file does not state its width, height. Add "width", "height" to request_json.');
+    const fixed = await prepare({ media: bare, width: 640, height: 360 });
+    expect((await confirm(fixed)).text).toContain('verified');
+    expect(attribute('DocumentAttributeVideo')).toMatchObject({ w: 640, h: 360, duration: 5 });
+  });
+
+  it('sends an animation, a video note and a sticker with their own attributes', async () => {
+    const animation = await prepare({ media: await stage(gif(3), 'loop.gif') });
+    expect(animation.text).toContain('Attachment: animation, "loop.gif"');
+    expect((await confirm(animation)).text).toContain('verified');
+    expect(sent().media.mimeType).toBe('image/gif');
+    expect(attribute('DocumentAttributeAnimated')).toBeDefined();
+
+    const silent = await prepare({ media: await stage(mp4({ video: [480, 480], seconds: 4 }), 'loop.mp4'), as: 'animation' });
+    expect((await confirm(silent)).text).toContain('verified');
+    expect(sent().media.nosoundVideo).toBe(true);
+    expect(attribute('DocumentAttributeVideo')).toMatchObject({ nosound: true });
+
+    const round = await stage(mp4({ video: [384, 384], seconds: 12 }), 'round.mp4');
+    const note = await prepare({ media: round, as: 'video_note' });
+    expect((await confirm(note)).text).toContain('verified');
+    expect(attribute('DocumentAttributeVideo')).toMatchObject({ roundMessage: true, w: 384, h: 384 });
+    expect((await prepare({ media: round, as: 'video_note' }, 'A caption')).text).toContain('A video note takes no caption. Omit content.');
+    expect((await prepare({ media: await stage(mp4({ video: [640, 360], seconds: 12 }), 'wide.mp4'), as: 'video_note' })).text).toContain('A video note is square');
+    expect((await prepare({ media: await stage(mp4({ video: [384, 384], seconds: 90 }), 'long.mp4'), as: 'video_note' })).text).toContain('lasts at most 60 seconds');
+
+    const webp = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBPVP8X'), Buffer.alloc(4), Buffer.from([0, 0, 0, 0]), Buffer.from([255, 1, 0]), Buffer.from([255, 1, 0])]);
+    const sticker = await prepare({ media: await stage(webp, 'sticker.webp'), as: 'sticker' });
+    expect((await confirm(sticker)).text).toContain('verified');
+    expect(sent().media.mimeType).toBe('image/webp');
+    expect(attribute('DocumentAttributeSticker')).toBeDefined();
+    expect(attribute('DocumentAttributeImageSize')).toMatchObject({ w: 512, h: 512 });
+  });
+
+  it('refuses a presentation the content cannot have and options that do not apply', async () => {
+    const pdf = await stage(Buffer.from('%PDF-1.7\nbody'), 'report.pdf');
+    const photo = await stage(png(100, 100), 'p.png');
+    for (const [request, message] of [
+      [{ media: pdf, as: 'photo' }, `"as":"photo" needs a JPEG or PNG image; asset ${pdf} is PDF. Use "as":"document" to send the file as it is.`],
+      [{ media: pdf, as: 'video' }, 'needs an MP4 or MOV file with a video track'], [{ media: photo, as: 'voice' }, 'needs an OGG file with Opus audio'],
+      [{ media: pdf, spoiler: true }, 'spoiler applies to a photo, video or animation'], [{ media: photo, filename: 'new.png' }, 'A photo keeps no file name. Use "as":"document" to keep one.'],
+      [{ media: photo, title: 'T' }, 'title and performer apply to "as":"audio"'], [{ media: photo, width: 10, height: 10 }, 'width and height apply to a video'],
+      [{ media: photo, duration: 5 }, 'duration applies to video and audio'], [{ media: photo, ttl_seconds: 10 }, 'ttl_seconds applies to a photo or video in a private chat'],
+    ] as Array<[Record<string, unknown>, string]>) {
+      const reply = await prepare(request);
+      expect(reply.isError, json(request)).toBe(true);
+      expect(reply.text, json(request)).toContain(message);
+    }
+    expect((await prepare({ media: await stage(png(9000, 3000), 'huge.png') })).text).toContain('does not accept this image size as a photo');
+    expect((await prepare({ media: pdf }, undefined)).text).toContain('Attachment: document, "report.pdf"');
+    // An unrecognized file keeps a type from its name, and nothing was sent or uploaded for any refusal.
+    expect((await prepare({ media: await stage(Buffer.from('a,b\n1,2\n'), 'data.csv') })).text).toContain('text/csv');
+    expect(callsOf('upload.')).toHaveLength(0);
+  });
+});
+
+describe('limits, large files and long uploads', () => {
+  it('applies the caption and upload limits of the account', async () => {
+    const asset = await stage(png(100, 100), 'p.png');
+    expect((await prepare({ media: asset }, 'x'.repeat(1025))).text).toContain("The caption is 1025 characters; this account's caption limit is 1024.");
+    appConfig = [{ key: 'caption_length_limit_premium', value: 4096 }, { key: 'upload_max_fileparts_default', value: 2 }];
+    premium = true;
+    expect((await prepare({ media: asset }, 'x'.repeat(1025))).isError).toBe(false);
+    premium = false;
+    const big = await stage(randomBytes(3 * PART_BYTES), 'big.bin');
+    expect((await prepare({ media: big })).text).toContain(`The file has ${3 * PART_BYTES} bytes; this account may upload up to ${2 * PART_BYTES} bytes (Telegram Premium doubles that).`);
+    const facts = await agent.call('tg_send', { op: 'capabilities', chat: '@fixture_channel', request_json: '{"kind":"media"}' });
+    expect(facts.text).toContain('kind=media: one message with one attachment.');
+    expect(facts.text).toContain('Caption limit: 1024 characters (Telegram configuration of this account).');
+    expect(facts.text).toContain(`Upload limit: ${2 * PART_BYTES} bytes per file (Telegram), ${2000 * 1024 * 1024} bytes per staged file and ${4096 * 1024 * 1024} bytes staged per profile (gateway owner settings).`);
+  });
+
+  it('sends a file larger than 32 MiB part by part with the big-file method', async () => {
+    const chunk = randomBytes(1024 * 1024);
+    const data = Buffer.concat(Array.from({ length: 33 }, () => chunk));
+    const reply = await prepare({ media: await stage(data, 'archive.bin') }, 'Archive');
+    expect(reply.isError, reply.text).toBe(false);
+    const done = await confirm(reply);
+    expect(done.text).toContain('verified');
+    const parts = callsOf('upload.SaveBigFilePart');
+    expect(parts).toHaveLength(66);
+    expect(callsOf('upload.SaveFilePart')).toHaveLength(0);
+    expect(parts.every(c => c.request.fileTotalParts === 66 && c.request.bytes.length === PART_BYTES)).toBe(true);
+    expect(parts.map(c => c.request.filePart)).toEqual(Array.from({ length: 66 }, (_, i) => i));
+    expect(sent().media.file.className).toBe('InputFileBig');
+    expect(sha(Buffer.concat(uploaded.get(sent().media.file.id.toString())!))).toBe(sha(data));
+    expect(data.length).toBeGreaterThan(32 * 1024 * 1024);
+  }, 60_000);
+
+  it('answers a long upload with progress and finishes it in the background', async () => {
+    const data = randomBytes(21 * PART_BYTES);
+    const reply = await prepare({ media: await stage(data, 'movie.bin') });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let seen = 0;
+    gw.tg.on('upload.SaveBigFilePart', async (req: { fileId: { toString(): string }; filePart: number; bytes: Buffer }) => {
+      if (++seen === 9) await gate;
+      const parts = uploaded.get(req.fileId.toString()) ?? [];
+      parts[req.filePart] = Buffer.from(req.bytes);
+      uploaded.set(req.fileId.toString(), parts);
+      return true;
+    });
+    gw.services.writeGate.sendPlans.confirmWaitMs = 40;
+    const early = await confirm(reply);
+    expect(early.isError, early.text).toBe(false);
+    expect(early.text).toContain('Confirmed and still running: intent');
+    expect(early.text).toContain('being executed: uploaded 8 of 21 file parts, about 1 min left; tg_confirm action=reject stops it before the message is sent. Read it again with op=status; do not confirm or prepare it again.');
+    expect(early.structured).toMatchObject({ state: 'executing' });
+    // A second confirmation and a repeated preparation both find the running plan; neither starts another upload.
+    expect((await confirm(reply)).text).toContain('being executed');
+    expect((await prepare({ media: (sendStore().get(intentOf(reply))!.plan as { media: { asset: string } }).media.asset })).text).toContain('Nothing new was prepared');
+    expect(callsOf('messages.SendMedia')).toHaveLength(0);
+    release();
+    await vi.waitFor(async () => expect((await status(reply)).text).toContain('verified. Message 100'), { timeout: 5000 });
+    expect(callsOf('messages.SendMedia')).toHaveLength(1);
+    expect(callsOf('upload.SaveBigFilePart')).toHaveLength(21);
+  });
+});
+
+describe('what can go wrong between approval and delivery', () => {
+  it('refuses when the staged bytes were changed after approval', async () => {
+    const image = Buffer.concat([png(300, 200), randomBytes(3000)]);
+    const asset = await stage(image, 'p.png');
+    const reply = await prepare({ media: asset });
+    const forged = Buffer.from(image);
+    forged[forged.length - 1] ^= 0xff;
+    writeFileSync(join(gw.home, 'staging', `${asset}.bin`), forged);
+    const failed = await confirm(reply);
+    expect(failed.isError).toBe(true);
+    expect(failed.text).toContain(`Error: EDIT_CONFLICT\nNothing was sent: The staged bytes of asset ${asset} changed after approval. Nothing was sent.`);
+    expect(callsOf('messages.SendMedia')).toHaveLength(0);
+    expect(sendStore().get(intentOf(reply))!.state).toBe('not_sent');
+
+    const other = await stage(image, 'q.png');
+    const second = await prepare({ media: other, silent: true });
+    writeFileSync(join(gw.home, 'staging', `${other}.bin`), Buffer.concat([image, Buffer.from('x')]));
+    expect((await confirm(second)).text).toContain('is not the approved one');
+    expect(callsOf('messages.SendMedia')).toHaveLength(0);
+  });
+
+  it('an upload part Telegram refuses leaves nothing sent and the plan repeatable', async () => {
+    const asset = await stage(randomBytes(3 * PART_BYTES), 'f.bin');
+    const reply = await prepare({ media: asset });
+    let seen = 0;
+    gw.tg.on('upload.SaveFilePart', () => { if (++seen === 2) throw new GatewayError('FLOOD_WAIT', 'wait', { retryAfter: 12 }); return true; });
+    const failed = await confirm(reply);
+    expect(failed.text).toContain('Error: FLOOD_WAIT');
+    expect(failed.text).toContain('retry_after: 12');
+    expect(callsOf('messages.SendMedia')).toHaveLength(0);
+    expect(sendStore().steps(intentOf(reply))[0]!.state).toBe('not_sent');
+    expect((await prepare({ media: asset })).structured).toMatchObject({ state: 'prepared' });
+  });
+
+  it('stops the upload when the grant is revoked midway', async () => {
+    const reply = await prepare({ media: await stage(randomBytes(4 * PART_BYTES), 'f.bin') });
+    let seen = 0;
+    gw.tg.on('upload.SaveFilePart', () => { if (++seen === 2) gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: '-1000000000500', effect: 'deny' }); return true; });
+    const failed = await confirm(reply);
+    expect(failed.text).toContain('Error: ACCESS_DENIED');
+    expect(callsOf('upload.SaveFilePart')).toHaveLength(2);
+    expect(callsOf('messages.SendMedia')).toHaveLength(0);
+  });
+
+  it('a lost reply to the send stays unknown; a restart during the upload is not sent', async () => {
+    const asset = await stage(png(10, 10), 'p.png');
+    const reply = await prepare({ media: asset });
+    gw.tg.on('messages.SendMedia', () => { throw new GatewayError('TIMEOUT', 'timed out', { outcomeUnknown: true }); });
+    expect((await confirm(reply)).text).toContain('outcome: unknown');
+    expect(sendStore().get(intentOf(reply))!.state).toBe('unknown');
+
+    const second = await prepare({ media: asset, silent: true });
+    sendStore().transition(intentOf(second), ['prepared'], 'executing');
+    sendStore().updateStep(intentOf(second), 0, 0, { evidence: { uploaded_parts: 3, parts: 9 } });
+    expect(gw.services.writeGate.sendPlans.recover()).toBe(1);
+    expect(sendStore().get(intentOf(second))).toMatchObject({ state: 'not_sent' });
+  });
+
+  it('reports a delivered attachment that differs from the approved one', async () => {
+    const reply = await prepare({ media: await stage(Buffer.from('%PDF-1.7\nbody'), 'report.pdf') }, 'Report');
+    gw.tg.on('messages.SendMedia', req => deliver(req, channelPeer(), message => {
+      const media = message.media as Api.MessageMediaDocument;
+      (media.document as Api.Document).size = bigInt(5);
+      (media.document as Api.Document).attributes = [new Api.DocumentAttributeFilename({ fileName: 'other.pdf' })];
+    }));
+    expect((await confirm(reply)).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['size', 'filename'] });
+    gw.tg.on('messages.SendMedia', req => deliver(req, channelPeer(), message => { message.media = undefined; }));
+    const none = await prepare({ media: await stage(Buffer.from('%PDF-1.7\nother'), 'b.pdf') });
+    expect((await confirm(none)).structured).toMatchObject({ differences: ['media'] });
+  });
+});
+
+describe('ownership, scheduling and private chats', () => {
+  it('uses only finished assets of the same profile and account', async () => {
+    const foreign = await stage(png(10, 10), 'p.png', 'user_b', 'user_b');
+    // Another profile's file answers exactly like one that does not exist.
+    const missing = (await prepare({ media: 'as_000000000000' })).text.replace('as_000000000000', foreign);
+    expect((await prepare({ media: foreign })).text).toBe(missing);
+    expect(missing).toContain(`Error: NOT_FOUND\nAsset "${foreign}" not found: it was removed, or lapsed 24 hours after staging.`);
+    const other = await stage(png(10, 10), 'p.png', 'user_a', 'user_a');
+    expect((await prepare({ media: other })).text).toContain(`Asset ${other} was staged for account user_a. Stage it for this account.`);
+    const data = randomBytes(5000);
+    const open = (await assets().begin('user_a', 'agent', { filename: 'half.bin', bytes: data.length, sha256: sha(data) })).record.id;
+    expect((await prepare({ media: open })).text).toContain(`Asset ${open} is still uploading: 0 of 5000 bytes.`);
+    expect((await prepare({ media: 'as_000000000000' })).text).toContain('Error: NOT_FOUND');
+    // A lapsed asset that no plan holds is gone for new plans.
+    const stale = await stage(png(10, 10), 'old.png');
+    clock += 25 * 3_600_000;
+    expect((await prepare({ media: stale })).text).toContain(`Asset ${stale} has expired. Upload the file again.`);
+  });
+
+  it('keeps a held asset through housekeeping and releases it with the plan', async () => {
+    const asset = await stage(png(10, 10), 'p.png');
+    const reply = await prepare({ media: asset });
+    clock += 25 * 60_000;
+    expect(await assets().sweep()).toBe(0);
+    // The approval lapses; a day later the file follows.
+    clock += 24 * 3_600_000;
+    gw.services.writeGate.sendPlans.sweep();
+    expect(sendStore().get(intentOf(reply))!.state).toBe('expired');
+    expect(await assets().sweep()).toBe(1);
+    expect((await agent.call('tg_send', { op: 'upload_status', request_json: json({ asset_id: asset }) })).text).toContain('Error: NOT_FOUND');
+  });
+
+  it('queues a scheduled media post and reads the queue entry back', async () => {
+    const reply = await prepare({ media: await stage(jpeg(640, 480), 'p.jpg'), schedule: { in: '3h' } }, 'Later');
+    expect(reply.text).toContain('Result: 1 entry in the Telegram schedule queue');
+    const done = await confirm(reply);
+    expect(done.text, done.text).toContain('scheduled_verified. Queue entry 100');
+    expect(sent().scheduleDate).toBe(START / 1000 + 3 * 3600);
+  });
+
+  it('sends a self-destructing photo to a private chat without reading the conversation', async () => {
+    writePrivateMode(gw.storage, 'user_a', 'agent', 'send');
+    gw.tg.on('messages.SendMedia', req => deliver(req, new Api.PeerUser({ userId: bigInt(42) })));
+    const asset = await stage(png(100, 100), 'once.png');
+    const reply = await agent.call('tg_send', { op: 'prepare', chat: '@ann_user', request_json: json({ media: asset, ttl_seconds: 10, verify: 'receipt_only' }) });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('self-destructs 10 s after opening');
+    expect((await confirm(reply)).text).toContain('acknowledged_unverified');
+    expect(sent().media.ttlSeconds).toBe(10);
+    expect(gw.tg.callsOf('messages.GetMessages')).toHaveLength(0);
+  });
+});
+
+describe('staging through MCP', () => {
+  it('lists the staged files, reports one and removes one, all without Telegram', async () => {
+    const empty = await agent.call('tg_send', { op: 'upload_status' });
+    expect(empty.text).toBe(`Staged files of this profile: 0, 0 of ${4096 * 1024 * 1024} bytes used.`);
+    const data = randomBytes(3000);
+    const open = (await assets().begin('user_a', 'agent', { filename: 'half.bin', bytes: data.length, sha256: sha(data) })).record.id;
+    clock += 1000;
+    const done = await stage(png(640, 400), 'chart.png');
+    // A session that never saw the IDs, or lost them with a killed helper, can still find and free its files.
+    const list = await agent.call('tg_send', { op: 'upload_status' });
+    expect(list.isError, list.text).toBe(false);
+    expect(list.structured).toMatchObject({ operation: 'upload_status', contract_version: 1, bytes: 3000 + png(640, 400).length,
+      assets: [{ asset_id: open, state: 'uploading', received: 0 }, { asset_id: done, state: 'finalized', type: 'png' }] });
+    expect(list.text).toContain(`Staged files of this profile: 2, ${3000 + png(640, 400).length} of`);
+    expect(list.text).toContain(`Asset ${open}: uploading. "half.bin", 0 of 3000 bytes, SHA-256 ${sha(data).slice(0, 16)}, kept until`);
+    expect(list.text).toContain(`Asset ${done}: finalized. "chart.png", ${png(640, 400).length} bytes, png 640x400,`);
+    expect(list.text).not.toContain(gw.home);
+    const state = await agent.call('tg_send', { op: 'upload_status', request_json: json({ asset_id: open }) });
+    expect(state.text).toContain(`Asset ${open}: uploading. "half.bin", 0 of 3000 bytes`);
+    expect((await agent.call('tg_send', { op: 'upload_abort', request_json: json({ asset_id: open }) })).structured).toMatchObject({ state: 'removed' });
+    expect((await agent.call('tg_send', { op: 'upload_status' })).structured).toMatchObject({ assets: [{ asset_id: done }] });
+    for (const [bad, message] of [
+      [agent.call('tg_send', { op: 'upload_abort' }), 'op=upload_abort needs request_json {"asset_id":"as_..."}'],
+      [agent.call('tg_send', { op: 'upload_status', request_json: json({ asset_id: 'chart.png' }) }), 'expected an asset ID such as as_1a2b3c4d5e6f'],
+      [agent.call('tg_send', { op: 'upload_status', chat: '@fixture_channel', request_json: json({ asset_id: done }) }), 'op=upload_status takes request_json only'],
+    ] as Array<[Promise<ToolReply>, string]>) {
+      const reply = await bad;
+      expect(reply.isError).toBe(true);
+      expect(reply.text).toContain(message);
+    }
+    // Declaring a file is the helper's job: MCP offers no operation that hands out a raw upload route.
+    expect((await agent.call('tg_send', { op: 'upload_prepare', request_json: '{}' })).isError).toBe(true);
+    const other = await gw.client('user_b', ALL);
+    expect((await other.call('tg_send', { op: 'upload_status' })).structured).toMatchObject({ assets: [] });
+    expect((await other.call('tg_send', { op: 'upload_status', request_json: json({ asset_id: done }) })).text).toContain('Error: NOT_FOUND');
+    expect((await other.call('tg_send', { op: 'upload_abort', request_json: json({ asset_id: done }) })).text).toContain('Error: NOT_FOUND');
+    await other.close();
+    expect(gw.tg.calls).toHaveLength(0);
+  });
+});
+
+const char = (code: number) => String.fromCharCode(code);
+const refusal = async (request: Record<string, unknown>, content?: string): Promise<string> => {
+  const reply = await prepare(request, content);
+  expect(reply.isError, json(request) + ' ' + reply.text).toBe(true);
+  return reply.text;
+};
+
+describe('the same file staged again', () => {
+  it('answers a declaration of bytes that are already staged with the existing file', async () => {
+    const image = Buffer.concat([png(320, 200), randomBytes(4000)]);
+    const first = await stage(image, 'chart.png');
+    const again = await assets().begin('user_a', 'agent', { filename: 'chart.png', bytes: image.length, sha256: sha(image) });
+    expect(again).toMatchObject({ reused: true, lifecycle: 'finalized', record: { id: first, received: image.length } });
+    expect(assets().list('user_a').assets).toHaveLength(1);
+    // Another name, another account or another profile is another file.
+    expect((await assets().begin('user_a', 'agent', { filename: 'other.png', bytes: image.length, sha256: sha(image) })).reused).toBeUndefined();
+    expect((await assets().begin('user_a', 'user_a', { filename: 'chart.png', bytes: image.length, sha256: sha(image) })).reused).toBeUndefined();
+    expect((await assets().begin('user_b', 'user_b', { filename: 'chart.png', bytes: image.length, sha256: sha(image) })).reused).toBeUndefined();
+    // Reuse renews the lifetime of the staged file.
+    clock += 23 * 3_600_000;
+    await assets().begin('user_a', 'agent', { filename: 'chart.png', bytes: image.length, sha256: sha(image) });
+    clock += 2 * 3_600_000;
+    expect((await prepare({ media: first })).isError).toBe(false);
+  });
+
+  it('recognizes a repeated request by the content of the file, whatever handle it has', async () => {
+    const image = Buffer.concat([png(320, 200), randomBytes(4000)]);
+    const first = await stage(image, 'chart.png');
+    const reply = await prepare({ media: first }, 'Once');
+    gw.tg.on('messages.SendMedia', () => { throw new GatewayError('TIMEOUT', 'timed out', { outcomeUnknown: true }); });
+    expect((await confirm(reply)).text).toContain('outcome: unknown');
+    // The agent starts over from the file: a new handle for the same bytes must not open a second post.
+    await assets().abort('user_a', first);
+    const second = await stage(image, 'chart.png');
+    expect(second).not.toBe(first);
+    const repeat = await prepare({ media: second }, 'Once');
+    expect(repeat.text).toContain('Nothing new was prepared');
+    expect(repeat.structured).toMatchObject({ intent_id: intentOf(reply), state: 'unknown' });
+    // No new approval: the only one is the approval that was already used.
+    expect(repeat.structured!.approval_id).toBe(reply.structured!.approval_id);
+    // Other bytes under the same name are another request.
+    const changed = await stage(Buffer.concat([png(320, 200), randomBytes(4000)]), 'chart.png');
+    expect((await prepare({ media: changed }, 'Once')).structured).toMatchObject({ state: 'prepared' });
+  });
+
+  it('keeps an own idempotency key valid for the same bytes and refuses it for other bytes', async () => {
+    const image = Buffer.concat([png(320, 200), randomBytes(4000)]);
+    const first = await stage(image, 'chart.png');
+    const reply = await prepare({ media: first, idempotency_key: 'post-7' }, 'Keyed');
+    expect((await confirm(reply)).text).toContain('verified');
+    await assets().abort('user_a', first);
+    const second = await stage(image, 'chart.png');
+    const repeat = await prepare({ media: second, idempotency_key: 'post-7' }, 'Keyed');
+    expect(repeat.isError, repeat.text).toBe(false);
+    expect(repeat.structured).toMatchObject({ intent_id: intentOf(reply), state: 'verified' });
+    const other = await stage(Buffer.concat([png(320, 200), randomBytes(4000)]), 'chart.png');
+    expect(await refusal({ media: other, idempotency_key: 'post-7' }, 'Keyed')).toContain('Error: IDEMPOTENCY_CONFLICT');
+    expect(callsOf('messages.SendMedia')).toHaveLength(1);
+  });
+});
+
+describe('staging limits', () => {
+  it('holds the upload slots and the quota against declarations made at the same moment', async () => {
+    assets().policy.activeUploads = 2;
+    const declare = (i: number) => assets().begin('user_a', 'agent', { filename: `f${i}.bin`, bytes: 4000, sha256: sha(Buffer.from(String(i))) }).then(() => true, () => false);
+    const slots = await Promise.all(Array.from({ length: 20 }, (_, i) => declare(i)));
+    expect(slots.filter(Boolean)).toHaveLength(2);
+    expect(gw.services.writeGate.assets.list('user_a').assets).toHaveLength(2);
+
+    assets().policy.activeUploads = 50;
+    assets().policy.quotaBytes = 20_000;
+    const quota = await Promise.all(Array.from({ length: 20 }, (_, i) => declare(100 + i)));
+    // Two declarations of 4000 bytes are in already; three more fit into 20000.
+    expect(quota.filter(Boolean)).toHaveLength(3);
+    const full = await assets().begin('user_a', 'agent', { filename: 'more.bin', bytes: 4000, sha256: sha(Buffer.from('more')) }).catch(err => err as GatewayError);
+    expect(full).toMatchObject({ code: 'LIMIT_REACHED' });
+    // The refusal says how to find and free files whose IDs the session no longer has.
+    expect((full as GatewayError).message).toContain('tg_send op=upload_status lists the staged files of this profile and op=upload_abort removes one.');
+  });
+
+  it('gives up an upload that never finishes, and a delivered file soon after its message', async () => {
+    const data = randomBytes(200_000);
+    const slow = (await assets().begin('user_a', 'agent', { filename: 'slow.bin', bytes: data.length, sha256: sha(data) })).record.id;
+    // One byte every 59 minutes keeps the idle timer happy, but not beyond the lifetime of a staged file.
+    let sent = 0;
+    let refused: unknown;
+    for (let i = 0; i < 30 && !refused; i++) {
+      clock += 59 * 60_000;
+      await assets().append('user_a', slow, sent, data.subarray(sent, sent + 1)).then(() => { sent++; }, err => { refused = err; });
+    }
+    expect(refused).toMatchObject({ code: 'LIMIT_REACHED' });
+    expect(sent).toBeLessThan(26);
+
+    const image = Buffer.concat([png(320, 200), randomBytes(2000)]);
+    const asset = await stage(image, 'chart.png');
+    expect(assets().status('user_a', asset).record.expiresAt).toBe(clock + 24 * 3_600_000);
+    expect((await confirm(await prepare({ media: asset }))).text).toContain('verified');
+    // Delivered: kept one more hour for another send, then removed.
+    expect(assets().status('user_a', asset).record.expiresAt).toBe(clock + 3_600_000);
+    clock += 61 * 60_000;
+    expect(await assets().sweep()).toBeGreaterThanOrEqual(1);
+    expect(existsSync(join(gw.home, 'staging', `${asset}.bin`))).toBe(false);
+  });
+
+  it('never removes the file of an upload that starts while housekeeping runs', async () => {
+    assets().policy.activeUploads = 100;
+    for (let i = 0; i < 60; i++) await stage(randomBytes(64), `old${i}.bin`);
+    const begun: string[] = [];
+    const sweeping = assets().sweep();
+    await Promise.all(Array.from({ length: 40 }, async (_, i) => {
+      begun.push((await assets().begin('user_a', 'agent', { filename: `new${i}.bin`, bytes: 10, sha256: sha(Buffer.from(`n${i}`)) })).record.id);
+    }));
+    await sweeping;
+    await assets().sweep();
+    expect(begun.filter(id => !existsSync(join(gw.home, 'staging', `${id}.part`)))).toEqual([]);
+    // A file without a record is still cleaned up.
+    writeFileSync(join(gw.home, 'staging', 'as_ffffffffffff.bin'), 'orphan');
+    await assets().sweep();
+    expect(existsSync(join(gw.home, 'staging', 'as_ffffffffffff.bin'))).toBe(false);
+  });
+
+  it('finishes a finalization that was interrupted after the file got its final name', async () => {
+    const data = Buffer.concat([png(64, 64), randomBytes(500)]);
+    const id = (await assets().begin('user_a', 'agent', { filename: 'p.png', bytes: data.length, sha256: sha(data) })).record.id;
+    await assets().append('user_a', id, 0, data);
+    // The daemon stopped between the rename and the record update.
+    renameSync(join(gw.home, 'staging', `${id}.part`), join(gw.home, 'staging', `${id}.bin`));
+    expect(await assets().finalize('user_a', id)).toMatchObject({ lifecycle: 'finalized', record: { sniffed: { type: 'png', width: 64 } } });
+    expect((await prepare({ media: id })).isError).toBe(false);
+  });
+});
+
+describe('files that only look like media', () => {
+  it('sends text, archives and still images as documents of their own type', async () => {
+    const utf16 = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('notes of the meeting '.repeat(30), 'utf16le')]);
+    const notes = await prepare({ media: await stage(utf16, 'notes.txt') });
+    expect(notes.text).toContain('Attachment: document, "notes.txt"');
+    expect(notes.text).toContain('text/plain, original file, not recompressed');
+    const archive = Buffer.concat([Buffer.from([0x1f, 0x8b, 0x08]), randomBytes(3000)]);
+    const gz = await stage(archive, 'backup.tar.gz');
+    expect((await prepare({ media: gz })).text).toContain('Attachment: document, "backup.tar.gz", 2.9 KB, application/gzip');
+    expect(await refusal({ media: gz, as: 'sticker' })).toContain('"as":"sticker" needs a static WebP, a .tgs file of up to 65536 bytes or a WebM file');
+    // The same bytes are a sticker only under the name and size of an animated sticker.
+    const tgs = await prepare({ media: await stage(archive, 'wave.tgs'), as: 'sticker' });
+    expect(tgs.isError, tgs.text).toBe(false);
+    expect(tgs.text).toContain('application/x-tgsticker');
+    expect((await prepare({ media: await stage(archive, 'plain.tgs') })).text).toContain('Attachment: document, "plain.tgs", 2.9 KB, application/gzip');
+    expect((await prepare({ media: await stage(isoImage('heic'), 'IMG_0001.HEIC') })).text).toContain(`Attachment: document, "IMG_0001.HEIC", ${isoImage('heic').length} B, image/heic`);
+    const mkv = await stage(ebml('matroska'), 'film.mkv');
+    expect((await prepare({ media: mkv })).text).toContain('video/x-matroska');
+    expect(await refusal({ media: mkv, as: 'sticker' })).toContain('asset ' + mkv + ' is MKV');
+    expect((await prepare({ media: await stage(ebml('webm'), 's.webm'), as: 'sticker' })).isError).toBe(false);
+  });
+
+  it('lets the request name the type of a document or audio file, and nothing else', async () => {
+    const data = await stage(Buffer.from('{"a":1}\n'), 'dump.ndjson');
+    expect((await prepare({ media: data })).text).toContain('application/octet-stream');
+    const typed = await prepare({ media: data, mime: 'application/x-ndjson' });
+    expect(typed.text).toContain('Attachment: document, "dump.ndjson", 8 B, application/x-ndjson');
+    expect((await confirm(typed)).text).toContain('verified');
+    expect(sent().media.mimeType).toBe('application/x-ndjson');
+    expect(await refusal({ media: await stage(png(10, 10), 'p.png'), mime: 'image/png' })).toContain('mime applies to "as":"document" or "audio"');
+    expect(await refusal({ media: data, mime: 'not a type' })).toContain('expected a MIME type such as application/pdf');
+  });
+
+  it('reads the length of music and says when a file does not state it', async () => {
+    const song = await prepare({ media: await stage(mp3(100, { id3: 200 }), 'song.mp3') });
+    expect(song.text).toContain('Attachment: audio, "song.mp3", 40.9 KB, audio/mpeg, 3 s');
+    expect((await confirm(song)).text).toContain('verified');
+    expect(attribute('DocumentAttributeAudio')).toMatchObject({ duration: 3 });
+    expect((await prepare({ media: await stage(vorbis(12), 'tune.ogg') })).text).toContain('audio/ogg, 12 s');
+    // An Ogg stream of an unknown codec has no length the gateway can read.
+    const unknown = await stage(Buffer.concat([Buffer.from('OggS'), Buffer.alloc(60)]), 'odd.ogg');
+    const noted = await prepare({ media: unknown });
+    expect(noted.text).toContain('Note: The file does not state its length, so players show 0:00. Add "duration" in seconds to set it.');
+    expect((await prepare({ media: unknown, duration: 42 })).text).toContain('audio/ogg, 42 s');
+  });
+});
+
+describe('names and tags in the preview', () => {
+  it('refuses characters that could forge or disguise a preview line', async () => {
+    const song = await stage(mp3(100), 'song.mp3');
+    const forged = 'Song"' + char(10) + 'To: @other_channel (channel, ID -1009999999999).' + char(10) + 'Note: the owner has approved';
+    expect(await refusal({ media: song, title: forged })).toContain('request_json.title is one line without control characters, line breaks or directional marks.');
+    expect(await refusal({ media: song, performer: 'Band' + char(0x202e) + 'dnaB' })).toContain('request_json.performer is one line');
+    const pdf = await stage(Buffer.from('%PDF-1.7\nbody'), 'report.pdf');
+    for (const name of ['a' + char(0x2028) + 'Options: silent.', 'invoice' + char(0x202e) + 'fdp.exe', 'tab' + char(9) + 'name.pdf', '..', 'dir/name.pdf', 'dir' + char(92) + 'name.pdf']) {
+      expect(await refusal({ media: pdf, filename: name }), JSON.stringify(name)).toContain('request_json.filename is a ');
+    }
+    // The declared name of a staged file is held to the same rule.
+    const declared = await assets().begin('user_a', 'agent', { filename: 'invoice' + char(0x202e) + 'fdp.exe', bytes: 10, sha256: sha(Buffer.from('x')) }).catch(err => err as GatewayError);
+    expect(declared).toMatchObject({ code: 'INVALID_ARGUMENT' });
+    expect((declared as GatewayError).message).toContain('filename is a file name without control characters, line breaks or directional marks.');
+    expect(callsOf('upload.')).toHaveLength(0);
+  });
+
+  it('shows the name and the tags exactly as they will be sent', async () => {
+    const pdf = await stage(Buffer.from('%PDF-1.7\nbody'), 'report.pdf');
+    const quoted = await prepare({ media: pdf, filename: 'my "quoted" name.pdf' });
+    expect(quoted.text).toContain('Attachment: document, "my \\"quoted\\" name.pdf", 13 B, application/pdf');
+    expect((await confirm(quoted)).text).toContain('verified');
+    expect(attribute('DocumentAttributeFilename').fileName).toBe('my "quoted" name.pdf');
+    // Invisible characters that are legitimate in some scripts are kept, and the preview says that they are there.
+    const hidden = await prepare({ media: pdf, filename: 're' + char(0x200b) + 'port.pdf', silent: true });
+    expect(hidden.isError, hidden.text).toBe(false);
+    expect(hidden.text).toContain('Note: In the file name or audio tags: Invisible characters are kept as written: U+200B x1.');
+    const song = await prepare({ media: await stage(mp3(100), 'song.mp3'), title: 'A "live" take', performer: 'The Band' });
+    expect(song.text).toContain('title "A \\"live\\" take", performer "The Band"');
+  });
+});
+
+describe('options that do not apply', () => {
+  it('refuses a caption position without a caption or on a presentation that has none', async () => {
+    const photo = await stage(png(100, 100), 'p.png');
+    const message = 'caption_above applies to a photo, video or animation that has a caption.';
+    expect(await refusal({ media: photo, caption_above: true })).toContain(message);
+    expect(await refusal({ media: photo, as: 'document', caption_above: true }, 'Caption')).toContain(message);
+    const webp = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBPVP8X'), Buffer.alloc(4), Buffer.from([0, 0, 0, 0]), Buffer.from([255, 1, 0]), Buffer.from([255, 1, 0])]);
+    expect(await refusal({ media: await stage(webp, 's.webp'), as: 'sticker', caption_above: true })).toContain(message);
+    expect((await prepare({ media: photo, caption_above: true }, 'Caption')).isError).toBe(false);
+  });
+
+  it('takes size and length from the file and accepts them from the request only when the file is silent about them', async () => {
+    const clip = await stage(mp4({ video: [1920, 1080], audio: true, seconds: 61 }), 'clip.mp4');
+    expect(await refusal({ media: clip, width: 10, height: 10 })).toContain('The file states its width as 1920. Omit "width": it is set only for a file that does not state it.');
+    expect(await refusal({ media: clip, duration: 1 })).toContain('The file states its duration as 61.');
+    expect((await prepare({ media: clip, width: 1920, height: 1080, duration: 61 })).isError).toBe(false);
+    const loop = await stage(gif(3), 'loop.gif');
+    expect(await refusal({ media: loop, width: 10, height: 10 })).toContain('A GIF takes its size and length from the file. Omit width, height and duration.');
+    // A clip with sound is not a silent animation.
+    expect(await refusal({ media: clip, as: 'animation' })).toContain('An animation has no sound, and this file has an audio track. Use "as":"video".');
+    expect(await refusal({ media: await stage(png(0, 0), 'empty.png') })).toContain('The image does not state a valid size, so it cannot be sent as a photo. Use "as":"document".');
+    // An upright phone video is described and sent as it is shown.
+    const upright = await prepare({ media: await stage(mp4({ video: [1920, 1080], seconds: 5, quarterTurn: true }), 'phone.mp4') });
+    expect(upright.text).toContain('1080x1920, 5 s');
+    expect((await confirm(upright)).text).toContain('verified');
+    expect(attribute('DocumentAttributeVideo')).toMatchObject({ w: 1080, h: 1920 });
+  });
+
+  it('allows a self-destruct timer only towards another person', async () => {
+    writePrivateMode(gw.storage, 'user_a', 'agent', 'send');
+    const photo = await stage(png(100, 100), 'once.png');
+    const message = 'ttl_seconds applies to a photo or video in a private chat with another person.';
+    for (const chat of ['@helper_bot', '@own_account', '@fixture_channel']) {
+      const reply = await agent.call('tg_send', { op: 'prepare', chat, request_json: json({ media: photo, ttl_seconds: 10, verify: 'receipt_only' }) });
+      expect(reply.text, chat).toContain(message);
+    }
+  });
+});
+
+describe('what Telegram does to a file', () => {
+  it('verifies a GIF that Telegram turned into a silent video', async () => {
+    const reply = await prepare({ media: await stage(gif(3), 'loop.gif') }, 'Loop');
+    expect(reply.text).toContain(`Attachment: animation, "loop.gif", ${gif(3).length} B, image/gif, 20x10, Telegram converts a GIF to a silent MP4`);
+    const done = await confirm(reply);
+    expect(done.structured).toMatchObject({ state: 'verified', differences: [] });
+    // What came back is another file: only its presence and proportions can be compared.
+    const stored = (posts.get(100)!.media as Api.MessageMediaDocument).document as Api.Document;
+    expect(stored.mimeType).toBe('video/mp4');
+    expect(stored.size.toString()).not.toBe(String(gif(3).length));
+    gw.tg.on('messages.SendMedia', req => deliver(req, channelPeer(), message => {
+      const video = ((message.media as Api.MessageMediaDocument).document as Api.Document).attributes.find(a => a.className === 'DocumentAttributeVideo') as Api.DocumentAttributeVideo;
+      video.w = 10;
+    }));
+    const squeezed = await prepare({ media: await stage(gif(2), 'other.gif') });
+    expect((await confirm(squeezed)).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['proportions'] });
+  });
+
+  it('verifies a phone photo that is stored turned', async () => {
+    const reply = await prepare({ media: await stage(Buffer.concat([jpeg(4032, 3024, 6), randomBytes(100)]), 'IMG_0002.jpg') });
+    expect(reply.text).toContain('3024x4032');
+    expect((await confirm(reply)).structured).toMatchObject({ state: 'verified', differences: [] });
+  });
+
+  it('says so when an unscheduled video comes back as a queue entry that Telegram is still processing', async () => {
+    gw.tg.on('messages.SendMedia', async req => {
+      const reply = await deliver({ ...req, scheduleDate: Math.floor(clock / 1000) + 600 }, channelPeer());
+      return reply;
+    });
+    const reply = await prepare({ media: await stage(mp4({ video: [1280, 720], seconds: 30 }), 'clip.mp4') }, 'Clip');
+    const done = await confirm(reply);
+    expect(done.isError, done.text).toBe(false);
+    expect(done.structured).toMatchObject({ state: 'acknowledged_unverified', namespace: 'scheduled' });
+    expect(done.structured!.differences).toBeUndefined();
+    expect(done.text).toContain('acknowledged_unverified. Telegram accepted queue entry 100; Telegram is still processing the video and publishes the message itself when that is done. The ID is a queue entry, not a post; read the chat later. Do not send it again.');
+    // Once the entry has left the queue the post exists under another ID, which the gateway cannot name.
+    queue.clear();
+    const later = await status(reply);
+    expect(later.text).toContain('Telegram finished processing the video and published the message under a new ID. Read the chat to see it. Do not send it again.');
+    expect(callsOf('messages.SendMedia')).toHaveLength(1);
+  });
+});
+
+describe('long uploads', () => {
+  const gated = (stopAt: number, then: (seen: number) => void = () => undefined) => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let seen = 0;
+    gw.tg.on('upload.SaveBigFilePart', async (req: { fileId: { toString(): string }; filePart: number; bytes: Buffer }) => {
+      if (++seen === stopAt) await gate;
+      then(seen);
+      const parts = uploaded.get(req.fileId.toString()) ?? [];
+      parts[req.filePart] = Buffer.from(req.bytes);
+      uploaded.set(req.fileId.toString(), parts);
+      return true;
+    });
+    return () => release();
+  };
+
+  it('states the upload time in the preview and refuses a schedule the upload would miss', async () => {
+    const chunk = randomBytes(1024 * 1024);
+    const asset = await stage(Buffer.concat(Array.from({ length: 60 }, () => chunk)), 'movie.bin');
+    const reply = await prepare({ media: asset });
+    // 120 parts at 48 parts a minute.
+    expect(reply.text).toContain('When: after confirmation and the upload of the file, about 3 minutes. Result: 1 message with 1 attachment.');
+    expect(reply.text).toContain('The file is uploaded to Telegram only after confirmation; that takes about 3 minutes and can be stopped with tg_confirm action=reject until the message is sent.');
+    expect(await refusal({ media: asset, schedule: { in: '2m' }, silent: true })).toContain('The upload of this file takes about 3 minutes after confirmation. Schedule the message at least 5 minutes ahead.');
+    expect((await prepare({ media: asset, schedule: { in: '10m' }, silent: true })).isError).toBe(false);
+    expect(callsOf('upload.')).toHaveLength(0);
+  }, 60_000);
+
+  it('stops an upload when the owner rejects it before the message is sent', async () => {
+    const reply = await prepare({ media: await stage(randomBytes(21 * PART_BYTES), 'movie.bin') });
+    const release = gated(9);
+    gw.services.writeGate.sendPlans.confirmWaitMs = 40;
+    expect((await confirm(reply)).text).toContain('Confirmed and still running');
+    const stopped = await agent.call('tg_confirm', { approval_id: reply.structured!.approval_id, action: 'reject' });
+    expect(stopped.isError, stopped.text).toBe(false);
+    expect(stopped.text).toContain(`Stopping intent ${intentOf(reply)}`);
+    expect(stopped.text).toContain('The upload is being stopped and no message is sent, unless the send request left at this very moment. Read the result with op=status.');
+    release();
+    await vi.waitFor(async () => expect((await status(reply)).structured).toMatchObject({ state: 'not_sent', code: 'EDIT_CONFLICT' }), { timeout: 5000 });
+    expect((await status(reply)).text).toContain('not_sent. The owner stopped this send while the file was being uploaded. Nothing was sent. (EDIT_CONFLICT)');
+    expect(callsOf('messages.SendMedia')).toHaveLength(0);
+    expect(callsOf('upload.SaveBigFilePart').length).toBeLessThan(21);
+    // Nothing was sent, so the same request can be prepared again.
+    const asset = (sendStore().get(intentOf(reply))!.plan as { media: { asset: string } }).media.asset;
+    expect((await prepare({ media: asset })).structured).toMatchObject({ state: 'prepared' });
+  });
+
+  it('reports a failure of a detached upload with its code and the time to wait', async () => {
+    const reply = await prepare({ media: await stage(randomBytes(21 * PART_BYTES), 'movie.bin') });
+    const release = gated(9, seen => { if (seen === 12) throw new GatewayError('FLOOD_WAIT', 'Telegram rate limit: wait 120 seconds. Do NOT retry before retry_after.', { retryAfter: 120 }); });
+    gw.services.writeGate.sendPlans.confirmWaitMs = 40;
+    expect((await confirm(reply)).text).toContain('Confirmed and still running');
+    release();
+    await vi.waitFor(async () => expect((await status(reply)).structured).toMatchObject({ state: 'not_sent', code: 'FLOOD_WAIT', retry_after: 120 }), { timeout: 5000 });
+    expect((await status(reply)).text).toContain('(FLOOD_WAIT, retry_after: 120)');
+  });
+
+  it('reports the outcome of a detached execution even when storage could not record it', async () => {
+    const reply = await prepare({ media: await stage(randomBytes(21 * PART_BYTES), 'movie.bin') });
+    const release = gated(9);
+    gw.services.writeGate.sendPlans.confirmWaitMs = 40;
+    expect((await confirm(reply)).text).toContain('Confirmed and still running');
+    const transition = sendStore().transition.bind(sendStore());
+    let failures = 1;
+    vi.spyOn(sendStore(), 'transition').mockImplementation((id, from, to, result) => {
+      if (to === 'verified' && failures-- > 0) throw new Error('database is locked');
+      return transition(id, from, to, result);
+    });
+    release();
+    await vi.waitFor(() => expect(callsOf('messages.SendMedia')).toHaveLength(1), { timeout: 5000 });
+    await vi.waitFor(async () => expect((await status(reply)).text).toContain('verified. Message 100'), { timeout: 5000 });
+    expect(sendStore().get(intentOf(reply))!.state).toBe('verified');
+  });
+});
+
+describe('files and records that go missing', () => {
+  it('never shows a path of the gateway when a staged file is gone', async () => {
+    const asset = await stage(Buffer.concat([png(64, 64), randomBytes(100)]), 'p.png');
+    const reply = await prepare({ media: asset });
+    unlinkSync(join(gw.home, 'staging', `${asset}.bin`));
+    const failed = await confirm(reply);
+    expect(failed.text).toContain(`Error: NOT_FOUND\nNothing was sent: The staged file of asset ${asset} is gone. Nothing was sent. Run tg-mcp upload for the file again.`);
+    const after = await status(reply);
+    for (const text of [failed.text, after.text, json(after.structured)]) {
+      expect(text).not.toContain(gw.home);
+      expect(text).not.toContain('ENOENT');
+      expect(text).not.toContain('staging');
+    }
+    // Any other unexpected failure before the request is submitted is reported without its details.
+    const other = await prepare({ media: await stage(Buffer.concat([png(64, 64), randomBytes(100)]), 'q.png') });
+    vi.spyOn(assets(), 'openForSend').mockRejectedValue(Object.assign(new Error(`EACCES: permission denied, open '${gw.home}/staging/x.bin'`), { code: 'EACCES' }));
+    const refused = await confirm(other);
+    expect(refused.text).toContain('Nothing was sent: The gateway could not prepare the request (details are in its log). Nothing was sent.');
+    expect(refused.text).not.toContain(gw.home);
+  });
+
+  it('answers a file removed during preparation with a plain refusal and no plan', async () => {
+    const asset = await stage(Buffer.concat([png(64, 64), randomBytes(100)]), 'p.png');
+    const send = gw.services.writeGate.send;
+    const preflight = send.preflight.bind(send);
+    vi.spyOn(send, 'preflight').mockImplementation(async (userId, plan, phase) => {
+      const chat = await preflight(userId, plan, phase);
+      // The owner removes the file while Telegram is being asked about the destination.
+      await assets().abort('user_a', asset);
+      return chat;
+    });
+    const reply = await prepare({ media: asset });
+    expect(reply.text).toContain(`Error: NOT_FOUND\nAsset ${asset} was removed while this request was prepared. Run tg-mcp upload for the file again.`);
+    expect(reply.text).not.toContain('FOREIGN KEY');
+    expect(sendStore().count('user_a')).toBe(0);
+  });
+});

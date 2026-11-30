@@ -130,17 +130,27 @@ export function clientRelativePath(client: ClientKind): string[] {
   if (client === 'openclaw') return ['.openclaw', 'openclaw.json'];
   return ['.hermes', 'config.yaml'];
 }
-/** Reuse only this gateway's selected default-profile HTTP credential, never unrelated keys. */
-export function configuredGatewayToken(client: ClientKind, text: string, port: number): string | null {
+/**
+ * The gateway entry of one client's default profile: the loopback port it points at and its bearer.
+ * Only an entry for a gateway on this machine counts; unrelated keys are never read.
+ */
+export function configuredGateway(client: ClientKind, text: string): { port: number; token: string } | null {
   try {
     if (Buffer.byteLength(text) > 1048576) return null;
     const root = client === 'codex' ? parseToml(text, { integersAsBigInt: true })
       : client === 'hermes' ? parseDocument(text, { prettyErrors: false, intAsBigInt: true }).toJS({ maxAliasCount: 0 })
       : checkedJson(text, client !== 'claude').root;
     const server = existing(root, client);
-    if (!object(server) || server.url !== `http://127.0.0.1:${port}/mcp`) return null;
+    if (!object(server) || typeof server.url !== 'string') return null;
+    const port = Number(/^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/mcp$/.exec(server.url)?.[1]);
+    if (!Number.isInteger(port) || port > 65535) return null;
     const headers = server[client === 'codex' ? 'http_headers' : 'headers'];
     if (!object(headers) || typeof headers.Authorization !== 'string' || !headers.Authorization.startsWith('Bearer ')) return null;
-    const token = headers.Authorization.slice(7); return tokenSchema.safeParse(token).success ? token : null;
+    const token = headers.Authorization.slice(7); return tokenSchema.safeParse(token).success ? { port, token } : null;
   } catch { return null; }
+}
+/** Reuse only this gateway's selected default-profile HTTP credential, never unrelated keys. */
+export function configuredGatewayToken(client: ClientKind, text: string, port: number): string | null {
+  const found = configuredGateway(client, text);
+  return found && found.port === port ? found.token : null;
 }

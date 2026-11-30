@@ -8,8 +8,8 @@ import { makeTestGateway, type TestGateway } from '../../__tests__/helpers/gatew
  */
 const PROFILES: Array<{ name: string; toolsets: string[]; tools: number; catalogBytes: number; instructionBytes: number }> = [
   { name: 'core', toolsets: ['core'], tools: 11, catalogBytes: 14_600, instructionBytes: 260 },
-  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 25_600, instructionBytes: 500 },
-  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 32_500, instructionBytes: 500 },
+  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 25_550, instructionBytes: 500 },
+  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 32_450, instructionBytes: 500 },
 ];
 
 let gw: TestGateway;
@@ -39,6 +39,8 @@ describe('context cost of connecting to the gateway', () => {
     // The reference of each message kind is served by op=capabilities, not carried in the catalog.
     expect(bytes(send)).toBeLessThanOrEqual(1_800);
     expect(JSON.stringify(send)).not.toMatch(/tg-spoiler|formatted_date|idempotency/);
+    // File bytes never travel through MCP: the catalog offers no operation that hands out an upload route.
+    expect(JSON.stringify(send)).not.toMatch(/upload_prepare|\/upload/);
     // Confirmation takes no new argument: the approval ID itself is only issued after the full preview.
     expect(Object.keys((tools.find(tool => tool.name === 'tg_confirm')!.inputSchema as { properties: object }).properties)).toEqual(['approval_id', 'action', 'text']);
     await writer.close();
@@ -50,8 +52,16 @@ describe('context cost of connecting to the gateway', () => {
     const index = await writer.call('tg_send', { op: 'capabilities' });
     const kind = await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"text"}' });
     expect(index.text).toContain('kind=text: one message.');
-    expect(bytes(index.text)).toBeLessThanOrEqual(3_800);
-    expect(bytes(kind.text)).toBeLessThanOrEqual(2_900);
+    // Each ceiling sits a few percent above the measured size, so a reference that grows is noticed.
+    expect(bytes(index.text)).toBeLessThanOrEqual(3_150);
+    expect(bytes(kind.text)).toBeLessThanOrEqual(2_100);
+    // The media reference is fetched only by a session that sends a file.
+    expect(index.text).not.toContain('kind=media: one message');
+    const media = await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"media"}' });
+    expect(bytes(media.text)).toBeLessThanOrEqual(1_950);
+    // The reference tells the model how to stage a file and what the confirmation of a long upload answers, in the words the gateway uses.
+    expect(index.text).toContain('tg-mcp upload --client <codex|claude|cursor|hermes|opencode|openclaw> <file>...');
+    expect(media.text).toContain('tg_confirm answers "Confirmed and still running"');
     expect(gw.tg.calls).toHaveLength(0);
     await writer.close();
   });

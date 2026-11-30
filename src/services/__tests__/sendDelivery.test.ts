@@ -12,7 +12,7 @@ import { SendStore, type IntentRecord } from '../../writegate/sendStore.js';
 import { WriteStore } from '../../writegate/store.js';
 import type { HistoryService } from '../history.js';
 import { SendService } from '../send.js';
-import { planDigest, type TextPlan } from '../sendPayload.js';
+import { planDigest, type MediaPlan, type TextPlan } from '../sendPayload.js';
 import type { WriteService } from '../write.js';
 
 /**
@@ -57,7 +57,7 @@ beforeEach(() => {
   const limiter = new AccountLimiter({ onFatal, log: silent, minIntervalMs: 0, defaultDeadlineMs: 80 });
   const tg = new TgGateway({ pool, limiter, entities: storage.entities, log: silent });
   send = new SendService({
-    tg, store, journal, now: () => Date.now(), minLeadSeconds: 30, log: silent, profileCanWrite: () => true, mentionUser: () => null,
+    tg, store, journal, now: () => Date.now(), minLeadSeconds: 30, log: silent, profileCanWrite: () => true, mentionUser: () => null, assets: undefined as never,
     chat: (_user, account, key) => storage.entities.get(account, key)!,
     write: { assertCanMessage: () => undefined, contentLimits: async () => ({ length: 4096 }), checkOutgoingEntities: async () => undefined } as unknown as WriteService,
     history: { byIds: async () => ({ messages: [], raw: delivered ? [delivered] : [], total: 0, nextOffsetId: null }) } as unknown as HistoryService,
@@ -149,5 +149,60 @@ describe('send executor on the real account lane', () => {
     const outcome = await service.execute(intent, plan);
     expect(outcome).toMatchObject({ state: 'not_sent', result: { code: 'ACCESS_DENIED' } });
     expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('a send that follows an upload waits for the next minute of a full queue instead of discarding the transfer', async () => {
+    vi.useFakeTimers();
+    try {
+      const bytes = 4 * 512 * 1024;
+      const media: MediaPlan = { ...(({ link_preview: _card, ...rest }) => rest)(plan), kind: 'media', verify: 'receipt_only', caption_above: false,
+        media: { asset: 'as_0123456789ab', sha256: 'a'.repeat(64), bytes, filename: 'archive.bin', as: 'document', mime: 'application/octet-stream',
+          width: null, height: null, duration: null, spoiler: false, title: null, performer: null, ttl_seconds: null } };
+      const deps = (send as unknown as { deps: ConstructorParameters<typeof SendService>[0] }).deps;
+      const pool = { getClient: async () => client as unknown as TelegramClient, identity: () => ({ tgUserId: '1001', username: 'agent_acc', displayName: 'Agent' }),
+        markUnauthorized: async () => undefined, restartIfDisconnected: () => false } as unknown as ClientPool;
+      // Four calls a minute and no reserve: the four parts of the file fill the minute exactly.
+      const limiter = new AccountLimiter({ onFatal, log: silent, minIntervalMs: 0, perMinute: 4, interactiveReserve: 0 });
+      const service = new SendService({ ...deps, tg: new TgGateway({ pool, limiter, entities: storage.entities, log: silent }),
+        write: { ...deps.write, mediaLimits: async () => ({ caption: 1024, parts: 4000, premium: false }) } as unknown as WriteService,
+        assets: { resolve: () => [{ sha256: media.media.sha256, bytes }],
+          openForSend: async () => ({ read: async (offset: number, length: number) => Buffer.alloc(Math.min(length, bytes - offset)), verify: () => undefined, close: async () => undefined }),
+        } as unknown as ConstructorParameters<typeof SendService>[0]['assets'] });
+      invoke.mockImplementation(async (request: { className: string; randomId: unknown }) => (request.className === 'upload.SaveFilePart' ? true
+        : { className: 'Updates', chats: [], users: [], updates: [{ className: 'UpdateMessageID', id: 56, randomId: request.randomId }] }));
+      const intent = store.create({ id: 'in_abcdef012345', userId: 'user_a', accountId: 'agent', telegramUserId: '1001', chatKey: GROUP, kind: 'media', contract: 1,
+        digest: planDigest(media), requestDigest: 'm'.repeat(64), idemKey: 'k1:media', idemAuto: true, expiresAt: Date.now() + 600_000,
+        plan: media as unknown as Record<string, unknown>, preview: ['preview'], randomIds: [['987654321']] });
+      store.transition(intent.id, ['prepared'], 'executing');
+
+      const running = service.execute(intent, media);
+      await vi.advanceTimersByTimeAsync(30_000);
+      // The file is up and the minute is used: the send request is still waiting, not refused.
+      expect(invoke.mock.calls.map(call => call[0].className)).toEqual(Array(4).fill('upload.SaveFilePart'));
+      expect(store.steps(intent.id)[0]!.state).toBe('submitting');
+      await vi.advanceTimersByTimeAsync(31_000);
+      const outcome = await running;
+      expect(outcome).toMatchObject({ state: 'acknowledged_unverified', result: { message_id: 56, reason: 'receipt_only' } });
+      expect(invoke.mock.calls.map(call => call[0].className).filter(name => name === 'messages.SendMedia')).toHaveLength(1);
+      expect(onFatal).not.toHaveBeenCalled();
+
+      // With the queue's own reserve (a fifth of the minute) the parts of a file never use the last calls,
+      // so the send follows the upload at once and an agent call still gets through.
+      invoke.mockClear();
+      const reserved = new AccountLimiter({ onFatal, log: silent, minIntervalMs: 0, perMinute: 5 });
+      const gateway = new TgGateway({ pool, limiter: reserved, entities: storage.entities, log: silent });
+      const second = new SendService({ ...(service as unknown as { deps: ConstructorParameters<typeof SendService>[0] }).deps, tg: gateway });
+      const next = store.create({ id: 'in_abcdef012346', userId: 'user_a', accountId: 'agent', telegramUserId: '1001', chatKey: GROUP, kind: 'media', contract: 1,
+        digest: planDigest(media), requestDigest: 'n'.repeat(64), idemKey: 'k1:media2', idemAuto: true, expiresAt: Date.now() + 600_000,
+        plan: media as unknown as Record<string, unknown>, preview: ['preview'], randomIds: [['987654322']] });
+      store.transition(next.id, ['prepared'], 'executing');
+      const sending = second.execute(next, media);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await sending).toMatchObject({ state: 'acknowledged_unverified' });
+      expect(invoke.mock.calls.map(call => call[0].className)).toEqual([...Array(4).fill('upload.SaveFilePart'), 'messages.SendMedia']);
+      expect(reserved.status('agent').callsInWindow).toBe(5);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

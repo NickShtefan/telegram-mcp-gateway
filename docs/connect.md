@@ -71,6 +71,16 @@ A model provider must also be configured to run an agent. MCP connection checks 
 
 The proxy opens no MTProto sessions. Set `TG_MCP_URL` for a non-default endpoint. Only JSON-RPC goes to stdout; logs go to stderr.
 
+## Staging files for publishing
+
+`tg-mcp upload --client <name> <file>...` stages local files for `tg_send` with `"kind":"media"` and prints one asset ID per file. It needs a profile with writes enabled.
+
+- With `--client codex`, `claude`, `cursor`, `hermes`, `opencode` or `openclaw` the helper uses the gateway entry that `tg-mcp-owner setup` wrote into that client's default profile: its loopback address and its token. This is the form for a managed installation, where the client's shell has no token of its own. The helper reads that one registration only.
+- Without `--client` it uses `TG_MCP_TOKEN` and `TG_MCP_URL` from the environment, as `tg-mcp stdio` does. This is the form for a development setup.
+- By default it reads files inside the current working directory only. To allow other directories, the owner sets `TG_MCP_UPLOAD_ROOTS` in the environment of the client's shell to a list separated by `:` (`;` on Windows). The helper has no option that widens this list and no option that names another gateway address.
+
+The installed POSIX agent command `<prefix>/bin/tg-mcp` admits `upload` next to `stdio` and passes `TG_MCP_UPLOAD_ROOTS` through its otherwise clean environment. A managed Windows installation has no agent command, so staging files from a Windows client is not qualified in this build. Details: [tools](tools.md#send-a-photo-a-video-or-a-file).
+
 ## Toolsets and private conversations
 
 For the managed service use the [owner setup access choice](owner-setup.md#telegram-access-for-a-managed-profile). For a source daemon, set `TG_MCP_TOOLSETS=core,discover,analytics,index,write` in the daemon's private configuration to enable all five toolsets. Enable only those needed; restart the daemon after changing its configuration.

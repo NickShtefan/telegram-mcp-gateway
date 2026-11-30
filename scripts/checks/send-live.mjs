@@ -6,11 +6,13 @@
 // content of this scenario. Published fixtures stay in the channel; the queue entry is removed again.
 // A candidate with a newer database schema upgrades the profile while it runs; the tables it added are
 // dropped afterwards so builds of the previous schema keep working on the same profile.
-import { randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { crc32, deflateSync } from 'node:zlib';
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -31,12 +33,94 @@ const state = join(root, 'state');
 const channel = { handle: '@devwip', id: '-1002659288352' };
 const accountId = 'devwip_test';
 const userId = 'live_owner';
-const scenario = 'send-text-v1';
+const scenario = 'send-text-media-v3';
 const consent = { policy: 'devwip-channel-tests-v2', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 const receiptPath = join(state, 'send-result.json');
 const journalPath = join(state, 'send-in-progress.json');
-/** Tables this contract added on top of schema version 9. */
-const ADDED_TABLES = ['send_steps', 'send_intents'];
+/** Tables added by each schema version after 9, children first. */
+const ADDED_TABLES = { 10: ['send_steps', 'send_intents'], 11: ['send_asset_refs', 'send_assets'] };
+
+/** A small valid PNG whose bytes are unique to this run. */
+function pngImage(width, height, comment) {
+  const raw = Buffer.alloc((width * 4 + 1) * height);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const at = y * (width * 4 + 1) + 1 + x * 4;
+      raw[at] = Math.floor((x * 255) / width);
+      raw[at + 1] = Math.floor((y * 255) / height);
+      raw[at + 2] = (x ^ y) & 255;
+      raw[at + 3] = 255;
+    }
+  }
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+    const out = Buffer.alloc(8 + data.length + 4);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE(crc32(body) >>> 0, 8 + data.length);
+    return out;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  header[9] = 6;
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', header),
+    chunk('tEXt', Buffer.from('Comment\0' + comment, 'latin1')), chunk('IDAT', deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+}
+
+/**
+ * A small animated GIF with four colors. The picture data uses the plainest valid LZW stream: a clear
+ * code before every second pixel keeps the code table from growing, so every code is three bits.
+ */
+function gifImage(width, height, frames, comment) {
+  const le16 = n => [n & 255, n >> 8];
+  const blocks = bytes => { const out = []; for (let i = 0; i < bytes.length; i += 255) { const part = bytes.slice(i, i + 255); out.push(part.length, ...part); } out.push(0); return out; };
+  const picture = shift => {
+    const codes = [];
+    for (let i = 0; i < width * height; i += 2) {
+      const color = at => ((at % width >> 3) + (Math.floor(at / width) >> 3) + shift) & 3;
+      codes.push(4, color(i));
+      if (i + 1 < width * height) codes.push(color(i + 1));
+    }
+    codes.push(5);
+    const bytes = [];
+    let pending = 0, bits = 0;
+    for (const code of codes) { pending |= code << bits; bits += 3; while (bits >= 8) { bytes.push(pending & 255); pending >>= 8; bits -= 8; } }
+    if (bits) bytes.push(pending & 255);
+    return [2, ...blocks(bytes)];
+  };
+  const out = [...Buffer.from('GIF89a', 'latin1'), ...le16(width), ...le16(height), 0xa1, 0, 0,
+    0x10, 0x20, 0x60, 0x30, 0xa0, 0xf0, 0xf0, 0xc0, 0x40, 0xf8, 0xf8, 0xf8,
+    0x21, 0xff, 0x0b, ...Buffer.from('NETSCAPE2.0', 'latin1'), 3, 1, 0, 0, 0,
+    0x21, 0xfe, ...blocks([...Buffer.from(comment, 'latin1')])];
+  for (let frame = 0; frame < frames; frame++) out.push(0x21, 0xf9, 4, 0, ...le16(25), 0, 0, 0x2c, 0, 0, 0, 0, ...le16(width), ...le16(height), 0, ...picture(frame * 2));
+  out.push(0x3b);
+  return Buffer.from(out);
+}
+
+/** Silent MPEG-1 Layer III audio at 128 kbit/s and 44.1 kHz with an ID3 title that is unique to this run. */
+function mp3Audio(frames, title) {
+  const text = Buffer.concat([Buffer.from([0]), Buffer.from(title, 'latin1')]);
+  const frame = Buffer.concat([Buffer.from('TIT2', 'latin1'), Buffer.from([0, 0, 0, text.length, 0, 0]), text]);
+  const tag = Buffer.concat([Buffer.from('ID3', 'latin1'), Buffer.from([3, 0, 0, 0, 0, frame.length >> 7, frame.length & 127]), frame]);
+  const silence = Buffer.alloc(417);
+  silence.set([0xff, 0xfb, 0x90, 0x00]);
+  return Buffer.concat([tag, ...Array.from({ length: frames }, () => silence)]);
+}
+
+/** A short clip made by ffmpeg, when it is installed: the gateway itself never transcodes. Returns null without it. */
+function encoded(args, name, comment) {
+  const dir = mkdtempSync(join(tmpdir(), 'tg-live-'));
+  try {
+    execFileSync('ffmpeg', ['-v', 'error', '-nostdin', ...args, '-metadata', 'comment=' + comment, '-y', join(dir, name)], { stdio: 'ignore', timeout: 60_000 });
+    return readFileSync(join(dir, name));
+  } catch {
+    return null;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 function check(value, message) { if (!value) throw new Error(message); }
 function privatePath(path, directory) {
@@ -81,15 +165,18 @@ try {
   const realInvoke = tg.invoke.bind(tg);
   const realIdentity = tg.whoami.bind(tg);
   tg.whoami = id => { check(id === accountId, 'Account switch refused.'); return realIdentity(id); };
-  const reads = new Set(['contacts.ResolveUsername', 'channels.GetMessages', 'channels.GetParticipant', 'help.GetConfig', 'users.GetUsers',
+  const reads = new Set(['contacts.ResolveUsername', 'channels.GetMessages', 'channels.GetParticipant', 'help.GetConfig', 'help.GetAppConfig', 'users.GetUsers',
     'messages.GetScheduledMessages', 'messages.GetScheduledHistory', 'messages.GetWebPagePreview', 'messages.GetHistory', 'updates.GetState']);
+  /** File parts of a media row. They are no message; they are allowed only while that row's send is the open step. */
+  const parts = new Set(['upload.SaveFilePart', 'upload.SaveBigFilePart']);
   const writes = new Set(['messages.SendMessage', 'messages.SendMedia', 'messages.DeleteScheduledMessages']);
   let permitted = null;
   const channelOf = peer => (peer?.className === 'InputPeerChannel' || peer?.className === 'InputChannel' ? String(BigInt(String(peer.channelId)) + 1000000000000n) : '');
   tg.invoke = (id, request, options = {}) => {
     check(id === accountId, 'Account switch refused.');
     const method = request.className;
-    check(reads.has(method) || writes.has(method), 'Method outside the live scenario: ' + method);
+    check(reads.has(method) || writes.has(method) || (parts.has(method) && permitted?.method === 'messages.SendMedia' && permitted.upload === true),
+      'Method outside the live scenario: ' + method);
     if (method === 'contacts.ResolveUsername') check(request.username?.toLowerCase() === channel.handle.slice(1), 'Only ' + channel.handle + ' may be resolved.');
     if (request.peer || request.channel) check(channelOf(request.peer ?? request.channel) === channel.id.slice(1), 'Request to another numeric chat refused.');
     if (method === 'users.GetUsers') check(request.id?.length === 1 && request.id[0].className === 'InputUserSelf', 'Only the own account may be read.');
@@ -99,7 +186,7 @@ try {
     }
     return realInvoke(id, request, { ...options, expectedTelegramUserId: actor.tgUserId });
   };
-  const permit = (method, accept) => { check(!permitted, 'A previous write step is still open.'); permitted = { method, accept }; };
+  const permit = (method, accept, upload = false) => { check(!permitted, 'A previous write step is still open.'); permitted = { method, accept, upload }; };
 
   services = buildServices(runtime, { ownerToolsets: true });
   ({ server } = createMcpServer({ services, principal: services.access.principalOf(userId), toolsets: ['core', 'write'], version: 'live-' + sha.slice(0, 7), log: runtime.log }));
@@ -111,29 +198,41 @@ try {
     const r = await sdk.callTool({ name, arguments: args });
     return { error: r.isError === true, text: r.content.filter(c => c.type === 'text').map(c => c.text).join('\n'), data: r.structuredContent ?? {} };
   };
+  /** A call that sends nothing. When the gateway's own queue is busy it is repeated after the stated wait, as a client would. */
   const ok = async (name, args) => {
-    const r = await call(name, args);
+    let r = await call(name, args);
+    for (let attempt = 0; attempt < 2 && r.error && r.text.includes('FLOOD_WAIT The gateway queue'); attempt++) {
+      const seconds = Number(/retry_after: (\d+)/.exec(r.text)?.[1] ?? 30);
+      check(seconds <= 60, name + ' was asked to wait ' + seconds + ' seconds.');
+      await new Promise(resolve => setTimeout(resolve, (seconds + 1) * 1000));
+      r = await call(name, args);
+    }
     check(!r.error, name + ' failed: ' + r.text.replace(/\s+/g, ' ').slice(0, 400));
     return r;
+  };
+  /** A confirmation is never repeated, so each one starts with room in the minute for its own calls. */
+  const room = async () => {
+    for (let lane = tg.laneStatus(accountId); lane.callsInWindow > lane.perMinute - 25; lane = tg.laneStatus(accountId)) await new Promise(resolve => setTimeout(resolve, 2000));
   };
 
   const clock = await tg.invoke(accountId, new Api.updates.GetState());
   check(Number.isSafeInteger(clock.date) && Math.abs(clock.date - Date.now() / 1000) < 180, 'Telegram time and the local clock differ.');
   const marker = randomBytes(6).toString('hex');
   const tag = '[PR-LIVE ' + marker + ']';
-  const send = (content, request) => ({ op: 'prepare', account: accountId, chat: channel.handle, content, request_json: JSON.stringify(request) });
+  const send = (content, request) => ({ op: 'prepare', account: accountId, chat: channel.handle, ...(content === '' ? {} : { content }), request_json: JSON.stringify(request) });
 
   /** Prepare, show the preview on stdout, confirm under the standing consent and return the outcome. */
-  async function publish(row, content, request, expectText, method = 'messages.SendMessage', extra = () => true) {
+  async function publish(row, content, request, expectText, method = 'messages.SendMessage', extra = () => true, upload = false) {
     receipt.stage = row;
+    await room();
     const prepared = await ok('tg_send', send(content, request));
-    check(prepared.data.operation === 'prepare' && prepared.data.contract_version === 1 && prepared.data.kind === 'text' && prepared.data.approval_id,
+    check(prepared.data.operation === 'prepare' && prepared.data.contract_version === 1 && prepared.data.kind === (request.media ? 'media' : 'text') && prepared.data.approval_id,
       row + ': the preparation lacks the contract markers or its approval.');
     check(prepared.text.includes('To: ' + channel.handle + ' (channel, ID ' + channel.id + ')') && prepared.text.includes('Telegram ID ' + actor.tgUserId),
       row + ': the preview names another destination or sender.');
     console.log(JSON.stringify({ row, intent: prepared.data.intent_id, digest: prepared.data.digest, preview_bytes: Buffer.byteLength(prepared.text), authorization: consent.policy }));
     save(journalPath, { sha, marker, row, intent_id: prepared.data.intent_id });
-    permit(method, r => r.message === expectText && r.silent === true && extra(r));
+    permit(method, r => r.message === expectText && r.silent === true && extra(r), upload);
     const done = await call('tg_confirm', { approval_id: prepared.data.approval_id });
     unlinkSync(journalPath);
     const result = { row, state: done.data.state ?? 'error', message_id: done.data.message_id ?? null, namespace: done.data.namespace ?? null,
@@ -192,7 +291,61 @@ try {
   save(receiptPath, receipt);
   check(card.result.state === 'verified', 'link_card stayed unverified: ' + JSON.stringify(card.result));
 
-  // Row 4: a queue entry a week ahead, read back in the queue and then removed.
+  // Media rows: generated files, each staged, previewed with its digest, uploaded after the approval and read back.
+  const { assets } = services.writeGate;
+  const stagedAssets = [];
+  const stage = async (name, bytes, type) => {
+    const id = (await assets.begin(userId, accountId, { filename: name, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') })).record.id;
+    for (let offset = 0; offset < bytes.length; offset += assets.policy.chunkBytes) await assets.append(userId, id, offset, bytes.subarray(offset, offset + assets.policy.chunkBytes));
+    const view = await assets.finalize(userId, id);
+    check(view.record.sniffed?.type === type, name + ' was recognized as ' + view.record.sniffed?.type + ', not as ' + type + '.');
+    stagedAssets.push(id);
+    return id;
+  };
+  const attributeOf = (r, name) => r.media?.attributes?.find(a => a.className === name);
+  const media = async (row, name, bytes, type, content, request, expectText, accept) => {
+    const asset = await stage(name, bytes, type);
+    const sent = await publish(row, content, { media: asset, silent: true, ...request }, expectText, 'messages.SendMedia', accept, true);
+    check(sent.prepared.text.includes('SHA-256 ' + createHash('sha256').update(bytes).digest('hex').slice(0, 16)), row + ': the preview does not carry the digest of the file.');
+    check(sent.result.state === 'verified', row + ' was not verified: ' + JSON.stringify(sent.result));
+    return sent;
+  };
+
+  // A photo with a formatted caption, then the same bytes as an original document.
+  const image = pngImage(640, 400, tag);
+  const photo = await media('photo_caption', 'pr-live-' + marker + '.png', image, 'png', '**' + tag + ' photo**\nSource: [Telegram](https://telegram.org/)', {}, tag + ' photo\nSource: Telegram',
+    r => r.media?.className === 'InputMediaUploadedPhoto' && r.entities?.length === 2);
+  check(photo.prepared.text.includes('Attachment: photo'), 'The preview does not name the presentation.');
+  await media('document_original', 'pr-live-' + marker + '-original.png', image, 'png', tag + ' original file', { as: 'document' }, tag + ' original file',
+    r => r.media?.className === 'InputMediaUploadedDocument' && r.media.forceFile === true && r.media.mimeType === 'image/png');
+  // Staging the same bytes under the same name again transfers nothing and returns the same asset.
+  const restaged = await assets.begin(userId, accountId, { filename: 'pr-live-' + marker + '.png', bytes: image.length, sha256: createHash('sha256').update(image).digest('hex') });
+  check(restaged.reused === true && restaged.record.id === stagedAssets[0], 'An identical file was staged a second time.');
+
+  // A GIF, which Telegram stores as a silent MP4, and music with tags.
+  await media('gif_animation', 'pr-live-' + marker + '.gif', gifImage(96, 64, 3, tag), 'gif', tag + ' animation', {}, tag + ' animation',
+    r => r.media?.className === 'InputMediaUploadedDocument' && r.media.mimeType === 'image/gif' && !!attributeOf(r, 'DocumentAttributeAnimated'));
+  await media('audio_mp3', 'pr-live-' + marker + '.mp3', mp3Audio(200, tag), 'mp3', tag + ' audio', { title: 'Live tone ' + marker, performer: 'Gateway check' }, tag + ' audio',
+    r => r.media?.mimeType === 'audio/mpeg' && attributeOf(r, 'DocumentAttributeAudio')?.title === 'Live tone ' + marker && attributeOf(r, 'DocumentAttributeAudio').duration === 6);
+
+  // A video and a voice message need an encoder: they run when ffmpeg is installed on this machine.
+  const clip = encoded(['-f', 'lavfi', '-i', 'testsrc=duration=3:size=320x240:rate=15', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac', '-shortest', '-movflags', '+faststart'], 'clip.mp4', tag);
+  if (clip) {
+    await media('video_mp4', 'pr-live-' + marker + '.mp4', clip, 'mp4', tag + ' video', {}, tag + ' video',
+      r => r.media?.mimeType === 'video/mp4' && attributeOf(r, 'DocumentAttributeVideo')?.w === 320 && attributeOf(r, 'DocumentAttributeVideo').h === 240 && r.media.forceFile === undefined);
+  } else receipt.rows.push({ row: 'video_mp4', skipped: 'ffmpeg with libx264 is not available' });
+  const speech = encoded(['-f', 'lavfi', '-i', 'sine=frequency=330:duration=3', '-c:a', 'libopus', '-b:a', '24k', '-ac', '1'], 'voice.ogg', tag);
+  if (speech) {
+    await media('voice_opus', 'pr-live-' + marker + '.ogg', speech, 'ogg', '', { as: 'voice' }, '',
+      r => r.media?.mimeType === 'audio/ogg' && attributeOf(r, 'DocumentAttributeAudio')?.voice === true);
+  } else receipt.rows.push({ row: 'voice_opus', skipped: 'ffmpeg with libopus is not available' });
+
+  // Delivered files lapse on their own an hour later; this run removes its staging at once.
+  for (const id of stagedAssets) await assets.abort(userId, id);
+  receipt.rows.push({ row: 'staging_removed', assets: stagedAssets.length });
+
+  // Row 6: a queue entry a week ahead, read back in the queue and then removed.
   const date = clock.date + 7 * 86_400;
   const queuedText = tag + ' scheduled send, removed after the check';
   const queued = await publish('scheduled', queuedText, { silent: true, schedule: { at: date } }, queuedText, 'messages.SendMessage', r => r.scheduleDate === date && r.noWebpage === true);
@@ -226,15 +379,17 @@ try {
   if (runtime) await runtime.close().catch(() => {});
   storage?.close();
   try {
-    // Leave the shared profile on the schema it had, so builds without this migration still open it.
-    if (versionBefore === 9 && MIGRATIONS.length === 10 && schemaVersion() === 10) {
+    // Leave the shared profile on the schema it had, so builds without these migrations still open it.
+    const now = schemaVersion();
+    const added = Object.keys(ADDED_TABLES).map(Number).filter(version => version > versionBefore && version <= now).sort((a, b) => b - a);
+    if (now > versionBefore && now === MIGRATIONS.length && added.length === now - versionBefore) {
       const db = new DatabaseSync(join(state, 'gateway.sqlite'));
       try {
         db.exec('BEGIN IMMEDIATE');
-        for (const table of ADDED_TABLES) db.exec('DROP TABLE IF EXISTS ' + table);
-        db.exec('PRAGMA user_version = 9');
+        for (const version of added) for (const table of ADDED_TABLES[version]) db.exec('DROP TABLE IF EXISTS ' + table);
+        db.exec('PRAGMA user_version = ' + versionBefore);
         db.exec('COMMIT');
-        receipt.schema_restored_to = 9;
+        receipt.schema_restored_to = versionBefore;
       } finally { db.close(); }
     }
   } catch (error) {

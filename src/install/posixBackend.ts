@@ -42,10 +42,17 @@ export function ownerCommand(layout: InstallLayout, legacy = false): string {
   return `#!/bin/sh\n[ "$1" = setup ] && { [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = --advanced ] || [ "$2" = --after-install ]; }; }; } || exit 1\nexec /usr/bin/env -u NODE_OPTIONS -u NODE_PATH -u NODE_USE_ENV_PROXY ${quote(layout.node)} ${quote(join(layout.application, 'dist/setup/ownerLauncher.js'))} \${2+\"$2\"}\n`;
 }
 
-export function agentCommand(layout: InstallLayout, port: number): string {
+/**
+ * The agent's command. It runs the client-side subcommands only, with a clean environment.
+ * `legacy` is the command of releases up to 0.3.0, before `upload` existed: an update recognizes it.
+ */
+export function agentCommand(layout: InstallLayout, port: number, legacy = false): string {
   const quote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
   const entry = join(layout.application, 'dist/cli/index.js');
-  return `#!/bin/sh\ncase "$1" in help|version|stdio) ;; setup) case "$2" in preflight) ;; *) exit 1 ;; esac ;; *) exit 1 ;; esac\nexec /usr/bin/env -i PATH=/usr/bin:/bin TG_MCP_TOKEN="\${TG_MCP_TOKEN-}" TG_MCP_URL="\${TG_MCP_URL-http://127.0.0.1:${port}/mcp}" ${quote(layout.node)} ${quote(entry)} "$@"\n`;
+  const commands = legacy ? 'help|version|stdio' : 'help|version|stdio|upload';
+  // The upload helper reads the owner's list of source directories from the caller's environment.
+  const roots = legacy ? '' : ' TG_MCP_UPLOAD_ROOTS="${TG_MCP_UPLOAD_ROOTS-}"';
+  return `#!/bin/sh\ncase "$1" in ${commands}) ;; setup) case "$2" in preflight) ;; *) exit 1 ;; esac ;; *) exit 1 ;; esac\nexec /usr/bin/env -i PATH=/usr/bin:/bin TG_MCP_TOKEN="\${TG_MCP_TOKEN-}" TG_MCP_URL="\${TG_MCP_URL-http://127.0.0.1:${port}/mcp}"${roots} ${quote(layout.node)} ${quote(entry)} "$@"\n`;
 }
 
 export class PosixProvisionBackend implements ProvisionBackend {

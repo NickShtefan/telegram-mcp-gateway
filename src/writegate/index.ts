@@ -22,7 +22,10 @@ import { DEFAULT_SCHEDULE_LEAD_SECONDS } from '../core/config.js';
 import { SendService } from '../services/send.js';
 import { SEND_INTENT } from '../services/sendPayload.js';
 import { SendPlans } from '../services/sendPlan.js';
+import { join } from 'node:path';
+import { AssetService } from '../services/assets.js';
 import { Approvals } from './approvals.js';
+import { AssetStore } from './assetStore.js';
 import { SendStore } from './sendStore.js';
 import { WriteStore } from './store.js';
 
@@ -36,6 +39,8 @@ export interface WriteGate {
   sendPlans: SendPlans;
   send: SendService;
   sendStore: SendStore;
+  /** Files staged by clients for publishing. */
+  assets: AssetService;
 }
 
 export interface WriteGateDeps {
@@ -153,14 +158,25 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     return { summary: `${what}.`, data: { bot_answer: pressed.answer, bot_alert: pressed.alert, bot_url: pressed.url } };
   });
 
+  const assetStore = new AssetStore(storage, now);
+  const assets = new AssetService({
+    store: assetStore, dir: join(runtime.config.home, 'staging'), policy: runtime.config.uploads, now, log: log.child('assets'),
+    // Checked on every staging request: a revoked grant stops the next chunk.
+    authorize: (userId, accountId) => {
+      if (!storage.accounts.hasAccess(userId, accountId)) throw new GatewayError('ACCESS_DENIED', 'This account is not granted to your profile.');
+      if (!profileCanWrite(userId)) throw new GatewayError('ACCESS_DENIED', 'This profile is read-only.');
+    },
+  });
   const sendStore = new SendStore(storage, now);
-  const send = new SendService({ tg: runtime.tg, store: sendStore, journal: store, write, history: deps.history, profileCanWrite, now,
+  const send = new SendService({ tg: runtime.tg, store: sendStore, journal: store, write, history: deps.history, profileCanWrite, now, assets,
     chat: (userId, accountId, chatKey, action) => chatOf({ userId }, accountId, chatKey, action),
     mentionUser: (accountId, id) => storage.entities.get(accountId, id),
     minLeadSeconds: runtime.config.scheduleMinLeadSeconds ?? DEFAULT_SCHEDULE_LEAD_SECONDS, log: log.child('send') });
   const sendPlans = new SendPlans({ send, store: sendStore, approvals, tg: runtime.tg, history: deps.history, now, log: log.child('send'),
     transaction: fn => storage.transaction(fn),
     hasAccount: (userId, accountId) => storage.accounts.hasAccess(userId, accountId),
+    holdAssets: (intentId, assetIds) => assetStore.hold(intentId, assetIds),
+    assetsDelivered: intentId => assets.delivered(assetStore.assetsOf(intentId)),
     accountLabel: accountId => {
       const account = storage.accounts.get(accountId);
       return `account ${accountId}${account?.username ? ` (@${account.username})` : ''}`;
@@ -168,5 +184,5 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
   // The approval carries identifiers only; the plan and its text cannot be replaced at confirmation.
   approvals.register(SEND_INTENT, approval => sendPlans.execute(approval.id, approval.userId));
 
-  return { store, approvals, write, media, special, sendPlans, send, sendStore };
+  return { store, approvals, write, media, special, sendPlans, send, sendStore, assets };
 }
