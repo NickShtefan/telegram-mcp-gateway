@@ -8,6 +8,7 @@
 // dropped afterwards so builds of the previous schema keep working on the same profile.
 // An optional second argument names the sections or single rows to publish, for example "media" or
 // "album" or "text,schedule" or "video_soundless"; without it everything runs, which is what a qualification records.
+// "contract" alone publishes nothing: it reads the reference, the limits and what the account is entitled to.
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -144,8 +145,8 @@ function schemaVersion() {
 }
 
 process.umask(0o077);
-check(process.getuid && [3, 4].includes(process.argv.length) && /^[a-f0-9]{40}$/.test(sha ?? '') && selected.every(name => SECTIONS.includes(name) || MEDIA_ROWS.includes(name)),
-  'Usage: node scripts/checks/send-live.mjs FULL_COMMIT_SHA [' + [...SECTIONS, ...MEDIA_ROWS].join(',') + ']');
+check(process.getuid && [3, 4].includes(process.argv.length) && /^[a-f0-9]{40}$/.test(sha ?? '') && selected.every(name => SECTIONS.includes(name) || MEDIA_ROWS.includes(name) || name === 'contract'),
+  'Usage: node scripts/checks/send-live.mjs FULL_COMMIT_SHA [' + ['contract', ...SECTIONS, ...MEDIA_ROWS].join(',') + ']');
 for (const dir of [root, state]) privatePath(dir, true);
 for (const file of ['.env', 'session.key', 'gateway.sqlite', 'approval.json']) privatePath(join(state, file), false);
 check(!existsSync(journalPath), 'A previous run was interrupted. Inspect ' + journalPath + ' and the channel before sending anything new.');
@@ -259,7 +260,13 @@ try {
   const limit = Number(/Text limit: (\d+) characters/.exec(reference.text)?.[1]);
   check((await call('tg_send', { op: 'prepare', account: accountId, chat: channel.handle, content: 'x', request_json: '{"replyTo":1}' })).text.includes('unknown key "replyTo"'), 'An unknown key was accepted.');
   check((await call('tg_send', { op: 'prepare', account: accountId, chat: channel.handle, content: 'x', text: 'x' })).error, 'Legacy text was accepted together with op.');
-  receipt.rows.push({ row: 'contract', text_limit: limit });
+  // What the account is entitled to decides which rows can be qualified at all: read it, never assume it.
+  const [self] = await tg.invoke(accountId, new Api.users.GetUsers({ id: [new Api.InputUserSelf()] }));
+  const settings = await tg.invoke(accountId, new Api.help.GetAppConfig({ hash: 0 }));
+  const entries = settings.className === 'help.AppConfig' && settings.config.className === 'JsonObject' ? settings.config.value : [];
+  const relevant = Object.fromEntries(entries.filter(entry => /rich|caption_length|message_length|upload_max|page_block|about_length/i.test(entry.key))
+    .map(entry => [entry.key, 'value' in entry.value && typeof entry.value.value !== 'object' ? entry.value.value : entry.value.className]));
+  receipt.rows.push({ row: 'contract', text_limit: limit, premium: self?.premium === true, app_config: relevant });
 
   if (section('text')) {
   // Row 1: styled text compiled from Markdown.
