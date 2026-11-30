@@ -15,19 +15,21 @@ import type { IntentRecord, IntentState, SendStore, StepRecord } from '../writeg
 import type { HistoryService } from './history.js';
 import { entityOf, parseSpans, type Span } from './postEntities.js';
 import type { SendOutcome, SendService } from './send.js';
-import { compileMarkup, normalizeCompiled, renderHtml } from './sendMarkup.js';
-import { AUTO_DEDUPE_MS, autoKey, idempotencyLookups, planDigest, resolveSchedule, retainedSince, SEND_CONTRACT, SEND_INTENT,
-  type PrepareRequest, type SendPlan, type TextPlan } from './sendPayload.js';
+import { compileMarkup, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
+import { AUTO_DEDUPE_MS, autoKey, idempotencyLookups, MAX_TEXT_CONTENT, planDigest, requestFingerprint, resolveSchedule, retainedSince, SEND_CONTRACT,
+  SEND_INTENT, type PrepareRequest, type SendPlan, type TextPlan } from './sendPayload.js';
 import { httpUrl, readCard, sameCardUrl, type Size } from './webPreview.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
-/** Body bytes of one preview page: below the output limits of common MCP clients. */
-const PAGE_BYTES = 8 * 1024;
+/** Text bytes of one preview page. A classic message of 4096 Cyrillic characters fits one page. */
+const PAGE_BYTES = 12 * 1024;
 /** Private plan and preview text of a settled intent are dropped after this long. */
 const CONTENT_RETENTION_MS = 7 * 86_400_000;
 /** Compact intent rows one profile may hold; new preparations are refused beyond it. */
 export const INTENT_QUOTA = 5000;
+/** Plans that never reached Telegram: their content may be prepared again. */
+const NEVER_SENT: IntentState[] = ['not_sent', 'rejected', 'expired'];
 
 export interface PrepareInput {
   userId: string;
@@ -56,13 +58,17 @@ export interface SendPlansDeps {
   tg: Tg;
   history: HistoryService;
   accountLabel(accountId: string): string;
+  /** Whether the profile still holds the account grant. */
+  hasAccount(userId: string, accountId: string): boolean;
   transaction<T>(fn: () => T): T;
   now(): number;
   log: Logger;
 }
 
+/** UTC date and time; seconds appear only when they are not zero. */
 function utc(unix: number): string {
-  return new Date(unix * 1000).toISOString().slice(0, 16).replace('T', ' ');
+  const iso = new Date(unix * 1000).toISOString();
+  return iso.slice(0, unix % 60 === 0 ? 16 : 19).replace('T', ' ');
 }
 
 /** The same moment on the gateway host's clock, when that differs from UTC. */
@@ -71,38 +77,54 @@ function hostTime(unix: number): string {
   if (offset === 0) return '';
   const abs = Math.abs(offset);
   const zone = `${offset > 0 ? '+' : '-'}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`;
-  return `, ${utc(unix + offset * 60).slice(11)} UTC${zone} on the gateway host`;
+  return `, ${utc(unix + offset * 60)} UTC${zone} on the gateway host`;
 }
 
 function bytes(value: string): number {
   return Buffer.byteLength(value, 'utf8');
 }
 
-/** Split at line breaks; a single line longer than a page is cut between code points. */
-export function paginate(body: string, firstBudget: number, budget: number): string[] {
-  const pages: string[] = [];
-  let current = '';
-  const room = () => (pages.length === 0 ? firstBudget : budget);
-  for (const line of body.split('\n')) {
-    let rest = line;
-    for (;;) {
-      const piece = current === '' ? rest : `${current}\n${rest}`;
-      if (bytes(piece) <= room()) { current = piece; break; }
-      if (current !== '') { pages.push(current); current = ''; continue; }
-      let cut = '';
-      for (const ch of rest) {
-        if (bytes(cut + ch) > room()) break;
-        cut += ch;
-      }
-      // Always make progress, even when one character exceeds a tiny budget.
-      if (cut === '') cut = String.fromCodePoint(rest.codePointAt(0)!);
-      pages.push(cut);
-      rest = rest.slice(cut.length);
-      if (rest === '') break;
+export interface PagePiece {
+  text: string;
+  /** The page ended at a line break that is not part of `text`; otherwise the next page continues the same line. */
+  breakAfter: boolean;
+}
+
+/**
+ * Cut a text into pages without losing a character: joining the pieces, with one line break after
+ * every piece marked `breakAfter`, gives the text back exactly. A page ends at a line break when it can.
+ */
+export function paginate(body: string, firstBudget: number, budget: number): PagePiece[] {
+  const pieces: PagePiece[] = [];
+  let rest = body;
+  for (;;) {
+    const room = pieces.length === 0 ? firstBudget : budget;
+    if (bytes(rest) <= room) { pieces.push({ text: rest, breakAfter: false }); return pieces; }
+    let prefix = '';
+    let used = 0;
+    for (const ch of rest) {
+      const size = bytes(ch);
+      if (used + size > room) break;
+      prefix += ch;
+      used += size;
+    }
+    // Always make progress, even when one character exceeds a tiny budget.
+    if (prefix === '') prefix = String.fromCodePoint(rest.codePointAt(0)!);
+    if (rest[prefix.length] === '\n') {
+      // The page is full exactly at the end of a line.
+      pieces.push({ text: prefix, breakAfter: true });
+      rest = rest.slice(prefix.length + 1);
+      continue;
+    }
+    const lineBreak = prefix.lastIndexOf('\n');
+    if (lineBreak > 0) {
+      pieces.push({ text: rest.slice(0, lineBreak), breakAfter: true });
+      rest = rest.slice(lineBreak + 1);
+    } else {
+      pieces.push({ text: prefix, breakAfter: false });
+      rest = rest.slice(prefix.length);
     }
   }
-  if (current !== '' || pages.length === 0) pages.push(current);
-  return pages;
 }
 
 function describeHidden(text: string): string | null {
@@ -115,10 +137,50 @@ function describeHidden(text: string): string | null {
   return `Invisible characters are kept as written: ${[...counts].map(([code, n]) => `${code} x${n}`).join(', ')}.`;
 }
 
+interface Draft { text: string; spans: Span[]; notes: string[] }
+
 export class SendPlans {
+  /** Outcomes computed in this process, by approval: the caller's reply does not depend on storage surviving. */
+  private readonly outcomes = new Map<string, SendOutcome>();
+
   constructor(private readonly deps: SendPlansDeps) {}
 
   // ---------- plan construction ----------
+
+  /** Everything about the text that needs no network: compile, bound, and note what was adjusted. */
+  private draft(input: PrepareInput): Draft {
+    const { content, request } = input;
+    if (content === undefined || content === '') invalid('op=prepare with kind=text needs "content": the message text.');
+    if (content.length > MAX_TEXT_CONTENT) invalid(`content is ${content.length} characters; a text message with its markup fits in ${MAX_TEXT_CONTENT}.`);
+    if (/\p{Cs}/u.test(content)) invalid('content contains an unpaired UTF-16 surrogate.');
+    const format = request.format ?? 'markdown';
+    let compiled: Compiled;
+    if (format === 'plain') {
+      for (const [index, entity] of (request.entities ?? []).entries()) {
+        if (entity.type === 'text_url' && !entity.url) invalid(`request_json.entities.${index}: text_url needs "url".`);
+        if (entity.offset + entity.length > content.length) {
+          invalid(`request_json.entities.${index}: the range ends at ${entity.offset + entity.length}, beyond the text of ${content.length} UTF-16 units.`);
+        }
+      }
+      compiled = normalizeCompiled({ text: content, spans: request.entities ? parseSpans(JSON.stringify(request.entities)) : [] });
+    } else {
+      compiled = compileMarkup(content, format);
+    }
+    // A numeric character reference can smuggle in what the raw content may not contain.
+    if (compiled.text.includes('\r')) invalid('The text contains carriage returns. Use \\n line breaks.');
+    if (compiled.text === '') invalid('The message text is empty.');
+    const notes = [...(compiled.notes ?? [])];
+    if (content.trim() !== content) notes.push('Whitespace at the start or end was dropped: Telegram does not keep it.');
+    const hidden = describeHidden(compiled.text);
+    if (hidden) notes.push(hidden);
+    if (format === 'markdown' && /^(?:#{1,6} \S|\|.+\|[ \t]*$)/m.test(compiled.text)) {
+      notes.push('Heading and table syntax stays literal text in kind=text.');
+    }
+    for (const span of compiled.spans.filter(s => s.type === 'formatted_date').slice(0, 5)) {
+      notes.push(`Date ${span.date} is ${utc(span.date ?? 0)} UTC; readers see it in their own format instead of the label.`);
+    }
+    return { text: compiled.text, spans: compiled.spans, notes };
+  }
 
   private async linkPreview(plan: TextPlan, request: PrepareRequest): Promise<TextPlan['link_preview']> {
     const requested = request.link_preview;
@@ -143,39 +205,6 @@ export class SendPlans {
     return { url: automatic ? card.settings.url : requested, size, position };
   }
 
-  private async textPlan(input: PrepareInput, telegramUserId: string): Promise<{ plan: TextPlan; notes: string[] }> {
-    const { content, request, chat } = input;
-    if (content === undefined || content === '') invalid('op=prepare with kind=text needs "content": the message text.');
-    if (content.includes('\r')) invalid('content contains carriage returns. Use \\n line breaks.');
-    if (/\p{Cs}/u.test(content)) invalid('content contains an unpaired UTF-16 surrogate.');
-    const format = request.format ?? 'markdown';
-    for (const entity of request.entities ?? []) {
-      if (entity.type === 'text_url' && !entity.url) invalid('request_json.entities: text_url needs "url".');
-    }
-    const compiled = format === 'plain'
-      ? normalizeCompiled({ text: content, spans: request.entities ? parseSpans(JSON.stringify(request.entities)) : [] })
-      : compileMarkup(content, format);
-    if (compiled.text === '') invalid('The message text is empty.');
-    const notes: string[] = [];
-    if (content.trim() !== content) notes.push('Whitespace at the start or end was dropped: Telegram does not keep it.');
-    const hidden = describeHidden(compiled.text);
-    if (hidden) notes.push(hidden);
-    if (format === 'markdown' && /^(?:#{1,6} \S|\|.+\|[ \t]*$)/m.test(compiled.text)) {
-      notes.push('Heading and table syntax stays literal text in kind=text.');
-    }
-    if (request.topic !== undefined && chat.meta.forum !== true) invalid('topic applies to forum chats only.');
-    const plan: TextPlan = {
-      contract: SEND_CONTRACT, kind: 'text', account: input.accountId, telegram_user_id: telegramUserId, chat: chat.peerKey,
-      text: compiled.text, entities: compiled.spans as Span[], link_preview: null,
-      reply_to: request.reply_to ?? null, topic: request.topic ?? null,
-      silent: request.silent === true, clear_draft: request.clear_draft === true,
-      schedule_at: request.schedule ? resolveSchedule(request.schedule, this.deps.now()) : null,
-      verify: request.verify ?? 'required', max_stars: 0,
-    };
-    plan.link_preview = await this.linkPreview(plan, request);
-    return { plan, notes };
-  }
-
   private previewPages(plan: SendPlan, intentId: string, digest: string, input: PrepareInput, notes: string[]): string[] {
     const options = [
       plan.link_preview ? `link preview ${plan.link_preview.url} (${plan.link_preview.position}${plan.link_preview.size === 'auto' ? '' : ', ' + plan.link_preview.size})` : 'link preview off',
@@ -184,6 +213,8 @@ export class SendPlans {
       ...(plan.verify === 'receipt_only' ? ['no read-back (receipt only)'] : []),
     ];
     const length = [...plan.text].length;
+    // Markers the text cannot contain: they are chosen after the text was written.
+    const mark = randomBytes(3).toString('hex');
     const header = [
       `Prepared, nothing sent yet: tg_send v${plan.contract} kind=${plan.kind}, intent ${intentId}, digest ${digest.slice(0, 12)}.`,
       `To: ${input.destination}. From: ${this.deps.accountLabel(plan.account)}, Telegram ID ${plan.telegram_user_id}.`,
@@ -191,42 +222,19 @@ export class SendPlans {
         : `When: scheduled for ${utc(plan.schedule_at)} UTC${hostTime(plan.schedule_at)}. Result: 1 entry in the Telegram schedule queue, published at that time.`,
       `Options: ${options.join('; ')}.`,
       ...notes.map(note => `Note: ${note}`),
-      plan.entities.length
-        ? `Text, ${length} characters, ${plan.entities.length} formatted ranges shown as HTML tags:`
-        : `Text, ${length} characters, no formatting:`,
+      `Text, ${length} characters, ${plan.entities.length ? `${plan.entities.length} formatted ranges shown as HTML tags` : 'no formatting'}. It is everything between the lines <<<${mark} and ${mark}>>>:`,
     ].join('\n');
     const body = plan.entities.length ? renderHtml(plan.text, plan.entities) : plan.text;
-    const chunks = paginate(body, Math.max(1024, PAGE_BYTES - bytes(header)), PAGE_BYTES);
-    return chunks.map((chunk, index) => {
-      const head = index === 0 ? header : `Preview of intent ${intentId}, page ${index + 1} of ${chunks.length}. The text continues:`;
-      return `${head}\n<<<\n${chunk}\n>>>`;
+    const pieces = paginate(body, Math.max(1024, PAGE_BYTES - bytes(header)), PAGE_BYTES);
+    return pieces.map((piece, index) => {
+      const head = index === 0 ? header : `Preview of intent ${intentId}, page ${index + 1} of ${pieces.length}. The text continues between <<<${mark} and ${mark}>>>:`;
+      const more = index === pieces.length - 1 ? ''
+        : `\nThe text continues on the next page, ${piece.breakAfter ? 'starting on a new line' : 'in the same line, without a break'}.`;
+      return `${head}\n<<<${mark}\n${piece.text}\n${mark}>>>${more}`;
     });
   }
 
   // ---------- preparation ----------
-
-  /** An earlier intent this request repeats, under its client key or as identical gateway-keyed content. */
-  private existing(input: PrepareInput, chatKey: string, digest: string): { found: IntentRecord | null; key: string; auto: boolean } {
-    const now = this.deps.now();
-    const supplied = input.request.idempotency_key;
-    if (supplied === undefined) {
-      const recent = this.deps.store.latestAuto(input.userId, input.accountId, chatKey, digest, now - AUTO_DEDUPE_MS);
-      const current = recent ? this.expireIfDue(recent) : null;
-      // A refused, rejected or lapsed preview never reached Telegram: the same content may be prepared again.
-      const live = current && !['not_sent', 'rejected', 'expired'].includes(current.state) ? current : null;
-      return { found: live, key: autoKey(digest, now, randomBytes(6).toString('hex')), auto: true };
-    }
-    const { create, lookups } = idempotencyLookups(supplied, now);
-    for (const key of lookups) {
-      const found = this.deps.store.byKey(input.userId, input.accountId, chatKey, key);
-      if (!found) continue;
-      if (found.digest !== digest) {
-        throw new GatewayError('IDEMPOTENCY_CONFLICT', `idempotency_key "${supplied}" already belongs to intent ${found.id} with different content or options. Use a new key for a new request.`);
-      }
-      return { found: this.expireIfDue(found), key, auto: false };
-    }
-    return { found: null, key: create, auto: false };
-  }
 
   private expireIfDue(intent: IntentRecord): IntentRecord {
     if (intent.state !== 'prepared' || intent.expiresAt > this.deps.now()) return intent;
@@ -234,17 +242,70 @@ export class SendPlans {
     return this.deps.store.get(intent.id)!;
   }
 
+  /**
+   * An earlier intent this request repeats, under its client key or as an identical gateway-keyed
+   * request. `replace` names a keyed plan that never reached Telegram and gives way to a fresh preview.
+   */
+  private existing(input: PrepareInput, chatKey: string, fingerprint: string): { found: IntentRecord | null; key: string; auto: boolean; replace?: string } {
+    const now = this.deps.now();
+    const supplied = input.request.idempotency_key;
+    if (supplied === undefined) {
+      const recent = this.deps.store.latestAuto(input.userId, input.accountId, chatKey, fingerprint, now - AUTO_DEDUPE_MS);
+      const current = recent ? this.expireIfDue(recent) : null;
+      const live = current && !NEVER_SENT.includes(current.state) ? current : null;
+      return { found: live, key: autoKey(fingerprint, now, randomBytes(6).toString('hex')), auto: true };
+    }
+    const { create, lookups } = idempotencyLookups(supplied, now);
+    for (const key of lookups) {
+      const found = this.deps.store.byKey(input.userId, input.accountId, chatKey, key);
+      if (!found) continue;
+      if (found.requestDigest !== fingerprint) {
+        throw new GatewayError('IDEMPOTENCY_CONFLICT', `idempotency_key "${supplied}" already belongs to intent ${found.id} with different content or options. Use a new key for a new request.`);
+      }
+      const current = this.expireIfDue(found);
+      // The same request under the same key, and the earlier plan never reached Telegram: preview it again.
+      if (NEVER_SENT.includes(current.state)) return { found: null, key, auto: false, replace: current.id };
+      return { found: current, key, auto: false };
+    }
+    return { found: null, key: create, auto: false };
+  }
+
   async prepare(input: PrepareInput): Promise<PrepareResult> {
     const { store, send } = this.deps;
-    const kind = input.request.kind ?? 'text';
-    send.assertAccess(input.userId, { account: input.accountId, chat: input.chat.peerKey });
+    const { request, chat } = input;
+    if ((request.kind ?? 'text') !== 'text') invalid(`Kind "${request.kind}" is not available in this gateway build.`);
+    send.assertAccess(input.userId, { account: input.accountId, chat: chat.peerKey });
+    const draft = this.draft(input);
+    if (request.topic !== undefined && chat.meta.forum !== true) invalid('topic applies to forum chats only.');
     const telegramUserId = (await this.deps.tg.whoami(input.accountId)).tgUserId;
-    const { plan, notes } = await this.textPlan(input, telegramUserId);
-    if (plan.kind !== kind) invalid(`Kind "${kind}" is not available in this gateway build.`);
+    const fingerprint = requestFingerprint({ account: input.accountId, telegramUserId, chat: chat.peerKey, text: draft.text, entities: draft.spans, request });
+
+    // A repeated request is answered from the record before any Telegram call and before checks
+    // that only make sense for a new plan, such as a schedule time that has since passed.
+    const earlier = this.deps.transaction(() => this.existing(input, chat.peerKey, fingerprint));
+    if (earlier.found) return { fresh: false, intent: earlier.found, steps: store.steps(earlier.found.id) };
+
+    const plan: TextPlan = {
+      contract: SEND_CONTRACT, kind: 'text', account: input.accountId, telegram_user_id: telegramUserId, chat: chat.peerKey,
+      text: draft.text, entities: draft.spans, link_preview: null,
+      reply_to: request.reply_to ?? null, topic: request.topic ?? null,
+      silent: request.silent === true, clear_draft: request.clear_draft === true,
+      schedule_at: request.schedule ? resolveSchedule(request.schedule, this.deps.now()) : null,
+      verify: request.verify ?? 'required', max_stars: 0,
+    };
+    send.checkSchedule(plan, 'prepare');
+    const notes = [...draft.notes];
+    plan.link_preview = await this.linkPreview(plan, request);
+    if (plan.topic !== null) await send.assertTopic(plan, chat);
     if (plan.reply_to !== null) {
-      // Existence only: the text of the target is not shown here.
-      const found = await this.deps.history.byIds(plan.account, input.chat, [plan.reply_to], { expectedTelegramUserId: telegramUserId });
-      if (found.messages.length === 0) throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${plan.reply_to} was not found in this chat: it was deleted or the ID is wrong.`);
+      if (send.canVerify(input.userId, plan)) {
+        // Existence only: the text of the target is not shown here.
+        const found = await this.deps.history.byIds(plan.account, chat, [plan.reply_to], { expectedTelegramUserId: telegramUserId });
+        if (found.messages.length === 0) throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${plan.reply_to} was not found in this chat: it was deleted or the ID is wrong.`);
+      } else {
+        // A profile that may only write to this chat learns nothing about its messages, not even whether an ID exists.
+        notes.push('The reply target was not checked: this profile cannot read the chat. Telegram refuses the send if it does not exist.');
+      }
     }
     await send.preflight(input.userId, plan, 'prepare');
 
@@ -252,15 +313,16 @@ export class SendPlans {
     const now = this.deps.now();
     // Lookup and insert are one synchronous transaction: two identical requests cannot both create an intent.
     const { intent, fresh } = this.deps.transaction(() => {
-      const earlier = this.existing(input, plan.chat, digest);
-      if (earlier.found) return { intent: earlier.found, fresh: false };
+      const again = this.existing(input, plan.chat, fingerprint);
+      if (again.found) return { intent: again.found, fresh: false };
+      if (again.replace) store.remove(again.replace);
       if (store.count(input.userId) >= INTENT_QUOTA) {
-        throw new GatewayError('LIMIT_REACHED', `This profile holds ${INTENT_QUOTA} publishing records, the gateway limit. Older records are removed as their retention ends.`);
+        throw new GatewayError('LIMIT_REACHED', `This profile holds ${INTENT_QUOTA} publishing records, the gateway limit. Records are removed about 30 to 60 days after they are created.`);
       }
       const id = `in_${randomBytes(6).toString('hex')}`;
       return { fresh: true, intent: store.create({
         id, userId: input.userId, accountId: plan.account, telegramUserId, chatKey: plan.chat, kind: plan.kind, contract: plan.contract,
-        digest, idemKey: earlier.key, idemAuto: earlier.auto, expiresAt: now + this.deps.approvals.ttl,
+        digest, requestDigest: fingerprint, idemKey: again.key, idemAuto: again.auto, expiresAt: now + this.deps.approvals.ttl,
         plan: plan as unknown as Record<string, unknown>, preview: this.previewPages(plan, id, digest, input, notes),
         // Chosen once, before any network attempt, and reused by every later observation of this step.
         randomIds: [[randomBytes(8).readBigInt64BE().toString()]],
@@ -276,6 +338,8 @@ export class SendPlans {
     const intent = this.deps.store.get(intentId);
     // Another profile's intent is indistinguishable from a missing one.
     if (!intent || intent.userId !== userId) throw new GatewayError('NOT_FOUND', `Intent "${intentId}" not found.`);
+    // A plan and its outcome belong to an account: without the grant neither is shown.
+    if (!this.deps.hasAccount(userId, intent.accountId)) throw new GatewayError('ACCESS_DENIED', 'This account is no longer granted to your profile.');
     return intent;
   }
 
@@ -327,15 +391,24 @@ export class SendPlans {
 
   private settle(intent: IntentRecord, outcome: SendOutcome): void {
     this.deps.store.transition(intent.id, ['executing'], outcome.state, outcome.result);
+    // A queue entry is identified by this row until its date has passed.
+    if (outcome.state === 'scheduled_verified' && typeof outcome.result.schedule_date === 'number') {
+      this.deps.store.keepUntil(intent.id, outcome.result.schedule_date * 1000);
+    }
   }
 
   /** Executor of the approval: runs the plan exactly once. */
   async execute(approvalId: string, userId: string): Promise<{ summary: string; data: Record<string, unknown> }> {
     const { store } = this.deps;
     const intent = store.byApproval(approvalId);
-    if (!intent || intent.userId !== userId || intent.plan === null) throw new GatewayError('NOT_FOUND', 'The approved plan no longer exists. Prepare it again.');
-    const plan = intent.plan as unknown as SendPlan;
-    if (planDigest(plan) !== intent.digest) throw new GatewayError('EDIT_CONFLICT', 'The stored plan does not match its approved digest. Nothing was sent.');
+    if (!intent || intent.userId !== userId) throw new GatewayError('NOT_FOUND', 'The approved plan no longer exists. Prepare it again.');
+    const plan = intent.plan as unknown as SendPlan | null;
+    if (plan === null || planDigest(plan) !== intent.digest) {
+      // The approved content is gone or no longer the approved one: this plan can never run.
+      const error = new GatewayError('EDIT_CONFLICT', 'The stored plan does not match its approved digest. Prepare the request again.');
+      store.transition(intent.id, ['prepared'], 'not_sent', { code: error.code, message: error.message });
+      throw error;
+    }
     if (!store.transition(intent.id, ['prepared'], 'executing')) {
       throw new GatewayError('EDIT_CONFLICT', `Intent ${intent.id} is ${store.get(intent.id)?.state ?? 'gone'}; it cannot be executed again.`);
     }
@@ -343,15 +416,32 @@ export class SendPlans {
     try {
       outcome = await this.deps.send.execute(intent, plan);
     } catch (err) {
-      // The executor journals every step before it can throw; an escaped error leaves the journal as the truth.
-      this.recoverOne(store.get(intent.id)!);
+      // The executor journals every step before it can throw: settle from that journal, never from the error.
+      try { this.recoverOne(store.get(intent.id)!); } catch (failure) {
+        this.deps.log.error('could not settle a failed execution', { intent: intent.id, error: (failure as Error).message });
+      }
       throw err;
     }
-    this.settle(intent, outcome);
+    // The caller's reply comes from this outcome even when recording it fails below.
+    this.outcomes.set(approvalId, outcome);
+    if (this.outcomes.size > 200) this.outcomes.delete(this.outcomes.keys().next().value!);
+    try {
+      this.settle(intent, outcome);
+    } catch (err) {
+      // The step journal already holds the truth; a restart settles the intent from it.
+      this.deps.log.error('could not record the outcome of a send', { intent: intent.id, state: outcome.state, error: (err as Error).message });
+    }
     if (outcome.error) throw outcome.error;
     const data = { intent_id: intent.id, state: outcome.state, ...outcome.result };
     if (outcome.state === 'unknown') return { summary: 'The outcome is unknown.', data: { ...data, outcome: 'outcome_unknown' } };
-    return { summary: describeOutcome(outcome.state, outcome.result), data };
+    return { summary: describeOutcome(outcome.state, outcome.result, this.deps.now()), data };
+  }
+
+  /** The outcome of the execution this process just ran for an approval, if any. Read once. */
+  takeOutcome(approvalId: string): SendOutcome | undefined {
+    const outcome = this.outcomes.get(approvalId);
+    this.outcomes.delete(approvalId);
+    return outcome;
   }
 
   /** The owner declined the approval: the plan can never run. */
@@ -374,9 +464,14 @@ export class SendPlans {
       const plan = intent.plan as unknown as SendPlan;
       if (plan.verify === 'required') {
         const outcome = await this.deps.send.verify(userId, plan, step);
-        const result = { ...intent.result, ...outcome.result };
+        // Differences of an earlier read are replaced by what was observed now.
+        const { differences: _differences, read_error: _error, reason: _reason, retry_after: _retry, ...kept } = intent.result ?? {};
+        const result = { ...kept, ...outcome.result };
         if (outcome.state !== 'acknowledged_unverified') {
-          if (store.transition(intent.id, ['acknowledged_unverified'], outcome.state, result)) store.updateStep(intent.id, step.step, step.member, { state: 'verified' });
+          if (store.transition(intent.id, ['acknowledged_unverified'], outcome.state, result)) {
+            store.updateStep(intent.id, step.step, step.member, { state: 'verified' });
+            if (outcome.state === 'scheduled_verified' && plan.schedule_at !== null) store.keepUntil(intent.id, plan.schedule_at * 1000);
+          }
         } else {
           store.transition(intent.id, ['acknowledged_unverified'], 'acknowledged_unverified', result);
         }
@@ -386,10 +481,11 @@ export class SendPlans {
     return { intent, steps: store.steps(intent.id) };
   }
 
-  byApproval(approvalId: string, userId: string): IntentRecord {
+  /** The intent of an approval with its step journal, for the confirming profile. */
+  journal(approvalId: string, userId: string): { intent: IntentRecord; steps: StepRecord[] } {
     const intent = this.deps.store.byApproval(approvalId);
     if (!intent || intent.userId !== userId) throw new GatewayError('NOT_FOUND', 'The plan of this approval no longer exists.');
-    return intent;
+    return { intent, steps: this.deps.store.steps(intent.id) };
   }
 
   /** Decide an interrupted execution from its journal alone. */
@@ -411,7 +507,7 @@ export class SendPlans {
     return stuck.length;
   }
 
-  /** Housekeeping: lapse unconfirmed previews, drop old private content, then old compact rows. */
+  /** Housekeeping: lapse unconfirmed previews, drop old private content, then old settled rows. */
   sweep(): void {
     const now = this.deps.now();
     this.deps.store.expire();
@@ -426,18 +522,21 @@ const STATE_TEXT: Record<IntentState, string> = {
 };
 
 /** One line for the agent about a settled intent. */
-export function describeOutcome(state: IntentState, result: Record<string, unknown> | null): string {
+export function describeOutcome(state: IntentState, result: Record<string, unknown> | null, nowMs: number): string {
   const r = result ?? {};
   const id = typeof r.message_id === 'number' ? r.message_id : null;
   const link = typeof r.link === 'string' ? ` ${r.link}` : '';
   if (state === 'verified') return `verified. Message ${id}${link} was read back and matches the approved plan.`;
   if (state === 'scheduled_verified') {
-    return `scheduled_verified. Queue entry ${id} for ${utc(Number(r.schedule_date))} UTC matches the approved plan. It is not published yet; queue IDs are not post IDs.`;
+    const date = Number(r.schedule_date);
+    return date * 1000 > nowMs
+      ? `scheduled_verified. Queue entry ${id} for ${utc(date)} UTC matches the approved plan. It is not published yet; queue IDs are not post IDs.`
+      : `scheduled_verified. Queue entry ${id} matched the approved plan for ${utc(date)} UTC. That time has passed: Telegram has published or dropped it since, and the gateway did not follow it. Read the chat for the post.`;
   }
   if (state === 'acknowledged_unverified') {
     const why = Array.isArray(r.differences) && r.differences.length ? `the read-back differs in: ${r.differences.join(', ')}`
       : typeof r.read_error === 'string' ? `the read-back failed (${r.read_error})`
-        : r.reason === 'receipt_only' ? 'read-back was not requested (receipt only)' : String(r.reason ?? 'no read-back yet');
+        : r.reason === 'receipt_only' ? 'read-back was not requested (receipt only)' : String(r.reason ?? 'no read-back yet').replace(/\.$/, '');
     return `acknowledged_unverified. Telegram accepted ${r.namespace === 'scheduled' ? 'queue entry' : 'message'} ${id ?? '(no ID returned)'}${link}; ${why}. Do not send it again.`;
   }
   if (state === 'unknown') return `unknown. ${String(r.message ?? '')} Check the chat before preparing this content again; the gateway will not resend it.`;
@@ -445,15 +544,15 @@ export function describeOutcome(state: IntentState, result: Record<string, unkno
   return `${STATE_TEXT[state]}.`;
 }
 
-/** Error the confirming caller receives for an intent that did not end in a delivery. */
-export function outcomeError(intent: IntentRecord): GatewayError | undefined {
-  const r = intent.result ?? {};
-  if (intent.state === 'not_sent') {
+/** Error the confirming caller receives for an outcome that did not end in a delivery. */
+export function outcomeError(state: IntentState, result: Record<string, unknown> | null): GatewayError | undefined {
+  const r = result ?? {};
+  if (state === 'not_sent') {
     return new GatewayError((typeof r.code === 'string' ? r.code : 'UNAVAILABLE') as GatewayErrorCode, `Nothing was sent: ${String(r.message ?? 'the request was refused.')}`, {
       retryAfter: typeof r.retry_after === 'number' ? r.retry_after : undefined, telegramCode: typeof r.telegram_code === 'string' ? r.telegram_code : undefined,
     });
   }
-  if (intent.state === 'unknown') {
+  if (state === 'unknown') {
     return new GatewayError('UNAVAILABLE', `${String(r.message ?? 'Telegram did not return a definitive result.')} Check the chat before preparing this content again; the gateway will not resend it.`, { outcomeUnknown: true });
   }
   return undefined;

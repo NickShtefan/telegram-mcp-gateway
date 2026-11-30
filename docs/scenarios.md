@@ -89,6 +89,8 @@ Use the compiled synthetic fixture from the previous section, started with `--ht
 4. Prepare the same content with `request_json` `{"schedule":{"in":"2h"}}`. After separate consent expect `scheduled_verified` with a queue entry ID, and no new published post in `tg_read_history`.
 5. On a live gateway use an owner-designated test channel, show the actual preview for separate owner consent before each confirmation, and read the published ID back with `tg_get_message`.
 
+For the maintainer's live qualification, build the candidate and run `node scripts/checks/send-live.mjs FULL_SHA`. The harness uses the isolated live-test profile under `~/.tg-mcp-live/state` and its standing consent for one test channel, and refuses every Telegram request that names another account or chat or differs from its scenario. It publishes three tagged fixtures through the MCP tools (Markdown styles, explicit ranges after an emoji sequence, a link card above the text), requires `verified` for each, checks that a repeated preparation creates no second plan, then queues one entry a week ahead, requires `scheduled_verified`, and removes that entry again. Results go to `send-result.json` in the profile. A candidate with a newer database schema upgrades the profile while it runs; the harness drops the tables it added afterwards so earlier builds still open the profile.
+
 ## Replace one hidden link
 
 Use the compiled synthetic fixture above. For two separate CLI invocations, start it once with `--http-config /path/to/private-temp-dir/fixture.json`. It binds an ephemeral loopback port and writes the test connection settings into a new owner-readable file. Point only the test client at this fixture and stop the process when finished. Start a fresh fixture for each client.

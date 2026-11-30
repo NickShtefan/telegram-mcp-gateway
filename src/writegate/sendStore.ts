@@ -36,6 +36,8 @@ export interface IntentRecord {
   kind: string;
   contract: number;
   digest: string;
+  /** Digest of the request as written, used to recognize a repeated call. */
+  requestDigest: string;
   idemKey: string;
   idemAuto: boolean;
   /** Canonical approved plan; null once private content has been pruned. */
@@ -49,6 +51,8 @@ export interface IntentRecord {
   createdAt: number;
   updatedAt: number;
   expiresAt: number;
+  /** A settled row stays at least until this moment. */
+  keepUntil: number | null;
 }
 
 export interface StepRecord {
@@ -64,7 +68,7 @@ export interface StepRecord {
 }
 
 export type NewIntent = Pick<IntentRecord, 'id' | 'userId' | 'accountId' | 'telegramUserId' | 'chatKey' | 'kind' | 'contract'
-  | 'digest' | 'idemKey' | 'idemAuto' | 'expiresAt'> & { plan: Record<string, unknown>; preview: string[]; randomIds: string[][] };
+  | 'digest' | 'requestDigest' | 'idemKey' | 'idemAuto' | 'expiresAt'> & { plan: Record<string, unknown>; preview: string[]; randomIds: string[][] };
 
 export class SendStore {
   constructor(private readonly db: SqliteStorage, private readonly now: () => number = () => Date.now()) {}
@@ -72,12 +76,12 @@ export class SendStore {
   private mapIntent(r: Row): IntentRecord {
     return {
       id: str(r.id), userId: str(r.user_id), accountId: str(r.account_id), telegramUserId: str(r.tg_user_id),
-      chatKey: str(r.chat_key), kind: str(r.kind), contract: num(r.contract), digest: str(r.digest),
+      chatKey: str(r.chat_key), kind: str(r.kind), contract: num(r.contract), digest: str(r.digest), requestDigest: str(r.request_digest),
       idemKey: str(r.idem_key), idemAuto: num(r.idem_auto) === 1,
       plan: json<Record<string, unknown> | null>(r.plan, null), preview: json<string[] | null>(r.preview, null),
       pages: num(r.pages), pagesIssued: num(r.pages_issued), approvalId: strOrNull(r.approval_id),
       state: str(r.state) as IntentState, result: json<Record<string, unknown> | null>(r.result, null),
-      createdAt: num(r.created_at), updatedAt: num(r.updated_at), expiresAt: num(r.expires_at),
+      createdAt: num(r.created_at), updatedAt: num(r.updated_at), expiresAt: num(r.expires_at), keepUntil: numOrNull(r.keep_until),
     };
   }
 
@@ -95,11 +99,11 @@ export class SendStore {
     const ts = this.now();
     this.db.transaction(() => {
       this.db.prepare(
-        `INSERT INTO send_intents (id, user_id, account_id, tg_user_id, chat_key, kind, contract, digest, idem_key, idem_auto,
+        `INSERT INTO send_intents (id, user_id, account_id, tg_user_id, chat_key, kind, contract, digest, request_digest, idem_key, idem_auto,
            plan, preview, pages, pages_issued, state, created_at, updated_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'prepared', ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'prepared', ?, ?, ?)`,
       ).run(intent.id, intent.userId, intent.accountId, intent.telegramUserId, intent.chatKey, intent.kind, intent.contract,
-        intent.digest, intent.idemKey, Number(intent.idemAuto), JSON.stringify(intent.plan), JSON.stringify(intent.preview),
+        intent.digest, intent.requestDigest, intent.idemKey, Number(intent.idemAuto), JSON.stringify(intent.plan), JSON.stringify(intent.preview),
         intent.preview.length, ts, ts, intent.expiresAt);
       intent.randomIds.forEach((members, step) => members.forEach((randomId, member) => {
         this.db.prepare(`INSERT INTO send_steps (intent_id, step, member, random_id, state, updated_at) VALUES (?, ?, ?, ?, 'planned', ?)`)
@@ -125,13 +129,26 @@ export class SendStore {
     return row ? this.mapIntent(row) : null;
   }
 
-  /** Newest gateway-keyed intent with the same approved content for this destination. */
-  latestAuto(userId: string, accountId: string, chatKey: string, digest: string, sinceTs: number): IntentRecord | null {
+  /**
+   * Newest gateway-keyed intent for the same request. A recent one matches inside the window; one whose
+   * outcome is still unknown matches for as long as it is kept, because it may already be in the chat.
+   */
+  latestAuto(userId: string, accountId: string, chatKey: string, requestDigest: string, sinceTs: number): IntentRecord | null {
     const row = this.db.prepare(
-      `SELECT * FROM send_intents WHERE user_id = ? AND account_id = ? AND chat_key = ? AND digest = ? AND idem_auto = 1
-         AND created_at >= ? ORDER BY created_at DESC, rowid DESC LIMIT 1`,
-    ).get(userId, accountId, chatKey, digest, sinceTs) as Row | undefined;
+      `SELECT * FROM send_intents WHERE user_id = ? AND account_id = ? AND chat_key = ? AND request_digest = ? AND idem_auto = 1
+         AND (created_at >= ? OR state = 'unknown') ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+    ).get(userId, accountId, chatKey, requestDigest, sinceTs) as Row | undefined;
     return row ? this.mapIntent(row) : null;
+  }
+
+  /** Remove a plan that never reached Telegram, so its client key can carry a new preview. */
+  remove(id: string): void {
+    this.db.prepare("DELETE FROM send_intents WHERE id = ? AND state IN ('not_sent', 'rejected', 'expired')").run(id);
+  }
+
+  /** Keep a settled row at least until `ts`: the date of the queue entry it describes. */
+  keepUntil(id: string, ts: number): void {
+    this.db.prepare('UPDATE send_intents SET keep_until = ? WHERE id = ?').run(ts, id);
   }
 
   steps(intentId: string): StepRecord[] {
@@ -188,13 +205,13 @@ export class SendStore {
   }
 
   /**
-   * Delete compact rows past the duplicate-protection horizon. Unresolved outcomes and schedule
-   * queue bindings are kept: the first still protect against a resend, the second identify a queue entry.
+   * Delete settled rows past the duplicate-protection horizon. A row that describes a schedule queue
+   * entry stays until that entry's date has passed.
    */
   pruneTombstones(olderThanTs: number): number {
     return num(this.db.prepare(
-      "DELETE FROM send_intents WHERE state NOT IN ('prepared', 'executing', 'unknown', 'acknowledged_unverified', 'scheduled_verified') AND created_at < ?",
-    ).run(olderThanTs).changes);
+      "DELETE FROM send_intents WHERE state NOT IN ('prepared', 'executing') AND created_at < ? AND (keep_until IS NULL OR keep_until < ?)",
+    ).run(olderThanTs, this.now()).changes);
   }
 
   /** Compact rows currently held, for the advertised quota. */

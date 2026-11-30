@@ -85,6 +85,8 @@ const prepare = (content: string | undefined, request?: Record<string, unknown>,
 const confirm = (reply: ToolReply, extra: Record<string, unknown> = {}) => agent.call('tg_confirm', { approval_id: reply.structured!.approval_id, ...extra });
 const intentOf = (reply: ToolReply) => String(reply.structured!.intent_id);
 const status = (reply: ToolReply) => agent.call('tg_send', { op: 'status', request_json: json({ intent_id: intentOf(reply) }) });
+/** The text between the preview markers of one page. */
+const shownText = (text: string) => /<<<([0-9a-f]{6})\n([\s\S]*)\n\1>>>/.exec(text)![2]!;
 
 describe('contract and compatibility with the plain tg_send', () => {
   it('keeps the legacy call unchanged and refuses to mix it with op', async () => {
@@ -135,7 +137,8 @@ describe('prepare, preview and confirm', () => {
     expect(reply.text).toContain('To: @fixture_channel (channel, ID -1000000000500). From: account agent (@agent_acc), Telegram ID 1001.');
     expect(reply.text).toContain('When: immediately after confirmation. Result: 1 message.');
     expect(reply.text).toContain('Options: link preview off; silent.');
-    expect(reply.text).toContain('Text, 37 characters, 2 formatted ranges shown as HTML tags:\n<<<\n<b>Release 1.2</b> is out 🎉\nNotes: <a href="https://example.org/log">changelog</a>\n>>>');
+    expect(reply.text).toMatch(/Text, 37 characters, 2 formatted ranges shown as HTML tags\. It is everything between the lines <<<([0-9a-f]{6}) and \1>>>:/);
+    expect(shownText(reply.text)).toBe('<b>Release 1.2</b> is out 🎉\nNotes: <a href="https://example.org/log">changelog</a>');
     expect(reply.text).toContain(`tg_confirm approval_id ${reply.structured!.approval_id} (expires 2026-11-30 12:30 UTC)`);
     expect(sends()).toHaveLength(0);
     expect(gw.tg.calls.map(c => c.className).filter(name => /^upload\.|Send|Forward|Edit/.test(name))).toEqual([]);
@@ -223,15 +226,19 @@ describe('prepare, preview and confirm', () => {
 });
 
 describe('paged preview', () => {
-  const long = Array.from({ length: 60 }, (_, i) => `Строка ${i + 1}: ${'текст '.repeat(10)}конец.`).join('\n');
+  // Blank lines, a page boundary inside a long line and one at a line break must all survive exactly.
+  const long = [
+    ...Array.from({ length: 40 }, (_, i) => `Строка ${i + 1}: ${'текст '.repeat(10)}конец.`),
+    '', '', `Длинная строка без переносов: ${'слово '.repeat(1400)}всё.`, '', 'Последний абзац.',
+  ].join('\n');
 
   it('issues the approval only with the last page, in order, without Telegram calls', async () => {
     // An account with a raised text limit: a classic 4096-character text fits one page.
-    gw.tg.on('help.GetConfig', () => ({ messageLengthMax: 20_000, captionLengthMax: 1024 }));
+    gw.tg.on('help.GetConfig', () => ({ messageLengthMax: 30_000, captionLengthMax: 1024 }));
     const first = await prepare(long, { format: 'plain' });
     expect(first.isError, first.text).toBe(false);
     const pages = Number(first.structured!.pages);
-    expect(pages).toBeGreaterThan(1);
+    expect(pages).toBeGreaterThan(2);
     expect(first.structured).toMatchObject({ page: 0, all_pages_issued: false });
     expect(first.structured!.approval_id).toBeUndefined();
     expect(first.text).not.toContain('tg_confirm approval_id');
@@ -240,23 +247,21 @@ describe('paged preview', () => {
 
     const before = gw.tg.calls.length;
     const page = (n?: number, extra: Record<string, unknown> = {}) => agent.call('tg_send', { op: 'preview', request_json: json({ intent_id: intentOf(first), ...(n !== undefined ? { page: n } : {}), ...extra }) });
-    if (pages > 2) {
-      const skipped = await page(pages - 1);
-      expect(skipped.isError).toBe(true);
-      expect(skipped.text).toContain(`Pages are issued in order. The next page of intent ${intentOf(first)} is 1.`);
-      expect(skipped.text).not.toContain('Строка');
-    }
+    const skipped = await page(pages - 1);
+    expect(skipped.isError).toBe(true);
+    expect(skipped.text).toContain(`Pages are issued in order. The next page of intent ${intentOf(first)} is 1.`);
+    expect(skipped.text).not.toContain('Строка');
     expect((await page(pages)).text).toContain(`has ${pages} preview page(s), numbered from 0`);
     expect((await page(0, { digest: 'ffffffffffff' })).text).toContain('This digest does not belong to the intent');
 
-    const bodies = [first.text];
-    let last = first;
+    const replies = [first];
     for (let n = 1; n < pages; n++) {
       // Omitting the page takes the next unissued one.
-      last = await page(n === 1 ? undefined : n);
-      expect(last.structured).toMatchObject({ operation: 'preview', page: n, pages, intent_id: intentOf(first) });
-      bodies.push(last.text);
+      const next = await page(n === 1 ? undefined : n);
+      expect(next.structured).toMatchObject({ operation: 'preview', page: n, pages, intent_id: intentOf(first) });
+      replies.push(next);
     }
+    const last = replies[replies.length - 1]!;
     expect(last.structured).toMatchObject({ all_pages_issued: true });
     expect(last.structured!.approval_id).toMatch(/^ap_/);
     // Reading an issued page again changes nothing and creates no second approval.
@@ -265,22 +270,46 @@ describe('paged preview', () => {
     expect((await page(pages - 1)).structured!.approval_id).toBe(last.structured!.approval_id);
     expect(gw.tg.calls.length).toBe(before);
 
-    const shown = bodies.map(text => text.slice(text.indexOf('<<<\n') + 4, text.lastIndexOf('\n>>>'))).join('\n');
+    // Each page says how the next one attaches; following that gives back the text exactly.
+    let shown = '';
+    let midLine = 0;
+    for (const reply of replies) {
+      shown += shownText(reply.text);
+      if (reply.text.includes('The text continues on the next page, starting on a new line.')) shown += '\n';
+      else if (reply.text.includes('The text continues on the next page, in the same line, without a break.')) midLine++;
+      else expect(reply).toBe(last);
+      expect(Buffer.byteLength(reply.text)).toBeLessThan(13 * 1024);
+    }
     expect(shown).toBe(long);
+    expect(midLine).toBeGreaterThan(0);
 
     const done = await agent.call('tg_confirm', { approval_id: last.structured!.approval_id });
     expect(done.text).toContain('verified');
     expect(gw.tg.last('messages.SendMessage').request.message).toBe(long);
   });
 
-  it('splits at line breaks and cuts an oversized line between characters', () => {
-    expect(paginate('aa\nbb\ncc', 5, 5)).toEqual(['aa\nbb', 'cc']);
-    expect(paginate('абвгд', 4, 4)).toEqual(['аб', 'вг', 'д']);
-    expect(paginate('😀😀😀', 5, 5)).toEqual(['😀', '😀', '😀']);
-    expect(paginate('', 5, 5)).toEqual(['']);
-    const text = 'line one\n\n' + 'x'.repeat(40) + '\nlast';
-    expect(paginate(text, 16, 16).join('\n').replace(/\n(?=x)/g, m => m)).toContain('line one');
-    expect(paginate(text, 16, 16).every(page => Buffer.byteLength(page) <= 16)).toBe(true);
+  it('a full-length Cyrillic message needs one page', async () => {
+    const reply = await prepare('я'.repeat(4096), { format: 'plain' });
+    expect(reply.structured).toMatchObject({ pages: 1, all_pages_issued: true });
+    expect(reply.structured!.approval_id).toMatch(/^ap_/);
+  });
+
+  it('cuts pages without losing or inventing a character', () => {
+    const join = (pieces: Array<{ text: string; breakAfter: boolean }>) => pieces.map(p => p.text + (p.breakAfter ? '\n' : '')).join('');
+    expect(paginate('aa\nbb\ncc', 5, 5)).toEqual([{ text: 'aa\nbb', breakAfter: true }, { text: 'cc', breakAfter: false }]);
+    expect(paginate('абвгд', 4, 4).map(p => p.text)).toEqual(['аб', 'вг', 'д']);
+    expect(paginate('😀😀😀', 5, 5).map(p => p.text)).toEqual(['😀', '😀', '😀']);
+    expect(paginate('', 5, 5)).toEqual([{ text: '', breakAfter: false }]);
+    // These three texts once produced the same pages.
+    const variants = ['aaaa\n\n\n\nbbbb', 'aaaa\nbbbb', 'aaaabbbb', '\n\naaaa\n', 'a\n\n\n\n\n\n\nb', 'line one\n\n' + 'x'.repeat(40) + '\nlast'];
+    for (const text of variants) {
+      for (const budget of [1, 2, 3, 4, 5, 7, 16]) {
+        const pieces = paginate(text, budget, budget);
+        expect(join(pieces), `${JSON.stringify(text)} at ${budget}`).toBe(text);
+        expect(pieces.every(p => Buffer.byteLength(p.text) <= Math.max(budget, 1)), `${JSON.stringify(text)} at ${budget}`).toBe(true);
+      }
+    }
+    expect(new Set(variants.slice(0, 3).map(text => JSON.stringify(paginate(text, 4, 4)))).size).toBe(3);
   });
 });
 
@@ -297,7 +326,7 @@ describe('idempotency', () => {
     await confirm(first);
     const after = await prepare('Same announcement');
     expect(after.text).toContain('verified. Message 100');
-    expect(after.text).toContain('To send the same content once more on purpose, add "idempotency_key" with any new value');
+    expect(after.text).toContain('To send the same content once more on purpose, add "idempotency_key" with a new value');
     expect(after.structured!.approval_id).toBe(first.structured!.approval_id);
 
     const deliberate = await prepare('Same announcement', { idempotency_key: 'again-1' });
@@ -414,7 +443,7 @@ describe('authority is checked again at confirmation', () => {
     gw.tg.on('help.GetConfig', () => ({ messageLengthMax: 10, captionLengthMax: 1024 }));
     const tooLong = await prepare('Twelve chars');
     expect(tooLong.text).toContain("The text is 12 characters; this account's limit for one message is 10.");
-    // Emoji count once each, as Telegram counts characters.
+    // Characters are Unicode code points, as Telegram counts them: each of these emoji sequences is three.
     const reply = await prepare('👩‍💻👩‍💻 ok');
     expect(reply.isError, reply.text).toBe(false);
     gw.tg.on('help.GetConfig', () => ({ messageLengthMax: 5, captionLengthMax: 1024 }));
@@ -473,8 +502,6 @@ describe('private chats', () => {
     expect((await confirm(reply)).text).toContain('verified. Message 100 was read back');
     expect(gw.services.writeGate.store.hasWrittenTo('agent', '42')).toBe(true);
 
-    const capped = makeTestGateway({ writeLimits: { newDialogsPerDay: 0 } });
-    capped.cleanup();
     for (let i = 0; i < 5; i++) gw.services.writeGate.store.recordWrite({ ts: clock, userId: 'user_a', accountId: 'agent', kind: 'send', chatKey: String(900 + i), postId: null, sentMessageId: 1 });
     gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerUser', userId: 43n }, chats: [], users: [rawUser(43, { username: 'bob_user' })] }));
     gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: '43', effect: 'allow' });
@@ -523,10 +550,16 @@ describe('delivery outcomes', () => {
     expect(repeat.text).toContain('Nothing new was prepared');
     expect(repeat.text).toContain('unknown.');
     expect(sends()).toHaveLength(1);
-    // Housekeeping never deletes an unresolved outcome.
-    clock = START + 3 * NAMESPACE_MS;
+    // An unresolved outcome keeps blocking the same request after the 24-hour window, for as long as its record is kept.
+    clock = START + NAMESPACE_MS - 60_000;
     gw.services.writeGate.sendPlans.sweep();
-    expect(sendStore().get(intentOf(reply))!.state).toBe('unknown');
+    expect((await prepare('Maybe delivered')).text).toContain('Nothing new was prepared');
+    // It counts against the daily limits as if it had been delivered.
+    expect(gw.services.writeGate.store.writesSince('agent', 'send', 0)).toBe(1);
+    // The record leaves with its key namespace, like every other settled record.
+    clock = START + 2 * NAMESPACE_MS;
+    gw.services.writeGate.sendPlans.sweep();
+    expect(sendStore().get(intentOf(reply))).toBeNull();
   });
 
   it('treats a duplicate request ID without a message as unknown, never as verified', async () => {
@@ -541,7 +574,7 @@ describe('delivery outcomes', () => {
     gw.tg.on('messages.SendMessage', () => ({ className: 'Updates', updates: [], chats: [], users: [] }));
     const done = await confirm(reply);
     expect(done.isError, done.text).toBe(false);
-    expect(done.text).toContain('acknowledged_unverified. Telegram accepted message (no ID returned); Telegram acknowledged the request without returning a message ID.. Do not send it again.');
+    expect(done.text).toContain('acknowledged_unverified. Telegram accepted message (no ID returned); Telegram acknowledged the request without returning a message ID. Do not send it again.');
   });
 
   it('reports the fields in which the delivered message differs', async () => {
@@ -621,7 +654,7 @@ describe('scheduled delivery', () => {
   it('queues a post, reads the queue entry back and never calls it published', async () => {
     const reply = await prepare('Scheduled **news**', { schedule: { in: '2h' } });
     expect(reply.isError, reply.text).toBe(false);
-    expect(reply.text).toMatch(/When: scheduled for 2026-11-30 14:00 UTC(, \d\d:\d\d UTC[+-]\d\d:\d\d on the gateway host)?\. Result: 1 entry in the Telegram schedule queue, published at that time\./);
+    expect(reply.text).toMatch(/When: scheduled for 2026-11-30 14:00 UTC(, 2026-1[12]-\d\d \d\d:\d\d UTC[+-]\d\d:\d\d on the gateway host)?\. Result: 1 entry in the Telegram schedule queue, published at that time\./);
     const done = await confirm(reply);
     expect(done.isError, done.text).toBe(false);
     expect(done.text).toContain('scheduled_verified. Queue entry 100 for 2026-11-30 14:00 UTC matches the approved plan. It is not published yet; queue IDs are not post IDs.');
@@ -630,10 +663,9 @@ describe('scheduled delivery', () => {
     expect(gw.tg.last('messages.SendMessage').request.scheduleDate).toBe(START / 1000 + 7200);
     expect(gw.tg.callsOf('messages.GetScheduledMessages')).toHaveLength(1);
     expect(gw.tg.callsOf('channels.GetMessages')).toHaveLength(0);
-    // Housekeeping keeps the queue binding beyond the idempotency horizon.
-    clock = START + 3 * NAMESPACE_MS;
-    gw.services.writeGate.sendPlans.sweep();
-    expect(sendStore().get(intentOf(reply))!.state).toBe('scheduled_verified');
+    // Once the time has passed, status says so instead of "not published yet".
+    clock = START + 3 * 3_600_000;
+    expect((await status(reply)).text).toContain('That time has passed: Telegram has published or dropped it since');
   });
 
   it('takes the ID space from the reply: an entry Telegram published at once is a published message', async () => {
@@ -731,7 +763,7 @@ describe('text, entities and options', () => {
     expect(reply.isError, reply.text).toBe(false);
     expect(reply.text).toContain('Note: Whitespace at the start or end was dropped: Telegram does not keep it.');
     expect(reply.text).toContain('Note: Invisible characters are kept as written: U+200B x1.');
-    expect(reply.text).toContain(`<<<\nПривет <b>👩‍💻</b> <a href="https://example.org/">мир</a>${zeroWidth}!\n>>>`);
+    expect(shownText(reply.text)).toBe(`Привет <b>👩‍💻</b> <a href="https://example.org/">мир</a>${zeroWidth}!`);
     await confirm(reply);
     const sent = gw.tg.last('messages.SendMessage').request;
     expect(sent.message).toBe(`Привет 👩‍💻 мир${zeroWidth}!`);
@@ -740,11 +772,14 @@ describe('text, entities and options', () => {
 
   it('keeps plain text literal and refuses empty or malformed content', async () => {
     const literal = await prepare('**not bold** <b>not a tag</b>', { format: 'plain' });
-    expect(literal.text).toContain('Text, 29 characters, no formatting:\n<<<\n**not bold** <b>not a tag</b>\n>>>');
+    expect(literal.text).toContain('Text, 29 characters, no formatting.');
+    expect(shownText(literal.text)).toBe('**not bold** <b>not a tag</b>');
     expect((await prepare(undefined)).text).toContain('op=prepare with kind=text needs "content"');
     expect((await prepare('   \n ')).text).toContain('The message text is empty');
-    expect((await prepare('line\r\nbreak')).text).toContain('content contains carriage returns');
-    expect((await prepare('x', { format: 'plain', entities: [{ type: 'bold', offset: 0, length: 9 }] })).isError).toBe(false);
+    expect((await prepare('line\r\nbreak')).text).toContain('The text contains carriage returns');
+    expect((await prepare('x', { format: 'plain', entities: [{ type: 'bold', offset: 0, length: 9 }] })).text).toContain('request_json.entities.0: the range ends at 9, beyond the text of 1 UTF-16 units.');
+    expect((await prepare('a&#13;b', { format: 'html' })).text).toContain('The text contains carriage returns');
+    expect((await prepare('x'.repeat(32_769), { format: 'plain' })).text).toContain('content is 32769 characters; a text message with its markup fits in 32768.');
     expect((await prepare('👩‍💻 x', { format: 'plain', entities: [{ type: 'bold', offset: 1, length: 2 }] })).text).toContain('Entity range is invalid or splits a grapheme');
     expect((await prepare('link', { format: 'plain', entities: [{ type: 'text_url', offset: 0, length: 4 }] })).text).toContain('text_url needs "url"');
     expect((await prepare('ok', { format: 'html' })).isError).toBe(false);
@@ -787,13 +822,21 @@ describe('text, entities and options', () => {
     gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: 600n }, users: [],
       chats: [rawChannel(600, { username: 'fixture_forum', broadcast: false, megagroup: true, forum: true })] }));
     const forumPeer = new Api.PeerChannel({ channelId: bigInt(600) });
-    gw.tg.on('messages.SendMessage', req => deliver(req, forumPeer, message => { message.post = false; }));
+    gw.tg.on('messages.GetForumTopicsByID', (req: { topics: number[] }) => ({ topics: req.topics.includes(3) ? [{ className: 'ForumTopic', id: 3 }] : [{ className: 'ForumTopicDeleted', id: req.topics[0] }] }));
+    gw.tg.on('messages.SendMessage', req => deliver(req, forumPeer, message => { message.post = false; (message.replyTo as Api.MessageReplyHeader).forumTopic = true; }));
     gw.tg.on('channels.GetMessages', (req: { id: Array<{ id: number }> }) => ({ messages: req.id.flatMap(i => (posts.has(i.id) ? [posts.get(i.id)!] : [])), chats: [], users: [] }));
     const inTopic = await agent.call('tg_send', { op: 'prepare', chat: '@fixture_forum', content: 'In the topic', request_json: json({ topic: 3 }) });
     expect(inTopic.text).toContain('To: @fixture_forum (forum, ID -1000000000600).');
     expect((await confirm(inTopic)).text).toContain('verified');
     expect(gw.tg.last('messages.SendMessage').request.replyTo).toMatchObject({ replyToMsgId: 3 });
     expect(gw.tg.callsOf('channels.GetParticipant').filter(c => c.request.channel.channelId.toString() === '600')).toHaveLength(0);
+    // An ID that is no topic root would become an ordinary reply: refused before approval.
+    const wrong = await agent.call('tg_send', { op: 'prepare', chat: '@fixture_forum', content: 'Nowhere', request_json: json({ topic: 9 }) });
+    expect(wrong.text).toContain('Forum topic 9 does not exist in this chat. tg_list_topics lists the topic IDs.');
+    // A delivered message that is not marked as part of the topic does not verify.
+    gw.tg.on('messages.SendMessage', req => deliver(req, forumPeer, message => { message.post = false; }));
+    const plain = await agent.call('tg_send', { op: 'prepare', chat: '@fixture_forum', content: 'Outside the topic', request_json: json({ topic: 3 }) });
+    expect((await confirm(plain)).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['topic'] });
   });
 });
 
@@ -806,9 +849,12 @@ describe('capabilities on demand', () => {
     expect(index.text).toContain('teleproto 1.229.1, layer 229');
     expect(index.text).toContain('Kinds in this build: text.');
     expect(index.structured).toEqual({ operation: 'capabilities', contract_version: 1 });
+    // One call is enough to write a first post: the index carries the reference of the common kind.
+    expect(index.text).toContain('kind=text: one message.');
     const kind = await agent.call('tg_send', { op: 'capabilities', request_json: '{"kind":"text"}' });
     expect(kind.text).toContain('kind=text: one message.');
     expect(kind.text).toContain('idempotency_key');
+    expect(kind.text).not.toContain('tg_send contract v1');
     expect(gw.tg.calls.length).toBe(before);
     expect((await agent.call('tg_send', { op: 'capabilities', request_json: '{"kind":"dice"}' })).text).toContain('Kind "dice" is not available in this gateway build. Kinds: text.');
   });
@@ -833,6 +879,8 @@ describe('capabilities on demand', () => {
     writePrivateMode(gw.storage, 'user_a', 'agent', 'send');
     const person = await agent.call('tg_send', { op: 'capabilities', chat: '@ann_user' });
     expect(person.text).toContain('Read-back: unavailable, this profile cannot read the chat; use "verify":"receipt_only" (gateway scopes).');
+    expect(person.text).toContain('Posting: decided by Telegram when the message is sent');
+    expect(gw.tg.callsOf('channels.GetParticipant')).toHaveLength(1);
     expect(person.text).toContain('New dialogs left today for this account: 5 (gateway daily limit).');
   });
 });
@@ -845,5 +893,185 @@ describe('storage lifecycle', () => {
     expect(sendStore().get(intentOf(reply))).toBeNull();
     expect(Number((gw.storage.db.prepare('SELECT COUNT(*) AS n FROM send_steps').get() as { n: number }).n)).toBe(0);
     expect(Number((gw.storage.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBeGreaterThanOrEqual(10);
+  });
+});
+
+describe('repeated requests', () => {
+  it('a relative schedule still matches its own repeat', async () => {
+    const first = await prepare('Reminder for later', { schedule: { in: '2h' } });
+    expect((await confirm(first)).text).toContain('scheduled_verified');
+    // The same call seconds later resolves "2h" to another moment, yet asks for the same thing.
+    clock += 5_000;
+    const repeat = await prepare('Reminder for later', { schedule: { in: '2h' } });
+    expect(repeat.text).toContain(`Nothing new was prepared. This request repeats intent ${intentOf(first)}`);
+    expect(queue.size).toBe(1);
+    expect(intentOf(await prepare('Reminder for later', { schedule: { in: '3h' } }))).not.toBe(intentOf(first));
+  });
+
+  it('answers a replay from its record before any check that only suits a new plan', async () => {
+    posts.set(7, new Api.Message({ id: 7, peerId: channelPeer(), date: 1, message: 'target', post: true }));
+    const at = START / 1000 + 120;
+    const keyed = await prepare('Keyed and scheduled', { idempotency_key: 'sched-1', schedule: { at }, reply_to: 7 });
+    expect((await confirm(keyed)).text).toContain('scheduled_verified');
+    // By now the time is too near for a new plan and the reply target is gone.
+    clock += 100_000;
+    posts.delete(7);
+    const before = gw.tg.calls.filter(c => c.className !== 'contacts.ResolveUsername').length;
+    const replay = await prepare('Keyed and scheduled', { idempotency_key: 'sched-1', schedule: { at }, reply_to: 7 });
+    expect(replay.isError, replay.text).toBe(false);
+    expect(replay.text).toContain(`Nothing new was prepared. This request repeats intent ${intentOf(keyed)}`);
+    expect(gw.tg.calls.filter(c => c.className !== 'contacts.ResolveUsername').length).toBe(before);
+    expect(sends()).toHaveLength(1);
+  });
+
+  it('a client key whose plan never reached Telegram carries a fresh preview of the same request', async () => {
+    const first = await prepare('Second thoughts', { idempotency_key: 'retry-me' });
+    await confirm(first, { action: 'reject' });
+    const second = await prepare('Second thoughts', { idempotency_key: 'retry-me' });
+    expect(second.isError, second.text).toBe(false);
+    expect(second.structured).toMatchObject({ state: 'prepared' });
+    expect(intentOf(second)).not.toBe(intentOf(first));
+    expect(sendStore().get(intentOf(first))).toBeNull();
+    // Other content under that key is still refused.
+    expect((await prepare('Something else', { idempotency_key: 'retry-me' })).text).toContain('Error: IDEMPOTENCY_CONFLICT');
+    clock += 31 * 60_000;
+    expect((await prepare('Second thoughts', { idempotency_key: 'retry-me' })).structured).toMatchObject({ state: 'prepared' });
+    gw.tg.on('messages.SendMessage', () => { throw new GatewayError('WRITE_FORBIDDEN', 'no', { telegramCode: 'CHAT_WRITE_FORBIDDEN' }); });
+    const refused = await prepare('Refused once', { idempotency_key: 'refused-1' });
+    expect((await confirm(refused)).text).toContain('Nothing was sent');
+    expect((await prepare('Refused once', { idempotency_key: 'refused-1' })).structured).toMatchObject({ state: 'prepared' });
+  });
+});
+
+describe('storage failures after Telegram accepted the message', () => {
+  it.each(['step', 'intent'])('reports the delivery, not "nothing was sent", when the %s record cannot be written', async where => {
+    const reply = await prepare(`Delivered before the ${where} write failed`);
+    if (where === 'step') {
+      const original = sendStore().updateStep.bind(sendStore());
+      vi.spyOn(sendStore(), 'updateStep').mockImplementation((id, step, member, patch) => {
+        if (patch.state === 'verified') throw new Error('disk full');
+        original(id, step, member, patch);
+      });
+    } else {
+      const original = sendStore().transition.bind(sendStore());
+      vi.spyOn(sendStore(), 'transition').mockImplementation((id, from, to, result) => {
+        if (to === 'verified') throw new Error('disk full');
+        return original(id, from, to, result);
+      });
+    }
+    const done = await confirm(reply);
+    expect(done.text).not.toContain('Nothing was sent');
+    expect(done.isError, done.text).toBe(false);
+    expect(done.text).toContain('verified. Message 100');
+    expect(sends()).toHaveLength(1);
+    vi.restoreAllMocks();
+    // Whatever the records say afterwards, the same content is never offered as a new plan.
+    if (where === 'intent') expect(gw.services.writeGate.sendPlans.recover()).toBe(1);
+    expect((await prepare(`Delivered before the ${where} write failed`)).text).toContain('Nothing new was prepared');
+    expect((await status(reply)).text).toMatch(/verified\. Message 100/);
+  });
+
+  it('says what the journal proves when even the approval cannot be closed', async () => {
+    const reply = await prepare('Approval record lost');
+    const store = gw.services.writeGate.store;
+    const original = store.updateApproval.bind(store);
+    vi.spyOn(store, 'updateApproval').mockImplementation((id, patch) => {
+      if (patch.state === 'executed' || patch.state === 'failed') throw new Error('disk full');
+      original(id, patch);
+    });
+    const done = await confirm(reply);
+    expect(done.isError, done.text).toBe(false);
+    expect(done.text).toContain('verified. Message 100');
+    expect(sends()).toHaveLength(1);
+  });
+
+  it('a plan whose stored content no longer matches its digest is closed, not left waiting', async () => {
+    const reply = await prepare('Tampered in storage');
+    gw.storage.db.prepare('UPDATE send_intents SET plan = ? WHERE id = ?').run(JSON.stringify({ ...sendStore().get(intentOf(reply))!.plan, text: 'Other text' }), intentOf(reply));
+    const refused = await confirm(reply);
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain('Error: EDIT_CONFLICT\nNothing was sent: The stored plan does not match its approved digest');
+    expect(sends()).toHaveLength(0);
+    expect(sendStore().get(intentOf(reply))!.state).toBe('not_sent');
+    expect((await prepare('Tampered in storage')).structured).toMatchObject({ state: 'prepared' });
+  });
+});
+
+describe('read-back details', () => {
+  const page = (url: string) => ({ media: new Api.MessageMediaWebPage({ webpage: new Api.WebPage({ id: bigInt(9), hash: 0, url, displayUrl: url, hasLargeMedia: true }) }) });
+
+  it('a card Telegram could not build, or is still building, is not verified', async () => {
+    gw.tg.on('messages.GetWebPagePreview', (req: { message: string }) => page(req.message));
+    const empty = await prepare('Empty card', { link_preview: 'https://example.org/a' });
+    gw.tg.on('messages.SendMedia', req => deliver(req, channelPeer(), message => {
+      message.media = new Api.MessageMediaWebPage({ manual: true, webpage: new Api.WebPageEmpty({ id: bigInt(9) }) });
+    }));
+    expect((await confirm(empty)).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['link_preview'] });
+
+    const pending = await prepare('Pending card', { link_preview: 'https://example.org/b' });
+    gw.tg.on('messages.SendMedia', req => deliver(req, channelPeer(), message => {
+      message.media = new Api.MessageMediaWebPage({ manual: true, webpage: new Api.WebPagePending({ id: bigInt(9), date: 1 }) });
+    }));
+    const done = await confirm(pending);
+    expect(done.structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['link_preview_pending'] });
+    // Telegram finishes resolving the page; a later status read completes the verification.
+    posts.get(Number(done.structured!.message_id))!.media = page('https://example.org/b').media;
+    (posts.get(Number(done.structured!.message_id))!.media as Api.MessageMediaWebPage).manual = true;
+    const later = await status(pending);
+    expect(later.structured).toMatchObject({ state: 'verified', differences: [] });
+  });
+
+  it('a message that appears under another sender is reported', async () => {
+    gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: 600n }, users: [],
+      chats: [rawChannel(600, { username: 'fixture_group', broadcast: false, megagroup: true })] }));
+    const groupPeer = new Api.PeerChannel({ channelId: bigInt(600) });
+    gw.tg.on('channels.GetMessages', (req: { id: Array<{ id: number }> }) => ({ messages: req.id.flatMap(i => (posts.has(i.id) ? [posts.get(i.id)!] : [])), chats: [], users: [] }));
+    const send = (fromId: Api.TypePeer) => gw.tg.on('messages.SendMessage', req => deliver(req, groupPeer, message => { message.post = false; message.fromId = fromId; }));
+    send(new Api.PeerUser({ userId: bigInt(1001) }));
+    const own = await agent.call('tg_send', { op: 'prepare', chat: '@fixture_group', content: 'As myself' });
+    expect((await confirm(own)).structured).toMatchObject({ state: 'verified' });
+    // The account's default identity in this group is a channel: the preview promised the account.
+    send(new Api.PeerChannel({ channelId: bigInt(777) }));
+    const other = await agent.call('tg_send', { op: 'prepare', chat: '@fixture_group', content: 'As a channel' });
+    expect((await confirm(other)).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['sender'] });
+  });
+});
+
+describe('access to previews and status', () => {
+  it('needs the account grant, like confirmation does', async () => {
+    gw.tg.on('help.GetConfig', () => ({ messageLengthMax: 30_000, captionLengthMax: 1024 }));
+    const first = await prepare('я'.repeat(9000), { format: 'plain' });
+    expect(first.structured!.approval_id).toBeUndefined();
+    const sent = await prepare('Sent before the revoke');
+    await confirm(sent);
+    gw.storage.accounts.revoke('agent', 'user_a');
+    for (const call of [
+      agent.call('tg_send', { op: 'preview', request_json: json({ intent_id: intentOf(first), page: 1 }) }),
+      agent.call('tg_send', { op: 'status', request_json: json({ intent_id: intentOf(sent) }) }),
+    ]) {
+      const denied = await call;
+      expect(denied.isError).toBe(true);
+      expect(denied.text).toContain('Error: ACCESS_DENIED\nThis account is no longer granted to your profile.');
+    }
+    expect(sendStore().get(intentOf(first))!.approvalId).toBeNull();
+  });
+
+  it('a send-only private chat is not probed for a reply target', async () => {
+    writePrivateMode(gw.storage, 'user_a', 'agent', 'send');
+    gw.tg.on('messages.SendMessage', req => deliver(req, new Api.PeerUser({ userId: bigInt(42) })));
+    const reply = await agent.call('tg_send', { op: 'prepare', chat: '@ann_user', content: 'Answering', request_json: json({ verify: 'receipt_only', reply_to: 12345 }) });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('Note: The reply target was not checked: this profile cannot read the chat.');
+    expect(gw.tg.callsOf('messages.GetMessages')).toHaveLength(0);
+    await confirm(reply);
+    expect(gw.tg.last('messages.SendMessage').request.replyTo).toMatchObject({ replyToMsgId: 12345 });
+    expect(gw.tg.callsOf('messages.GetMessages')).toHaveLength(0);
+  });
+
+  it('names an argument that belongs inside request_json', async () => {
+    const reply = await agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', content: 'x', silent: true, schedule: '2h' });
+    expect(reply.text).toBe('Error: INVALID_ARGUMENT\nUnknown argument for the selected operation: "silent", "schedule". Settings such as format, silent or schedule are keys of request_json.');
+    expect((await prepare('x', { schedule: { in: '1M' } })).text).toContain('schedule.in is a delay in lowercase units');
+    expect((await prepare('x', { schedule: { at: START + 3_600_000 } })).text).toContain('schedule.at looks like milliseconds');
   });
 });

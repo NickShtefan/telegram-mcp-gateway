@@ -362,7 +362,10 @@ export const MIGRATIONS: string[] = [
     chat_key TEXT NOT NULL,
     kind TEXT NOT NULL,
     contract INTEGER NOT NULL,
+    -- SHA-256 of the approved plan: what the owner consented to
     digest TEXT NOT NULL,
+    -- SHA-256 of the request as written, before times and link cards were resolved: what a repeated call matches
+    request_digest TEXT NOT NULL,
     idem_key TEXT NOT NULL,
     -- 1: the gateway derived the key from the content; 0: the client supplied it
     idem_auto INTEGER NOT NULL CHECK (idem_auto IN (0, 1)),
@@ -378,9 +381,11 @@ export const MIGRATIONS: string[] = [
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
+    -- a settled row is kept at least until this time: the date of a schedule queue entry
+    keep_until INTEGER,
     UNIQUE (user_id, account_id, chat_key, idem_key)
   );
-  CREATE INDEX send_intents_digest ON send_intents(user_id, account_id, chat_key, digest, created_at);
+  CREATE INDEX send_intents_request ON send_intents(user_id, account_id, chat_key, request_digest, created_at);
   CREATE INDEX send_intents_state ON send_intents(state);
   CREATE INDEX send_intents_approval ON send_intents(approval_id);
 

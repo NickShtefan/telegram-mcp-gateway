@@ -46,10 +46,12 @@ describe('context cost of connecting to the gateway', () => {
 
   it('a first structured post needs one reference call, one preparation and one confirmation', async () => {
     const writer = await gw.client('user_a', ['core', 'write']);
+    // The reference of the common kind comes with the index; nothing in it needs Telegram.
     const index = await writer.call('tg_send', { op: 'capabilities' });
     const kind = await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"text"}' });
-    expect(bytes(index.text)).toBeLessThanOrEqual(1_000);
-    expect(bytes(kind.text)).toBeLessThanOrEqual(2_600);
+    expect(index.text).toContain('kind=text: one message.');
+    expect(bytes(index.text)).toBeLessThanOrEqual(3_800);
+    expect(bytes(kind.text)).toBeLessThanOrEqual(2_900);
     expect(gw.tg.calls).toHaveLength(0);
     await writer.close();
   });

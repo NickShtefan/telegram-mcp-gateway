@@ -160,6 +160,7 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     minLeadSeconds: runtime.config.scheduleMinLeadSeconds ?? DEFAULT_SCHEDULE_LEAD_SECONDS, log: log.child('send') });
   const sendPlans = new SendPlans({ send, store: sendStore, approvals, tg: runtime.tg, history: deps.history, now, log: log.child('send'),
     transaction: fn => storage.transaction(fn),
+    hasAccount: (userId, accountId) => storage.accounts.hasAccess(userId, accountId),
     accountLabel: accountId => {
       const account = storage.accounts.get(accountId);
       return `account ${accountId}${account?.username ? ` (@${account.username})` : ''}`;

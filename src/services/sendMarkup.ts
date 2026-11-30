@@ -8,13 +8,15 @@
  */
 import { GatewayError } from '../core/errors.js';
 import { validateUrl } from './linkEdit.js';
-import type { Span } from './postEntities.js';
+import { checkSpans, type Span } from './postEntities.js';
 
 export type MarkupFormat = 'markdown' | 'html' | 'plain';
 
 export interface Compiled {
   text: string;
   spans: Span[];
+  /** Adjustments the compiler made that the preview has to disclose. */
+  notes?: string[];
 }
 
 type Attrs = { url?: string; user_id?: string; document_id?: string; language?: string; collapsed?: boolean; date?: number; flags?: Span['flags'] };
@@ -67,7 +69,7 @@ function specialLink(url: string, image: boolean, source: string, index: number)
 function linkNode(url: string, image: boolean, children: Node[], source: string, index: number): Node {
   const special = specialLink(url, image, source, index);
   if (special) return { ...special, children };
-  if (image) fail('Images are not part of a text message. Send media with kind=media, or a rich post with kind=rich.', source, index);
+  if (image) fail('Images are not part of a text message. Remove the image or write a plain link.', source, index);
   try { validateUrl(url); } catch { fail('A link needs an absolute http, https or tg URL without spaces.', source, index); }
   return { type: 'text_url', attrs: { url }, children };
 }
@@ -76,6 +78,13 @@ function linkNode(url: string, image: boolean, children: Node[], source: string,
 
 const PUNCTUATION = /[!-/:-@[-`{-~]/;
 const WORD = /[\p{L}\p{N}]/u;
+/**
+ * A web address, a bare domain with a path, or a file path. Markers inside such a token are part of
+ * it: https://example.org/__init__.py and src/__tests__/a.ts must arrive unchanged.
+ */
+const ADDRESS = /(?:[a-z][a-z0-9+.-]{1,31}:\/\/|www\.)[^\s<>]+|[a-z0-9._~-]+(?:\/[a-z0-9._~%@+-]*)+/iy;
+/** Punctuation that ends a sentence or closes markup around an address rather than belonging to it. */
+const ADDRESS_TAIL = /[*_~|.,;:!?)\]}'"]+$/;
 
 function charBefore(s: string, i: number): string {
   if (i <= 0) return '';
@@ -97,11 +106,15 @@ const MARKERS: Record<string, { one?: string; two: string; wordBound: boolean }>
 
 interface Run { ch: string; length: number; open: boolean; close: boolean; boundBefore: boolean; boundAfter: boolean }
 type Item = { node: Node } | { run: Run };
+/** Facts about one scanned range that keep repeated failed lookups from rescanning it. */
+interface Scan { unclosedTicks: Set<number>; lastLinkClose: number; lastParenClose: number }
 
 /** End of a backtick code span starting at `i`. */
-function codeSpanEnd(s: string, i: number, end: number): { content: [number, number]; next: number } | null {
+function codeSpanEnd(s: string, i: number, end: number, scan: Scan): { content: [number, number]; next: number } | null {
   let ticks = 0;
   while (i + ticks < end && s[i + ticks] === '`') ticks++;
+  // A failed search saw every later run, so no later span of the same width can close either.
+  if (scan.unclosedTicks.has(ticks)) return null;
   for (let j = i + ticks; j < end; j++) {
     if (s[j] !== '`') continue;
     let run = 0;
@@ -109,11 +122,13 @@ function codeSpanEnd(s: string, i: number, end: number): { content: [number, num
     if (run === ticks) return { content: [i + ticks, j], next: j + run };
     j += run - 1;
   }
+  scan.unclosedTicks.add(ticks);
   return null;
 }
 
 /** `[label](target)` starting at the opening bracket. */
-function bracketLink(s: string, open: number, end: number): { label: [number, number]; url: string; next: number } | null {
+function bracketLink(s: string, open: number, end: number, scan: Scan): { label: [number, number]; url: string; next: number } | null {
+  if (open >= scan.lastLinkClose) return null;
   let depth = 0;
   let close = -1;
   for (let j = open; j < end; j++) {
@@ -121,7 +136,7 @@ function bracketLink(s: string, open: number, end: number): { label: [number, nu
     if (s[j] === '[') depth++;
     else if (s[j] === ']' && --depth === 0) { close = j; break; }
   }
-  if (close < 0 || s[close + 1] !== '(') return null;
+  if (close < 0 || close + 1 >= end || s[close + 1] !== '(' || close >= scan.lastParenClose) return null;
   let paren = 0;
   for (let j = close + 1; j < end; j++) {
     if (s[j] === '\\' && j + 1 < end) { j++; continue; }
@@ -138,17 +153,17 @@ function bracketLink(s: string, open: number, end: number): { label: [number, nu
 /** How many marker characters one pairing consumes: 2 for the doubled style, 1 for italic, 0 for no pairing. */
 function pairing(opener: Run, closer: Run): number {
   const marker = MARKERS[opener.ch]!;
-  // A word-bound marker never pairs inside a word: snake_case and __init__ stay literal.
+  // A word-bound marker never pairs inside a word: snake_case stays literal.
   const bounded = opener.boundBefore && closer.boundAfter;
   if (opener.length >= 2 && closer.length >= 2 && (!marker.wordBound || bounded)) return 2;
   // A single star pairs only at word edges, so 5*6 and 7*8 keeps its stars.
-  return marker.one && bounded ? 1 : 0;
+  return marker.one && opener.length >= 1 && closer.length >= 1 && bounded ? 1 : 0;
 }
 
 function literal(items: Item[]): Node[] {
   const out: Node[] = [];
   for (const item of items) {
-    const node: Node = 'node' in item ? item.node : { type: 'text', value: item.run.ch.repeat(item.run.length) };
+    const node: Node = 'node' in item ? item.node : { type: 'text', value: item.run.ch.repeat(Math.max(0, item.run.length)) };
     const last = out[out.length - 1];
     if (node.type === 'text' && last?.type === 'text') (last as { value: string }).value += (node as { value: string }).value;
     else if (node.type !== 'text' || (node as { value: string }).value) out.push(node);
@@ -156,8 +171,14 @@ function literal(items: Item[]): Node[] {
   return out;
 }
 
+function hasText(nodes: Node[]): boolean {
+  return nodes.some(node => (node.type === 'text' ? (node as { value: string }).value.trim() !== '' : hasText((node as { children: Node[] }).children)));
+}
+
 function markdownInline(s: string, start: number, end: number): Node[] {
   const items: Item[] = [];
+  const scan: Scan = { unclosedTicks: new Set(), lastLinkClose: s.lastIndexOf('](', end - 2), lastParenClose: s.lastIndexOf(')', end - 1) };
+  if (scan.lastLinkClose < start) scan.lastLinkClose = -1;
   let text = '';
   const flush = () => { if (text) { items.push({ node: { type: 'text', value: text } }); text = ''; } };
   let i = start;
@@ -165,22 +186,35 @@ function markdownInline(s: string, start: number, end: number): Node[] {
     const ch = s[i]!;
     if (ch === '\\' && i + 1 < end && PUNCTUATION.test(s[i + 1]!)) { text += s[i + 1]; i += 2; continue; }
     if (ch === '`') {
-      const code = codeSpanEnd(s, i, end);
+      const code = codeSpanEnd(s, i, end, scan);
       if (code && code.content[1] > code.content[0]) {
         flush();
         items.push({ node: { type: 'code', children: [{ type: 'text', value: s.slice(...code.content) }] } });
         i = code.next;
         continue;
       }
+      // An unclosed run is literal as a whole: its tail must not be tried again as a shorter opener.
+      while (i < end && s[i] === '`') { text += '`'; i++; }
+      continue;
     }
     const image = ch === '!' && s[i + 1] === '[';
     if (ch === '[' || image) {
-      const link = bracketLink(s, image ? i + 1 : i, end);
+      const link = bracketLink(s, image ? i + 1 : i, end, scan);
       if (link) {
+        const label = markdownInline(s, link.label[0], link.label[1]);
+        if (!hasText(label)) fail('A link needs a visible label between the brackets.', s, i);
         flush();
-        items.push({ node: linkNode(link.url, image, markdownInline(s, link.label[0], link.label[1]), s, i) });
+        items.push({ node: linkNode(link.url, image, label, s, i) });
         i = link.next;
         continue;
+      }
+    }
+    if (WORD.test(ch) && !WORD.test(i > start ? charBefore(s, i) : '')) {
+      ADDRESS.lastIndex = i;
+      const address = ADDRESS.exec(s);
+      if (address && address.index === i && i + address[0].length <= end) {
+        const token = address[0].replace(ADDRESS_TAIL, '');
+        if (token.includes('/')) { text += token; i += token.length; continue; }
       }
     }
     if (Object.hasOwn(MARKERS, ch)) {
@@ -206,34 +240,44 @@ function markdownInline(s: string, start: number, end: number): Node[] {
   }
   flush();
 
+  // For each kind of closer, the index below which no opener can match: failed searches are not repeated.
+  const floors = new Map<string, number>();
   for (let c = 0; c < items.length; c++) {
     const item = items[c]!;
     if (!('run' in item) || !item.run.close) continue;
     const closer = item.run;
     while (closer.length > 0) {
+      const kind = closer.ch + (closer.length >= 2 ? '2' : '1') + (closer.boundAfter ? 'b' : 'u');
+      const floor = floors.get(kind) ?? 0;
       let found = -1;
       let use = 0;
-      for (let o = c - 1; o >= 0 && found < 0; o--) {
+      for (let o = c - 1; o >= floor && found < 0; o--) {
         const candidate = items[o]!;
-        if (!('run' in candidate) || !candidate.run.open || candidate.run.ch !== closer.ch) continue;
+        if (!('run' in candidate) || !candidate.run.open || candidate.run.length <= 0 || candidate.run.ch !== closer.ch) continue;
         use = pairing(candidate.run, closer);
         if (use) found = o;
       }
-      if (found < 0) break;
+      if (found < 0) { floors.set(kind, c); break; }
       const opener = (items[found] as { run: Run }).run;
       const marker = MARKERS[closer.ch]!;
       const inner = items.splice(found + 1, c - found - 1);
       items.splice(found + 1, 0, { node: { type: use === 2 ? marker.two : marker.one!, children: literal(inner) } });
       opener.length -= use;
       closer.length -= use;
-      c = found + 2;
-      if (opener.length === 0) { items.splice(found, 1); c--; }
+      let wrapper = found + 1;
+      if (opener.length === 0) { items.splice(found, 1); wrapper = found; }
+      c = wrapper + 1;
+      // Everything between the pair collapsed into one node: floors above the opener move onto it.
+      for (const [key, index] of floors) if (index > found) floors.set(key, wrapper);
     }
+    // A used-up closer is gone: it must never serve as an opener for a later run.
+    if (closer.length === 0) { items.splice(c, 1); c--; }
   }
   return literal(items);
 }
 
-const FENCE = /^```([A-Za-z0-9_+#.-]{0,32})[ \t]*$/;
+/** An opening fence: optional language, then anything without a backtick. */
+const FENCE = /^```[ \t]*([A-Za-z0-9_+#.-]{0,32})(?:[ \t][^`]*)?$/;
 
 function parseMarkdown(source: string): Node[] {
   const lines = source.split('\n');
@@ -395,6 +439,11 @@ function parseHtml(source: string): Node[] {
 
 // ---------- flattening and rendering ----------
 
+const NEEDS_LABEL: Record<string, string> = {
+  text_url: 'A link needs a visible label', mention_name: 'A mention needs a visible label',
+  custom_emoji: 'A custom emoji needs its fallback glyph as the label', formatted_date: 'A date needs a visible label',
+};
+
 function flatten(nodes: Node[]): Compiled {
   let text = '';
   const spans: Span[] = [];
@@ -404,6 +453,9 @@ function flatten(nodes: Node[]): Compiled {
       const start = text.length;
       walk((node as { children: Node[] }).children);
       const attrs = (node as { attrs?: Attrs }).attrs ?? {};
+      if (Object.hasOwn(NEEDS_LABEL, node.type) && text.slice(start).trim() === '') {
+        throw new GatewayError('INVALID_ARGUMENT', `Markup error: ${NEEDS_LABEL[node.type]}${attrs.url ? ` (${attrs.url})` : ''}.`);
+      }
       spans.push({ type: node.type, offset: start, length: text.length - start,
         ...(node.type === 'text_url' ? { url: attrs.url } : {}), ...(node.type === 'pre' ? { language: attrs.language ?? '' } : {}),
         ...(node.type === 'blockquote' ? { collapsed: !!attrs.collapsed } : {}), ...(node.type === 'mention_name' ? { user_id: attrs.user_id } : {}),
@@ -415,30 +467,79 @@ function flatten(nodes: Node[]): Compiled {
   return { text, spans };
 }
 
+const STYLES = new Set(['bold', 'italic', 'underline', 'strike', 'spoiler']);
+const LITERAL = new Set(['code', 'pre']);
+/** Telegram keeps the leading whitespace of code and quotes: it is indentation, not padding. */
+const KEEPS_INDENT = new Set(['code', 'pre', 'blockquote']);
+/** Outermost first for equal ranges: a quote contains styles, and code is always innermost. */
+const rank = (type: string): number => (type === 'blockquote' ? 0 : LITERAL.has(type) ? 2 : 1);
+const byNesting = (a: Span, b: Span): number => a.offset - b.offset || b.length - a.length || rank(a.type) - rank(b.type)
+  // Equal ranges of equal rank get one canonical order, so the same formatting always has the same form.
+  || (a.type < b.type ? -1 : a.type > b.type ? 1 : 0);
+
 /**
- * Telegram drops whitespace at the edges of a message and of formatted ranges. Apply the same rule
- * locally so the preview equals the delivered message. A custom emoji always covers its exact glyph.
+ * Telegram does not combine code with another style. A style written around or inside code is
+ * cut to the text outside it, as Telegram's own apps do; a link around code cannot be expressed at all.
+ */
+function separateCode(spans: Span[], notes: string[]): Span[] {
+  const code = spans.filter(s => LITERAL.has(s.type));
+  if (!code.length) return spans;
+  const out: Span[] = [];
+  let cut = false;
+  for (const span of spans) {
+    const inside = code.filter(c => c !== span && c.offset < span.offset + span.length && c.offset + c.length > span.offset);
+    if (!inside.length || span.type === 'blockquote' || LITERAL.has(span.type)) { out.push(span); continue; }
+    if (!STYLES.has(span.type)) {
+      throw new GatewayError('INVALID_ARGUMENT', 'Markup error: a link, mention, emoji or date cannot contain code. Put the code outside its label.');
+    }
+    cut = true;
+    let at = span.offset;
+    for (const c of inside.sort((x, y) => x.offset - y.offset)) {
+      if (c.offset > at) out.push({ ...span, offset: at, length: c.offset - at });
+      at = Math.max(at, c.offset + c.length);
+    }
+    if (at < span.offset + span.length) out.push({ ...span, offset: at, length: span.offset + span.length - at });
+  }
+  if (cut) notes.push('Bold, italic and similar styles do not apply inside code, so they were limited to the text around it.');
+  return out;
+}
+
+/**
+ * Telegram drops whitespace at the edges of a message and of styled ranges. Apply the same rule
+ * locally so the preview equals the delivered message. Code and quotes keep their indentation, and a
+ * custom emoji always covers its exact glyph.
  */
 export function normalizeCompiled(input: Compiled): Compiled {
+  const notes = [...(input.notes ?? [])];
   const lead = input.text.length - input.text.trimStart().length;
   const text = input.text.trim();
   const spans: Span[] = [];
-  for (const span of input.spans) {
+  for (const span of separateCode(input.spans, notes)) {
     let start = Math.max(0, span.offset - lead);
     let end = Math.min(text.length, span.offset + span.length - lead);
     if (span.type !== 'custom_emoji') {
-      while (start < end && /\s/.test(text[start]!)) start++;
+      while (!KEEPS_INDENT.has(span.type) && start < end && /\s/.test(text[start]!)) start++;
       while (end > start && /\s/.test(text[end - 1]!)) end--;
     }
     if (end > start) spans.push({ ...span, offset: start, length: end - start });
   }
   // Parents before their children, as Telegram orders nested entities.
-  spans.sort((a, b) => a.offset - b.offset || b.length - a.length);
-  return { text, spans };
+  spans.sort(byNesting);
+  // A style repeated inside itself adds nothing: **a **b** c** is one bold range.
+  const kept: Span[] = [];
+  for (const span of spans) {
+    const repeated = kept.some(outer => outer.type === span.type && STYLES.has(span.type)
+      && outer.offset <= span.offset && outer.offset + outer.length >= span.offset + span.length);
+    if (!repeated) kept.push(span);
+  }
+  return notes.length ? { text, spans: kept, notes } : { text, spans: kept };
 }
 
+/** Compile markup into literal text and ranges that Telegram accepts: properly nested and on character boundaries. */
 export function compileMarkup(source: string, format: Exclude<MarkupFormat, 'plain'>): Compiled {
-  return normalizeCompiled(flatten(format === 'html' ? parseHtml(source) : parseMarkdown(source)));
+  const compiled = normalizeCompiled(flatten(format === 'html' ? parseHtml(source) : parseMarkdown(source)));
+  checkSpans(compiled.text, compiled.spans);
+  return compiled;
 }
 
 function escapeHtml(value: string): string {
@@ -474,7 +575,7 @@ function tagsOf(span: Span): [string, string] {
  * input that compiles back to the same text and ranges.
  */
 export function renderHtml(text: string, spans: Span[]): string {
-  const ordered = [...spans].sort((a, b) => a.offset - b.offset || b.length - a.length);
+  const ordered = [...spans].sort(byNesting);
   let out = '';
   let at = 0;
   const open: Array<{ end: number; close: string }> = [];

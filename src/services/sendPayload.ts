@@ -187,23 +187,31 @@ export function parseCapabilitiesRequest(json: string | undefined): { kind?: str
 
 /** Telegram accepts schedule dates up to this far ahead. */
 export const SCHEDULE_HORIZON_SECONDS = 367 * 86_400;
-const DELAY = /^(\d{1,4})\s*(m|min|h|d|w)$/i;
+/** Lowercase units only: an uppercase M could as well mean months. */
+const DELAY = /^(\d{1,4})\s*(m|min|h|d|w)$/;
 const DELAY_SECONDS: Record<string, number> = { m: 60, min: 60, h: 3600, d: 86_400, w: 604_800 };
+
+/** Seconds of a relative schedule such as "2h". */
+export function delaySeconds(value: string): number {
+  const delay = DELAY.exec(value.trim());
+  if (!delay) invalid('schedule.in is a delay in lowercase units: "30m", "2h", "3d" or "1w".');
+  return Number(delay[1]) * DELAY_SECONDS[delay[2]!]!;
+}
 
 /** Resolve the requested moment to Unix seconds once, at preparation, so the approved time is fixed. */
 export function resolveSchedule(schedule: NonNullable<PrepareRequest['schedule']>, nowMs: number): number {
   const now = Math.floor(nowMs / 1000);
-  if (schedule.in !== undefined) {
-    const delay = DELAY.exec(schedule.in.trim());
-    if (!delay) invalid('schedule.in is a delay such as "30m", "2h", "3d" or "1w".');
-    return now + Number(delay[1]) * DELAY_SECONDS[delay[2]!.toLowerCase()]!;
-  }
+  if (schedule.in !== undefined) return now + delaySeconds(schedule.in);
   const at = schedule.at!;
-  if (typeof at === 'number') return at;
+  const seconds = (value: number): number => {
+    if (value >= 100_000_000_000) invalid('schedule.at looks like milliseconds. Use Unix seconds or a date-time such as "2030-01-15T09:00:00Z".');
+    return value;
+  };
+  if (typeof at === 'number') return seconds(at);
   const text = at.trim();
-  if (/^\d{9,11}$/.test(text)) return Number(text);
+  if (/^\d{9,16}$/.test(text)) return seconds(Number(text));
   const iso = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(text);
-  const fail = () => invalid('schedule.at is a date-time such as "2026-12-05T09:00:00Z" (no zone means UTC) or Unix seconds.');
+  const fail = () => invalid('schedule.at is a date-time such as "2030-01-15T09:00:00Z" (no zone means UTC) or Unix seconds.');
   if (!iso) return fail();
   const zone = iso[7] ?? 'Z';
   const normalized = `${iso[1]}-${iso[2]}-${iso[3]}T${iso[4]}:${iso[5]}:${iso[6] ?? '00'}${zone.length === 5 ? `${zone.slice(0, 3)}:${zone.slice(3)}` : zone}`;
@@ -250,6 +258,25 @@ export function canonicalJson(value: unknown): string {
 
 export function planDigest(plan: SendPlan): string {
   return sha256Hex(canonicalJson(plan));
+}
+
+/** Longest `content` accepted for one text message before it is compiled: the text limit with room for markup. */
+export const MAX_TEXT_CONTENT = 32_768;
+
+/**
+ * Identity of a request as the client wrote it, computed before any Telegram call. Two calls with
+ * the same fingerprint ask for the same thing even when their resolved plans differ, for example
+ * because "in 2h" was read at different moments or Telegram now picks another link card.
+ */
+export function requestFingerprint(input: { account: string; telegramUserId: string; chat: string; text: string; entities: Span[]; request: PrepareRequest }): string {
+  const r = input.request;
+  return sha256Hex(canonicalJson({
+    contract: SEND_CONTRACT, kind: r.kind ?? 'text', account: input.account, telegram_user_id: input.telegramUserId, chat: input.chat,
+    text: input.text, entities: input.entities, link_preview: r.link_preview ?? 'off', preview_size: r.preview_size ?? null,
+    preview_position: r.preview_position ?? null, reply_to: r.reply_to ?? null, topic: r.topic ?? null, silent: r.silent === true,
+    clear_draft: r.clear_draft === true, verify: r.verify ?? 'required',
+    schedule: !r.schedule ? null : r.schedule.in !== undefined ? { in: delaySeconds(r.schedule.in) } : { at: resolveSchedule(r.schedule, 0) },
+  }));
 }
 
 // ---------- idempotency ----------

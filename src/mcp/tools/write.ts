@@ -149,12 +149,13 @@ const tgSend = defineTool({
   description:
     'Prepares a message and returns a preview; nothing is sent until tg_confirm, called after the owner agrees. Plain text: chat and text. Formatting, link cards, scheduling and silent delivery: op=prepare with content and request_json; op=capabilities returns the fields on demand. "chat" is a group, a channel where the account may post, or a person. People can be messaged only if the owner opened that chat or allowed private messages (tg_status shows the mode).',
   strictInputWhen: 'op',
+  strictInputHint: 'Settings such as format, silent or schedule are keys of request_json.',
   input: {
     chat: z.string().optional().describe(chatArg.description!),
     text: z.string().optional().describe('Without op: plain message text, up to 4096 characters.'),
     op: z.enum(sendOps).optional().describe('prepare, preview, status or capabilities. Omit "text" with op.'),
     content: z.string().optional().describe('op=prepare: the message text, Markdown by default.'),
-    request_json: z.string().optional().describe('JSON object of settings for op. See op=capabilities.'),
+    request_json: z.string().optional().describe('Settings for op: a JSON object written as a string. See op=capabilities.'),
     reply_to: z.number().int().positive().max(2_147_483_647).optional().describe('Without op: id of a message in this chat to reply to.'),
     link_preview: linkPreviewArg,
     account: accountArg,

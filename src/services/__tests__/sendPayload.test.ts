@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { autoKey, canonicalJson, idempotencyLookups, NAMESPACE_MS, namespaceOf, parseLookupRequest, parsePrepareRequest, parseStrictJson,
-  planDigest, resolveSchedule, retainedSince, type TextPlan } from '../sendPayload.js';
+  planDigest, requestFingerprint, resolveSchedule, retainedSince, type TextPlan } from '../sendPayload.js';
 
 const failure = (run: () => unknown): string => {
   try { run(); } catch (err) { return `${(err as { code?: string }).code}: ${(err as Error).message}`; }
@@ -86,7 +86,7 @@ describe('schedule resolution', () => {
 
   it('resolves delays and absolute times to fixed Unix seconds', () => {
     expect(resolveSchedule({ in: '30m' }, now)).toBe(now / 1000 + 1800);
-    expect(resolveSchedule({ in: '2H' }, now)).toBe(now / 1000 + 7200);
+    expect(resolveSchedule({ in: '2h' }, now)).toBe(now / 1000 + 7200);
     expect(resolveSchedule({ in: '1w' }, now)).toBe(now / 1000 + 604800);
     const nine = Date.UTC(2026, 11, 5, 9, 0, 0) / 1000;
     for (const at of ['2026-12-05T09:00:00Z', '2026-12-05 09:00', '2026-12-05T11:00:00+02:00', '2026-12-05T11:00+0200', String(nine)]) {
@@ -99,7 +99,8 @@ describe('schedule resolution', () => {
     for (const at of ['2026-12-05', 'tomorrow', '2026-02-30T10:00:00Z', '2026-13-01T10:00:00Z', '09:00']) {
       expect(failure(() => resolveSchedule({ at }, now)), at).toContain('schedule.at is a date-time');
     }
-    for (const delay of ['2', '2y', 'soon', '6mo']) expect(failure(() => resolveSchedule({ in: delay }, now)), delay).toContain('schedule.in is a delay');
+    for (const delay of ['2', '2y', 'soon', '6mo', '2H', '1M']) expect(failure(() => resolveSchedule({ in: delay }, now)), delay).toContain('schedule.in is a delay in lowercase units');
+    for (const at of [now, String(now)]) expect(failure(() => resolveSchedule({ at }, now)), String(at)).toContain('looks like milliseconds');
   });
 });
 
@@ -117,6 +118,24 @@ describe('plan digest', () => {
     const digests = new Set(variants.map(change => planDigest({ ...plan, ...change })));
     expect(digests.size).toBe(variants.length);
     expect(digests.has(planDigest(plan))).toBe(false);
+  });
+});
+
+describe('request fingerprint', () => {
+  const base = { account: 'agent', telegramUserId: '1001', chat: '-1000000000500', text: 'Hello', entities: [] };
+
+  it('is the request as written: a relative schedule does not depend on the clock', () => {
+    const relative = requestFingerprint({ ...base, request: { schedule: { in: '2h' } } });
+    expect(requestFingerprint({ ...base, request: { schedule: { in: '120m' } } })).toBe(relative);
+    expect(requestFingerprint({ ...base, request: { schedule: { in: '3h' } } })).not.toBe(relative);
+    expect(requestFingerprint({ ...base, request: { schedule: { at: '2026-12-05T09:00:00Z' } } })).toBe(requestFingerprint({ ...base, request: { schedule: { at: 1796461200 } } }));
+    // Defaults written out are the same request as defaults left out; the client key is not part of it.
+    expect(requestFingerprint({ ...base, request: { link_preview: 'off', silent: false, verify: 'required', kind: 'text', idempotency_key: 'k' } })).toBe(requestFingerprint({ ...base, request: {} }));
+    const variants = [{ text: 'Hello!' }, { chat: '-1000000000501' }, { account: 'other' }, { telegramUserId: '1002' }, { entities: [{ type: 'bold', offset: 0, length: 5 }] }];
+    expect(new Set(variants.map(change => requestFingerprint({ ...base, ...change, request: {} }))).size).toBe(variants.length);
+    for (const request of [{ silent: true }, { reply_to: 5 }, { topic: 2 }, { link_preview: 'auto' }, { verify: 'receipt_only' as const }, { clear_draft: true }]) {
+      expect(requestFingerprint({ ...base, request })).not.toBe(requestFingerprint({ ...base, request: {} }));
+    }
   });
 });
 

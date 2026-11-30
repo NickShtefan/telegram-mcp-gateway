@@ -57,6 +57,8 @@ export interface ToolDef<S extends ToolShape = ToolShape> {
   input: S;
   /** With this discriminator present, reject extra fields. Legacy callers can attach ignored metadata. */
   strictInputWhen?: keyof S & string;
+  /** Where the arguments of the selected operation belong, appended to the refusal of an unknown one. */
+  strictInputHint?: string;
   /** Whether the tool leaves Telegram state unchanged. */
   readOnly: boolean;
   handler(args: { [K in keyof S]: z.infer<S[K]> }, context: ToolContext): Promise<ToolOutput>;
@@ -138,7 +140,8 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
         const args = tool.strictInputWhen ? Object.fromEntries(Object.entries(input).filter(([key]) => Object.hasOwn(tool.input, key))) : input;
         try {
           if (tool.strictInputWhen && args[tool.strictInputWhen] !== undefined && Object.keys(args).length !== Object.keys(input).length) {
-            throw new GatewayError('INVALID_ARGUMENT', 'Unknown argument for the selected operation.');
+            const unknown = Object.keys(input).filter(key => !Object.hasOwn(tool.input, key)).slice(0, 5).map(key => JSON.stringify(key.slice(0, 40)));
+            throw new GatewayError('INVALID_ARGUMENT', `Unknown argument for the selected operation: ${unknown.join(', ')}.${tool.strictInputHint ? ' ' + tool.strictInputHint : ''}`);
           }
           const output = await tool.handler(args as never, context);
           options.services.audit.record({

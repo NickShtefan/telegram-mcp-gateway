@@ -102,9 +102,12 @@ function parseWriteLimits(env: NodeJS.ProcessEnv = process.env): WriteLimitsConf
   return limits;
 }
 
-/** Telegram publishes at once when a schedule date is under 10 seconds away. The guard must stay above that. */
+/**
+ * Telegram publishes at once when a schedule date is under 10 seconds away, and a request admitted to the
+ * account queue may take the 20-second call deadline to arrive. The guard must cover both.
+ */
 export const DEFAULT_SCHEDULE_LEAD_SECONDS = 30;
-const MIN_SCHEDULE_LEAD_SECONDS = 11;
+const MIN_SCHEDULE_LEAD_SECONDS = 30;
 
 function parseScheduleLead(env: NodeJS.ProcessEnv): number {
   const raw = (env.TG_MCP_SCHEDULE_MIN_LEAD ?? '').trim();

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { checkSpans, type Span } from '../postEntities.js';
 import { compileMarkup, normalizeCompiled, renderHtml } from '../sendMarkup.js';
+import { MAX_TEXT_CONTENT } from '../sendPayload.js';
 
 const md = (source: string) => compileMarkup(source, 'markdown');
 const html = (source: string) => compileMarkup(source, 'html');
@@ -35,6 +36,56 @@ describe('Markdown for classic messages', () => {
     expect(md('\\*not italic\\* and \\[not a link\\](x)')).toEqual({ text: '*not italic* and [not a link](x)', spans: [] });
   });
 
+  it('never throws anything but a positioned markup error', () => {
+    // A used-up closer once acted as an opener and crashed on ordinary sentences.
+    for (const source of ['**Sale!**: 50% off everything*', '*Really?*, he asked*', '**Важно!**, цены от 100 руб.*', 'Price: **100$**/month* and more', '**(a)**-b*']) {
+      expect(() => md(source)).not.toThrow();
+      expect(md(source).text).toContain('*');
+    }
+    let seed = 20261130;
+    const next = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    const alphabet = ['*', '**', '_', '__', '~~', '||', '`', '[', ']', '(', ')', '!', '>', '\n', ' ', 'a', 'Я', '🎉', '\\', 'https://x.io/a_b', '```', '.', '<', '&'];
+    for (let round = 0; round < 3000; round++) {
+      const source = Array.from({ length: 1 + Math.floor(next() * 24) }, () => alphabet[Math.floor(next() * alphabet.length)]).join('');
+      let compiled;
+      try { compiled = md(source); } catch (err) { expect((err as { code?: string }).code, source).toBe('INVALID_ARGUMENT'); continue; }
+      // Whatever compiles is properly nested, and its canonical HTML compiles back to the same result.
+      expect(() => checkSpans(compiled.text, compiled.spans), source).not.toThrow();
+      expect(html(renderHtml(compiled.text, compiled.spans)), source).toEqual({ text: compiled.text, spans: compiled.spans });
+    }
+  });
+
+  it('stays fast on hostile input of the largest accepted size', () => {
+    for (const unit of ['[', '`', 'a*', '_a_ ', '**a', '[a](', '![', '~~a~~', '[[a]', '*a _b ', '<b>']) {
+      const source = unit.repeat(Math.ceil(MAX_TEXT_CONTENT / unit.length)).slice(0, MAX_TEXT_CONTENT);
+      for (const compile of [md, html]) {
+        const started = Date.now();
+        try { compile(source); } catch { /* a markup error is a fine answer */ }
+        expect(Date.now() - started, unit).toBeLessThan(2000);
+      }
+    }
+  });
+
+  it('keeps addresses and paths intact and still closes markup around them', () => {
+    for (const source of ['See https://example.com/path/__init__.py', 'https://example.com/_foo_/bar', 'www.example.com/a_b_c', 'example.org/__x__/y',
+      'src/services/__tests__/send.test.ts', 'https://en.wikipedia.org/wiki/Foo_(bar)']) {
+      expect(md(source)).toEqual({ text: source, spans: [] });
+    }
+    expect(md('**https://example.com/a_b**')).toEqual({ text: 'https://example.com/a_b', spans: [span('bold', 0, 23)] });
+    expect(md('*see https://example.com/x_y.* and _that_')).toEqual({ text: 'see https://example.com/x_y. and that', spans: [span('italic', 0, 28), span('italic', 33, 4)] });
+  });
+
+  it('limits styles to the text around code and refuses a link around code', () => {
+    expect(md('**Run `npm test` now**')).toEqual({ text: 'Run npm test now', spans: [span('bold', 0, 3), span('code', 4, 8), span('bold', 13, 3)],
+      notes: ['Bold, italic and similar styles do not apply inside code, so they were limited to the text around it.'] });
+    expect(html('<code>a <b>b</b></code>')).toMatchObject({ text: 'a b', spans: [span('code', 0, 3)] });
+    expect(md('> quote with `code`').spans.map(s => s.type)).toEqual(['blockquote', 'code']);
+    expect(failure(() => md('[`cmd`](https://example.org)'))).toContain('cannot contain code');
+    expect(failure(() => md('[](https://example.org)'))).toContain('line 1, column 1: A link needs a visible label between the brackets.');
+    expect(failure(() => html('<a href="https://example.org/x"> </a>'))).toContain('A link needs a visible label (https://example.org/x).');
+    expect(failure(() => html('<tg-emoji emoji-id="5"></tg-emoji>'))).toContain('needs its fallback glyph');
+  });
+
   it('keeps every line break of the source', () => {
     const source = 'First line\nsecond line\n\n\nafter two empty lines\n- a dash item\n# a hash line';
     expect(md(source).text).toBe(source);
@@ -53,6 +104,13 @@ describe('Markdown for classic messages', () => {
     });
     expect(md('```\na\n\nb\n```').spans).toEqual([span('pre', 0, 4, { language: '' })]);
     expect(failure(() => md('text\n```js\nnever closed'))).toContain('Markup error at line 2, column 1: This code fence is never closed');
+    // The first word after the fence is the language; the rest of that line is ignored.
+    expect(md('```shell script\nls -la\n```')).toEqual({ text: 'ls -la', spans: [span('pre', 0, 6, { language: 'shell' })] });
+    // Indentation inside code is content, not padding.
+    expect(md('Example:\n```python\n    def foo():\n        return 1\n```')).toEqual({
+      text: 'Example:\n    def foo():\n        return 1', spans: [span('pre', 9, 31, { language: 'python' })] });
+    expect(md('x `  padded`')).toEqual({ text: 'x   padded', spans: [span('code', 2, 8)] });
+    expect(md('**a **b** c**')).toEqual({ text: 'a b c', spans: [span('bold', 0, 5)] });
   });
 
   it('builds quotes from > lines and an expandable quote from the collapsed marker', () => {
@@ -134,5 +192,7 @@ describe('normalization and canonical rendering', () => {
     }
     expect(renderHtml('a < b', [])).toBe('a &lt; b');
     expect(renderHtml('ab', [span('bold', 0, 2), span('italic', 0, 1)])).toBe('<b><i>a</i>b</b>');
+    // For equal ranges a quote is outermost and code innermost.
+    expect(renderHtml('q', [span('code', 0, 1), span('blockquote', 0, 1, { collapsed: false })])).toBe('<blockquote><code>q</code></blockquote>');
   });
 });

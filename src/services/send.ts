@@ -99,20 +99,22 @@ export function planDifferences(plan: SendPlan, message: Delivered, namespace: '
     if (media && media.className !== 'MessageMediaEmpty') diff.push('link_preview');
   } else {
     const card = readCard(media, message.invertMedia === true);
-    if (card.kind === 'off' || (card.kind === 'unavailable' && !card.pending && !card.observed)) diff.push('link_preview');
+    if (card.kind === 'off' || (card.kind === 'unavailable' && !card.pending)) diff.push('link_preview');
+    // Telegram has not finished resolving the page: the card cannot be confirmed yet, a later status read can.
+    else if (card.kind === 'unavailable') diff.push('link_preview_pending');
     else {
-      const url = card.kind === 'ready' ? card.settings.url : card.observed?.preview_url;
-      // A page Telegram is still resolving has no final address yet.
-      if (url !== undefined && !sameCardUrl(url, plan.link_preview.url)) diff.push('preview_url');
-      const size = card.kind === 'ready' ? card.settings.size : card.observed?.preview_size;
-      if (plan.link_preview.size !== 'auto' && size !== plan.link_preview.size) diff.push('preview_size');
+      if (!sameCardUrl(card.settings.url, plan.link_preview.url)) diff.push('preview_url');
+      if (plan.link_preview.size !== 'auto' && card.settings.size !== plan.link_preview.size) diff.push('preview_size');
       if ((message.invertMedia === true) !== (plan.link_preview.position === 'top')) diff.push('preview_position');
     }
   }
   const reply = message.replyTo?.className === 'MessageReplyHeader' ? message.replyTo : undefined;
   if (plan.reply_to !== null && reply?.replyToMsgId !== plan.reply_to) diff.push('reply_to');
-  if (plan.topic !== null && (reply?.replyToTopId ?? reply?.replyToMsgId) !== plan.topic) diff.push('topic');
+  // A message is in a topic only when Telegram marks the reply header as a forum topic.
+  if (plan.topic !== null && (reply?.forumTopic !== true || (reply.replyToTopId ?? reply.replyToMsgId) !== plan.topic)) diff.push('topic');
   if (plan.reply_to === null && plan.topic === null && reply?.replyToMsgId !== undefined) diff.push('reply_to');
+  // A channel post carries no author. Elsewhere the author must be the previewed account, not a channel it sends as.
+  if (message.post !== true && message.fromId && peerKeyOfPeer(message.fromId) !== plan.telegram_user_id) diff.push('sender');
   if ((message.silent === true) !== plan.silent) diff.push('silent');
   if (namespace === 'scheduled' && message.date !== plan.schedule_at) diff.push('schedule');
   if (namespace === 'published' && plan.schedule_at !== null) diff.push('schedule');
@@ -180,6 +182,16 @@ export class SendService {
     } catch (err) {
       if (isGatewayError(err) && /^(?:USER_NOT_PARTICIPANT|CHANNEL_PRIVATE|CHAT_ADMIN_REQUIRED)$/.test(err.telegramCode ?? '')) return false;
       throw err;
+    }
+  }
+
+  /** A forum topic ID is the ID of the topic's root message; any other message ID would be an ordinary reply. */
+  async assertTopic(plan: Pick<SendPlan, 'account' | 'telegram_user_id' | 'topic'>, chat: EntityRecord): Promise<void> {
+    if (plan.topic === null) return;
+    const found = await this.deps.tg.invoke(plan.account, new Api.messages.GetForumTopicsByID({ peer: toInputPeer(chat), topics: [plan.topic] }),
+      { expectedTelegramUserId: plan.telegram_user_id });
+    if (!found.topics.some(topic => topic.className === 'ForumTopic' && topic.id === plan.topic)) {
+      throw new GatewayError('INVALID_ARGUMENT', `Forum topic ${plan.topic} does not exist in this chat. tg_list_topics lists the topic IDs.`);
     }
   }
 
@@ -301,6 +313,8 @@ export class SendService {
       if (duplicate || (isGatewayError(err) && err.outcomeUnknown) || !isGatewayError(err)) {
         // No message ID came back, so delivery is neither proven nor excluded.
         store.updateStep(intent.id, step.step, step.member, { state: 'unknown', evidence: { code: isGatewayError(err) ? err.code : 'UNAVAILABLE', duplicate } });
+        // The message may be in the chat: count it against the daily limits as if it were.
+        this.journalWrite(intent, plan, null);
         return { state: 'unknown', result: { code: isGatewayError(err) ? err.code : 'UNAVAILABLE',
           message: duplicate ? 'Telegram reports this request ID as already used, without returning the message.' : 'Telegram did not return a definitive result.' } };
       }
@@ -315,13 +329,25 @@ export class SendService {
       this.deps.log.error('could not journal an acknowledged send', { intent: intent.id, error: (err as Error).message });
       throw new GatewayError('UNAVAILABLE', `Telegram accepted the message${evidence.messageId !== null ? ` as ID ${evidence.messageId}` : ''}, but the gateway could not record it. Do not send it again; check the chat.`, { outcomeUnknown: true });
     }
-    try {
-      this.deps.journal.recordWrite({ ts: this.deps.now(), userId: intent.userId, accountId: intent.accountId, kind: 'send', chatKey: plan.chat, postId: null, sentMessageId: evidence.messageId });
-    } catch (err) {
-      this.deps.log.error('could not record a completed write', { intent: intent.id, error: (err as Error).message });
-    }
+    this.journalWrite(intent, plan, evidence.messageId);
     const outcome = await this.verify(intent.userId, plan, evidence);
-    if (outcome.state !== 'acknowledged_unverified') store.updateStep(intent.id, step.step, step.member, { state: 'verified' });
+    if (outcome.state !== 'acknowledged_unverified') {
+      try {
+        store.updateStep(intent.id, step.step, step.member, { state: 'verified' });
+      } catch (err) {
+        // The acknowledgement is already journaled; the outcome stands whether or not this note is kept.
+        this.deps.log.error('could not journal a verified send', { intent: intent.id, error: (err as Error).message });
+      }
+    }
     return outcome;
+  }
+
+  /** Daily-limit journal. A storage failure here must not turn a delivered message into an error. */
+  private journalWrite(intent: IntentRecord, plan: SendPlan, messageId: number | null): void {
+    try {
+      this.deps.journal.recordWrite({ ts: this.deps.now(), userId: intent.userId, accountId: intent.accountId, kind: 'send', chatKey: plan.chat, postId: null, sentMessageId: messageId });
+    } catch (err) {
+      this.deps.log.error('could not record a write', { intent: intent.id, error: (err as Error).message });
+    }
   }
 }
