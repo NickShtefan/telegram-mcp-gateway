@@ -56,12 +56,13 @@ describe('Markdown for classic messages', () => {
   });
 
   it('stays fast on hostile input of the largest accepted size', () => {
-    for (const unit of ['[', '`', 'a*', '_a_ ', '**a', '[a](', '![', '~~a~~', '[[a]', '*a _b ', '<b>']) {
+    for (const unit of ['[', '`', '``a', 'a*', '_a_ ', '**a', '[a](', '![', '~~a~~', '[[a]', '*a _b ', '<b>', '`a` ', '**`a`** ', '<b>a</b>']) {
       const source = unit.repeat(Math.ceil(MAX_TEXT_CONTENT / unit.length)).slice(0, MAX_TEXT_CONTENT);
       for (const compile of [md, html]) {
         const started = Date.now();
         try { compile(source); } catch { /* a markup error is a fine answer */ }
-        expect(Date.now() - started, unit).toBeLessThan(2000);
+        // A quadratic scan took 10 to 50 seconds here; the bound leaves room for a loaded test machine.
+        expect(Date.now() - started, unit).toBeLessThan(5000);
       }
     }
   });

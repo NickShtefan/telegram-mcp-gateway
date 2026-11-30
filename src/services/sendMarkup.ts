@@ -240,40 +240,39 @@ function markdownInline(s: string, start: number, end: number): Node[] {
   }
   flush();
 
-  // For each kind of closer, the index below which no opener can match: failed searches are not repeated.
+  // Items are resolved on a stack, so a pairing only touches what lies above its opener.
+  // For each kind of closer, `floors` holds the stack index below which no opener can match: failed searches are not repeated.
+  const out: Item[] = [];
   const floors = new Map<string, number>();
-  for (let c = 0; c < items.length; c++) {
-    const item = items[c]!;
-    if (!('run' in item) || !item.run.close) continue;
+  for (const item of items) {
+    if (!('run' in item) || !item.run.close) { out.push(item); continue; }
     const closer = item.run;
     while (closer.length > 0) {
       const kind = closer.ch + (closer.length >= 2 ? '2' : '1') + (closer.boundAfter ? 'b' : 'u');
       const floor = floors.get(kind) ?? 0;
       let found = -1;
       let use = 0;
-      for (let o = c - 1; o >= floor && found < 0; o--) {
-        const candidate = items[o]!;
+      for (let o = out.length - 1; o >= floor && found < 0; o--) {
+        const candidate = out[o]!;
         if (!('run' in candidate) || !candidate.run.open || candidate.run.length <= 0 || candidate.run.ch !== closer.ch) continue;
         use = pairing(candidate.run, closer);
         if (use) found = o;
       }
-      if (found < 0) { floors.set(kind, c); break; }
-      const opener = (items[found] as { run: Run }).run;
+      if (found < 0) { floors.set(kind, out.length); break; }
+      const opener = (out[found] as { run: Run }).run;
       const marker = MARKERS[closer.ch]!;
-      const inner = items.splice(found + 1, c - found - 1);
-      items.splice(found + 1, 0, { node: { type: use === 2 ? marker.two : marker.one!, children: literal(inner) } });
+      const inner = out.splice(found + 1);
       opener.length -= use;
       closer.length -= use;
-      let wrapper = found + 1;
-      if (opener.length === 0) { items.splice(found, 1); wrapper = found; }
-      c = wrapper + 1;
-      // Everything between the pair collapsed into one node: floors above the opener move onto it.
-      for (const [key, index] of floors) if (index > found) floors.set(key, wrapper);
+      if (opener.length === 0) out.pop();
+      out.push({ node: { type: use === 2 ? marker.two : marker.one!, children: literal(inner) } });
+      // Everything above the opener collapsed into one node: floors that pointed there move onto it.
+      for (const [key, index] of floors) if (index > found) floors.set(key, out.length - 1);
     }
-    // A used-up closer is gone: it must never serve as an opener for a later run.
-    if (closer.length === 0) { items.splice(c, 1); c--; }
+    // A closer with markers left may still open or stay literal; a used-up one is gone.
+    if (closer.length > 0) out.push(item);
   }
-  return literal(items);
+  return literal(out);
 }
 
 /** An opening fence: optional language, then anything without a backtick. */
@@ -482,23 +481,36 @@ const byNesting = (a: Span, b: Span): number => a.offset - b.offset || b.length 
  * cut to the text outside it, as Telegram's own apps do; a link around code cannot be expressed at all.
  */
 function separateCode(spans: Span[], notes: string[]): Span[] {
-  const code = spans.filter(s => LITERAL.has(s.type));
+  // Code ranges never overlap each other, so sorted by offset they can be searched by position.
+  const code = spans.filter(s => LITERAL.has(s.type)).sort((x, y) => x.offset - y.offset);
   if (!code.length) return spans;
+  const firstEndingAfter = (position: number): number => {
+    let low = 0;
+    let high = code.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (code[middle]!.offset + code[middle]!.length > position) high = middle; else low = middle + 1;
+    }
+    return low;
+  };
   const out: Span[] = [];
   let cut = false;
   for (const span of spans) {
-    const inside = code.filter(c => c !== span && c.offset < span.offset + span.length && c.offset + c.length > span.offset);
-    if (!inside.length || span.type === 'blockquote' || LITERAL.has(span.type)) { out.push(span); continue; }
+    if (span.type === 'blockquote' || LITERAL.has(span.type)) { out.push(span); continue; }
+    const end = span.offset + span.length;
+    const inside: Span[] = [];
+    for (let i = firstEndingAfter(span.offset); i < code.length && code[i]!.offset < end; i++) inside.push(code[i]!);
+    if (!inside.length) { out.push(span); continue; }
     if (!STYLES.has(span.type)) {
       throw new GatewayError('INVALID_ARGUMENT', 'Markup error: a link, mention, emoji or date cannot contain code. Put the code outside its label.');
     }
     cut = true;
     let at = span.offset;
-    for (const c of inside.sort((x, y) => x.offset - y.offset)) {
+    for (const c of inside) {
       if (c.offset > at) out.push({ ...span, offset: at, length: c.offset - at });
       at = Math.max(at, c.offset + c.length);
     }
-    if (at < span.offset + span.length) out.push({ ...span, offset: at, length: span.offset + span.length - at });
+    if (at < end) out.push({ ...span, offset: at, length: end - at });
   }
   if (cut) notes.push('Bold, italic and similar styles do not apply inside code, so they were limited to the text around it.');
   return out;
@@ -526,11 +538,15 @@ export function normalizeCompiled(input: Compiled): Compiled {
   // Parents before their children, as Telegram orders nested entities.
   spans.sort(byNesting);
   // A style repeated inside itself adds nothing: **a **b** c** is one bold range.
+  // Ranges are nested and in order, so only the ranges still open at a position can contain the next one.
   const kept: Span[] = [];
+  const open: Span[] = [];
   for (const span of spans) {
-    const repeated = kept.some(outer => outer.type === span.type && STYLES.has(span.type)
-      && outer.offset <= span.offset && outer.offset + outer.length >= span.offset + span.length);
-    if (!repeated) kept.push(span);
+    while (open.length && open[open.length - 1]!.offset + open[open.length - 1]!.length <= span.offset) open.pop();
+    const repeated = STYLES.has(span.type) && open.some(outer => outer.type === span.type && outer.offset + outer.length >= span.offset + span.length);
+    if (repeated) continue;
+    kept.push(span);
+    open.push(span);
   }
   return notes.length ? { text, spans: kept, notes } : { text, spans: kept };
 }
