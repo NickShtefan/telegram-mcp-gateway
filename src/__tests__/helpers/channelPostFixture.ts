@@ -7,6 +7,7 @@ import { startHttpServer } from '../../transport/http.js';
 import { createMcpServer } from '../../mcp/server.js';
 import { rawChannel, rawMessage } from './fakeTg.js';
 import { makeTestGateway } from './gateway.js';
+import { GatewayError } from '../../core/errors.js';
 import { storedSpecial } from './specialMedia.js';
 import { forwardedMessage } from './forwarded.js';
 import { cardUrls, httpUrl } from '../../services/webPreview.js';
@@ -64,10 +65,22 @@ function automaticFixtureCard(message: string, entities: Api.TypeMessageEntity[]
   return url ? fixtureCard(url) : new Api.MessageMediaEmpty();
 }
 gw.tg.on('messages.GetWebPagePreview', req => ({ media: automaticFixtureCard(req.message, req.entities) }));
+/**
+ * The reply header Telegram stores for a request. A quote comes back only when the answered post holds the quoted words at the place
+ * the request names: Telegram refuses any other quote.
+ */
+function replyHeader(replyTo: { replyToMsgId: number; quoteText?: string; quoteOffset?: number; quoteEntities?: unknown } | undefined): { replyTo?: Record<string, unknown> } {
+  if (!replyTo) return {};
+  if (replyTo.quoteText === undefined) return { replyTo: { className: 'MessageReplyHeader', replyToMsgId: replyTo.replyToMsgId } };
+  const answered = String((posts.get(replyTo.replyToMsgId) as { message?: string } | undefined)?.message ?? '');
+  const at = replyTo.quoteOffset ?? 0;
+  if (answered.slice(at, at + replyTo.quoteText.length) !== replyTo.quoteText) throw new GatewayError('TELEGRAM_ERROR', 'Telegram answered QUOTE_TEXT_INVALID.', { telegramCode: 'QUOTE_TEXT_INVALID' });
+  return { replyTo: { className: 'MessageReplyHeader', replyToMsgId: replyTo.replyToMsgId, quote: true, quoteText: replyTo.quoteText, quoteOffset: replyTo.quoteOffset, quoteEntities: replyTo.quoteEntities } };
+}
 gw.tg.on('messages.SendMessage', req => {
   const id = 42 + posts.size + scheduled.size;
   const stored = rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities, silent: req.silent,
-    ...(req.replyTo ? { replyTo: { className: 'MessageReplyHeader', replyToMsgId: req.replyTo.replyToMsgId } } : {}),
+    ...replyHeader(req.replyTo),
     ...(req.scheduleDate ? { date: req.scheduleDate } : {}) });
   if (req.scheduleDate) {
     scheduled.set(id, stored);
@@ -126,7 +139,7 @@ gw.tg.on('messages.SendMedia', req => {
     (media.results as { solutionMedia?: Api.TypeMessageMedia }).solutionMedia = shownFile(req.media.solutionMedia);
     media.poll.answers.forEach((answer, index) => { (answer as { media?: Api.TypeMessageMedia }).media = shownFile(req.media.poll.answers[index].media); });
   }
-  posts.set(id, rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities ?? [], silent: req.silent, media, invertMedia: req.invertMedia }));
+  posts.set(id, rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities ?? [], silent: req.silent, media, invertMedia: req.invertMedia, ...replyHeader(req.replyTo) }));
   return { className: 'UpdateShortSentMessage', id };
 });
 // A forward within the fixture channel: each source post becomes a new post that names its origin, unless it is a copy.

@@ -42,7 +42,7 @@ const state = join(root, 'state');
 const channel = { handle: '@devwip', id: '-1002659288352' };
 const accountId = 'devwip_test';
 const userId = 'live_owner';
-const scenario = 'send-text-media-album-special-forward-v9';
+const scenario = 'send-text-media-album-special-forward-v10';
 const consent = { policy: 'devwip-channel-tests-v2', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 // A run that only reads the limits keeps the record of the last run that published.
 const receiptPath = join(state, only === 'limits' ? 'send-limits.json' : 'send-result.json');
@@ -294,6 +294,18 @@ try {
     .map(entry => [entry.key, 'value' in entry.value && typeof entry.value.value !== 'object' ? entry.value.value : entry.value.className]));
   receipt.rows.push({ row: 'contract', text_limit: limit, premium: self?.premium === true, app_config: relevant });
 
+  /** Posts of the test channel as Telegram returns them to the harness itself. */
+  const postsOf = async ids => {
+    const read = await tg.invoke(accountId, new Api.channels.GetMessages({ channel: toInputChannel(storage.entities.get(accountId, channel.id)), id: ids.map(id => new Api.InputMessageID({ id })) }));
+    return ids.map(id => read.messages.find(m => m.className === 'Message' && m.id === id && peerKeyOfPeer(m.peerId) === channel.id));
+  };
+  const shape = entities => (entities ?? []).map(entity => entity.className + ':' + entity.offset + ':' + entity.length).sort().join(',');
+  /** A reply of a request that quotes exactly these words of that post, at that place, with these ranges, and names nothing else. */
+  const quoteIs = (reply, target, quote, place, kept) => reply?.className === 'InputReplyToMessage' && reply.replyToMsgId === target && reply.quoteText === quote && reply.quoteOffset === place
+    && shape(reply.quoteEntities) === kept && [reply.topMsgId, reply.replyToPeerId, reply.monoforumPeerId, reply.todoItemId, reply.pollOption].every(value => value === undefined);
+  /** The reply header of a delivered message that carries exactly that quote. */
+  const quoted = (header, target, quote, place, kept) => header?.replyToMsgId === target && header.quote === true && header.quoteText === quote && (header.quoteOffset ?? 0) === place && shape(header.quoteEntities) === kept;
+
   if (section('text')) {
   // Row 1: styled text compiled from Markdown.
   const markdown = '**' + tag + ' formatted send**\n*italic* __underline__ ~~strike~~ ||spoiler|| `code`\n> quoted line\n```ts\nconst live = true;\n```\nLink: [Telegram](https://telegram.org/) 🎉';
@@ -311,6 +323,34 @@ try {
   const ranges = await publish('plain_entities', plain, { format: 'plain', silent: true, entities: [{ type: 'bold', offset, length: 6 }, { type: 'italic', offset: 0, length: tag.length }] }, plain,
     'messages.SendMessage', r => r.entities?.length === 2);
   check(ranges.result.state === 'verified', 'plain_entities was not verified: ' + JSON.stringify(ranges.result));
+
+  // Replies that quote the two posts above. The gateway finds the words in the post; the harness pins the place and the ranges it expects,
+  // and reads the delivered reply itself.
+  const quoting = async (row, target, source, quote, kept, { place = source.indexOf(quote), request = {}, content = tag + ' ' + row.replace(/_/g, ' '), method = 'messages.SendMessage' } = {}) => {
+    const sent = await publish(row, content, { reply_to: target, quote, silent: true, ...request }, content, method, r => quoteIs(r.replyTo, target, quote, place, kept));
+    check(sent.result.state === 'verified' && sent.result.differences?.length === 0, row + ' was not verified: ' + JSON.stringify(sent.result));
+    check(sent.prepared.text.includes('reply to message ' + target + ' with a quote of it') && sent.prepared.text.includes(' quote ---\n'), row + ': the preview does not show the quote.');
+    const header = (await postsOf([sent.result.message_id]))[0]?.replyTo;
+    check(quoted(header, target, quote, place, kept), row + ': the delivered reply does not carry the approved quote: ' + JSON.stringify({ quote: header?.quote, text: header?.quoteText, offset: header?.quoteOffset, ranges: shape(header?.quoteEntities) }));
+    return sent;
+  };
+  // Words with three styles a quote keeps.
+  await quoting('reply_quote', styled.result.message_id, plainOfMarkdown, 'italic underline strike', 'MessageEntityItalic:0:6,MessageEntityStrike:17:6,MessageEntityUnderline:7:9');
+  // Words under a link: the quote carries them without it.
+  await quoting('reply_quote_link', styled.result.message_id, plainOfMarkdown, 'Link: Telegram', '');
+  // Words that stand twice in the post: the second place is asked for, and Telegram is told where it is.
+  await quoting('reply_quote_second', styled.result.message_id, plainOfMarkdown, 'line', '', { place: plainOfMarkdown.lastIndexOf('line'), request: { quote_occurrence: 2 } });
+  // The first words of the post: a quote at the very start, in the bold of the first line.
+  await quoting('reply_quote_start', styled.result.message_id, plainOfMarkdown, tag, 'MessageEntityBold:0:' + tag.length);
+  // Words after an emoji made of several parts: the place counts in the units Telegram uses.
+  await quoting('reply_quote_emoji', ranges.result.message_id, plain, 'ranges', 'MessageEntityBold:0:6');
+  // The emoji itself, copied as the read tools show it, without the joiner between its parts: the quote takes it whole, joiner included.
+  const coder = String.fromCodePoint(0x1f469, 0x200d, 0x1f4bb);
+  await quoting('reply_quote_joined', ranges.result.message_id, plain, 'plain ' + coder, '', { request: { quote: 'plain ' + String.fromCodePoint(0x1f469, 0x1f4bb) } });
+  // A message without a text of its own that quotes: a contact.
+  await quoting('reply_quote_contact', styled.result.message_id, plainOfMarkdown, 'quoted line', '', { content: '', method: 'messages.SendMedia', request: { contact: { phone: '+15550100', first_name: 'PR live', last_name: marker } } });
+  check((await call('tg_send', send(tag + ' no such words', { reply_to: styled.result.message_id, quote: 'words the post does not hold', silent: true }))).text.includes('is not a part of the text of message'),
+    'A quote the post does not hold was accepted for approval.');
 
   // Row 3: a link card chosen by its URL, placed above the text.
   let cardUrl = 'https://telegram.org/';
@@ -426,6 +466,18 @@ try {
     [tag + ' album', '', ''], r => r.multiMedia.every(single => single.media?.className === 'InputMediaPhoto') && r.multiMedia[0].entities?.length === 1);
   check(photos.prepared.text.includes('One item has a caption: Telegram shows it under the whole album.'), 'The preview does not say where the caption shows.');
   published.album = photos.result.message_ids;
+  // An album that answers the first one and quotes its caption. What Telegram returns for each item of such an album is recorded.
+  {
+    const pair = [0, 1].map(index => pngImage(400 + index * 16, 300, tag + ' answer ' + index));
+    const staged = [];
+    for (const [index, bytes] of pair.entries()) staged.push(await stage('pr-live-' + marker + '-answer' + index + '.png', bytes, 'png'));
+    const target = photos.result.message_ids[0];
+    const answer = await publish('album_quote', tag + ' album that quotes', { album: staged, reply_to: target, quote: 'album', silent: true }, null, 'messages.SendMultiMedia',
+      r => r.multiMedia?.length === 2 && r.multiMedia[0].message === tag + ' album that quotes' && r.multiMedia[1].message === '' && quoteIs(r.replyTo, target, 'album', (tag + ' album').lastIndexOf('album'), 'MessageEntityBold:0:5'), true);
+    const headers = (await postsOf(answer.result.message_ids ?? [])).map(post => post?.replyTo);
+    receipt.rows.push({ row: 'album_quote_headers', items: headers.map(header => ({ reply_to: header?.replyToMsgId ?? null, quote: header?.quote === true, text: header?.quoteText ?? null, offset: header?.quoteOffset ?? null })) });
+    check(answer.result.state === 'verified' && answer.result.message_ids?.length === 2, 'album_quote was not verified: ' + JSON.stringify(answer.result));
+  }
   const sheets = [0, 1].map(index => Buffer.from('%PDF-1.4\n% ' + tag + ' sheet ' + index + '\n%%EOF\n', 'latin1'));
   await album('album_documents', sheets.map((_, index) => 'pr-live-' + marker + '-sheet' + index + '.pdf'), sheets, 'pdf', '', [{ caption: tag + ' first sheet' }, { caption: tag + ' second sheet' }],
     [tag + ' first sheet', tag + ' second sheet'], r => r.multiMedia.every(single => single.media?.className === 'InputMediaDocument'));

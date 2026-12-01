@@ -22,6 +22,7 @@ import type { AssetService } from './assets.js';
 import { checkSpans, coverageEntities, describeEntity, entityOf, isAutomatic, type Span } from './postEntities.js';
 import { allowsCaption, heldMedia, mediaDifferences, named, PART_BYTES, uploadedMedia, uploadMinutes, uploadParts } from './sendMedia.js';
 import { forwardDifferences, forwardHint, sourceMessage, type ForwardedMessage, type SourceMessage } from './sendForward.js';
+import { quoteDifferences, quoteHint, sourceDigest } from './sendQuote.js';
 import { planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, type AlbumPlan, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type SendPlan } from './sendPayload.js';
 import { assertOpens, checkSpecial, listedDice, pollFilePlaces, pollFileProblem, specialDifferences, specialHint, specialMedia, storedId, uploadTimeProblem, type PollFileIds, type PollFiles, type SpecialLimits } from './sendSpecial.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
@@ -150,10 +151,12 @@ export function planDifferences(plan: SinglePlan, message: Delivered, namespace:
 }
 
 /** Where and how a message arrived: its reply target, topic, sender, notification and date. The same for a message the gateway wrote and for a forward. */
-function deliveryDifferences(plan: Pick<SendPlan, 'reply_to' | 'topic' | 'telegram_user_id' | 'silent' | 'schedule_at'>, message: Delivered, namespace: 'published' | 'scheduled'): string[] {
+function deliveryDifferences(plan: Pick<SendPlan, 'reply_to' | 'quote' | 'topic' | 'telegram_user_id' | 'silent' | 'schedule_at'>, message: Delivered, namespace: 'published' | 'scheduled'): string[] {
   const diff: string[] = [];
   const reply = message.replyTo?.className === 'MessageReplyHeader' ? message.replyTo : undefined;
   if (plan.reply_to !== null && reply?.replyToMsgId !== plan.reply_to) diff.push('reply_to');
+  // A reply the gateway wrote quotes what was approved and nothing else. A forward keeps whatever reply header its source has.
+  else if (plan.reply_to !== null) diff.push(...quoteDifferences(plan.quote, reply, (plan.quote?.entities ?? []).map(entityOf)));
   // A message is in a topic only when Telegram marks the reply header as a forum topic.
   if (plan.topic !== null && (reply?.forumTopic !== true || (reply.replyToTopId ?? reply.replyToMsgId) !== plan.topic)) diff.push('topic');
   if (plan.reply_to === null && plan.topic === null && reply?.replyToMsgId !== undefined) diff.push('reply_to');
@@ -417,13 +420,19 @@ export class SendService {
    * policy, schedule window, channel rights, the account text limit and entity eligibility.
    * `known` are limits of the account the caller has just read: they are not asked for again.
    */
-  async preflight(userId: string, plan: SendPlan, phase: 'prepare' | 'submit', known?: SpecialLimits): Promise<EntityRecord> {
+  async preflight(userId: string, plan: SendPlan, phase: 'prepare' | 'submit', known?: SpecialLimits, app?: Api.help.TypeAppConfig): Promise<EntityRecord> {
     let chat = this.assertAccess(userId, plan);
+    // A quote is read from the chat: without the right to read it, declining the read-back does not help.
+    if (plan.quote && !this.canVerify(userId, plan)) {
+      throw new GatewayError('ACCESS_DENIED', 'The reply quotes a message of this chat, and this profile cannot read the chat. Prepare the request again without "quote".');
+    }
     if (plan.verify === 'required' && !this.canVerify(userId, plan)) {
       throw new GatewayError('ACCESS_DENIED', 'This profile may send to this chat but not read it, so the delivered message cannot be read back. '
         + 'Add "verify":"receipt_only" to request_json to send with an acknowledgement only.');
     }
     this.checkSchedule(plan, phase);
+    // At preparation the quote was taken from the message a moment ago; at confirmation the message is read again.
+    if (phase === 'submit') await this.assertQuote(userId, plan);
     const messages = planMessages(plan);
     for (const message of messages) checkSpans(message.text, message.entities);
     if (!await this.canPost(plan, chat)) {
@@ -440,9 +449,9 @@ export class SendService {
       const places = plan.kind === 'poll' ? pollFilePlaces(plan.poll) : [];
       // The description of a poll is the text of a message that carries media: Telegram bounds it like a caption, and the files by the
       // upload limit, both by the configuration of the account. A poll without either asks for neither.
-      const media = plan.kind === 'poll' && (plan.text !== '' || places.length) ? await this.deps.write.mediaLimits(plan.account, plan.telegram_user_id) : null;
+      const media = plan.kind === 'poll' && (plan.text !== '' || places.length) ? await this.deps.write.mediaLimits(plan.account, plan.telegram_user_id, app) : null;
       // A poll and a dice have limits in the same configuration, which is read once; a contact and a location need none of it.
-      const limits = plan.kind === 'poll' || plan.kind === 'dice' ? known ?? await this.deps.write.specialLimits(plan.account, plan.telegram_user_id, media?.app) : null;
+      const limits = plan.kind === 'poll' || plan.kind === 'dice' ? known ?? await this.deps.write.specialLimits(plan.account, plan.telegram_user_id, media?.app ?? app) : null;
       // The moment is taken after the readings above: they take time.
       const now = Math.floor(this.deps.now() / 1000);
       checkSpecial(plan, limits, chat, now);
@@ -474,7 +483,7 @@ export class SendService {
     } else {
       // The staged bytes must still be the approved ones, and still held for this profile and account.
       const staged = this.deps.assets.resolve(userId, plan.account, messages.map(message => message.media!.asset));
-      const limits = await this.deps.write.mediaLimits(plan.account, plan.telegram_user_id);
+      const limits = await this.deps.write.mediaLimits(plan.account, plan.telegram_user_id, app);
       for (const [index, message] of messages.entries()) {
         const media = message.media!;
         const where = plan.kind === 'album' ? `Item ${index + 1}: ` : '';
@@ -503,9 +512,35 @@ export class SendService {
   }
 
   private replyTo(plan: SendPlan): Api.InputReplyToMessage | undefined {
-    return plan.reply_to !== null
-      ? new Api.InputReplyToMessage({ replyToMsgId: plan.reply_to, topMsgId: plan.topic ?? undefined })
-      : plan.topic !== null ? new Api.InputReplyToMessage({ replyToMsgId: plan.topic }) : undefined;
+    if (plan.reply_to === null) return plan.topic !== null ? new Api.InputReplyToMessage({ replyToMsgId: plan.topic }) : undefined;
+    const quote = plan.quote;
+    const ranges = quote ? this.entities(plan.account, quote.entities) : [];
+    return new Api.InputReplyToMessage({ replyToMsgId: plan.reply_to, topMsgId: plan.topic ?? undefined,
+      // The quote goes out with the place it has in the answered message: Telegram looks for it there.
+      ...(quote ? { quoteText: quote.text, quoteOffset: quote.offset, quoteEntities: ranges.length ? ranges : undefined } : {}) });
+  }
+
+  /** The configuration of the sending account and the longest quote it allows, in characters. The configuration is handed on to the checks that follow. */
+  async quoteLimit(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>): Promise<{ limit: number; app: Api.help.TypeAppConfig }> {
+    const app = await this.deps.write.appConfig(plan.account, plan.telegram_user_id);
+    return { limit: this.deps.write.quoteLimit(app), app };
+  }
+
+  /**
+   * The answered message still says what the reply quotes. It is read again at confirmation, under the read rights of the
+   * profile: a message that was edited or deleted since the preview is not the one whose words were approved.
+   */
+  private async assertQuote(userId: string, plan: SendPlan): Promise<void> {
+    if (!plan.quote || plan.reply_to === null) return;
+    const chat = this.deps.chat(userId, plan.account, plan.chat, 'read');
+    const page = await this.deps.history.byIds(plan.account, chat, [plan.reply_to], { expectedTelegramUserId: plan.telegram_user_id });
+    // Access may have been revoked while the read was in flight: nothing of the message is used afterwards.
+    this.deps.chat(userId, plan.account, plan.chat, 'read');
+    const source = (page.raw as Delivered[]).find(message => message.className === 'Message' && message.id === plan.reply_to);
+    if (!source) throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${plan.reply_to}, which the reply quotes, no longer exists. Prepare the request again without the quote, or answer another message.`);
+    if (sourceDigest(source) !== plan.quote.source_sha256) {
+      throw new GatewayError('EDIT_CONFLICT', `Message ${plan.reply_to}, which the reply quotes, changed since the preview. Prepare the request again.`);
+    }
   }
 
   private request(plan: SinglePlan, chat: EntityRecord, randomId: string, file?: Api.TypeInputFile, pollFiles?: PollFiles): Api.messages.SendMessage | Api.messages.SendMedia {
@@ -708,8 +743,8 @@ export class SendService {
       if (!isGatewayError(err)) this.deps.log.error('a send failed before submission', { intent: intent.id, error: (err as Error)?.stack ?? String(err) });
       const raw = isGatewayError(err) ? err : new GatewayError('UNAVAILABLE', 'The gateway could not prepare the request (details are in its log). Nothing was sent.');
       // A refusal of a poll, contact, location or dice whose Telegram code says little is answered with what it means for the request.
-      const hint = plan.kind === 'poll' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' ? specialHint(raw.telegramCode)
-        : plan.kind === 'forward' ? forwardHint(raw.telegramCode) : undefined;
+      const hint = (plan.kind === 'poll' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' ? specialHint(raw.telegramCode)
+        : plan.kind === 'forward' ? forwardHint(raw.telegramCode) : undefined) ?? (plan.quote ? quoteHint(raw.telegramCode) : undefined);
       const error = hint ? new GatewayError(raw.code, `${hint} (Telegram: ${raw.telegramCode})`, { telegramCode: raw.telegramCode, retryAfter: raw.retryAfter }) : raw;
       mark({ state: 'not_sent', evidence: { code: error.code, telegram_code: error.telegramCode ?? null } });
       return { state: 'not_sent', error, result: { code: error.code, message: error.message,
@@ -720,6 +755,8 @@ export class SendService {
     try {
       const chat = await this.preflight(intent.userId, plan, 'submit');
       request = await this.build(intent, plan, chat, steps);
+      // The upload of files took time: the answered message is read once more, so that an edit made meanwhile is not quoted.
+      if (plan.quote && planAttachments(plan).length) await this.assertQuote(intent.userId, plan);
       // Last moment to stop: the next line opens the submission.
       this.assertNotCancelled(intent.id);
     } catch (err) {
@@ -738,8 +775,9 @@ export class SendService {
         ...(planAttachments(plan).length ? { waitBudgetMs: SEND_AFTER_UPLOAD_WAIT_MS } : {}),
         beforeInvoke: () => {
           this.assertAccess(intent.userId, plan);
-          // A forward reads its source to the last moment under the rights of the profile.
+          // A forward reads its source to the last moment under the rights of the profile, and so does a reply that quotes.
           if (plan.kind === 'forward') this.sourceOf(intent.userId, plan);
+          if (plan.quote) this.deps.chat(intent.userId, plan.account, plan.chat, 'read');
           this.checkSchedule(plan, 'submit');
           // The upload of its files took time: a poll whose closing date came too near meanwhile is not sent.
           if (plan.kind === 'poll') assertOpens(plan, Math.floor(this.deps.now() / 1000));

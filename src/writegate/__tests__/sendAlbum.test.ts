@@ -83,7 +83,8 @@ function deliverAlbum(req: any, change: (messages: Api.Message[], updates: any[]
       : new Api.MessageMediaDocument({ document: (kept as Api.MessageMediaDocument).document, spoiler: single.media.spoiler });
     const message = new Api.Message({ id, peerId: channelPeer(), date: scheduled ? req.scheduleDate : Math.floor(clock / 1000), message: single.message, entities: single.entities ?? [],
       out: true, post: true, silent: req.silent, media, groupedId: group,
-      ...(req.replyTo ? { replyTo: new Api.MessageReplyHeader({ replyToMsgId: req.replyTo.replyToMsgId }) } : {}) });
+      ...(req.replyTo ? { replyTo: new Api.MessageReplyHeader({ replyToMsgId: req.replyTo.replyToMsgId,
+        ...(req.replyTo.quoteText !== undefined ? { quote: true, quoteText: req.replyTo.quoteText, quoteOffset: req.replyTo.quoteOffset, quoteEntities: req.replyTo.quoteEntities } : {}) }) } : {}) });
     // The caption position is a property of a message that has a caption.
     (message as { invertMedia?: boolean }).invertMedia = single.message !== '' ? req.invertMedia : undefined;
     messages.push(message);
@@ -632,6 +633,29 @@ describe('review cases', () => {
     const answer = await run(req => deliverAlbum(req), { reply_to: 55 });
     expect(answer.done.structured).toMatchObject({ state: 'verified' });
     expect(sent().replyTo).toMatchObject({ replyToMsgId: 55 });
+  });
+
+  it('answers with an album that quotes: the captions follow the quote, and every item carries it', async () => {
+    posts.set(55, new Api.Message({ id: 55, peerId: channelPeer(), date: 1, message: 'An earlier post of the channel.', out: true, post: true }));
+    const items = async () => [await photo('a.png'), { media: await photo('b.png'), caption: 'Second **view**' }];
+    const reply = await prepare({ album: await items(), reply_to: 55, quote: 'earlier post' }, 'First view');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('reply to message 55 with a quote of it');
+    // The quote opens the block between the markers; the captions follow under a line that names them.
+    expect(reply.text).toMatch(/Captions of 2 of 2 items\. They follow the line "--- ([0-9a-f]{6}) captions ---" between the lines <<<\1 and \1>>>; a line "--- \1 item N: \.\.\. ---" opens the caption of item N/);
+    expect(reply.text).toMatch(/<<<([0-9a-f]{6})\n--- \1 quote ---\nearlier post\n--- \1 captions ---\n--- \1 item 1: 10 characters, no formatting ---\nFirst view\n--- \1 item 2: 11 characters, 1 formatted ranges shown as HTML tags ---\nSecond <b>view<\/b>\n\1>>>/);
+    expect((await confirm(reply)).structured).toMatchObject({ state: 'verified', differences: [] });
+    // One reply header for the whole request: Telegram returned the quote on every item of such an album in the test channel.
+    expect(sent().replyTo).toMatchObject({ replyToMsgId: 55, quoteText: 'earlier post', quoteOffset: 3 });
+    // An item that comes back without the quote, or with other words, is a difference of that item.
+    gw.tg.on('messages.SendMultiMedia', req => deliverAlbum(req, messages => { messages[1]!.replyTo = new Api.MessageReplyHeader({ replyToMsgId: 55 }); }));
+    expect((await confirm(await prepare({ album: await items(), reply_to: 55, quote: 'earlier post' }, 'Lost on one item'))).structured)
+      .toMatchObject({ state: 'acknowledged_unverified', differences: ['item 2: quote'] });
+    // An album without captions that quotes shows the quote alone.
+    gw.tg.on('messages.SendMultiMedia', req => deliverAlbum(req));
+    const bare = await prepare({ album: [await photo('c.png'), await photo('d.png')], reply_to: 55, quote: 'earlier post' });
+    expect(bare.text).toContain('No captions.');
+    expect(bare.text).toMatch(/<<<([0-9a-f]{6})\n--- \1 quote ---\nearlier post\n\1>>>/);
   });
 
   it('stops between two files when the store step is refused, the grant is revoked or a staged file is gone', async () => {

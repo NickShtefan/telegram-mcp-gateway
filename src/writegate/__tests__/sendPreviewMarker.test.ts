@@ -1,4 +1,5 @@
 import bigInt from 'big-integer';
+import { Api } from 'teleproto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { rawChannel } from '../../__tests__/helpers/fakeTg.js';
 import { makeTestGateway, type TestClient, type TestGateway } from '../../__tests__/helpers/gateway.js';
@@ -48,6 +49,12 @@ describe('the marker of a preview', () => {
     // In the text of a message, as before.
     drawn.next = ['abc123', '9f8e7d'];
     expect(markerOf((await prepare('The code is abc123.', {})).text)).toBe('9f8e7d');
+    // In words quoted from the answered post, which stand between the markers themselves.
+    gw.tg.on('channels.GetMessages', () => ({ messages: [new Api.Message({ id: 7, peerId: new Api.PeerChannel({ channelId: bigInt(500) }), date: 1, message: 'The code abc123 opens the door.', post: true })], chats: [], users: [] }));
+    drawn.next = ['abc123', '4d5e6f'];
+    const quoting = await prepare('Noted.', { reply_to: 7, quote: 'code abc123 opens' });
+    expect(quoting.isError, quoting.text).toBe(false);
+    expect(markerOf(quoting.text)).toBe('4d5e6f');
     // A marker that nothing contains is kept.
     drawn.next = ['abc123'];
     expect(markerOf((await prepare('Nothing of the kind.', {})).text)).toBe('abc123');
