@@ -878,6 +878,17 @@ describe('who may cancel, and what', () => {
 });
 
 describe('what a cancelled request leaves behind', () => {
+  it('names its account and chat in the audit log, at preparation, at confirmation and when it is read again', async () => {
+    const intent = await schedule('Tonight');
+    const where = { userId: 'user_a', accountId: 'agent', peerKey: '-1000000000500' };
+    const asked = await cancel(intent);
+    expect(gw.storage.audit.recent()[0]).toMatchObject({ ...where, tool: 'tg_send' });
+    await confirm(asked);
+    expect(gw.storage.audit.recent()[0]).toMatchObject({ ...where, tool: 'tg_confirm' });
+    await confirm(asked, 'status');
+    expect(gw.storage.audit.recent()[0]).toMatchObject({ ...where, tool: 'tg_confirm' });
+  });
+
   it('lets the same message be scheduled again, also under the same key', async () => {
     const intent = await schedule('Tonight');
     expect((await prepare('Tonight', {})).text).toContain('Nothing new was prepared');
