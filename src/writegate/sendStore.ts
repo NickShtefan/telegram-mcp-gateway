@@ -19,10 +19,11 @@ function json<T>(v: unknown, fallback: T): T {
  * prepared: previewed, nothing sent. executing: claimed by one confirmation.
  * not_sent: definite refusal with no delivery. acknowledged_unverified: Telegram accepted it, read-back
  * is missing or differs. verified / scheduled_verified: the exact message or queue entry was read back.
+ * partial: some messages of an album exist and others came back without an ID.
  * unknown: the request may or may not have reached Telegram.
  */
 export type IntentState = 'prepared' | 'executing' | 'not_sent' | 'acknowledged_unverified' | 'verified'
-  | 'scheduled_verified' | 'unknown' | 'rejected' | 'expired';
+  | 'scheduled_verified' | 'partial' | 'unknown' | 'rejected' | 'expired';
 
 /** planned: never submitted. submitting: durable uncertain network boundary. */
 export type StepState = 'planned' | 'submitting' | 'acknowledged' | 'verified' | 'not_sent' | 'unknown';
@@ -131,12 +132,13 @@ export class SendStore {
 
   /**
    * Newest gateway-keyed intent for the same request. A recent one matches inside the window; one whose
-   * outcome is still unknown matches for as long as it is kept, because it may already be in the chat.
+   * outcome is still unknown, or an album with an item of unknown fate, matches for as long as it is kept,
+   * because it may already be in the chat.
    */
   latestAuto(userId: string, accountId: string, chatKey: string, requestDigest: string, sinceTs: number): IntentRecord | null {
     const row = this.db.prepare(
       `SELECT * FROM send_intents WHERE user_id = ? AND account_id = ? AND chat_key = ? AND request_digest = ? AND idem_auto = 1
-         AND (created_at >= ? OR state = 'unknown') ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+         AND (created_at >= ? OR state IN ('unknown', 'partial')) ORDER BY created_at DESC, rowid DESC LIMIT 1`,
     ).get(userId, accountId, chatKey, requestDigest, sinceTs) as Row | undefined;
     return row ? this.mapIntent(row) : null;
   }
@@ -185,6 +187,14 @@ export class SendStore {
       .run(patch.state ?? current.state, patch.messageId === undefined ? current.messageId : patch.messageId,
         patch.namespace === undefined ? current.namespace : patch.namespace, evidence === null ? null : JSON.stringify(evidence),
         this.now(), intentId, step, member);
+  }
+
+  /**
+   * One boundary for every message of a plan, written together: a failure leaves all of them before it
+   * or all of them after it, never a journal that says different things about one request.
+   */
+  updateSteps(intentId: string, patches: Array<{ step: number; member: number; patch: Parameters<SendStore['updateStep']>[3] }>): void {
+    this.db.transaction(() => { for (const item of patches) this.updateStep(intentId, item.step, item.member, item.patch); });
   }
 
   inState(state: IntentState): IntentRecord[] {

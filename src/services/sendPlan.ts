@@ -16,9 +16,9 @@ import type { HistoryService } from './history.js';
 import { entityOf, parseSpans, type Span } from './postEntities.js';
 import type { SendOutcome, SendService } from './send.js';
 import { compileMarkup, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
-import { allowsCaption, describeMedia, mediaSpec, uploadMinutes } from './sendMedia.js';
-import { AUTO_DEDUPE_MS, autoKey, idempotencyLookups, MAX_TEXT_CONTENT, planDigest, requestFingerprint, resolveSchedule, retainedSince, SEND_CONTRACT,
-  SEND_INTENT, type MediaPlan, type PrepareRequest, type SendPlan, type TextPlan } from './sendPayload.js';
+import { allowsCaption, describeMedia, mediaSpec, named, uploadMinutes } from './sendMedia.js';
+import { albumPresentations, AUTO_DEDUPE_MS, autoKey, idempotencyLookups, MAX_TEXT_CONTENT, planDigest, planMessages, requestFingerprint, resolveSchedule, retainedSince,
+  SEND_CONTRACT, SEND_INTENT, type AlbumPlan, type MediaPlan, type MediaSpec, type PrepareRequest, type SendPlan, type TextPlan } from './sendPayload.js';
 import { httpUrl, readCard, sameCardUrl, type Size } from './webPreview.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
@@ -61,8 +61,8 @@ export interface SendPlansDeps {
   accountLabel(accountId: string): string;
   /** Whether the profile still holds the account grant. */
   hasAccount(userId: string, accountId: string): boolean;
-  /** Bind staged assets to a new plan. Runs inside the transaction that creates it; false when a file is gone. */
-  holdAssets(intentId: string, assetIds: string[]): boolean;
+  /** Bind staged assets to a new plan. Runs inside the transaction that creates it. Returns the asset that is gone, if one is. */
+  holdAssets(intentId: string, assetIds: string[]): string | null;
   /** The plan delivered its message: its staged files need not be kept for it any longer. */
   assetsDelivered(intentId: string): void;
   transaction<T>(fn: () => T): T;
@@ -154,13 +154,15 @@ export class SendPlans {
 
   // ---------- plan construction ----------
 
-  /** Everything about the text that needs no network: compile, bound, and note what was adjusted. */
-  private draft(input: PrepareInput): Draft {
-    const { content, request } = input;
+  /**
+   * Everything about one text that needs no network: compile, bound, and note what was adjusted.
+   * `path` is where its explicit ranges sit in the request; `optional` is a caption that may be absent.
+   */
+  private compose(content: string | undefined, request: PrepareRequest, entities: PrepareRequest['entities'], path: string, optional: boolean): Draft {
     if (content === undefined || content === '') {
-      // A media message may go without a caption; a text message is its text.
-      if (request.kind === 'media') {
-        if (request.entities?.length) invalid('request_json.entities needs a caption in "content".');
+      // An attachment may go without a caption; a text message is its text.
+      if (optional) {
+        if (entities?.length) invalid(`${path} needs a caption.`);
         return { text: '', spans: [], notes: [] };
       }
       invalid('op=prepare with kind=text needs "content": the message text.');
@@ -170,19 +172,19 @@ export class SendPlans {
     const format = request.format ?? 'markdown';
     let compiled: Compiled;
     if (format === 'plain') {
-      for (const [index, entity] of (request.entities ?? []).entries()) {
-        if (entity.type === 'text_url' && !entity.url) invalid(`request_json.entities.${index}: text_url needs "url".`);
+      for (const [index, entity] of (entities ?? []).entries()) {
+        if (entity.type === 'text_url' && !entity.url) invalid(`${path}.${index}: text_url needs "url".`);
         if (entity.offset + entity.length > content.length) {
-          invalid(`request_json.entities.${index}: the range ends at ${entity.offset + entity.length}, beyond the text of ${content.length} UTF-16 units.`);
+          invalid(`${path}.${index}: the range ends at ${entity.offset + entity.length}, beyond the text of ${content.length} UTF-16 units.`);
         }
       }
-      compiled = normalizeCompiled({ text: content, spans: request.entities ? parseSpans(JSON.stringify(request.entities)) : [] });
+      compiled = normalizeCompiled({ text: content, spans: entities ? parseSpans(JSON.stringify(entities)) : [] });
     } else {
       compiled = compileMarkup(content, format);
     }
     // A numeric character reference can smuggle in what the raw content may not contain.
     if (compiled.text.includes('\r')) invalid('The text contains carriage returns. Use \\n line breaks.');
-    if (compiled.text === '' && request.kind !== 'media') invalid('The message text is empty.');
+    if (compiled.text === '' && !optional) invalid('The message text is empty.');
     const notes = [...(compiled.notes ?? [])];
     if (content.trim() !== content) notes.push('Whitespace at the start or end was dropped: Telegram does not keep it.');
     const hidden = describeHidden(compiled.text);
@@ -194,6 +196,27 @@ export class SendPlans {
       notes.push(`Date ${span.date} is ${utc(span.date ?? 0)} UTC; readers see it in their own format instead of the label.`);
     }
     return { text: compiled.text, spans: compiled.spans, notes };
+  }
+
+  /** The texts of the messages a request creates, in order: one, or the caption of each album item. */
+  private drafts(input: PrepareInput): Draft[] {
+    const { content, request } = input;
+    if (request.kind !== 'album') return [this.compose(content, request, request.entities, 'request_json.entities', request.kind === 'media')];
+    if (content !== undefined && content !== '' && request.album![0]!.caption !== undefined) {
+      invalid('"content" is the caption of the first album item. Give that caption either in content or in the item, not in both.');
+    }
+    return request.album!.map((item, index) => {
+      let draft: Draft;
+      try {
+        draft = this.compose(index === 0 && content ? content : item.caption, request, item.entities, `request_json.album.${index}.entities`, true);
+      } catch (err) {
+        // With up to ten captions a markup error has to say which caption it is in. Errors that name a request path already do.
+        if (err instanceof GatewayError && err.code === 'INVALID_ARGUMENT' && !err.message.startsWith('request_json.')) throw new GatewayError('INVALID_ARGUMENT', `Caption of item ${index + 1}: ${err.message}`);
+        throw err;
+      }
+      // Notes of several captions say which caption they are about.
+      return { ...draft, notes: draft.notes.map(note => `Item ${index + 1}: ${note}`) };
+    });
   }
 
   private async linkPreview(plan: TextPlan, request: PrepareRequest): Promise<TextPlan['link_preview']> {
@@ -220,31 +243,46 @@ export class SendPlans {
   }
 
   private previewPages(plan: SendPlan, intentId: string, digest: string, input: PrepareInput, notes: string[]): string[] {
+    const messages = planMessages(plan);
     const options = [
-      ...(plan.kind === 'media' ? [plan.caption_above ? 'caption above the attachment' : 'caption below the attachment']
-        : [plan.link_preview ? `link preview ${plan.link_preview.url} (${plan.link_preview.position}${plan.link_preview.size === 'auto' ? '' : ', ' + plan.link_preview.size})` : 'link preview off']),
+      ...(plan.kind === 'text' ? [plan.link_preview ? `link preview ${plan.link_preview.url} (${plan.link_preview.position}${plan.link_preview.size === 'auto' ? '' : ', ' + plan.link_preview.size})` : 'link preview off']
+        : [plan.caption_above ? 'caption above the attachment' : 'caption below the attachment']),
       ...(plan.reply_to !== null ? [`reply to message ${plan.reply_to}`] : []), ...(plan.topic !== null ? [`forum topic ${plan.topic}`] : []),
       ...(plan.silent ? ['silent'] : []), ...(plan.clear_draft ? ['clears the chat draft'] : []),
       ...(plan.verify === 'receipt_only' ? ['no read-back (receipt only)'] : []),
     ];
-    const length = [...plan.text].length;
-    const upload = plan.kind === 'media' ? uploadMinutes(plan.media.bytes) : 0;
+    const upload = uploadMinutes(messages.flatMap(message => (message.media ? [message.media.bytes] : [])));
+    const files = plan.kind === 'album' ? 'files' : 'file';
     // Markers the text cannot contain: they are chosen after the text was written.
     const mark = randomBytes(3).toString('hex');
+    const result = plan.kind === 'album' ? `1 album of ${messages.length} messages, each with its own ID` : `1 message${plan.kind === 'media' ? ' with 1 attachment' : ''}`;
+    const queued = plan.kind === 'album' ? `${messages.length} entries in the Telegram schedule queue, published together as one album at that time`
+      : '1 entry in the Telegram schedule queue, published at that time';
+    const uploaded = `uploaded to Telegram only after confirmation${
+      upload > 1 ? `; that takes about ${upload} minutes and can be stopped with tg_confirm action=reject until the message is sent` : ''}.`;
+    const captioned = messages.flatMap((message, index) => (message.text === '' ? [] : [{ message, index }]));
+    const html = (message: { text: string; entities: Span[] }): string => (message.entities.length ? renderHtml(message.text, message.entities) : message.text);
+    /** How a text is shown: with its ranges as HTML tags, or as the literal characters that will be sent. */
+    const shown = (message: { text: string; entities: Span[] }): string =>
+      `${[...message.text].length} characters, ${message.entities.length ? `${message.entities.length} formatted ranges shown as HTML tags` : 'no formatting'}`;
+    const text = messages[0]!;
     const header = [
       `Prepared, nothing sent yet: tg_send v${plan.contract} kind=${plan.kind}, intent ${intentId}, digest ${digest.slice(0, 12)}.`,
       `To: ${input.destination}. From: ${this.deps.accountLabel(plan.account)}, Telegram ID ${plan.telegram_user_id}.`,
-      plan.schedule_at === null ? `When: ${upload > 1 ? `after confirmation and the upload of the file, about ${upload} minutes` : 'immediately after confirmation'}. Result: 1 message${plan.kind === 'media' ? ' with 1 attachment' : ''}.`
-        : `When: scheduled for ${utc(plan.schedule_at)} UTC${hostTime(plan.schedule_at)}. Result: 1 entry in the Telegram schedule queue, published at that time.`,
-      ...(plan.kind === 'media' ? [`Attachment: ${describeMedia(plan.media)}. The file is uploaded to Telegram only after confirmation${
-        upload > 1 ? `; that takes about ${upload} minutes and can be stopped with tg_confirm action=reject until the message is sent` : ''}.`] : []),
+      plan.schedule_at === null ? `When: ${upload > 1 ? `after confirmation and the upload of the ${files}, about ${upload} minutes` : 'immediately after confirmation'}. Result: ${result}.`
+        : `When: scheduled for ${utc(plan.schedule_at)} UTC${hostTime(plan.schedule_at)}. Result: ${queued}.`,
+      ...(plan.kind === 'media' ? [`Attachment: ${describeMedia(plan.media)}. The file is ${uploaded}`] : []),
+      ...(plan.kind === 'album' ? [`Attachments: ${messages.length}, shown in this order. The files are ${uploaded}`, ...plan.items.map((item, index) => `${index + 1}. ${describeMedia(item.media)}`)] : []),
       `Options: ${options.join('; ')}.`,
       ...notes.map(note => `Note: ${note}`),
-      ...(plan.kind === 'media' && plan.text === '' ? ['No caption.'] : [
-        `${plan.kind === 'media' ? 'Caption' : 'Text'}, ${length} characters, ${plan.entities.length ? `${plan.entities.length} formatted ranges shown as HTML tags` : 'no formatting'}. It is everything between the lines <<<${mark} and ${mark}>>>:`]),
+      ...(plan.kind === 'album'
+        ? [captioned.length === 0 ? 'No captions.'
+          : `Captions of ${captioned.length} of ${messages.length} items. They are everything between the lines <<<${mark} and ${mark}>>>; a line "--- ${mark} item N: ... ---" opens the caption of item N and says whether it is shown with HTML tags or as it is written:`]
+        : plan.kind === 'media' && text.text === '' ? ['No caption.'] : [
+          `${plan.kind === 'media' ? 'Caption' : 'Text'}, ${shown(text)}. It is everything between the lines <<<${mark} and ${mark}>>>:`]),
     ].join('\n');
-    if (plan.kind === 'media' && plan.text === '') return [header];
-    const body = plan.entities.length ? renderHtml(plan.text, plan.entities) : plan.text;
+    if (captioned.length === 0) return [header];
+    const body = plan.kind === 'album' ? captioned.map(({ message, index }) => `--- ${mark} item ${index + 1}: ${shown(message)} ---\n${html(message)}`).join('\n') : html(text);
     const pieces = paginate(body, Math.max(1024, PAGE_BYTES - bytes(header)), PAGE_BYTES);
     return pieces.map((piece, index) => {
       const head = index === 0 ? header : `Preview of intent ${intentId}, page ${index + 1} of ${pieces.length}. The text continues between <<<${mark} and ${mark}>>>:`;
@@ -290,53 +328,98 @@ export class SendPlans {
     return { found: null, key: create, auto: false };
   }
 
+  /** The attachments of an album form one group Telegram accepts, or the reason they do not. */
+  private albumProblem(specs: MediaSpec[]): string | null {
+    const rule = 'An album takes photos and videos together, or only documents, or only audio files.';
+    const alone = specs.findIndex(spec => !(albumPresentations as readonly string[]).includes(spec.as));
+    if (alone >= 0) {
+      const name = named(specs[alone]!.as);
+      return `Item ${alone + 1} is ${name}. ${rule} Send ${name} on its own, or give the item "as":"document" for an album of files.`;
+    }
+    const group = (spec: MediaSpec): string => (spec.as === 'photo' || spec.as === 'video' ? 'photos and videos' : spec.as === 'document' ? 'documents' : 'audio');
+    const other = specs.findIndex(spec => group(spec) !== group(specs[0]!));
+    if (other >= 0) return `Item 1 is ${named(specs[0]!.as)} and item ${other + 1} is ${named(specs[other]!.as)}. ${rule}`;
+    return null;
+  }
+
   async prepare(input: PrepareInput): Promise<PrepareResult> {
     const { store, send } = this.deps;
     const { request, chat } = input;
     send.assertAccess(input.userId, { account: input.accountId, chat: chat.peerKey });
-    const draft = this.draft(input);
+    const drafts = this.drafts(input);
 
     if (request.topic !== undefined && chat.meta.forum !== true) invalid('topic applies to forum chats only.');
     const telegramUserId = (await this.deps.tg.whoami(input.accountId)).tgUserId;
-    // The staged file is identified by its content: staging the same bytes again is the same request.
-    const staged = request.kind === 'media' ? send.asset(input.userId, input.accountId, request.media!) : null;
-    const fingerprint = requestFingerprint({ account: input.accountId, telegramUserId, chat: chat.peerKey, text: draft.text, entities: draft.spans, request,
-      ...(staged ? { file: { sha256: staged.sha256, bytes: staged.bytes, filename: staged.filename } } : {}) });
+    // A staged file is identified by its content: staging the same bytes again is the same request.
+    const staged = request.kind === 'album' ? request.album!.map(item => send.asset(input.userId, input.accountId, item.media))
+      : request.kind === 'media' ? [send.asset(input.userId, input.accountId, request.media!)] : [];
+    const fileOf = (index: number) => ({ sha256: staged[index]!.sha256, bytes: staged[index]!.bytes, filename: staged[index]!.filename });
+    const fingerprint = requestFingerprint({ account: input.accountId, telegramUserId, chat: chat.peerKey, request,
+      text: request.kind === 'album' ? '' : drafts[0]!.text, entities: request.kind === 'album' ? [] : drafts[0]!.spans,
+      ...(request.kind === 'media' ? { file: fileOf(0) } : {}),
+      ...(request.kind === 'album' ? { album: drafts.map((draft, index) => ({ file: fileOf(index), text: draft.text, entities: draft.spans })) } : {}) });
 
     // A repeated request is answered from the record before any Telegram call and before checks
     // that only make sense for a new plan, such as a schedule time that has since passed.
     const earlier = this.deps.transaction(() => this.existing(input, chat.peerKey, fingerprint));
     if (earlier.found) return { fresh: false, intent: earlier.found, steps: store.steps(earlier.found.id) };
 
-    // Checked before anything is asked of Telegram: the file fits the presentation and every option applies to it.
-    const attachment = staged ? mediaSpec(staged, request, {
-      privateChat: chat.kind === 'user' && chat.meta.bot !== true && chat.peerKey !== telegramUserId, caption: draft.text !== '' }) : null;
-    const media = attachment?.spec ?? null;
-    if (media && draft.text !== '' && !allowsCaption(media.as)) invalid(`A ${media.as.replace('_', ' ')} takes no caption. Omit content.`);
+    // Checked before anything is asked of Telegram: each file fits its presentation and every option applies to it.
+    const privateChat = chat.kind === 'user' && chat.meta.bot !== true && chat.peerKey !== telegramUserId;
+    const attachments = request.kind === 'album'
+      ? request.album!.map((item, index) => {
+        try { return mediaSpec(staged[index]!, item, { privateChat: false, caption: drafts[index]!.text !== '' }); } catch (err) {
+          // The refusal names the item it is about.
+          if (err instanceof GatewayError && err.code === 'INVALID_ARGUMENT') throw new GatewayError('INVALID_ARGUMENT', `Item ${index + 1}: ${err.message}`);
+          throw err;
+        }
+      })
+      : request.kind === 'media' ? [mediaSpec(staged[0]!, request, { privateChat, caption: drafts[0]!.text !== '' })] : [];
+    const specs = attachments.map(attachment => attachment.spec);
+    for (const [index, spec] of specs.entries()) {
+      if (drafts[index]!.text !== '' && !allowsCaption(spec.as)) invalid(`A ${spec.as.replace('_', ' ')} takes no caption. Omit content.`);
+    }
+    if (request.kind === 'album') {
+      const problem = this.albumProblem(specs);
+      if (problem) invalid(problem);
+      const visual = specs[0]!.as === 'photo' || specs[0]!.as === 'video';
+      if (request.caption_above === true && !(visual && drafts.some(draft => draft.text !== ''))) invalid('caption_above applies to an album of photos and videos that has a caption.');
+    }
 
     const common = {
       contract: SEND_CONTRACT, account: input.accountId, telegram_user_id: telegramUserId, chat: chat.peerKey,
-      text: draft.text, entities: draft.spans,
       reply_to: request.reply_to ?? null, topic: request.topic ?? null,
       silent: request.silent === true, clear_draft: request.clear_draft === true,
       schedule_at: request.schedule ? resolveSchedule(request.schedule, this.deps.now()) : null,
       verify: request.verify ?? 'required', max_stars: 0,
     } as const;
-    const plan: SendPlan = media
-      ? { ...common, kind: 'media', media, caption_above: request.caption_above === true } satisfies MediaPlan
-      : { ...common, kind: 'text', link_preview: null } satisfies TextPlan;
+    const single = { text: drafts[0]!.text, entities: drafts[0]!.spans };
+    const plan: SendPlan = request.kind === 'album'
+      ? { ...common, kind: 'album', caption_above: request.caption_above === true,
+        items: specs.map((spec, index) => ({ media: spec, text: drafts[index]!.text, entities: drafts[index]!.spans })) } satisfies AlbumPlan
+      : request.kind === 'media' ? { ...common, ...single, kind: 'media', media: specs[0]!, caption_above: request.caption_above === true } satisfies MediaPlan
+        : { ...common, ...single, kind: 'text', link_preview: null } satisfies TextPlan;
     send.checkSchedule(plan, 'prepare');
-    if (plan.kind === 'media' && plan.schedule_at !== null) {
-      // The file is uploaded between confirmation and the send request: a date inside that time can only be missed.
-      const needed = uploadMinutes(plan.media.bytes) * 60 + send.minLeadSeconds;
+    if (specs.length && plan.schedule_at !== null) {
+      // The files are uploaded between confirmation and the send request: a date inside that time can only be missed.
+      const minutes = uploadMinutes(specs.map(spec => spec.bytes));
+      const needed = minutes * 60 + send.minLeadSeconds;
       if (plan.schedule_at - Math.floor(this.deps.now() / 1000) < needed) {
-        invalid(`The upload of this file takes about ${uploadMinutes(plan.media.bytes)} minutes after confirmation. Schedule the message at least ${Math.ceil(needed / 60) + 1} minutes ahead.`);
+        invalid(`The upload of ${specs.length > 1 ? 'these files' : 'this file'} takes about ${minutes} minutes after confirmation. Schedule the message at least ${Math.ceil(needed / 60) + 1} minutes ahead.`);
       }
     }
-    const notes = [...draft.notes, ...(attachment?.notes ?? [])];
-    if (media) {
-      const hidden = describeHidden([media.filename, media.title ?? '', media.performer ?? ''].join(''));
-      if (hidden) notes.push(`In the file name or audio tags: ${hidden}`);
+    const notes = [...drafts.flatMap(draft => draft.notes), ...attachments.flatMap((attachment, index) => (specs.length > 1 ? attachment.notes.map(note => `Item ${index + 1}: ${note}`) : attachment.notes))];
+    for (const [index, spec] of specs.entries()) {
+      const hidden = describeHidden([spec.filename, spec.title ?? '', spec.performer ?? ''].join(''));
+      if (hidden) notes.push(`${specs.length > 1 ? `Item ${index + 1}: in` : 'In'} the file name or audio tags: ${hidden}`);
+    }
+    if (plan.kind === 'album') {
+      // Where a caption shows depends on how many items carry one: say so before the owner approves.
+      const captions = plan.items.filter(item => item.text !== '').length;
+      const visual = plan.items[0]!.media.as === 'photo' || plan.items[0]!.media.as === 'video';
+      if (!visual) { if (captions) notes.push('Each file of this album is shown with its own caption below it.'); }
+      else if (captions === 1) notes.push('One item has a caption: Telegram shows it under the whole album.');
+      else if (captions > 1) notes.push(`${captions} items have captions: Telegram shows none under the album, each one appears when its item is opened.`);
     }
     if (plan.kind === 'text') plan.link_preview = await this.linkPreview(plan, request);
     if (plan.topic !== null) await send.assertTopic(plan, chat);
@@ -363,21 +446,19 @@ export class SendPlans {
         throw new GatewayError('LIMIT_REACHED', `This profile holds ${INTENT_QUOTA} publishing records, the gateway limit. Records are removed about 30 to 60 days after they are created.`);
       }
       const id = `in_${randomBytes(6).toString('hex')}`;
-      // The plan holds its staged file from the moment it exists: the bytes cannot be removed beneath it.
-      const hold = () => {
-        if (plan.kind === 'media' && !this.deps.holdAssets(id, [plan.media.asset])) {
-          // Thrown inside the transaction: the plan that was just written is rolled back with it.
-          throw new GatewayError('NOT_FOUND', `Asset ${plan.media.asset} was removed while this request was prepared. Run tg-mcp upload for the file again.`);
-        }
-      };
       const created = store.create({
         id, userId: input.userId, accountId: plan.account, telegramUserId, chatKey: plan.chat, kind: plan.kind, contract: plan.contract,
         digest, requestDigest: fingerprint, idemKey: again.key, idemAuto: again.auto, expiresAt: now + this.deps.approvals.ttl,
         plan: plan as unknown as Record<string, unknown>, preview: this.previewPages(plan, id, digest, input, notes),
-        // Chosen once, before any network attempt, and reused by every later observation of this step.
-        randomIds: [[randomBytes(8).readBigInt64BE().toString()]],
+        // One request ID per message, chosen once, before any network attempt, and reused by every later observation.
+        randomIds: [planMessages(plan).map(() => randomBytes(8).readBigInt64BE().toString())],
       });
-      hold();
+      // The plan holds its staged files from the moment it exists: the bytes cannot be removed beneath it.
+      const gone = this.deps.holdAssets(id, specs.map(spec => spec.asset));
+      if (gone !== null) {
+        // Thrown inside the transaction: the plan that was just written is rolled back with it.
+        throw new GatewayError('NOT_FOUND', `Asset ${gone} was removed while this request was prepared. Run tg-mcp upload for the file again.`);
+      }
       return { fresh: true, intent: created };
     });
     if (!fresh) return { fresh: false, intent, steps: store.steps(intent.id) };
@@ -443,11 +524,12 @@ export class SendPlans {
 
   private settle(intent: IntentRecord, outcome: SendOutcome): void {
     this.deps.store.transition(intent.id, ['executing'], outcome.state, outcome.result);
-    // A queue entry is identified by this row until its date has passed.
-    if (outcome.state === 'scheduled_verified' && typeof outcome.result.schedule_date === 'number') {
+    // Queue entries are identified by this row until their date has passed, verified or not.
+    if (outcome.result.namespace === 'scheduled' && typeof outcome.result.schedule_date === 'number'
+      && ['scheduled_verified', 'acknowledged_unverified', 'partial'].includes(outcome.state)) {
       this.deps.store.keepUntil(intent.id, outcome.result.schedule_date * 1000);
     }
-    if (intent.kind === 'media' && ['verified', 'scheduled_verified', 'acknowledged_unverified'].includes(outcome.state)) {
+    if (intent.kind !== 'text' && ['verified', 'scheduled_verified', 'acknowledged_unverified', 'partial'].includes(outcome.state)) {
       try { this.deps.assetsDelivered(intent.id); } catch (err) {
         this.deps.log.warn('could not shorten the staging of a delivered file', { intent: intent.id, error: (err as Error).message });
       }
@@ -536,21 +618,20 @@ export class SendPlans {
       const recorded = store.get(intent.id)!;
       intent = recorded.state === 'executing' ? { ...recorded, state: finished.state, result: finished.result } : recorded;
     }
-    const step = store.steps(intent.id)[0];
-    if (intent.state === 'acknowledged_unverified' && intent.plan && step?.messageId != null && step.namespace) {
+    const steps = store.steps(intent.id);
+    // What Telegram holds but the gateway has not read back in full is read again: a whole message, or the delivered items of a partial album.
+    const unread = intent.state === 'acknowledged_unverified' || intent.state === 'partial';
+    if (unread && intent.plan && steps.some(step => step.messageId !== null && step.namespace)) {
       const plan = intent.plan as unknown as SendPlan;
+      const before = intent.state;
       if (plan.verify === 'required') {
-        const outcome = await this.deps.send.verify(userId, plan, step);
+        const outcome = await this.deps.send.verify(userId, plan, steps);
         // Differences of an earlier read are replaced by what was observed now.
         const { differences: _differences, read_error: _error, reason: _reason, retry_after: _retry, ...kept } = intent.result ?? {};
         const result = { ...kept, ...outcome.result };
-        if (outcome.state !== 'acknowledged_unverified') {
-          if (store.transition(intent.id, ['acknowledged_unverified'], outcome.state, result)) {
-            store.updateStep(intent.id, step.step, step.member, { state: 'verified' });
-            if (outcome.state === 'scheduled_verified' && plan.schedule_at !== null) store.keepUntil(intent.id, plan.schedule_at * 1000);
-          }
-        } else {
-          store.transition(intent.id, ['acknowledged_unverified'], 'acknowledged_unverified', result);
+        if (store.transition(intent.id, [before], outcome.state, result) && (outcome.state === 'verified' || outcome.state === 'scheduled_verified')) {
+          store.updateSteps(intent.id, steps.map(step => ({ step: step.step, member: step.member, patch: { state: 'verified' as const } })));
+          if (outcome.state === 'scheduled_verified' && plan.schedule_at !== null) store.keepUntil(intent.id, plan.schedule_at * 1000);
         }
         intent = store.get(intent.id)!;
       }
@@ -568,12 +649,21 @@ export class SendPlans {
   /** Decide an interrupted execution from its journal alone. */
   private recoverOne(intent: IntentRecord): void {
     if (intent.state !== 'executing') return;
-    const step = this.deps.store.steps(intent.id)[0];
-    const outcome: SendOutcome = !step || step.state === 'planned' || step.state === 'not_sent'
+    // One request carries every message of the plan and its steps cross each boundary in one write. A journal
+    // that still differs between them is read by what it proves: an ID that Telegram returned is never dropped.
+    const steps = this.deps.store.steps(intent.id);
+    const ids = steps.map(step => step.messageId);
+    const accepted = steps.some(step => step.state === 'acknowledged' || step.state === 'verified');
+    const open = steps.flatMap((step, index) => (step.state === 'acknowledged' || step.state === 'verified' ? [] : [index + 1]));
+    const delivered = { message_id: ids.find(id => id !== null) ?? null, ...(steps.length > 1 ? { message_ids: ids } : {}), namespace: steps.find(step => step.namespace)?.namespace ?? null,
+      ...(typeof (intent.plan as { schedule_at?: unknown } | null)?.schedule_at === 'number' ? { schedule_date: (intent.plan as { schedule_at: number }).schedule_at } : {}) };
+    const outcome: SendOutcome = steps.every(step => step.state === 'planned' || step.state === 'not_sent')
       ? { state: 'not_sent', result: { code: 'UNAVAILABLE', message: 'Interrupted before the request was submitted. Nothing was sent.' } }
-      : step.state === 'submitting' || step.state === 'unknown'
+      : !accepted
         ? { state: 'unknown', result: { code: 'UNAVAILABLE', message: 'Interrupted while the request was being submitted. Telegram may or may not have received it.' } }
-        : { state: 'acknowledged_unverified', result: { message_id: step.messageId, namespace: step.namespace, reason: 'Interrupted before the delivered message was read back.' } };
+        : open.length
+          ? { state: 'partial', result: { ...delivered, missing_items: open, reason: 'Interrupted while the result was being recorded: these IDs were returned, the other items were not recorded' } }
+          : { state: 'acknowledged_unverified', result: { ...delivered, reason: 'Interrupted before the delivered message was read back.' } };
     this.settle(intent, outcome);
   }
 
@@ -595,7 +685,8 @@ export class SendPlans {
 
 const STATE_TEXT: Record<IntentState, string> = {
   prepared: 'prepared, waiting for the owner', executing: 'being executed', not_sent: 'not sent', rejected: 'rejected', expired: 'expired',
-  acknowledged_unverified: 'accepted by Telegram, not verified', verified: 'verified', scheduled_verified: 'scheduled and verified', unknown: 'unknown',
+  acknowledged_unverified: 'accepted by Telegram, not verified', verified: 'verified', scheduled_verified: 'scheduled and verified',
+  partial: 'partly delivered', unknown: 'unknown',
 };
 
 /** One line for the agent about a settled intent. */
@@ -603,18 +694,33 @@ export function describeOutcome(state: IntentState, result: Record<string, unkno
   const r = result ?? {};
   const id = typeof r.message_id === 'number' ? r.message_id : null;
   const link = typeof r.link === 'string' ? ` ${r.link}` : '';
-  if (state === 'verified') return `verified. Message ${id}${link} was read back and matches the approved plan.`;
+  // An album is several messages: its IDs are listed in the order of its items; an item without one shows as "none".
+  const ids = Array.isArray(r.message_ids) ? r.message_ids.map(item => (typeof item === 'number' ? String(item) : 'none')) : null;
+  const why = Array.isArray(r.differences) && r.differences.length ? `the read-back differs in: ${r.differences.join(', ')}`
+    : typeof r.read_error === 'string' ? `the read-back failed (${r.read_error})`
+      : r.reason === 'receipt_only' ? 'read-back was not requested (receipt only)' : typeof r.reason === 'string' ? r.reason.replace(/\.$/, '') : '';
+  if (state === 'verified') {
+    return ids ? `verified. Album of ${ids.length} messages ${ids.join(', ')}${link} was read back and matches the approved plan.`
+      : `verified. Message ${id}${link} was read back and matches the approved plan.`;
+  }
   if (state === 'scheduled_verified') {
     const date = Number(r.schedule_date);
+    const entry = ids ? `Queue entries ${ids.join(', ')}` : `Queue entry ${id}`;
     return date * 1000 > nowMs
-      ? `scheduled_verified. Queue entry ${id} for ${utc(date)} UTC matches the approved plan. It is not published yet; queue IDs are not post IDs.`
-      : `scheduled_verified. Queue entry ${id} matched the approved plan for ${utc(date)} UTC. That time has passed: Telegram has published or dropped it since, and the gateway did not follow it. Read the chat for the post.`;
+      ? `scheduled_verified. ${entry} for ${utc(date)} UTC ${ids ? 'match' : 'matches'} the approved plan. ${ids ? 'They are' : 'It is'} not published yet; queue IDs are not post IDs.`
+      : `scheduled_verified. ${entry} matched the approved plan for ${utc(date)} UTC. That time has passed: Telegram has published or dropped ${ids ? 'them' : 'it'} since, and the gateway did not follow ${ids ? 'them' : 'it'}. Read the chat for the post.`;
+  }
+  if (state === 'partial') {
+    const missing = Array.isArray(r.missing_items) ? r.missing_items.join(', ') : '';
+    const queued = r.namespace === 'scheduled';
+    return `partial. Telegram returned ${queued ? 'queue entry' : 'message'} IDs ${ids?.join(', ') ?? id}${link} and none for item ${missing}`
+      + `${why ? `; ${why}` : '; the delivered items match the approved plan'}. `
+      + (queued ? 'Nothing is published yet and queue IDs are not post IDs: check the schedule queue of the chat for the missing item' : 'Check the chat for the missing item')
+      + ' before sending anything; the gateway will not resend it.';
   }
   if (state === 'acknowledged_unverified') {
-    const why = Array.isArray(r.differences) && r.differences.length ? `the read-back differs in: ${r.differences.join(', ')}`
-      : typeof r.read_error === 'string' ? `the read-back failed (${r.read_error})`
-        : r.reason === 'receipt_only' ? 'read-back was not requested (receipt only)' : String(r.reason ?? 'no read-back yet').replace(/\.$/, '');
-    return `acknowledged_unverified. Telegram accepted ${r.namespace === 'scheduled' ? 'queue entry' : 'message'} ${id ?? '(no ID returned)'}${link}; ${why}. Do not send it again.`;
+    const what = ids ? `${r.namespace === 'scheduled' ? 'queue entries' : 'messages'} ${ids.join(', ')}` : `${r.namespace === 'scheduled' ? 'queue entry' : 'message'} ${id ?? '(no ID returned)'}`;
+    return `acknowledged_unverified. Telegram accepted ${what}${link}; ${why || 'no read-back yet'}. Do not send it again.`;
   }
   if (state === 'unknown') return `unknown. ${String(r.message ?? '')} Check the chat before preparing this content again; the gateway will not resend it.`;
   if (state === 'not_sent') {

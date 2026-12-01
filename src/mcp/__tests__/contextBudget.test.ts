@@ -62,6 +62,9 @@ describe('context cost of connecting to the gateway', () => {
     // The reference tells the model how to stage a file and what the confirmation of a long upload answers, in the words the gateway uses.
     expect(index.text).toContain('tg-mcp upload --client <codex|claude|cursor|hermes|opencode|openclaw> <file>...');
     expect(media.text).toContain('tg_confirm answers "Confirmed and still running"');
+    // An album has its own reference, fetched only by a session that sends one.
+    expect(index.text).not.toContain('kind=album: 2 to 10');
+    expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"album"}' })).text)).toBeLessThanOrEqual(1_680);
     expect(gw.tg.calls).toHaveLength(0);
     await writer.close();
   });

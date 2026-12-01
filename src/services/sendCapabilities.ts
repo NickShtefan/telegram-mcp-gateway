@@ -15,7 +15,7 @@ const INDEX = [
   'op=prepare: chat, content (the text) and optional request_json (a JSON object written as a string; unknown keys are refused). Returns the preview.',
   'A long preview continues with op=preview and request_json {"intent_id":"in_...","page":1}. The approval_id arrives with the last page; then tg_confirm.',
   'op=status with request_json {"intent_id":"in_..."} reads the state and re-checks a delivered message. It never sends.',
-  'Files: run "tg-mcp upload --client <codex|claude|cursor|hermes|opencode|openclaw> <file>..." in a shell, naming the client you run in; it prints one asset ID (as_...) per file for "kind":"media". op=upload_status lists the staged files, or one with request_json {"asset_id":"as_..."}; op=upload_abort removes one.',
+  'Files: run "tg-mcp upload --client <codex|claude|cursor|hermes|opencode|openclaw> <file>..." in a shell, naming the client you run in; it prints one asset ID (as_...) per file for "kind":"media" or "album". op=upload_status lists the staged files, or one with request_json {"asset_id":"as_..."}; op=upload_abort removes one.',
   'Omit the legacy text, reply_to and link_preview arguments whenever op is set.',
 ].join('\n');
 
@@ -46,6 +46,16 @@ const KINDS: Record<SendKind, string> = {
     'reply_to, topic, silent, clear_draft, schedule, verify and idempotency_key work as in kind=text.',
     'The file reaches Telegram only after tg_confirm, at about 24 MiB per minute; the preview states the time. When that outlasts the call, tg_confirm answers "Confirmed and still running": read the result with op=status and do not confirm again. tg_confirm action=reject stops an upload.',
     'Example: {"op":"prepare","chat":"@channel","content":"**Chart of the week**","request_json":"{\\"media\\":\\"as_1a2b3c4d5e6f\\",\\"spoiler\\":true}"}',
+  ].join('\n'),
+  album: [
+    'kind=album: 2 to 10 staged files as one grouped post. Each item becomes a message with its own ID. Stage the files with tg-mcp upload as for kind=media. request_json keys:',
+    'album: the items in the order shown (required; it also selects this kind). An item is an asset ID, or an object {"media":"as_...", ...} with its own as, caption, spoiler, filename, mime, title, performer, width, height, duration, meaning what they mean in kind=media.',
+    'Groups Telegram accepts: photos and videos together, or only documents, or only audio files. "as" is photo, video, document or audio. A GIF animation, voice message, video note or sticker goes on its own.',
+    'content is the caption of the first item (or give "caption" in that item, not both). One caption in an album of photos and videos shows under the whole album; with several, each shows when its item is opened. Documents and audio show each caption below its file.',
+    'caption_above: true puts the caption above an album of photos and videos. format applies to every caption; with "plain" an item takes its own "entities", also for a first caption written in content.',
+    'reply_to, topic, silent, clear_draft, schedule, verify and idempotency_key work as in kind=text. There is no ttl_seconds and no link_preview.',
+    'The result lists message_ids and links in item order. State "partial": Telegram returned IDs for some items only (null for the rest). Check the chat; nothing is resent.',
+    'Example: {"op":"prepare","chat":"@channel","content":"**Three charts**","request_json":"{\\"album\\":[\\"as_1a2b3c4d5e6f\\",\\"as_2b3c4d5e6f7a\\",{\\"media\\":\\"as_3c4d5e6f7a8b\\",\\"spoiler\\":true}]}"}',
   ].join('\n'),
 };
 

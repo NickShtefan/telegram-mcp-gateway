@@ -105,15 +105,15 @@ export class AssetStore {
   }
 
   /**
-   * Bind the assets of a new plan. Called inside the transaction that creates the plan. Returns false
-   * when a file was removed while the plan was being prepared: the plan must then not be created.
+   * Bind the assets of a new plan. Called inside the transaction that creates the plan. Returns the
+   * asset that was removed while the plan was being prepared, if there is one: the plan must then not be created.
    */
-  hold(intentId: string, assetIds: string[]): boolean {
+  hold(intentId: string, assetIds: string[]): string | null {
     for (const assetId of new Set(assetIds)) {
-      if (this.db.prepare("SELECT 1 AS ok FROM send_assets WHERE id = ? AND state = 'finalized'").get(assetId) === undefined) return false;
+      if (this.db.prepare("SELECT 1 AS ok FROM send_assets WHERE id = ? AND state = 'finalized'").get(assetId) === undefined) return assetId;
       this.db.prepare('INSERT OR IGNORE INTO send_asset_refs (asset_id, intent_id) VALUES (?, ?)').run(assetId, intentId);
     }
-    return true;
+    return null;
   }
 
   /** Plans that may still execute with this asset. */

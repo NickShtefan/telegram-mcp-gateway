@@ -19,8 +19,8 @@ import { entityFingerprints } from './linkEdit.js';
 import { messageLink } from './links.js';
 import type { AssetService } from './assets.js';
 import { checkSpans, coverageEntities, describeEntity, entityOf, isAutomatic, type Span } from './postEntities.js';
-import { allowsCaption, mediaDifferences, PART_BYTES, uploadedMedia, uploadParts } from './sendMedia.js';
-import { SCHEDULE_HORIZON_SECONDS, type SendPlan } from './sendPayload.js';
+import { allowsCaption, heldMedia, mediaDifferences, PART_BYTES, uploadedMedia, uploadParts } from './sendMedia.js';
+import { planMessages, SCHEDULE_HORIZON_SECONDS, type AlbumPlan, type MediaPlan, type MediaSpec, type SendPlan } from './sendPayload.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
 import type { WriteService } from './write.js';
 
@@ -100,9 +100,19 @@ function manualEntities(entities: Api.TypeMessageEntity[] | undefined): Api.Type
 }
 
 type Delivered = Api.Message & { invertMedia?: boolean; silent?: boolean };
+/** A plan that becomes exactly one message. */
+type SinglePlan = Exclude<SendPlan, AlbumPlan>;
+type SendRequest = Api.messages.SendMessage | Api.messages.SendMedia | Api.messages.SendMultiMedia;
+
+/** One item of an album seen as the message it becomes: a delivered item is compared like a single attachment. */
+function itemPlan(plan: AlbumPlan, index: number): MediaPlan {
+  const { items, kind: _kind, ...shared } = plan;
+  const item = items[index]!;
+  return { ...shared, kind: 'media', media: item.media, text: item.text, entities: item.entities };
+}
 
 /** Names of plan fields the delivered message does not match. Counters, file references and the card's site content are not compared. */
-export function planDifferences(plan: SendPlan, message: Delivered, namespace: 'published' | 'scheduled'): string[] {
+export function planDifferences(plan: SinglePlan, message: Delivered, namespace: 'published' | 'scheduled'): string[] {
   const diff: string[] = [];
   if (message.message !== plan.text) diff.push('text');
   const manual = manualEntities(message.entities);
@@ -167,11 +177,11 @@ export class SendService {
     return chat;
   }
 
-  private entities(plan: SendPlan): Api.TypeMessageEntity[] {
-    return plan.entities.map(span => {
+  private entities(account: string, spans: Span[]): Api.TypeMessageEntity[] {
+    return spans.map(span => {
       const entity = entityOf(span);
       if (entity.className !== 'MessageEntityMentionName') return entity;
-      const user = this.deps.mentionUser(plan.account, entity.userId.toString());
+      const user = this.deps.mentionUser(account, entity.userId.toString());
       if (!user?.accessHash) throw new GatewayError('INVALID_ARGUMENT', `User ${span.user_id} is not known to this account. Resolve them with tg_resolve first, then prepare again.`);
       return new Api.InputMessageEntityMentionName({ offset: span.offset, length: span.length, userId: toInputUser(user) });
     });
@@ -243,40 +253,57 @@ export class SendService {
         + 'Add "verify":"receipt_only" to request_json to send with an acknowledgement only.');
     }
     this.checkSchedule(plan, phase);
-    checkSpans(plan.text, plan.entities);
+    const messages = planMessages(plan);
+    for (const message of messages) checkSpans(message.text, message.entities);
     if (!await this.canPost(plan, chat)) {
       throw new GatewayError('WRITE_FORBIDDEN', 'This Telegram account cannot post to this channel. It needs to be the creator or an admin with the Post Messages right.');
     }
-    const length = [...plan.text].length;
-    if (plan.kind === 'media') {
-      // The staged bytes must still be the approved ones, and still held for this profile and account.
-      const [asset] = this.deps.assets.resolve(userId, plan.account, [plan.media.asset]);
-      if (asset!.sha256 !== plan.media.sha256 || asset!.bytes !== plan.media.bytes) throw new GatewayError('EDIT_CONFLICT', 'The staged file is not the approved one. Prepare the request again.');
-      if (length > 0 && !allowsCaption(plan.media.as)) throw new GatewayError('INVALID_ARGUMENT', `A ${plan.media.as.replace('_', ' ')} takes no caption. Omit content.`);
-      const limits = await this.deps.write.mediaLimits(plan.account, plan.telegram_user_id);
-      if (length > limits.caption) throw new GatewayError('INVALID_ARGUMENT', `The caption is ${length} characters; this account's caption limit is ${limits.caption}.`);
-      if (Math.ceil(plan.media.bytes / PART_BYTES) > limits.parts) {
-        throw new GatewayError('INVALID_ARGUMENT', `The file has ${plan.media.bytes} bytes; this account may upload up to ${limits.parts * PART_BYTES} bytes${limits.premium ? '' : ' (Telegram Premium doubles that)'}.`);
-      }
-    } else {
+    if (plan.kind === 'text') {
+      const length = [...plan.text].length;
       const limit = await this.textLimit(plan);
       if (length > limit) throw new GatewayError('INVALID_ARGUMENT', `The text is ${length} characters; this account's limit for one message is ${limit}.`);
+    } else {
+      // The staged bytes must still be the approved ones, and still held for this profile and account.
+      const staged = this.deps.assets.resolve(userId, plan.account, messages.map(message => message.media!.asset));
+      const limits = await this.deps.write.mediaLimits(plan.account, plan.telegram_user_id);
+      for (const [index, message] of messages.entries()) {
+        const media = message.media!;
+        const where = plan.kind === 'album' ? `Item ${index + 1}: ` : '';
+        if (staged[index]!.sha256 !== media.sha256 || staged[index]!.bytes !== media.bytes) throw new GatewayError('EDIT_CONFLICT', `${where}The staged file is not the approved one. Prepare the request again.`);
+        const length = [...message.text].length;
+        if (length > 0 && !allowsCaption(media.as)) throw new GatewayError('INVALID_ARGUMENT', `${where}A ${media.as.replace('_', ' ')} takes no caption. Omit content.`);
+        if (length > limits.caption) throw new GatewayError('INVALID_ARGUMENT', `${where}The caption is ${length} characters; this account's caption limit is ${limits.caption}.`);
+        if (Math.ceil(media.bytes / PART_BYTES) > limits.parts) {
+          throw new GatewayError('INVALID_ARGUMENT', `${where}The file has ${media.bytes} bytes; this account may upload up to ${limits.parts * PART_BYTES} bytes${limits.premium ? '' : ' (Telegram Premium doubles that)'}.`);
+        }
+      }
     }
-    await this.deps.write.checkOutgoingEntities({ accountId: plan.account, telegramUserId: plan.telegram_user_id }, plan.text, plan.entities, undefined, 'message');
-    this.entities(plan);
+    for (const [index, message] of messages.entries()) {
+      try {
+        await this.deps.write.checkOutgoingEntities({ accountId: plan.account, telegramUserId: plan.telegram_user_id }, message.text, message.entities, undefined, 'message');
+        this.entities(plan.account, message.entities);
+      } catch (err) {
+        // A refusal about one caption of an album says which one.
+        if (plan.kind === 'album' && isGatewayError(err) && err.code === 'INVALID_ARGUMENT') throw new GatewayError('INVALID_ARGUMENT', `Item ${index + 1}: ${err.message}`);
+        throw err;
+      }
+    }
     // The network checks above take time: grants may have changed meanwhile.
     chat = this.assertAccess(userId, plan);
     return chat;
   }
 
-  private request(plan: SendPlan, chat: EntityRecord, randomId: string, file?: Api.TypeInputFile): Api.messages.SendMessage | Api.messages.SendMedia {
-    const entities = this.entities(plan);
-    const replyTo = plan.reply_to !== null
+  private replyTo(plan: SendPlan): Api.InputReplyToMessage | undefined {
+    return plan.reply_to !== null
       ? new Api.InputReplyToMessage({ replyToMsgId: plan.reply_to, topMsgId: plan.topic ?? undefined })
       : plan.topic !== null ? new Api.InputReplyToMessage({ replyToMsgId: plan.topic }) : undefined;
+  }
+
+  private request(plan: SinglePlan, chat: EntityRecord, randomId: string, file?: Api.TypeInputFile): Api.messages.SendMessage | Api.messages.SendMedia {
+    const entities = this.entities(plan.account, plan.entities);
     const common = {
       peer: toInputPeer(chat), message: plan.text, randomId: bigInt(randomId), entities: entities.length ? entities : undefined,
-      silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined, replyTo, scheduleDate: plan.schedule_at ?? undefined,
+      silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined, replyTo: this.replyTo(plan), scheduleDate: plan.schedule_at ?? undefined,
     };
     if (plan.kind === 'media') {
       return new Api.messages.SendMedia({ ...common, media: uploadedMedia(plan.media, file!), invertMedia: plan.caption_above || undefined });
@@ -286,44 +313,112 @@ export class SendService {
       invertMedia: plan.link_preview.position === 'top' || undefined });
   }
 
+  /**
+   * The request of a plan, with its files uploaded first. Uploaded parts and the media Telegram makes
+   * of them are not messages: a failure here leaves nothing visible in the chat.
+   */
+  private async build(intent: IntentRecord, plan: SendPlan, chat: EntityRecord, steps: StepRecord[]): Promise<SendRequest> {
+    if (plan.kind === 'text') return this.request(plan, chat, steps[0]!.randomId);
+    const total = planMessages(plan).reduce((parts, message) => parts + Math.ceil(message.media!.bytes / PART_BYTES), 0);
+    let uploaded = 0;
+    const onPart = (): void => {
+      uploaded++;
+      // Progress for status calls, counted over every file of the plan; a lost note costs nothing.
+      if (uploaded % 8 === 0 || uploaded === total) {
+        try { this.deps.store.updateStep(intent.id, steps[0]!.step, steps[0]!.member, { evidence: { uploaded_parts: uploaded, parts: total } }); } catch { /* best effort */ }
+      }
+    };
+    if (plan.kind === 'media') return this.request(plan, chat, steps[0]!.randomId, await this.upload(intent, plan, plan.media, onPart));
+    // An album is built from media Telegram already holds: each uploaded file is first stored there without a message.
+    const held: Api.TypeInputMedia[] = [];
+    for (const [index, item] of plan.items.entries()) {
+      const file = await this.upload(intent, plan, item.media, onPart);
+      const stored = await this.deps.tg.invoke(intent.accountId, new Api.messages.UploadMedia({ peer: toInputPeer(chat), media: uploadedMedia(item.media, file) }), {
+        expectedTelegramUserId: plan.telegram_user_id, waitBudgetMs: SEND_AFTER_UPLOAD_WAIT_MS,
+        beforeInvoke: () => { this.assertNotCancelled(intent.id); this.assertAccess(intent.userId, plan); },
+      });
+      held.push(heldMedia(item.media, stored, index + 1));
+    }
+    return new Api.messages.SendMultiMedia({
+      peer: toInputPeer(chat), silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined, replyTo: this.replyTo(plan),
+      scheduleDate: plan.schedule_at ?? undefined, invertMedia: plan.caption_above || undefined,
+      multiMedia: plan.items.map((item, index) => {
+        const entities = this.entities(plan.account, item.entities);
+        return new Api.InputSingleMedia({ media: held[index]!, randomId: bigInt(steps[index]!.randomId), message: item.text, entities: entities.length ? entities : undefined });
+      }),
+    });
+  }
+
   private link(chat: EntityRecord, evidence: { messageId: number | null; namespace: string | null }): string | null {
     if (evidence.messageId === null || evidence.namespace !== 'published' || chat.kind !== 'channel') return null;
     return messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: evidence.messageId });
   }
 
-  /** Read the exact delivered ID in its own ID space and compare it with the plan. */
-  async verify(userId: string, plan: SendPlan, step: Pick<StepRecord, 'messageId' | 'namespace'>): Promise<SendOutcome> {
-    const base = { message_id: step.messageId, namespace: step.namespace, ...(plan.schedule_at !== null ? { schedule_date: plan.schedule_at } : {}) };
-    const unverified = (extra: Record<string, unknown>): SendOutcome => ({ state: 'acknowledged_unverified', result: { ...base, ...extra } });
-    if (step.messageId === null || step.namespace === null) return unverified({ reason: 'Telegram acknowledged the request without returning a message ID.' });
+  /**
+   * Read the exact delivered IDs in their own ID space and compare each message with the plan.
+   * `members` are the messages of the plan in order: one, or one per item of an album.
+   */
+  async verify(userId: string, plan: SendPlan, members: Array<Pick<StepRecord, 'messageId' | 'namespace'>>): Promise<SendOutcome> {
+    const album = plan.kind === 'album';
+    const ids = members.map(member => member.messageId);
+    const delivered = ids.filter((id): id is number => id !== null);
+    const spaces = new Set(members.filter(member => member.messageId !== null).map(member => member.namespace));
+    const namespace = spaces.size === 1 ? [...spaces][0] ?? null : null;
+    // Items of an album that came back without an ID: what exists is reported as it is, and nothing is sent again.
+    const missing = album && delivered.length > 0 ? ids.flatMap((id, index) => (id === null ? [index + 1] : [])) : [];
+    const base = { message_id: delivered[0] ?? null, ...(album ? { message_ids: ids } : {}), namespace: namespace ?? members[0]?.namespace ?? null,
+      ...(plan.schedule_at !== null ? { schedule_date: plan.schedule_at } : {}), ...(missing.length ? { missing_items: missing } : {}) };
+    const settled = (state: IntentState): IntentState => (missing.length ? 'partial' : state);
+    const unverified = (extra: Record<string, unknown>): SendOutcome => ({ state: settled('acknowledged_unverified'), result: { ...base, ...extra } });
+    if (delivered.length === 0) return unverified({ reason: 'Telegram acknowledged the request without returning a message ID.' });
+    if (namespace === null) return unverified({ reason: 'Telegram returned the items of the album in different ID spaces.' });
     // An unscheduled message that came back as a queue entry: Telegram is still processing its video and publishes it itself.
-    const processing = plan.schedule_at === null && step.namespace === 'scheduled';
+    const processing = plan.schedule_at === null && namespace === 'scheduled';
     if (plan.verify === 'receipt_only') return unverified({ reason: processing ? PROCESSING : 'receipt_only', ...(processing ? { processing_pending: true } : {}) });
     try {
       const chat = this.deps.chat(userId, plan.account, plan.chat, 'read');
       const options = { expectedTelegramUserId: plan.telegram_user_id };
-      let found: Delivered | undefined;
-      if (step.namespace === 'scheduled') {
-        const queue = await this.deps.tg.invoke(plan.account, new Api.messages.GetScheduledMessages({ peer: toInputPeer(chat), id: [step.messageId] }), options);
-        const messages = 'messages' in queue ? queue.messages : [];
-        found = messages.find((m): m is Api.Message => m.className === 'Message' && m.id === step.messageId && peerKeyOfPeer(m.peerId) === plan.chat);
+      let messages: Delivered[];
+      if (namespace === 'scheduled') {
+        const queue = await this.deps.tg.invoke(plan.account, new Api.messages.GetScheduledMessages({ peer: toInputPeer(chat), id: delivered }), options);
+        messages = ('messages' in queue ? queue.messages : []).filter((m): m is Api.Message => m.className === 'Message' && delivered.includes(m.id) && peerKeyOfPeer(m.peerId) === plan.chat);
         if (processing) {
           this.deps.chat(userId, plan.account, plan.chat, 'read');
           // The queue ID is not the ID of the post, so the published message cannot be named from here.
-          return unverified(found ? { reason: PROCESSING, processing_pending: true }
+          return unverified(messages.length ? { reason: PROCESSING, processing_pending: true }
             : { reason: 'Telegram finished processing the video and published the message under a new ID. Read the chat to see it' });
         }
       } else {
-        const page = await this.deps.history.byIds(plan.account, chat, [step.messageId], options);
-        found = (page.raw as Delivered[]).find(m => m.className === 'Message' && m.id === step.messageId);
+        const page = await this.deps.history.byIds(plan.account, chat, delivered, options);
+        messages = (page.raw as Delivered[]).filter(m => m.className === 'Message' && delivered.includes(m.id));
       }
       // Access may have been revoked while the read was in flight: never report content afterwards.
       this.deps.chat(userId, plan.account, plan.chat, 'read');
-      const link = this.link(chat, step);
-      if (!found) return unverified({ read_error: 'MESSAGE_NOT_FOUND', ...(link ? { link } : {}) });
-      const differences = planDifferences(plan, found, step.namespace);
-      if (differences.length) return unverified({ differences, ...(link ? { link } : {}) });
-      return { state: step.namespace === 'scheduled' ? 'scheduled_verified' : 'verified', result: { ...base, differences: [], ...(link ? { link } : {}) } };
+      // One link per item, in the order of message_ids: an item without an ID has none.
+      const links = ids.map(id => (id === null ? null : this.link(chat, { messageId: id, namespace })));
+      const first = links.find(link => link !== null);
+      const linked = first ? { link: first, ...(album ? { links } : {}) } : {};
+      if (messages.length === 0) return unverified({ read_error: 'MESSAGE_NOT_FOUND', ...linked });
+      const differences: string[] = [];
+      const found: Delivered[] = [];
+      ids.forEach((id, index) => {
+        if (id === null) return;
+        const message = messages.find(m => m.id === id);
+        if (!message) { differences.push(`item ${index + 1}: not found`); return; }
+        found.push(message);
+        const single = plan.kind === 'album' ? itemPlan(plan, index) : plan;
+        // Telegram marks the caption position on the messages that carry a caption.
+        const diff = planDifferences(single, message, namespace).filter(name => !(album && single.text === '' && name === 'caption_position'));
+        differences.push(...(album ? diff.map(name => `item ${index + 1}: ${name}`) : diff));
+      });
+      if (album) {
+        // The items form one album when they share a group and stand in the approved order.
+        const groups = new Set(found.map(message => message.groupedId?.toString() ?? ''));
+        if (groups.size !== 1 || groups.has('')) differences.push('grouping');
+        if (delivered.some((id, index) => index > 0 && id <= delivered[index - 1]!)) differences.push('order');
+      }
+      if (differences.length) return unverified({ differences, ...linked });
+      return { state: settled(namespace === 'scheduled' ? 'scheduled_verified' : 'verified'), result: { ...base, differences: [], ...linked } };
     } catch (err) {
       return unverified({ read_error: isGatewayError(err) ? err.code : 'UNAVAILABLE', ...(isGatewayError(err) && err.retryAfter ? { retry_after: err.retryAfter } : {}) });
     }
@@ -331,30 +426,29 @@ export class SendService {
 
   /**
    * Run a claimed intent. The caller has already moved it to `executing`, so exactly one executor
-   * exists for these steps.
+   * exists for these steps. An album is one request that creates one message per item.
    */
   async execute(intent: IntentRecord, plan: SendPlan): Promise<SendOutcome> {
     const { store } = this.deps;
-    const step = store.steps(intent.id)[0];
-    if (!step || step.state !== 'planned') {
+    const steps = store.steps(intent.id);
+    if (steps.length !== planMessages(plan).length || steps.some(step => step.state !== 'planned')) {
       return { state: 'unknown', result: { message: 'This plan has no unsent step to execute.' } };
     }
+    // Every message of the plan crosses a boundary in the same write.
+    const mark = (patch: Parameters<SendStore['updateStep']>[3]): void => store.updateSteps(intent.id, steps.map(step => ({ step: step.step, member: step.member, patch })));
     const refused = (err: unknown): SendOutcome => {
       // An unexpected error may name files of the gateway: its text goes to the log, never to the client.
       if (!isGatewayError(err)) this.deps.log.error('a send failed before submission', { intent: intent.id, error: (err as Error)?.stack ?? String(err) });
       const error = isGatewayError(err) ? err : new GatewayError('UNAVAILABLE', 'The gateway could not prepare the request (details are in its log). Nothing was sent.');
-      store.updateStep(intent.id, step.step, step.member, { state: 'not_sent', evidence: { code: error.code, telegram_code: error.telegramCode ?? null } });
+      mark({ state: 'not_sent', evidence: { code: error.code, telegram_code: error.telegramCode ?? null } });
       return { state: 'not_sent', error, result: { code: error.code, message: error.message,
         ...(error.telegramCode ? { telegram_code: error.telegramCode } : {}), ...(error.retryAfter !== undefined ? { retry_after: error.retryAfter } : {}) } };
     };
 
-    let chat: EntityRecord;
-    let request: Api.messages.SendMessage | Api.messages.SendMedia;
+    let request: SendRequest;
     try {
-      chat = await this.preflight(intent.userId, plan, 'submit');
-      // Uploaded parts are not a message: a failure here leaves nothing visible in Telegram.
-      const file = plan.kind === 'media' ? await this.upload(intent, plan, step) : undefined;
-      request = this.request(plan, chat, step.randomId, file);
+      const chat = await this.preflight(intent.userId, plan, 'submit');
+      request = await this.build(intent, plan, chat, steps);
       // Last moment to stop: the next line opens the submission.
       this.assertNotCancelled(intent.id);
     } catch (err) {
@@ -364,41 +458,44 @@ export class SendService {
     this.cancelled.delete(intent.id);
 
     // From here the request may reach Telegram: this record must exist before the network call.
-    store.updateStep(intent.id, step.step, step.member, { state: 'submitting' });
+    mark({ state: 'submitting' });
     let reply: unknown;
     try {
       reply = await this.deps.tg.invoke(intent.accountId, request, {
         write: true, singleAttempt: true, expectedTelegramUserId: plan.telegram_user_id,
         // A finished transfer is not thrown away for a busy minute of the queue: the send may wait for the next one.
-        ...(plan.kind === 'media' ? { waitBudgetMs: SEND_AFTER_UPLOAD_WAIT_MS } : {}),
+        ...(plan.kind !== 'text' ? { waitBudgetMs: SEND_AFTER_UPLOAD_WAIT_MS } : {}),
         beforeInvoke: () => { this.assertAccess(intent.userId, plan); this.checkSchedule(plan, 'submit'); },
       });
     } catch (err) {
       const duplicate = isGatewayError(err) && err.telegramCode === 'RANDOM_ID_DUPLICATE';
       if (duplicate || (isGatewayError(err) && err.outcomeUnknown) || !isGatewayError(err)) {
         // No message ID came back, so delivery is neither proven nor excluded.
-        store.updateStep(intent.id, step.step, step.member, { state: 'unknown', evidence: { code: isGatewayError(err) ? err.code : 'UNAVAILABLE', duplicate } });
-        // The message may be in the chat: count it against the daily limits as if it were.
-        this.journalWrite(intent, plan, null);
+        mark({ state: 'unknown', evidence: { code: isGatewayError(err) ? err.code : 'UNAVAILABLE', duplicate } });
+        // The messages may be in the chat: count them against the daily limits as if they were.
+        for (const _step of steps) this.journalWrite(intent, plan, null);
         return { state: 'unknown', result: { code: isGatewayError(err) ? err.code : 'UNAVAILABLE',
           message: duplicate ? 'Telegram reports this request ID as already used, without returning the message.' : 'Telegram did not return a definitive result.' } };
       }
       return refused(err);
     }
 
-    const evidence = sendEvidence(reply, step.randomId, plan.schedule_at !== null);
+    const evidence = steps.map(step => sendEvidence(reply, step.randomId, plan.schedule_at !== null));
+    // Telegram accepted the request: its messages count against the day whatever happens to the records below.
+    for (const item of evidence) this.journalWrite(intent, plan, item.messageId);
     try {
       // Persist the acknowledgement before the next network call: recovery then verifies instead of guessing.
-      store.updateStep(intent.id, step.step, step.member, { state: 'acknowledged', messageId: evidence.messageId, namespace: evidence.namespace });
+      store.updateSteps(intent.id, steps.map((step, index) => ({ step: step.step, member: step.member,
+        patch: { state: 'acknowledged' as const, messageId: evidence[index]!.messageId, namespace: evidence[index]!.namespace } })));
     } catch (err) {
       this.deps.log.error('could not journal an acknowledged send', { intent: intent.id, error: (err as Error).message });
-      throw new GatewayError('UNAVAILABLE', `Telegram accepted the message${evidence.messageId !== null ? ` as ID ${evidence.messageId}` : ''}, but the gateway could not record it. Do not send it again; check the chat.`, { outcomeUnknown: true });
+      const ids = evidence.flatMap(item => item.messageId ?? []);
+      throw new GatewayError('UNAVAILABLE', `Telegram accepted the message${ids.length ? ` as ID ${ids.join(', ')}` : ''}, but the gateway could not record it. Do not send it again; check the chat.`, { outcomeUnknown: true });
     }
-    this.journalWrite(intent, plan, evidence.messageId);
     const outcome = await this.verify(intent.userId, plan, evidence);
-    if (outcome.state !== 'acknowledged_unverified') {
+    if (outcome.state === 'verified' || outcome.state === 'scheduled_verified') {
       try {
-        store.updateStep(intent.id, step.step, step.member, { state: 'verified' });
+        mark({ state: 'verified' });
       } catch (err) {
         // The acknowledgement is already journaled; the outcome stands whether or not this note is kept.
         this.deps.log.error('could not journal a verified send', { intent: intent.id, error: (err as Error).message });
@@ -408,21 +505,16 @@ export class SendService {
   }
 
   /**
-   * Upload the approved bytes part by part and prove afterwards that what was read is what was approved.
+   * Upload the approved bytes of one file part by part and prove afterwards that what was read is what was approved.
    * Parts yield to interactive calls of the same account and get the longer deadline of file transfers.
    */
-  private async upload(intent: IntentRecord, plan: Extract<SendPlan, { kind: 'media' }>, step: StepRecord): Promise<Api.TypeInputFile> {
-    const source = await this.deps.assets.openForSend({ id: plan.media.asset, bytes: plan.media.bytes, sha256: plan.media.sha256 });
+  private async upload(intent: IntentRecord, plan: SendPlan, media: MediaSpec, onPart: () => void): Promise<Api.TypeInputFile> {
+    const source = await this.deps.assets.openForSend({ id: media.asset, bytes: media.bytes, sha256: media.sha256 });
     try {
-      const file = await uploadParts(this.deps.tg, intent.accountId, source.read, plan.media, {
+      const file = await uploadParts(this.deps.tg, intent.accountId, source.read, media, {
         expectedTelegramUserId: plan.telegram_user_id, priority: 'background', deadlineMs: 60_000,
         beforeInvoke: () => { this.assertNotCancelled(intent.id); this.assertAccess(intent.userId, plan); },
-      }, progress => {
-        // Progress for status calls; a lost note costs nothing.
-        if (progress.uploaded % 8 === 0 || progress.uploaded === progress.parts) {
-          try { this.deps.store.updateStep(intent.id, step.step, step.member, { evidence: { uploaded_parts: progress.uploaded, parts: progress.parts } }); } catch { /* best effort */ }
-        }
-      });
+      }, onPart);
       source.verify();
       return file;
     } finally {
