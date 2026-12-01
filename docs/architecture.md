@@ -101,8 +101,8 @@ Link-card edits use the same approval executor, cross-account post lock, active 
 | `sendPayload.ts`, `sendMarkup.ts` | Structured send contract: strict JSON and request schema, canonical plan and digest, idempotency keys; local Markdown/HTML compilation to text and entity ranges |
 | `sendPlan.ts`, `send.ts`, `sendCapabilities.ts` | Immutable intents, paged previews, status and restart recovery; request building, single submission, read-back comparison; on-demand reference |
 | `sendForward.ts` | Forwards and copies of existing messages: the digest of each source message, what cannot be forwarded, preview lines, comparison of a delivered message with its source and the meaning of Telegram's refusals |
-| `sendSpecial.ts` | Polls and quizzes, contacts, locations and dice: limits from the account configuration, the request media, preview lines, read-back comparison and the meaning of Telegram's refusals |
-| `assets.ts`, `mediaSniff.ts`, `sendMedia.ts` | Staging of client files: bounded chunks, digest verification, lifecycle and housekeeping; media type, dimensions and duration from bounded header parsing; presentation rules, part upload at execution and attachment read-back |
+| `sendSpecial.ts` | Polls and quizzes, contacts, locations and dice: limits from the account configuration, the request media, preview lines, read-back comparison and the meaning of Telegram's refusals; for a poll also its description and the files attached to it, to its answers and to its explanation: where each may stand, what Telegram stored for each place, and the closing date against the time of their upload |
+| `assets.ts`, `mediaSniff.ts`, `sendMedia.ts` | Staging of client files: bounded chunks, digest verification, lifecycle and housekeeping; media type, dimensions and duration from bounded header parsing; presentation rules, part upload at execution, the stored media of album items and of the files of a poll, and attachment read-back |
 | `buttons.ts` | Keyboard button type/label/URL, row/position lookup, verification fingerprint |
 | `jobs.ts` | Long-running export/index jobs, database state, restart continuation |
 

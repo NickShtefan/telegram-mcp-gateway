@@ -51,7 +51,7 @@ function deliver(req: any, change: (message: Api.Message) => void = () => undefi
     : req.peer.className === 'InputPeerSelf' ? new Api.PeerUser({ userId: bigInt(1001) })
       : req.peer.className === 'InputPeerChat' ? new Api.PeerChat({ chatId: req.peer.chatId }) : new Api.PeerChannel({ channelId: req.peer.channelId });
   const broadcast = peer.className === 'PeerChannel' && peer.channelId.toString() === String(CHANNEL);
-  const message = new Api.Message({ id, peerId: peer, date: scheduled ? req.scheduleDate : Math.floor(clock / 1000), message: req.message, out: true, post: broadcast, silent: req.silent,
+  const message = new Api.Message({ id, peerId: peer, date: scheduled ? req.scheduleDate : Math.floor(clock / 1000), message: req.message, entities: req.entities, out: true, post: broadcast, silent: req.silent,
     media: stored(req.media), ...(broadcast ? {} : { fromId: new Api.PeerUser({ userId: bigInt(1001) }) }) });
   change(message);
   (scheduled ? queue : posts).set(id, message);
@@ -227,7 +227,7 @@ describe('a poll', () => {
       [{ poll: { answers: ['Yes', ZERO_WIDTH] } }, 'Q?', 'request_json.poll.answers.1 has no visible character.'],
       [{ poll: { answers } }, String.fromCodePoint(0xe0041, 0xe0042), 'The question of a poll has no visible character.'],
       // The spelling of another API: every unknown key is named at once, with the keys that exist.
-      [{ poll: { question: 'Q?', options: ['a', 'b'] } }, undefined, 'request_json.poll: unknown key "question", "options". Keys: answers, multiple, public_voters, correct, solution, open_answers, revoting_disabled, shuffle, hide_results, subscribers_only, countries, close_in, close_at. The question of a poll is the "content" of the request.'],
+      [{ poll: { question: 'Q?', options: ['a', 'b'] } }, undefined, 'request_json.poll: unknown key "question", "options". Keys: answers, multiple, public_voters, correct, solution, description, media, solution_media, answer_media, open_answers, revoting_disabled, shuffle, hide_results, subscribers_only, countries, close_in, close_at. The question of a poll is the "content" of the request.'],
       // An error in the Markdown of the explanation says that it is there, not in the question.
       [{ poll: { answers, correct: [1], solution: '```js\nnever closed' } }, 'Q?', 'request_json.poll.solution: Markup error at line 1, column 1: This code fence is never closed'],
       [{ poll: { answers, open_answers: true, public_voters: true, correct: [1] } }, 'Q?', 'request_json.poll.open_answers does not apply to a quiz. Omit it, or omit "correct".'],
@@ -289,6 +289,47 @@ describe('a poll', () => {
     expect((await confirm(quiz)).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['correct', 'solution'] });
     gw.tg.on('messages.SendMedia', req => deliver(req, message => { message.media = undefined; }));
     expect((await confirm(await prepare({ poll: { answers: ['Yes', 'No'] } }, 'Third?'))).structured).toMatchObject({ differences: ['poll'] });
+  });
+
+  it('sends a description with a poll: the text of its message, shown and compared like any text', async () => {
+    const reply = await prepare({ poll: { answers: ['Monday', 'Friday'], description: 'Vote by **Thursday**.\nDetails: [agenda](https://example.org/agenda)' } }, 'Which day suits the release?');
+    expect(reply.isError, reply.text).toBe(false);
+    // The question and the description stand between the markers, each as it will be shown; a line of the gateway opens the description.
+    expect(reply.text).toMatch(/Question, 28 characters, as it is written, then the description shown with the poll\. They are everything between the lines <<<([0-9a-f]{6}) and \1>>>; the line "--- \1 description: \.\.\. ---" opens the description:\n<<<\1\nWhich day suits the release\?\n--- \1 description: 33 characters, 2 formatted ranges shown as HTML tags ---\nVote by <b>Thursday<\/b>\.\nDetails: <a href="https:\/\/example\.org\/agenda">agenda<\/a>\n\1>>>/);
+    const done = await confirm(reply);
+    expect(done.structured, done.text).toMatchObject({ state: 'verified', differences: [] });
+    expect(sent().message).toBe('Vote by Thursday.\nDetails: agenda');
+    expect((sent().entities as Api.TypeMessageEntity[]).map(entity => [entity.className, entity.offset, entity.length])).toEqual([['MessageEntityBold', 8, 8], ['MessageEntityTextUrl', 27, 6]]);
+    // A poll without a description sends no text, as before.
+    await confirm(await prepare({ poll: { answers: ['Yes', 'No'] } }, 'Plain?'));
+    expect(sent()).toMatchObject({ message: '' });
+    expect(sent().entities).toBeUndefined();
+    // The description is part of the request and of what is read back.
+    expect((await prepare({ poll: { answers: ['Monday', 'Friday'], description: 'Vote by Wednesday.' } }, 'Which day suits the release?')).structured).toMatchObject({ state: 'prepared' });
+    gw.tg.on('messages.SendMedia', req => deliver(req, message => { message.message = 'Vote by Friday.'; }));
+    expect((await confirm(await prepare({ poll: { answers: ['Yes', 'No'], description: 'Vote by Thursday.' } }, 'Changed?'))).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['description'] });
+    // Formatting of the description that got lost is named as such.
+    gw.tg.on('messages.SendMedia', req => deliver(req, message => { message.entities = []; }));
+    expect((await confirm(await prepare({ poll: { answers: ['Yes', 'No'], description: 'Vote by **Thursday**.' } }, 'Plain now?'))).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['description_formatting'] });
+    gw.tg.on('messages.SendMedia', req => deliver(req));
+    // The description is the text of a message that carries media: the caption limit of the account bounds it.
+    expect((await prepare({ poll: { answers: ['Yes', 'No'], description: 'd'.repeat(1024) } }, 'As long as it gets?')).isError).toBe(false);
+    expect(await refusal({ poll: { answers: ['Yes', 'No'], description: 'd'.repeat(1025) } }, 'Too long?')).toContain("The description of the poll is 1025 characters after its markup is read; this account's limit for it, the caption limit, is 1024.");
+    config.push({ key: 'caption_length_limit_default', value: 200 });
+    expect((await prepare({ poll: { answers: ['Yes', 'No'], description: `**${'d'.repeat(200)}**` } }, 'A shorter limit?')).isError).toBe(false);
+    // The limit counts characters as a reader does: an emoji is one, though it takes two units of the text.
+    expect((await prepare({ poll: { answers: ['Yes', 'No'], description: String.fromCodePoint(0x1f600).repeat(200) } }, 'Two hundred emoji?')).isError).toBe(false);
+    expect(await refusal({ poll: { answers: ['Yes', 'No'], description: String.fromCodePoint(0x1f600).repeat(201) } }, 'One more?')).toContain('The description of the poll is 201 characters');
+    expect(await refusal({ poll: { answers: ['Yes', 'No'], description: 'd'.repeat(201) } }, 'A shorter limit?')).toContain("The description of the poll is 201 characters after its markup is read; this account's limit for it, the caption limit, is 200.");
+    config.pop();
+    // Invisible characters in a description are named once, as the description's.
+    const hidden = await prepare({ poll: { answers: ['Yes', 'No'], description: `Vote${String.fromCharCode(0x200b)} now.` } }, 'Hidden?');
+    expect(hidden.text).toContain('Note: Description: Invisible characters');
+    expect(hidden.text.match(/Invisible characters/g)).toHaveLength(1);
+    // A description that shows nothing is refused, not dropped: the request would become another poll.
+    for (const empty of ['   ', '\n\n', ` ${String.fromCharCode(0x200b)} `]) expect(await refusal({ poll: { answers: ['Yes', 'No'], description: empty } }, 'Nothing to show?'), JSON.stringify(empty)).toContain('request_json.poll.description is empty. Omit it.');
+    expect(await refusal({ poll: { answers: ['Yes', 'No'], description: '```js\nnever closed' } }, 'Broken?')).toContain('request_json.poll.description: Markup error at line 1, column 1: This code fence is never closed');
+    expect((await prepare({ poll: { answers: ['Yes', 'No'], description: ' Padded. ' } }, 'Padded?')).text).toContain('Note: Description: Whitespace at the start or end was dropped: Telegram does not keep it.');
   });
 
   it('queues a scheduled poll', async () => {

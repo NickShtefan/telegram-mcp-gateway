@@ -33,7 +33,7 @@ import { openStorage } from '../../dist/storage/sqlite.js';
 const [sha, only = ''] = process.argv.slice(2);
 const SECTIONS = ['text', 'media', 'album', 'special', 'forward', 'schedule'];
 const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audio_mp3', 'video_mp4', 'video_soundless', 'animation_mp4', 'voice_opus',
-  'poll_regular', 'poll_quiz', 'poll_options', 'poll_quiz_multiple', 'poll_hidden', 'contact', 'location_venue', 'location_point', 'dice'];
+  'poll_regular', 'poll_quiz', 'poll_options', 'poll_quiz_multiple', 'poll_hidden', 'poll_described', 'poll_files', 'poll_other_files', 'quiz_file', 'quiz_file_only', 'contact', 'location_venue', 'location_point', 'dice'];
 const selected = only === '' ? SECTIONS : only.split(',');
 /** Whether a section runs, or one named row of it. */
 const section = (name, row) => selected.includes(name) || (row !== undefined && selected.includes(row));
@@ -42,7 +42,7 @@ const state = join(root, 'state');
 const channel = { handle: '@devwip', id: '-1002659288352' };
 const accountId = 'devwip_test';
 const userId = 'live_owner';
-const scenario = 'send-text-media-album-special-forward-v8';
+const scenario = 'send-text-media-album-special-forward-v9';
 const consent = { policy: 'devwip-channel-tests-v2', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 // A run that only reads the limits keeps the record of the last run that published.
 const receiptPath = join(state, only === 'limits' ? 'send-limits.json' : 'send-result.json');
@@ -182,12 +182,14 @@ try {
   const parts = new Set(['upload.SaveFilePart', 'upload.SaveBigFilePart', 'messages.UploadMedia']);
   const writes = new Set(['messages.SendMessage', 'messages.SendMedia', 'messages.SendMultiMedia', 'messages.ForwardMessages', 'messages.DeleteScheduledMessages']);
   let permitted = null;
+  /** The photos and documents Telegram stored without a message since the open step began, in the order they were stored. */
+  let storedIds = [];
   const channelOf = peer => (peer?.className === 'InputPeerChannel' || peer?.className === 'InputChannel' ? String(BigInt(String(peer.channelId)) + 1000000000000n) : '');
   /** The gateway reports a write the guard refused as an outcome it cannot know. The reason is kept and fails the run. */
   const guard = (id, request) => {
     check(id === accountId, 'Account switch refused.');
     const method = request.className;
-    check(reads.has(method) || writes.has(method) || (parts.has(method) && permitted?.upload === true && (method !== 'messages.UploadMedia' || permitted.method === 'messages.SendMultiMedia')),
+    check(reads.has(method) || writes.has(method) || (parts.has(method) && permitted?.upload === true && (method !== 'messages.UploadMedia' || permitted.method === 'messages.SendMultiMedia' || permitted.stores === true)),
       'Method outside the live scenario: ' + method);
     if (method === 'contacts.ResolveUsername') check(request.username?.toLowerCase() === channel.handle.slice(1), 'Only ' + channel.handle + ' may be resolved.');
     if (request.peer || request.channel) check(channelOf(request.peer ?? request.channel) === channel.id.slice(1), 'Request to another numeric chat refused.');
@@ -206,9 +208,13 @@ try {
       console.error('The harness refused ' + receipt.refused_by_guard.method + ': ' + receipt.refused_by_guard.reason);
       throw error;
     }
-    return realInvoke(id, request, { ...options, expectedTelegramUserId: actor.tgUserId });
+    const answer = realInvoke(id, request, { ...options, expectedTelegramUserId: actor.tgUserId });
+    // What Telegram stored for a file of the open step: the send request has to name exactly these, each in its place.
+    return request.className !== 'messages.UploadMedia' ? answer
+      : answer.then(media => { storedIds.push(String(media?.photo?.id ?? media?.document?.id ?? '')); return media; });
   };
-  const permit = (method, accept, upload = false) => { check(!permitted, 'A previous write step is still open.'); permitted = { method, accept, upload }; };
+  // `upload` allows the parts of a file while the step is open; 'stored' also allows a file to be stored without a message, as the files of a poll are.
+  const permit = (method, accept, upload = false) => { check(!permitted, 'A previous write step is still open.'); storedIds = []; permitted = { method, accept, upload: upload !== false, stores: upload === 'stored' }; };
 
   services = buildServices(runtime, { ownerToolsets: true });
   ({ server } = createMcpServer({ services, principal: services.access.principalOf(userId), toolsets: ['core', 'write'], version: 'live-' + sha.slice(0, 7), log: runtime.log }));
@@ -475,6 +481,77 @@ try {
     if (!section('special', row)) continue;
     const sent = await publish(row, content, { poll: request, silent: true }, '', 'messages.SendMedia', pollIs({ question: content, ...shape }));
     check(['verified', 'not_sent'].includes(sent.result.state), row + ' ended in doubt: ' + JSON.stringify(sent.result));
+  }
+  // A poll with a description: the text of its message, formatted like any text.
+  if (section('special', 'poll_described')) {
+    const asked = tag + ' a poll with a description';
+    const shown = 'Synthetic description of ' + marker + '.\nMore: Telegram';
+    // The description leaves with exactly its two ranges: the bold word and the link with its target.
+    const ranges = 'MessageEntityBold:0:9:,MessageEntityTextUrl:' + shown.indexOf('Telegram') + ':8:https://telegram.org/';
+    const described = await publish('poll_described', asked, { poll: { answers: ['Yes', 'No'], description: '**Synthetic** description of ' + marker + '.\nMore: [Telegram](https://telegram.org/)' }, silent: true },
+      shown, 'messages.SendMedia', r => pollIs({ question: asked, answers: ['Yes', 'No'] })(r)
+        && (r.entities ?? []).map(entity => entity.className + ':' + entity.offset + ':' + entity.length + ':' + (entity.url ?? '')).join(',') === ranges);
+    check(described.result.state === 'verified', 'poll_described was not verified: ' + JSON.stringify(described.result));
+    check(described.prepared.text.includes('description: ') && described.prepared.text.includes('<b>Synthetic</b> description of ' + marker + '.'), 'The preview does not show the description of the poll.');
+  }
+  // A poll with a picture and pictures on its answers, and a quiz with a file shown with its explanation. Each file is uploaded
+  // and stored by Telegram without a message before the one request that sends the poll.
+  /** A post of the run as Telegram returns it to the harness itself: where its files stand is not taken from the gateway's word alone. */
+  const pollOf = async id => (await tg.invoke(accountId, new Api.channels.GetMessages({ channel: toInputChannel(storage.entities.get(accountId, channel.id)), id: [new Api.InputMessageID({ id })] })))
+    .messages.find(m => m.className === 'Message' && m.id === id && peerKeyOfPeer(m.peerId) === channel.id)?.media;
+  const fileId = file => String(file?.photo?.id ?? file?.document?.id ?? '');
+  if (section('special', 'poll_files')) {
+    const asked = tag + ' a poll with files';
+    const files = [await stage('pr-live-' + marker + '-poll-cover.png', pngImage(640, 360, tag + ' poll cover'), 'png'), await stage('pr-live-' + marker + '-poll-choice.png', pngImage(320, 320, tag + ' poll choice'), 'png')];
+    // The request names the two photos Telegram stored for this step, the first with the poll and the second on the first answer, and nothing else.
+    // Telegram dropped a spoiler from every file of a poll it was asked for, so none is sent and the gateway refuses one before approval.
+    const stored = (input, at) => input?.className === 'InputMediaPhoto' && storedIds[at] !== '' && String(input.id?.id) === storedIds[at] && input.spoiler !== true;
+    check((await call('tg_send', send(asked, { poll: { answers: ['First', 'Second'], media: { media: files[0], spoiler: true } } }))).text.includes('it keeps no spoiler there'), 'A spoiler on a file of a poll was accepted for approval.');
+    const filed = await publish('poll_files', asked, { poll: { answers: ['First', 'Second'], media: files[0], answer_media: [files[1], null], description: 'Synthetic files of ' + marker }, silent: true },
+      'Synthetic files of ' + marker, 'messages.SendMedia', r => pollIs({ question: asked, answers: ['First', 'Second'], media: true })(r) && r.entities === undefined && storedIds.length === 2
+        && stored(r.media.attachedMedia, 0) && stored(r.media.poll.answers[0].media, 1) && r.media.poll.answers[1].media === undefined && r.media.solutionMedia === undefined, 'stored');
+    check(filed.result.state === 'verified', 'poll_files was not verified: ' + JSON.stringify(filed.result));
+    check(filed.prepared.text.includes('File shown with the poll: photo, "pr-live-' + marker + '-poll-cover.png"') && filed.prepared.text.includes('File of answer 1: photo,'), 'The preview does not name the files of the poll.');
+    const shown = await pollOf(filed.result.message_id);
+    check(fileId(shown?.attachedMedia) === storedIds[0] && fileId(shown?.poll?.answers?.[0]?.media) === storedIds[1] && !shown.poll.answers[1].media && !shown.results?.solutionMedia,
+      'poll_files: the delivered poll does not carry the stored photos in their places.');
+  }
+  // Files that Telegram keeps as documents: the original of a picture with the poll and a GIF, which Telegram converts, on an answer.
+  if (section('special', 'poll_other_files')) {
+    const asked = tag + ' a poll with a document and an animation';
+    const files = [await stage('pr-live-' + marker + '-poll-original.png', pngImage(480, 270, tag + ' poll original'), 'png'), await stage('pr-live-' + marker + '-poll-loop.gif', gifImage(96, 64, 3, tag + ' poll'), 'gif')];
+    const kept = (input, at) => input?.className === 'InputMediaDocument' && storedIds[at] !== '' && String(input.id?.id) === storedIds[at] && input.spoiler !== true;
+    const other = await publish('poll_other_files', asked, { poll: { answers: ['First', 'Second'], media: { media: files[0], as: 'document' }, answer_media: [files[1], null] }, silent: true },
+      '', 'messages.SendMedia', r => pollIs({ question: asked, answers: ['First', 'Second'], media: true })(r) && r.entities === undefined && storedIds.length === 2
+        && kept(r.media.attachedMedia, 0) && kept(r.media.poll.answers[0].media, 1) && r.media.poll.answers[1].media === undefined && r.media.solutionMedia === undefined, 'stored');
+    check(other.result.state === 'verified', 'poll_other_files was not verified: ' + JSON.stringify(other.result));
+    check(other.prepared.text.includes('File shown with the poll: document, "pr-live-' + marker + '-poll-original.png"') && other.prepared.text.includes('File of answer 1: animation,'), 'The preview does not name the files of the poll.');
+    const shown = await pollOf(other.result.message_id);
+    check(fileId(shown?.attachedMedia) === storedIds[0] && fileId(shown?.poll?.answers?.[0]?.media) === storedIds[1], 'poll_other_files: the delivered poll does not carry the stored documents in their places.');
+  }
+  if (section('special', 'quiz_file')) {
+    const asked = tag + ' a quiz with a file';
+    const proof = await stage('pr-live-' + marker + '-proof.png', pngImage(400, 300, tag + ' proof'), 'png');
+    const quizzed = await publish('quiz_file', asked, { poll: { answers: ['3', '4'], correct: [2], solution: 'See the picture.', solution_media: proof }, silent: true }, '', 'messages.SendMedia',
+      // The one stored photo stands with the explanation, without a spoiler; the poll and its answers carry no file and the message no text.
+      r => pollIs({ question: asked, answers: ['3', '4'], flags: ['quiz'], correct: [1], solution: 'See the picture.', media: true })(r) && r.entities === undefined && storedIds.length === 1
+        && r.media.solutionMedia?.className === 'InputMediaPhoto' && storedIds[0] !== '' && String(r.media.solutionMedia.id?.id) === storedIds[0] && r.media.solutionMedia.spoiler !== true
+        && r.media.attachedMedia === undefined && r.media.poll.answers.every(answer => answer.media === undefined), 'stored');
+    check(quizzed.result.state === 'verified', 'quiz_file was not verified: ' + JSON.stringify(quizzed.result));
+    // "verified" is also the result when Telegram returns neither the key nor the explanation: the harness sees for itself that it returned them with the file.
+    const shown = await pollOf(quizzed.result.message_id);
+    check(shown?.results?.solution === 'See the picture.' && fileId(shown.results.solutionMedia) === storedIds[0] && !shown.attachedMedia, 'quiz_file: Telegram did not return the explanation with its file to the author.');
+  }
+  // A file with the explanation of a quiz that has no explanation text: Telegram's references do not settle it. What Telegram answers is recorded.
+  if (section('special', 'quiz_file_only')) {
+    const asked = tag + ' a quiz with a file and no explanation';
+    const proof = await stage('pr-live-' + marker + '-proof-only.png', pngImage(360, 240, tag + ' proof only'), 'png');
+    const bare = await publish('quiz_file_only', asked, { poll: { answers: ['3', '4'], correct: [2], solution_media: proof }, silent: true }, '', 'messages.SendMedia',
+      r => pollIs({ question: asked, answers: ['3', '4'], flags: ['quiz'], correct: [1], media: true })(r) && r.entities === undefined && storedIds.length === 1
+        && r.media.solutionMedia?.className === 'InputMediaPhoto' && storedIds[0] !== '' && String(r.media.solutionMedia.id?.id) === storedIds[0]
+        && r.media.attachedMedia === undefined && r.media.poll.answers.every(answer => answer.media === undefined), 'stored');
+    check(['verified', 'not_sent'].includes(bare.result.state), 'quiz_file_only ended in doubt: ' + JSON.stringify(bare.result));
+    if (bare.result.state === 'verified') check(fileId((await pollOf(bare.result.message_id))?.results?.solutionMedia) === storedIds[0], 'quiz_file_only: Telegram did not return the file of the explanation.');
   }
   // The number is from the range reserved for fiction; nobody is reached by it. The vCard is shown in the preview and compared afterwards.
   const vcard = 'BEGIN:VCARD\nVERSION:3.0\nFN:PR live ' + marker + '\nNOTE:synthetic\nEND:VCARD';

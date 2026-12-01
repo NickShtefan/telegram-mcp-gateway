@@ -86,6 +86,23 @@ for (const method of ['upload.SaveFilePart', 'upload.SaveBigFilePart']) {
     return true;
   });
 }
+/** What Telegram stores for a file uploaded without a message, by the ID it gives it: the files of a poll. */
+const held = new Map<string, Api.MessageMediaPhoto | Api.MessageMediaDocument>();
+gw.tg.on('messages.UploadMedia', req => {
+  const id = bigInt(9000 + held.size);
+  const size = Buffer.concat(uploads.get(String(req.media.file?.id)) ?? []).length;
+  const kept = req.media.className === 'InputMediaUploadedPhoto'
+    ? new Api.MessageMediaPhoto({ photo: new Api.Photo({ id, accessHash: bigInt(1), fileReference: Buffer.from('fixture'), date: 1, sizes: [], dcId: 1 }) })
+    : new Api.MessageMediaDocument({ document: new Api.Document({ id, accessHash: bigInt(1), fileReference: Buffer.from('fixture'), date: 1, mimeType: req.media.mimeType, size: bigInt(size), dcId: 1, attributes: req.media.attributes }) });
+  held.set(String(id), kept);
+  return kept;
+});
+/** A stored file as a poll shows it, under the spoiler the request asked for. */
+function shownFile(input: { id: { id: unknown }; spoiler?: boolean } | undefined): Api.TypeMessageMedia | undefined {
+  const kept = input ? held.get(String(input.id.id)) : undefined;
+  if (!kept) return undefined;
+  return kept.className === 'MessageMediaPhoto' ? new Api.MessageMediaPhoto({ photo: kept.photo, spoiler: input!.spoiler }) : new Api.MessageMediaDocument({ document: kept.document, spoiler: input!.spoiler });
+}
 // The poll limits a user account has today; without them the documented defaults of ten answers and ten minutes would apply.
 gw.tg.on('help.GetAppConfig', () => ({ className: 'help.AppConfig', hash: 0, config: { className: 'JsonObject', value: [
   ['poll_answers_max', 12], ['poll_close_period_max', 2_628_000], ['poll_countries_max', 12],
@@ -103,6 +120,12 @@ gw.tg.on('messages.SendMedia', req => {
     ? new Api.MessageMediaPhoto({ spoiler: req.media.spoiler, photo: new Api.Photo({ id: bigInt(id), accessHash: bigInt(1), fileReference: Buffer.from('fixture'), date: 1, sizes: [], dcId: 1 }) })
     : new Api.MessageMediaDocument({ spoiler: req.media.spoiler, document: new Api.Document({ id: bigInt(id), accessHash: bigInt(1), fileReference: Buffer.from('fixture'),
       date: 1, mimeType: req.media.mimeType, size: bigInt(size), dcId: 1, attributes: req.media.attributes }) }));
+  if (media.className === 'MessageMediaPoll') {
+    // The files of a poll stand where the request attached them.
+    (media as { attachedMedia?: Api.TypeMessageMedia }).attachedMedia = shownFile(req.media.attachedMedia);
+    (media.results as { solutionMedia?: Api.TypeMessageMedia }).solutionMedia = shownFile(req.media.solutionMedia);
+    media.poll.answers.forEach((answer, index) => { (answer as { media?: Api.TypeMessageMedia }).media = shownFile(req.media.poll.answers[index].media); });
+  }
   posts.set(id, rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities ?? [], silent: req.silent, media, invertMedia: req.invertMedia }));
   return { className: 'UpdateShortSentMessage', id };
 });

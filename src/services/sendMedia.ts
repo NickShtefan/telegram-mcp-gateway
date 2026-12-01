@@ -235,15 +235,16 @@ type Attribute = Api.TypeDocumentAttribute;
 const find = <T extends Attribute['className']>(attributes: Attribute[], name: T) => attributes.find(a => a.className === name) as Extract<Attribute, { className: T }> | undefined;
 
 /**
- * The media of an album item: what Telegram stored for an uploaded file, named again by its ID.
- * An album cannot take an upload directly, and storing a file sends no message.
+ * The media of an album item or of a place in a poll: what Telegram stored for an uploaded file, named again by its ID.
+ * Neither an album nor a poll takes an upload directly, and storing a file sends no message. `where` names the item or the place.
  */
-export function heldMedia(spec: MediaSpec, stored: Api.TypeMessageMedia, item: number): Api.TypeInputMedia {
+export function heldMedia(spec: MediaSpec, stored: Api.TypeMessageMedia, where: string): Api.TypeInputMedia {
   const spoiler = spec.spoiler || undefined;
-  // Telegram decides what an upload becomes. An album is sent only when that is what the owner approved for the item.
+  // Telegram decides what an upload becomes. The message is sent only when that is what the owner approved for the file.
   const refuse = (kept: string): never => {
-    throw new GatewayError('TELEGRAM_ERROR', `Item ${item}: Telegram stored this file as ${kept}, not as the approved ${spec.as.replace('_', ' ')}. Nothing was sent. `
-      + 'Give the item another "as", or send the file on its own.');
+    throw new GatewayError('TELEGRAM_ERROR', `${where}: Telegram stored this file as ${kept}, not as the approved ${spec.as.replace('_', ' ')}. Nothing was sent. `
+      // An answer of a poll takes pictures and a sticker only: what Telegram keeps as a file has no place there.
+      + (where.startsWith('Item') ? 'Give the item another "as", or send the file on its own.' : /answer \d+$/.test(where) ? 'Use another file for this answer.' : 'Give the file another "as".'));
   };
   if (stored.className === 'MessageMediaPhoto' && stored.photo?.className === 'Photo') {
     if (spec.as !== 'photo') refuse('a photo');
@@ -257,7 +258,7 @@ export function heldMedia(spec: MediaSpec, stored: Api.TypeMessageMedia, item: n
     const { id, accessHash, fileReference } = stored.document;
     return new Api.InputMediaDocument({ id: new Api.InputDocument({ id, accessHash, fileReference }), spoiler });
   }
-  throw new GatewayError('UNAVAILABLE', `Item ${item}: Telegram did not return the file it stored. Nothing was sent.`);
+  throw new GatewayError('UNAVAILABLE', `${where}: Telegram did not return the file it stored. Nothing was sent.`);
 }
 
 

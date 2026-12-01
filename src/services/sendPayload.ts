@@ -21,6 +21,8 @@ export const mediaPresentations = ['photo', 'video', 'animation', 'document', 'a
 export type MediaPresentation = typeof mediaPresentations[number];
 /** What Telegram groups into one album: photos with videos, or only documents, or only audio. */
 export const albumPresentations = ['photo', 'video', 'document', 'audio'] as const;
+/** What a file attached to a poll can be shown as. An answer takes the pictures among them and a sticker; the description and the explanation take no sticker. */
+export const pollPresentations = ['photo', 'video', 'animation', 'audio', 'document', 'sticker'] as const;
 export const ALBUM_MIN = 2;
 export const ALBUM_MAX = 10;
 /** Telegram forwards up to 100 messages in one request. */
@@ -153,9 +155,11 @@ function check<T extends z.ZodType>(schema: T, data: unknown, what: string): z.i
     // The keys that exist at the place of the unknown one: of the request, or of an album item.
     const item = issue.path.length === 2 && issue.path[0] === 'album';
     const nested = issue.path.length === 1 ? NESTED_KEYS[String(issue.path[0])] : undefined;
-    const shape = item ? ALBUM_ITEM_KEYS : nested ?? (schema instanceof z.ZodObject && !issue.path.length ? Object.keys(schema.shape) : []);
+    const attachment = issue.path[0] === 'poll' && ['media', 'solution_media', 'answer_media'].includes(String(issue.path[1]));
+    const shape = item ? ALBUM_ITEM_KEYS : attachment ? POLL_ATTACHMENT_KEYS : nested ?? (schema instanceof z.ZodObject && !issue.path.length ? Object.keys(schema.shape) : []);
     // The likeliest first mistake with a poll is to write its question next to its answers.
-    const hint = issue.path[0] === 'poll' && issue.keys.includes('question') ? ' The question of a poll is the "content" of the request.' : '';
+    const hint = issue.path[0] === 'poll' && issue.keys.includes('question') ? ' The question of a poll is the "content" of the request.'
+      : attachment && issue.keys.includes('spoiler') ? ' Telegram shows the files of a poll openly: it keeps no spoiler there.' : '';
     invalid(`${path}: unknown key ${issue.keys.map(k => `"${k}"`).join(', ')}.${shape.length ? ` Keys: ${shape.join(', ')}.` : ''}${hint}`);
   }
   return invalid(`${path}: ${issue.message}.`);
@@ -197,6 +201,12 @@ const albumItemSchema = z.strictObject({
 export type AlbumItemRequest = z.infer<typeof albumItemSchema>;
 ALBUM_ITEM_KEYS.push(...Object.keys(albumItemSchema.shape));
 
+/** A staged file attached to a poll: to its description, to the explanation of a quiz or to an answer. */
+/** A file of a poll takes the options of an attachment except the spoiler: Telegram shows the files of a poll openly and drops one that is asked for. */
+const { spoiler: _noSpoiler, ...pollFileOptions } = mediaOptions;
+const pollAttachmentSchema = z.strictObject({ media: assetId, as: z.enum(pollPresentations).optional(), ...pollFileOptions });
+export type PollAttachmentRequest = z.infer<typeof pollAttachmentSchema>;
+const POLL_ATTACHMENT_KEYS = Object.keys(pollAttachmentSchema.shape);
 const moment = z.union([z.string().min(1).max(40), z.number().int().positive()]);
 /** A poll or a quiz. The question is the content of the request. */
 const pollSchema = z.strictObject({
@@ -205,6 +215,10 @@ const pollSchema = z.strictObject({
   public_voters: z.boolean().optional(),
   correct: z.array(z.number().int().min(1).max(32)).min(1).max(32).optional(),
   solution: z.string().min(1).max(1024).optional(),
+  description: z.string().min(1).max(8192).optional(),
+  media: pollAttachmentSchema.optional(),
+  solution_media: pollAttachmentSchema.optional(),
+  answer_media: z.array(pollAttachmentSchema.nullable()).min(1).max(32).optional(),
   open_answers: z.boolean().optional(),
   revoting_disabled: z.boolean().optional(),
   shuffle: z.boolean().optional(),
@@ -304,7 +318,11 @@ function checkSpecial(request: PrepareRequest, kind: SpecialKind): PrepareReques
   }
   const stray = [...MEDIA_KEYS, 'album' as const, 'format' as const, 'entities' as const, 'link_preview' as const, 'preview_size' as const, 'preview_position' as const]
     .find(key => request[key] !== undefined && !(key === 'link_preview' && request.link_preview === 'off'));
-  if (stray) invalid(`request_json.${stray} does not apply to "kind":"${kind}".`);
+  // A file of a poll is given inside the poll, with the options of that file. A key no file of a poll takes is not sent there.
+  const hint = kind !== 'poll' ? '' : POLL_ATTACHMENT_KEYS.includes(stray ?? '')
+    ? ' The files of a poll are given inside it, as poll.media, poll.solution_media and poll.answer_media, each an asset ID or an object with the options of that file.'
+    : stray === 'spoiler' ? ' Telegram shows the files of a poll openly: it keeps no spoiler there.' : '';
+  if (stray) invalid(`request_json.${stray} does not apply to "kind":"${kind}".${hint}`);
   const poll = request.poll;
   if (poll) {
     const seen = new Set<string>();
@@ -329,6 +347,17 @@ function checkSpecial(request: PrepareRequest, kind: SpecialKind): PrepareReques
     // Voters add no answers to a quiz (Bot API, allow_adding_options). That they need public voters depends on the chat and is judged there.
     if (poll.open_answers === true && poll.correct) invalid('request_json.poll.open_answers does not apply to a quiz. Omit it, or omit "correct".');
     if (poll.close_in !== undefined && poll.close_at !== undefined) invalid('request_json.poll takes one of "close_in" (a delay such as "1h") or "close_at" (a date-time), not both.');
+    if (poll.solution_media !== undefined && !poll.correct) invalid('request_json.poll.solution_media is shown with the explanation of a quiz: add "correct", for example [1].');
+    if (poll.answer_media !== undefined) {
+      if (poll.answer_media.length !== poll.answers.length) invalid(`request_json.poll.answer_media lists one entry per answer, null for an answer without a file: the poll has ${poll.answers.length} answers and the list ${poll.answer_media.length} entries.`);
+      if (poll.answer_media.every(entry => entry === null)) invalid('request_json.poll.answer_media names no file. Omit it.');
+    }
+    const files = [['media', poll.media], ['solution_media', poll.solution_media], ...(poll.answer_media ?? []).map((entry, index) => [`answer_media.${index}`, entry] as const)] as Array<[string, PollAttachmentRequest | null | undefined]>;
+    for (const [where, file] of files) if (file) checkNames(`request_json.poll.${where}`, file);
+    const assets = files.flatMap(([, file]) => (file ? [file.media] : []));
+    const twice = assets.find((asset, index) => assets.indexOf(asset) !== index);
+    if (twice) invalid(`request_json.poll names asset ${twice} twice. A staged file is attached once; for the same picture in two places, stage a copy of it under another name.`);
+
     if (poll.countries && new Set(poll.countries).size !== poll.countries.length) invalid('request_json.poll.countries names a country twice.');
   }
   if (request.contact && request.contact.first_name.trim() === '') invalid('request_json.contact.first_name is a name, not blank space.');
@@ -362,6 +391,11 @@ export function parsePrepareRequest(json: string | undefined): PrepareRequest {
   const raw = parseObject(json);
   // An item written as a bare asset ID is an item without options.
   if (Array.isArray(raw.album)) raw.album = raw.album.map(item => (typeof item === 'string' ? { media: item } : item));
+  if (raw.poll !== null && typeof raw.poll === 'object' && !Array.isArray(raw.poll)) {
+    const poll = raw.poll as Record<string, unknown>;
+    for (const key of ['media', 'solution_media']) if (typeof poll[key] === 'string') poll[key] = { media: poll[key] };
+    if (Array.isArray(poll.answer_media)) poll.answer_media = poll.answer_media.map(item => (typeof item === 'string' ? { media: item } : item));
+  }
   const request = check(prepareSchema, raw, 'request_json');
   if (request.schedule && (request.schedule.at === undefined) === (request.schedule.in === undefined)) {
     invalid('request_json.schedule takes exactly one of "at" (a date-time) or "in" (a delay such as "2h").');
@@ -561,6 +595,12 @@ export interface PollSpec {
   close_period: number | null;
   /** Unix seconds at which the poll closes, or null. */
   close_date: number | null;
+  /** A file shown with the description of the poll. The keys of files are present only when a file is attached. */
+  media?: MediaSpec;
+  /** A file shown with the explanation of a quiz. */
+  solution_media?: MediaSpec;
+  /** One entry per answer: its file, or null. */
+  answer_media?: Array<MediaSpec | null>;
 }
 export interface ContactSpec { phone: string; first_name: string; last_name: string; vcard: string }
 export interface LocationSpec {
@@ -618,6 +658,21 @@ export function planMessages(plan: SendPlan): Array<{ text: string; entities: Sp
   return [{ text: plan.text, entities: plan.entities, media: plan.kind === 'media' ? plan.media : null }];
 }
 
+/** Every file a plan uploads before its request, in the order it uploads them. */
+export function planAttachments(plan: SendPlan): MediaSpec[] {
+  if (plan.kind === 'media') return [plan.media];
+  if (plan.kind === 'album') return plan.items.map(item => item.media);
+  if (plan.kind === 'poll') return [plan.poll.media, plan.poll.solution_media, ...(plan.poll.answer_media ?? [])].filter((file): file is MediaSpec => !!file);
+  return [];
+}
+
+/** A poll with its files named by content, without the staging handles they are read from. A poll without files is returned as it is. */
+export function pollContent(poll: PollSpec): unknown {
+  const content = (file: MediaSpec) => { const { asset: _handle, ...rest } = file; return rest; };
+  return { ...poll, ...(poll.media ? { media: content(poll.media) } : {}), ...(poll.solution_media ? { solution_media: content(poll.solution_media) } : {}),
+    ...(poll.answer_media ? { answer_media: poll.answer_media.map(file => (file ? content(file) : null)) } : {}) };
+}
+
 /** Stable serialization: object keys sorted, arrays in order. */
 export function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
@@ -634,6 +689,7 @@ export function canonicalJson(value: unknown): string {
  */
 export function planDigest(plan: SendPlan): string {
   const content = ({ asset: _handle, ...media }: MediaSpec) => media;
+  if (plan.kind === 'poll') return sha256Hex(canonicalJson({ ...plan, poll: pollContent(plan.poll) }));
   if (plan.kind === 'media') return sha256Hex(canonicalJson({ ...plan, media: content(plan.media) }));
   if (plan.kind === 'album') return sha256Hex(canonicalJson({ ...plan, items: plan.items.map(item => ({ ...item, media: content(item.media) })) }));
   return sha256Hex(canonicalJson(plan));

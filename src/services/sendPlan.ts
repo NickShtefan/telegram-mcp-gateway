@@ -17,11 +17,11 @@ import { entityOf, parseSpans, type Span } from './postEntities.js';
 import type { SendOutcome, SendService } from './send.js';
 import { compileMarkup, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
 import { allowsCaption, describeMedia, mediaSpec, named, uploadMinutes } from './sendMedia.js';
-import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, labelProblem, MAX_TEXT_CONTENT, planDigest, planMessages, requestFingerprint, resolveMoment,
-  resolveSchedule, retainedSince, SEND_CONTRACT, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ContactSpec, type ForwardPlan, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
+import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, labelProblem, MAX_TEXT_CONTENT, planAttachments, planDigest, planMessages, requestFingerprint, resolveMoment,
+  pollContent, resolveSchedule, retainedSince, SEND_CONTRACT, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ContactSpec, type ForwardPlan, type PollAttachmentRequest, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
   type PrepareRequest, type SendPlan, type SpecialPlan, type TextPlan } from './sendPayload.js';
 import { breakingCharacters, describeForward, type SourceMessage, type SourceView } from './sendForward.js';
-import { describeSpecial, span, specialTexts, timedFrom } from './sendSpecial.js';
+import { blank, describeSpecial, pollFileAdvice, span, specialTexts, timedFrom } from './sendSpecial.js';
 import { httpUrl, readCard, sameCardUrl, type Size } from './webPreview.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
@@ -208,10 +208,21 @@ export class SendPlans {
       return [{ text: '', spans: [], notes: [] }];
     }
     if ((specialKinds as readonly string[]).includes(request.kind!)) {
-      // The question of a poll is its text and is taken as written; the other kinds carry no text at all.
+      // The question of a poll is its content and is taken as written; the other kinds carry no text at all.
       if (request.kind !== 'poll') { if (content !== undefined && content !== '') invalid(`A ${request.kind} carries no text. Omit content.`); }
       else if (content === undefined || content.trim() === '') invalid('op=prepare with a poll needs "content": the question.');
-      return [{ text: '', spans: [], notes: [] }];
+      const description = request.kind === 'poll' ? request.poll!.description : undefined;
+      if (description === undefined) return [{ text: '', spans: [], notes: [] }];
+      // The description of a poll is the text of its message, written in Markdown like any text.
+      try {
+        const draft = this.compose(description, { ...request, format: 'markdown' }, undefined, 'request_json.poll.description', true);
+        // A description that shows nothing is no description: dropping it silently would make another poll of the request.
+        if (blank(draft.text)) invalid('request_json.poll.description is empty. Omit it.');
+        return [{ ...draft, notes: draft.notes.map(note => `Description: ${note}`) }];
+      } catch (err) {
+        if (err instanceof GatewayError && err.code === 'INVALID_ARGUMENT' && !err.message.startsWith('request_json.')) throw new GatewayError('INVALID_ARGUMENT', `request_json.poll.description: ${err.message}`);
+        throw err;
+      }
     }
     if (request.kind !== 'album') return [this.compose(content, request, request.entities, 'request_json.entities', request.kind === 'media')];
     if (content !== undefined && content !== '' && request.album![0]!.caption !== undefined) {
@@ -263,10 +274,12 @@ export class SendPlans {
       ...(plan.silent ? ['silent'] : []), ...(plan.clear_draft ? ['clears the chat draft'] : []),
       ...(plan.verify === 'receipt_only' ? ['no read-back (receipt only)'] : []),
     ];
-    const upload = uploadMinutes(messages.flatMap(message => (message.media ? [message.media.bytes] : [])));
-    const files = plan.kind === 'album' ? 'files' : 'file';
+    const attached = planAttachments(plan);
+    const upload = uploadMinutes(attached.map(file => file.bytes));
+    const files = attached.length > 1 ? 'files' : 'file';
     // Markers the text cannot contain: they are chosen after the text was written, and drawn again should the text hold one by chance.
-    const shownTexts = [input.content ?? '', ...sources.flatMap(source => [source.facts, source.text]), ...notes];
+    // The plan as JSON holds every text, link target, name and answer the preview shows.
+    const shownTexts = [input.content ?? '', JSON.stringify(plan), ...messages.map(message => message.text), ...sources.flatMap(source => [source.facts, source.text]), ...notes];
     let mark = randomBytes(3).toString('hex');
     while (shownTexts.some(text => text.includes(mark))) mark = randomBytes(3).toString('hex');
     if (plan.kind === 'forward') {
@@ -315,9 +328,12 @@ export class SendPlans {
       ...(plan.kind === 'album' ? [`Attachments: ${messages.length}, shown in this order. The files are ${uploaded}`, ...plan.items.map((item, index) => `${index + 1}. ${describeMedia(item.media)}`)] : []),
       ...(special ? describeSpecial(special, utc, special.kind === 'poll' && special.poll.solution !== null
         ? { shown: special.poll.solution_entities.length ? renderHtml(special.poll.solution, special.poll.solution_entities) : special.poll.solution, ranges: special.poll.solution_entities.length } : null) : []),
+      ...(special && attached.length ? [`The ${files} of the poll ${attached.length > 1 ? 'are' : 'is'} ${uploaded}`] : []),
       `Options: ${options.length ? options.join('; ') : 'none'}.`,
       ...notes.map(note => `Note: ${note}`),
-      ...(special ? (special.kind === 'poll' ? [`Question, ${[...special.poll.question].length} characters, as it is written. It is everything between the lines <<<${mark} and ${mark}>>>:`]
+      ...(special ? (special.kind === 'poll' ? [text.text === ''
+        ? `Question, ${[...special.poll.question].length} characters, as it is written. It is everything between the lines <<<${mark} and ${mark}>>>:`
+        : `Question, ${[...special.poll.question].length} characters, as it is written, then the description shown with the poll. They are everything between the lines <<<${mark} and ${mark}>>>; the line "--- ${mark} description: ... ---" opens the description:`]
         : vcard ? [`vCard of the contact, ${[...vcard].length} characters, as it is written. It is everything between the lines <<<${mark} and ${mark}>>>:`] : [])
         : plan.kind === 'album'
         ? [captioned.length === 0 ? 'No captions.'
@@ -327,7 +343,7 @@ export class SendPlans {
     ].join('\n');
     if (special && special.kind !== 'poll' && !vcard) return [header];
     if (!special && captioned.length === 0) return [header];
-    const body = special?.kind === 'poll' ? special.poll.question : vcard ? vcard : plan.kind === 'album' ? captioned.map(({ message, index }) => `--- ${mark} item ${index + 1}: ${shown(message)} ---\n${html(message)}`).join('\n') : html(text);
+    const body = special?.kind === 'poll' ? `${special.poll.question}${text.text === '' ? '' : `\n--- ${mark} description: ${shown(text)} ---\n${html(text)}`}` : vcard ? vcard : plan.kind === 'album' ? captioned.map(({ message, index }) => `--- ${mark} item ${index + 1}: ${shown(message)} ---\n${html(message)}`).join('\n') : html(text);
     return this.paged(intentId, mark, header, body);
   }
 
@@ -382,6 +398,30 @@ export class SendPlans {
    * The approved form of a poll, contact, location or dice, with what was adjusted on the way. It needs
    * no network, so a request is recognized as a repeat by this form and not by how it was spelled.
    */
+  /** The files of a poll, each resolved to its staged bytes and to what it is shown as. A refusal says which file it is about. */
+  private pollFiles(input: PrepareInput): { files: Pick<PollSpec, 'media' | 'solution_media' | 'answer_media'>; notes: string[] } {
+    const poll = input.request.poll!;
+    const notes: string[] = [];
+    const one = (file: PollAttachmentRequest, where: string, answer = false): MediaSpec => {
+      const record = this.deps.send.asset(input.userId, input.accountId, file.media);
+      try {
+        const made = mediaSpec(record, file, { privateChat: false, caption: false });
+        notes.push(...made.notes.map(note => `${where}: ${note}`));
+        const hidden = describeHidden([made.spec.filename, made.spec.title ?? '', made.spec.performer ?? ''].join(''));
+        if (hidden) notes.push(`${where}, in the file name or audio tags: ${hidden}`);
+        return made.spec;
+      } catch (err) {
+        if (!(err instanceof GatewayError) || err.code !== 'INVALID_ARGUMENT') throw err;
+        throw new GatewayError('INVALID_ARGUMENT', `${where}: ${pollFileAdvice(err.message, file.media, answer)}`);
+      }
+    };
+    return { notes, files: {
+      ...(poll.media ? { media: one(poll.media, 'The file of the poll') } : {}),
+      ...(poll.solution_media ? { solution_media: one(poll.solution_media, 'The file of the explanation') } : {}),
+      ...(poll.answer_media ? { answer_media: poll.answer_media.map((file, index) => (file ? one(file, `The file of answer ${index + 1}`, true) : null)) } : {}),
+    } };
+  }
+
   private specialSpec(input: PrepareInput): { spec: PollSpec | ContactSpec | LocationSpec | string; notes: string[] } {
     const { request } = input;
     const notes: string[] = [];
@@ -409,7 +449,10 @@ export class SendPlans {
       }
       if (solution && solution.text === '') invalid('request_json.poll.solution is empty.');
       for (const note of solution?.notes ?? []) notes.push(`Explanation: ${note}`);
+      const attached = this.pollFiles(input);
+      notes.push(...attached.notes);
       return { notes, spec: {
+        ...attached.files,
         question, answers, multiple: poll.multiple === true, public_voters: poll.public_voters === true,
         quiz: poll.correct !== undefined, correct: (poll.correct ?? []).map(index => index - 1).sort((a, b) => a - b),
         solution: solution?.text ?? null, solution_entities: solution?.spans ?? [],
@@ -489,7 +532,8 @@ export class SendPlans {
     const fileOf = (index: number) => ({ sha256: staged[index]!.sha256, bytes: staged[index]!.bytes, filename: staged[index]!.filename });
     const special = (specialKinds as readonly string[]).includes(request.kind!) ? this.specialSpec(input) : null;
     const fingerprint = requestFingerprint({ account: input.accountId, telegramUserId, chat: chat.peerKey, request,
-      text: request.kind === 'album' ? '' : drafts[0]!.text, entities: request.kind === 'album' ? [] : drafts[0]!.spans, ...(special ? { special: special.spec } : {}),
+      text: request.kind === 'album' ? '' : drafts[0]!.text, entities: request.kind === 'album' ? [] : drafts[0]!.spans, // The files of a poll are part of the request by their content, not by the handle they were staged under.
+      ...(special ? { special: request.kind === 'poll' ? pollContent(special.spec as PollSpec) as PollSpec : special.spec } : {}),
       ...(request.kind === 'media' ? { file: fileOf(0) } : {}),
       ...(request.kind === 'forward' ? { forward: { source: this.source(input).chat.peerKey, ids: [...request.forward!.ids].sort((a, b) => a - b),
         copy: request.forward!.as === 'copy', drop_captions: request.forward!.drop_captions === true } } : {}),
@@ -546,12 +590,14 @@ export class SendPlans {
       : request.kind === 'media' ? { ...common, ...single, kind: 'media', media: specs[0]!, caption_above: request.caption_above === true } satisfies MediaPlan
         : { ...common, ...single, kind: 'text', link_preview: null } satisfies TextPlan);
     send.checkSchedule(plan, 'prepare');
-    if (specs.length && plan.schedule_at !== null) {
+    // Every file the plan uploads: the attachments of a message or an album, and the files of a poll.
+    const files = planAttachments(plan);
+    if (files.length && plan.schedule_at !== null) {
       // The files are uploaded between confirmation and the send request: a date inside that time can only be missed.
-      const minutes = uploadMinutes(specs.map(spec => spec.bytes));
+      const minutes = uploadMinutes(files.map(file => file.bytes));
       const needed = minutes * 60 + send.minLeadSeconds;
       if (plan.schedule_at - Math.floor(this.deps.now() / 1000) < needed) {
-        invalid(`The upload of ${specs.length > 1 ? 'these files' : 'this file'} takes about ${minutes} minutes after confirmation. Schedule the message at least ${Math.ceil(needed / 60) + 1} minutes ahead.`);
+        invalid(`The upload of ${files.length > 1 ? 'these files' : 'this file'} takes about ${minutes} minutes after confirmation. Schedule the message at least ${Math.ceil(needed / 60) + 1} minutes ahead.`);
       }
     }
     const notes = [...drafts.flatMap(draft => draft.notes), ...(special?.notes ?? []), ...attachments.flatMap((attachment, index) => (specs.length > 1 ? attachment.notes.map(note => `Item ${index + 1}: ${note}`) : attachment.notes))];
@@ -617,7 +663,7 @@ export class SendPlans {
         randomIds: [planMessages(plan).map(() => randomBytes(8).readBigInt64BE().toString())],
       });
       // The plan holds its staged files from the moment it exists: the bytes cannot be removed beneath it.
-      const gone = this.deps.holdAssets(id, specs.map(spec => spec.asset));
+      const gone = this.deps.holdAssets(id, files.map(file => file.asset));
       if (gone !== null) {
         // Thrown inside the transaction: the plan that was just written is rolled back with it.
         throw new GatewayError('NOT_FOUND', `Asset ${gone} was removed while this request was prepared. Run tg-mcp upload for the file again.`);
