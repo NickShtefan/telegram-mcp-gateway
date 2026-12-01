@@ -23,8 +23,8 @@ import { contentEdit, postApprovalResult, linkEdit, locatePost, mediaEdit, previ
 import { formatAuthor, formatDate } from '../format.js';
 import { defineTool, type ToolContext, type ToolDef } from '../tool.js';
 import { accountArg, chatArg, chatLabel, locateMessage, type MessageLocation } from './shared.js';
-import { SEND_INTENT, sendOps } from '../../services/sendPayload.js';
-import { sendApprovalResult, structuredSend } from './send.js';
+import { SEND_CANCEL, SEND_INTENT, sendOps } from '../../services/sendPayload.js';
+import { cancelApprovalResult, sendApprovalResult, structuredSend } from './send.js';
 
 const STATE_TEXT: Record<ApprovalRecord['state'], string> = {
   pending: 'waiting for a decision',
@@ -452,6 +452,7 @@ const tgConfirm = defineTool({
     }
     if (args.action === 'status' && args.text !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Status never changes the request.');
     if (before.kind === SEND_INTENT) return { ...audit, ...await sendApprovalResult(ctx, before, args) };
+    if (before.kind === SEND_CANCEL) return { ...audit, ...await cancelApprovalResult(ctx, before, args) };
     if (before.kind === LINK_EDIT || before.kind === CONTENT_EDIT || before.kind === CARD_EDIT || before.kind === MEDIA_EDIT || before.kind === SPECIAL_EDIT) return { ...audit, ...await postApprovalResult(ctx, before, args) };
     if (args.action === 'status') {
       const current = approvals.readStatus(before.id, userId);

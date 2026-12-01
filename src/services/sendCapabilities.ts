@@ -15,7 +15,7 @@ const INDEX = [
   `Kinds in this build: ${sendKinds.join(', ')} (parts: several messages under one approval). op=capabilities with request_json {"kind":"..."} returns one kind; add chat for limits and rights there.`,
   'op=prepare: chat, content (the text) and optional request_json (a JSON object written as a string; unknown keys are refused). Returns the preview.',
   'A long preview continues with op=preview and request_json {"intent_id":"in_...","page":1}. The approval_id arrives with the last page; then tg_confirm.',
-  'op=status with request_json {"intent_id":"in_..."} reads the state and re-checks a delivered message. It never sends.',
+  'op=status with request_json {"intent_id":"in_..."} reads the state and re-checks a delivered message. It never sends. op=cancel_scheduled with the same prepares, for an approval of its own, to take it out of the schedule queue.',
   'Files: run "tg-mcp upload --client <codex|claude|cursor|hermes|opencode|openclaw> <file>..." in a shell, naming the client you run in; it prints one asset ID (as_...) per file for "kind":"media" or "album" and for the files of a poll. op=upload_status lists the staged files, or one with request_json {"asset_id":"as_..."}; op=upload_abort removes one.',
   'Omit the legacy text, reply_to and link_preview arguments whenever op is set.',
 ].join('\n');

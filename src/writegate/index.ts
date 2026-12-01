@@ -20,7 +20,8 @@ import type { EntityRecord } from '../storage/port.js';
 import { SqliteStorage } from '../storage/sqlite.js';
 import { DEFAULT_PARTS_MAX, DEFAULT_SCHEDULE_LEAD_SECONDS } from '../core/config.js';
 import { SendService } from '../services/send.js';
-import { SEND_INTENT } from '../services/sendPayload.js';
+import { SendCancel, type CancelPlan } from '../services/sendCancel.js';
+import { SEND_CANCEL, SEND_INTENT } from '../services/sendPayload.js';
 import { SendPlans } from '../services/sendPlan.js';
 import { join } from 'node:path';
 import { AssetService } from '../services/assets.js';
@@ -37,6 +38,7 @@ export interface WriteGate {
   special: SpecialPostService;
   /** Structured publishing: immutable intents, their previews and delivery journal. */
   sendPlans: SendPlans;
+  sendCancel: SendCancel;
   send: SendService;
   sendStore: SendStore;
   /** Files staged by clients for publishing. */
@@ -82,7 +84,8 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
   const media = new PostMediaService({ write, history:deps.history, store, home:runtime.config.home, tg:runtime.tg,
     chat:(userId, target) => chatOf({userId},target.accountId,target.chatKey,'read') });
   const special = new SpecialPostService({write,tg:runtime.tg,store,now,
-    chat:(userId,target)=>chatOf({userId},target.accountId,target.chatKey,'read')});
+    chat:(userId,target)=>chatOf({userId},target.accountId,target.chatKey,'read'),
+    queueEntryMoves:(accountId,chatKey,entry,until)=>new SendStore(storage, now).keepEntryUntil(accountId,chatKey,entry,until)});
   approvals.register(SPECIAL_EDIT,approval=>special.execute(approval.userId,approval.payload as unknown as SpecialPlan,approval.id));
   approvals.register(MEDIA_EDIT, approval => media.execute(approval.userId,approval.payload as unknown as MediaPlan,approval.id));
 
@@ -167,22 +170,32 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
       if (!profileCanWrite(userId)) throw new GatewayError('ACCESS_DENIED', 'This profile is read-only.');
     },
   });
+  const accountLabel = (accountId: string): string => {
+    const account = storage.accounts.get(accountId);
+    return `account ${accountId}${account?.username ? ` (@${account.username})` : ''}`;
+  };
   const sendStore = new SendStore(storage, now);
   const send = new SendService({ tg: runtime.tg, store: sendStore, journal: store, write, history: deps.history, profileCanWrite, now, assets,
     chat: (userId, accountId, chatKey, action) => chatOf({ userId }, accountId, chatKey, action),
     mentionUser: (accountId, id) => storage.entities.get(accountId, id),
     minLeadSeconds: runtime.config.scheduleMinLeadSeconds ?? DEFAULT_SCHEDULE_LEAD_SECONDS, log: log.child('send') });
-  const sendPlans = new SendPlans({ partsMax: runtime.config.sendPartsMax ?? DEFAULT_PARTS_MAX, send, store: sendStore, approvals, tg: runtime.tg, history: deps.history, now, log: log.child('send'),
+  // Assigned below: both need what the other one knows, and neither is used before both exist.
+  let sendCancel!: SendCancel;
+  const sendPlans = new SendPlans({ healCancellation: (userId, intentId) => sendCancel.heal(userId, intentId), partsMax: runtime.config.sendPartsMax ?? DEFAULT_PARTS_MAX, send, store: sendStore, approvals, tg: runtime.tg, history: deps.history, now, log: log.child('send'),
     transaction: fn => storage.transaction(fn),
     hasAccount: (userId, accountId) => storage.accounts.hasAccess(userId, accountId),
     holdAssets: (intentId, assetIds) => assetStore.hold(intentId, assetIds),
     assetsDelivered: intentId => assets.delivered(assetStore.assetsOf(intentId)),
-    accountLabel: accountId => {
-      const account = storage.accounts.get(accountId);
-      return `account ${accountId}${account?.username ? ` (@${account.username})` : ''}`;
-    } });
+    accountLabel });
   // The approval carries identifiers only; the plan and its text cannot be replaced at confirmation.
   approvals.register(SEND_INTENT, approval => sendPlans.execute(approval.id, approval.userId));
+  sendCancel = new SendCancel({ store: sendStore, approvals, tg: runtime.tg, now, log: log.child('send'), profileCanWrite,
+    transaction: fn => storage.transaction(fn), executed: userId => store.listApprovals(userId, ['executed']).filter(approval => approval.kind === SEND_CANCEL),
+    // The lock that edits of the queue take: neither can change an entry the other has just checked.
+    withQueueLock: (chatKey, entries, work) => write.withPostLocks(`${chatKey}/scheduled`, entries, work),
+    own: (userId, intentId) => sendPlans.own(intentId, userId),
+    chat: (userId, accountId, chatKey, action) => chatOf({ userId }, accountId, chatKey, action), accountLabel });
+  approvals.register(SEND_CANCEL, approval => sendCancel.execute(approval.id, approval.userId, approval.payload as unknown as CancelPlan));
 
-  return { store, approvals, write, media, special, sendPlans, send, sendStore, assets };
+  return { store, approvals, write, media, special, sendPlans, send, sendCancel, sendStore, assets };
 }

@@ -7,7 +7,8 @@ import { rawChannel, rawUser } from '../../__tests__/helpers/fakeTg.js';
 import { GatewayError } from '../../core/errors.js';
 import { writePrivateMode } from '../../policy/scopes.js';
 import { NAMESPACE_MS, namespaceOf } from '../../services/sendPayload.js';
-import { INTENT_QUOTA, paginate } from '../../services/sendPlan.js';
+import { paginate } from '../../services/previewPages.js';
+import { INTENT_QUOTA } from '../../services/sendPlan.js';
 
 const CHANNEL = 500;
 const CHANNEL_KEY = '-1000000000500';

@@ -86,7 +86,7 @@ export function breakingCharacters(text: string): string | null {
 }
 
 /** A value of the source on a line the gateway writes: quoted, so that it can neither end the line nor change how it reads. */
-function quote(value: string | null | undefined): string {
+export function quote(value: string | null | undefined): string {
   return [...JSON.stringify(value ?? '')].map(character => {
     const code = character.codePointAt(0)!;
     return disguises(code) ? `(U+${code.toString(16).toUpperCase().padStart(4, '0')})` : character;
@@ -112,7 +112,7 @@ interface Attachment {
 const place = (geo: { lat?: number; long?: number } | null | undefined): string => `${(geo?.lat ?? 0).toFixed(6)}, ${(geo?.long ?? 0).toFixed(6)}`;
 
 /** The attachment of a message, or what it holds that this build cannot show for approval. */
-function attachmentOf(media: Media): Attachment | { unshown: string } {
+export function attachmentOf(media: Media): Attachment | { unshown: string } {
   switch (media?.className) {
     case undefined: case 'MessageMediaEmpty': return { word: null, identity: '', facts: [] };
     // The card is made of a link in the text and may still be loading in the new message: it is shown, not compared.
@@ -167,7 +167,7 @@ function attachmentOf(media: Media): Attachment | { unshown: string } {
   }
 }
 
-const peerName = (peer: Peer): string | null => (peer?.channelId !== undefined ? `channel ${String(peer.channelId)}` : peer?.chatId !== undefined ? `group ${String(peer.chatId)}`
+export const peerName = (peer: Peer): string | null => (peer?.channelId !== undefined ? `channel ${String(peer.channelId)}` : peer?.chatId !== undefined ? `group ${String(peer.chatId)}`
   : peer?.userId !== undefined ? `user ${String(peer.userId)}` : null);
 
 /** Who wrote a message, which is whom the origin line of its forward names. A post of a channel is the channel's. */
@@ -180,12 +180,12 @@ function author(message: ForwardedMessage): string[] {
 }
 
 /** Who a forwarded message names as its origin when the source message is itself a forward. */
-function firstSender(header: NonNullable<ForwardedMessage['fwdFrom']>): string {
+export function firstSender(header: NonNullable<ForwardedMessage['fwdFrom']>): string {
   return [peerName(header.fromId) ?? (header.fromName ? `a sender shown as ${quote(header.fromName)}` : 'a hidden sender'), ...(header.postAuthor ? [`signed ${quote(header.postAuthor)}`] : [])].join(', ');
 }
 
 /** Ranges a stranger wrote can be shown as tags when they lie inside the text, sit properly inside each other and name nothing that disguises a line. */
-function showable(spans: Span[], units: number): boolean {
+export function showable(spans: Span[], units: number): boolean {
   const ends: number[] = [];
   for (const span of [...spans].sort((a, b) => a.offset - b.offset || b.length - a.length)) {
     const end = span.offset + span.length;

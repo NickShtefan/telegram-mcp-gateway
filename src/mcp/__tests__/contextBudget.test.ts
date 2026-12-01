@@ -37,7 +37,7 @@ describe('context cost of connecting to the gateway', () => {
     const tools = await writer.tools();
     const send = tools.find(tool => tool.name === 'tg_send')!;
     // The reference of each message kind is served by op=capabilities, not carried in the catalog.
-    expect(bytes(send)).toBeLessThanOrEqual(1_800);
+    expect(bytes(send)).toBeLessThanOrEqual(1_830);
     expect(JSON.stringify(send)).not.toMatch(/tg-spoiler|formatted_date|idempotency/);
     // File bytes never travel through MCP: the catalog offers no operation that hands out an upload route.
     expect(JSON.stringify(send)).not.toMatch(/upload_prepare|\/upload/);
@@ -53,7 +53,7 @@ describe('context cost of connecting to the gateway', () => {
     const kind = await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"text"}' });
     expect(index.text).toContain('kind=text: one message.');
     // Each ceiling sits a few percent above the measured size, so a reference that grows is noticed.
-    expect(bytes(index.text)).toBeLessThanOrEqual(3_290);
+    expect(bytes(index.text)).toBeLessThanOrEqual(3_400);
     expect(bytes(kind.text)).toBeLessThanOrEqual(2_100);
     // The media reference is fetched only by a session that sends a file.
     expect(index.text).not.toContain('kind=media: one message');

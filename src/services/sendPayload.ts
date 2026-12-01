@@ -12,7 +12,9 @@ import type { Span } from './postEntities.js';
 export const SEND_CONTRACT = 1;
 /** Approval kind of a structured send. Its payload carries identifiers only, never content. */
 export const SEND_INTENT = 'send_intent';
-export const sendOps = ['prepare', 'preview', 'status', 'capabilities', 'upload_status', 'upload_abort'] as const;
+/** Approval kind of a cancellation. It carries the queue entries the owner was shown, each with a digest of what was shown. */
+export const SEND_CANCEL = 'send_cancel';
+export const sendOps = ['prepare', 'preview', 'status', 'cancel_scheduled', 'capabilities', 'upload_status', 'upload_abort'] as const;
 export type SendOp = typeof sendOps[number];
 export const sendKinds = ['text', 'media', 'album', 'poll', 'contact', 'location', 'dice', 'forward', 'parts'] as const;
 export type SendKind = typeof sendKinds[number];

@@ -12,6 +12,7 @@ import { PART_BYTES, UPLOAD_PARTS_PER_MINUTE } from '../../services/sendMedia.js
 import { parseAssetRequest, parseCapabilitiesRequest, parseLookupRequest, parsePrepareRequest, SEND_CONTRACT, type SendOp } from '../../services/sendPayload.js';
 import { describeAsset } from '../../transport/upload.js';
 import { journaledParts } from '../../services/send.js';
+import { cancellationOf, cancellationState, cancellationView, describeCancellation, type Cancellation, type CancelPlan } from '../../services/sendCancel.js';
 import { describeOutcome, INTENT_STATE_TEXT, outcomeError, partIds, type PreviewPage } from '../../services/sendPlan.js';
 import type { EntityRecord } from '../../storage/port.js';
 import type { IntentRecord, IntentState, StepRecord } from '../../writegate/sendStore.js';
@@ -67,7 +68,7 @@ function pageOutput(operation: SendOp, page: PreviewPage): ToolOutput {
   };
 }
 
-const SETTLED: IntentState[] = ['verified', 'scheduled_verified', 'acknowledged_unverified', 'partial', 'unknown', 'not_sent'];
+const SETTLED: IntentState[] = ['verified', 'scheduled_verified', 'acknowledged_unverified', 'partial', 'unknown', 'not_sent', 'cancelled'];
 /** States in which Telegram holds at least one message of the plan. */
 const DELIVERED: IntentState[] = ['verified', 'scheduled_verified', 'acknowledged_unverified', 'partial'];
 
@@ -101,10 +102,13 @@ function intentOutput(operation: SendOp, intent: IntentRecord, lead: string, now
     text: [`${lead} intent ${intent.id} (tg_send v${intent.contract}, kind=${intent.kind}, digest ${intent.digest.slice(0, 12)}): ${stateLine(intent, now, steps)}`, ...extra].join('\n'),
     structuredContent: markers(operation, intent, {
       ...(intent.approvalId ? { approval_id: intent.approvalId } : {}),
-      ...(typeof result.message_id === 'number' ? { message_id: result.message_id, namespace: result.namespace } : {}),
-      // An album: one ID per item in the order of the plan, null for an item Telegram returned no ID for.
-      ...(Array.isArray(result.message_ids) ? { message_ids: result.message_ids } : {}),
-      ...(Array.isArray(result.missing_items) ? { missing_items: result.missing_items } : {}),
+      // Once a cancellation was attempted, queue IDs stand only in its record, which says what became of each.
+      ...(result.cancellation ? { cancellation: cancellationView(result.cancellation as Cancellation) } : {
+        ...(typeof result.message_id === 'number' ? { message_id: result.message_id, namespace: result.namespace } : {}),
+        // An album: one ID per item in the order of the plan, null for an item Telegram returned no ID for.
+        ...(Array.isArray(result.message_ids) ? { message_ids: result.message_ids } : {}),
+        ...(Array.isArray(result.missing_items) ? { missing_items: result.missing_items } : {}),
+      }),
       // A plan of several parts: the state and the IDs of each part in order, and the part that stopped the ones after it.
       ...(Array.isArray(result.parts) ? { parts: result.parts }
         : intent.kind === 'parts' && intent.state === 'executing' && steps.some(step => step.state !== 'planned') ? { parts: journaledParts(steps, true) } : {}),
@@ -204,6 +208,14 @@ export async function structuredSend(ctx: ToolContext, args: SendArgs): Promise<
 
   if (args.chat !== undefined || args.content !== undefined) invalid(`op=${args.op} takes request_json with "intent_id" only.`);
   const lookup = parseLookupRequest(args.request_json);
+  if (args.op === 'cancel_scheduled') {
+    if (lookup.digest !== undefined) invalid('op=cancel_scheduled takes "intent_id", and "page" for the pages after the first.');
+    const shown = await ctx.services.writeGate.sendCancel.prepare(userId, lookup.intent_id, lookup.page ?? 0, destinationLabel, args.account === undefined ? undefined : ctx.account(args.account));
+    const { intent, approval, entries, page, pages } = shown;
+    return { accountId: intent.accountId, peerKey: intent.chatKey, text: shown.text,
+      structuredContent: markers('cancel_scheduled', intent, { entries, page, pages, all_pages_issued: approval !== null,
+        ...(approval ? { approval_id: approval.id, expires_at: Math.floor(approval.expiresAt / 1000) } : {}) }) };
+  }
   if (args.op === 'preview') return pageOutput('preview', sendPlans.preview(userId, lookup.intent_id, lookup.page, lookup.digest));
   if (lookup.page !== undefined) invalid('op=status takes no page.');
   const { intent, steps } = await sendPlans.status(userId, lookup.intent_id);
@@ -279,4 +291,47 @@ export async function sendApprovalResult(ctx: ToolContext, before: ApprovalRecor
     throw new GatewayError((typeof result.code === 'string' ? result.code : 'UNAVAILABLE') as GatewayErrorCode, `Nothing was sent: ${cause}`);
   }
   return intentOutput('status', record?.intent ?? planned, 'Recorded state of', now);
+}
+
+/** `tg_confirm` for the approval of a cancellation: approve it, or read what became of it. */
+export async function cancelApprovalResult(ctx: ToolContext, before: ApprovalRecord, args: { action?: string; text?: string }): Promise<ToolOutput> {
+  const { approvals, sendCancel, sendPlans } = ctx.services.writeGate;
+  const userId = ctx.principal.userId;
+  if (args.text !== undefined) invalid('A cancellation has no text to replace. Confirm it as it was shown, or reject it.');
+  const plan = before.payload as unknown as CancelPlan;
+  /** The approval in a word, and the record of the request, which holds what is known of every entry. */
+  const recorded = async (lead: string, approval: ApprovalRecord): Promise<ToolOutput> => {
+    let intent: IntentRecord | undefined;
+    // The record is replaced when the same message was scheduled again after its cancellation.
+    try { ({ intent } = await sendPlans.status(userId, plan.intentId)); } catch (err) { if (!(err instanceof GatewayError && err.code === 'NOT_FOUND')) throw err; }
+    const record = intent?.result?.cancellation as Cancellation | undefined;
+    const said = (approval.result?.outcomes as Cancellation['entries'] | undefined) ?? null;
+    const what = record ? describeCancellation(record) : said ? describeCancellation(cancellationOf(plan, said))
+      : approval.state === 'executing' ? 'It is being executed. Read it again in a moment; do not confirm it again.'
+        : approval.state === 'pending' ? 'It waits for the decision of the owner.'
+          : approval.state === 'failed' ? `It cancelled nothing: ${String(approval.result?.message ?? approval.result?.error ?? 'it failed')}` : 'Nothing was cancelled.';
+    return { accountId: before.accountId, peerKey: plan.chatKey, text: `${lead} cancellation ${approval.id} of intent ${plan.intentId} (${approval.state}): ${what}`,
+      structuredContent: markers('cancel_scheduled', intent, { intent_id: plan.intentId, approval_id: approval.id, approval_state: approval.state,
+        ...(record ?? said ? { cancellation: cancellationView(record ?? cancellationOf(plan, said!)) } : {}) }) };
+  };
+  if (args.action === 'status') return recorded('Status of', approvals.readStatus(before.id, userId));
+  if (before.state !== 'pending') return recorded('Nothing was done by this call. Recorded outcome of', before);
+  const after = await approvals.confirm(before.id, userId);
+  // What the execution of this call learned is the best evidence: it does not depend on what storage kept afterwards.
+  const outcomes = sendCancel.takeOutcome(before.id);
+  if (outcomes) {
+    const all = outcomes.every(item => item.outcome === 'cancelled');
+    let intent: IntentRecord | undefined;
+    try { intent = sendPlans.own(plan.intentId, userId); } catch { /* Told from what is known here. */ }
+    // The record of the request also covers its other entries. Should it lack what this call learned, that is added here.
+    const of = cancellationOf(plan, outcomes, intent?.result?.cancellation as Cancellation | undefined);
+    return { accountId: before.accountId, peerKey: plan.chatKey, text: `${all ? 'Done' : 'Confirmed, with another outcome'}: ${describeCancellation(of)}`,
+      structuredContent: markers('cancel_scheduled', intent, { intent_id: plan.intentId, approval_id: before.id, state: cancellationState(of), cancellation: cancellationView(of) }) };
+  }
+  if (after.state === 'failed') {
+    const result = after.result ?? {};
+    throw new GatewayError((typeof result.code === 'string' ? result.code : 'UNAVAILABLE') as GatewayErrorCode, String(result.message ?? result.error ?? 'The cancellation failed. Call op=cancel_scheduled again to see what is left.'), {
+      retryAfter: typeof result.retry_after === 'number' ? result.retry_after : undefined, outcomeUnknown: result.outcome_unknown === true });
+  }
+  return recorded('State of', after);
 }

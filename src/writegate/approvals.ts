@@ -103,6 +103,11 @@ export class Approvals {
     return this.store.listApprovals(userId, ['pending', 'executing']).find(a => a.kind === kind && a.expiresAt > this.now() && match(a.payload)) ?? null;
   }
 
+  /** Requests of one kind that wait for a decision or are being executed, newest first. */
+  waiting(userId: string, kind: string): ApprovalRecord[] {
+    return this.store.listApprovals(userId, ['pending', 'executing']).filter(a => a.kind === kind && (a.state === 'executing' || a.expiresAt > this.now()));
+  }
+
   /** Looks up a user request. Another user's request is indistinguishable from a missing one. */
   status(id: string, userId: string): ApprovalRecord {
     const approval = this.store.getApproval(id);
