@@ -10,7 +10,7 @@ import { hidingCharacters } from '../policy/envelope.js';
 import type { EntityRecord } from '../storage/port.js';
 import { coverageEntities } from './postEntities.js';
 import { entityFingerprints } from './linkEdit.js';
-import { describeMedia, mediaDifferences } from './sendMedia.js';
+import { describeMedia, mediaDifferences, named } from './sendMedia.js';
 import type { LocationSpec, MediaSpec, PollSpec, SpecialPlan } from './sendPayload.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
@@ -181,7 +181,7 @@ export function pollFileProblem(poll: PollSpec): string | null {
     const allowed = answer === undefined ? ['photo', 'video', 'animation', 'audio', 'document'] : ['photo', 'video', 'animation', 'sticker'];
     // A WebP or WebM file is a document unless the request says it is a sticker.
     const sticker = answer !== undefined && file.as === 'document' && /^(?:image\/webp|video\/webm)$/.test(file.mime) ? ` Write the entry as {"media":"${file.asset}","as":"sticker"}.` : '';
-    if (!allowed.includes(file.as)) return `${where} is ${/^[aeiou]/.test(file.as) ? 'an' : 'a'} ${file.as.replace('_', ' ')}; ${answer === undefined ? 'a poll and its explanation take' : 'an answer takes'} ${allowed.join(', ').replace(/, ([^,]*)$/, ' or $1')}.${sticker}`;
+    if (!allowed.includes(file.as)) return `${where} is ${named(file.as)}; ${answer === undefined ? 'a poll and its explanation take' : 'an answer takes'} ${allowed.join(', ').replace(/, ([^,]*)$/, ' or $1')}.${sticker}`;
     if (file.ttl_seconds !== null) return `${where} cannot self-destruct.`;
   }
   return null;

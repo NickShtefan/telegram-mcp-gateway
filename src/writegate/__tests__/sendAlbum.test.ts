@@ -233,7 +233,7 @@ describe('what may share an album', () => {
 
     const rule = 'An album takes photos and videos together, or only documents, or only audio files.';
     expect(await refusal({ album: [image, pdf] })).toContain(`Item 1 is a photo and item 2 is a document. ${rule}`);
-    expect(await refusal({ album: [pdf, tune] })).toContain(`Item 1 is a document and item 2 is an audio. ${rule}`);
+    expect(await refusal({ album: [pdf, tune] })).toContain(`Item 1 is a document and item 2 is an audio file. ${rule}`);
     // What Telegram shows on its own cannot be an album item.
     const loop = await stage(gif(3), 'loop.gif');
     expect(await refusal({ album: [image, loop] })).toContain(`Item 2 is an animation. ${rule} Send an animation on its own, or give the item "as":"document" for an album of files.`);
@@ -253,7 +253,7 @@ describe('what may share an album', () => {
     // Neither answer sends the model to a place where the key is refused again.
     expect(await refusal({ album: [a, b], ttl_seconds: 5 })).toContain('An album has no ttl_seconds: a self-destruct timer applies to one photo or video sent on its own.');
     expect(await refusal({ album: [a, { media: b, ttl_seconds: 5 }] }))
-      .toContain('request_json.album.1: unknown key "ttl_seconds". Keys: media, as, caption, entities, spoiler, filename, mime, title, performer, width, height, duration.');
+      .toContain('request_json.album.1: unknown key "ttl_seconds". Keys: media, as, caption, entities, spoiler, filename, mime, title, performer, width, height, duration, cover, start_at.');
     expect(await refusal({ album: [a, { media: b, text: 'Second' }] })).toContain('unknown key "text". Keys: media, as, caption,');
     expect(await refusal({ album: [a, b], link_preview: 'auto' })).toContain('An album carries no link card. Omit link_preview.');
     expect(await refusal({ kind: 'media', album: [a, b] })).toContain('request_json.album belongs to "kind":"album".');

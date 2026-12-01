@@ -407,12 +407,12 @@ describe('files of a poll', () => {
     for (const stray of [{ ttl_seconds: 5 }, { caption_above: true }]) expect(await refusal({ answers: A }, stray), json(stray)).not.toContain('given inside it');
     expect(await refusal({ answers: A }, { media: picture })).toContain('request_json.media does not apply to "kind":"poll". The files of a poll are given inside it, as poll.media, poll.solution_media and poll.answer_media, each an asset ID or an object with the options of that file.');
     // An answer takes a picture or a sticker; the poll and its explanation take no sticker.
-    expect(await refusal({ answers: A, answer_media: [tune, null] })).toContain('The file of answer 1 is an audio; an answer takes photo, video, animation or sticker.');
+    expect(await refusal({ answers: A, answer_media: [tune, null] })).toContain('The file of answer 1 is an audio file; an answer takes photo, video, animation or sticker.');
     const asDocument = await refusal({ answers: A, answer_media: [null, { media: paper, as: 'document' }] });
     expect(asDocument).toContain('The file of answer 2 is a document; an answer takes photo, video, animation or sticker.');
     expect(asDocument).not.toContain('sticker"}');
     // The rule is applied to every file, not to the first one.
-    expect(await refusal({ answers: A, answer_media: [picture, tune] })).toContain('The file of answer 2 is an audio; an answer takes photo, video, animation or sticker.');
+    expect(await refusal({ answers: A, answer_media: [picture, tune] })).toContain('The file of answer 2 is an audio file; an answer takes photo, video, animation or sticker.');
     const wave = await stage(Buffer.concat([Buffer.from([0x1f, 0x8b, 0x08]), randomBytes(3000)]), 'wave.tgs');
     expect(await refusal({ answers: A, media: { media: wave, as: 'sticker' } })).toContain('The file of the poll is a sticker; a poll and its explanation take photo, video, animation, audio or document.');
     expect(await refusal({ answers: A, correct: [1], solution_media: { media: wave, as: 'sticker' } })).toContain('The file of the explanation is a sticker; a poll and its explanation take photo, video, animation, audio or document.');
@@ -531,7 +531,7 @@ describe('files of a poll', () => {
     const kinds: Array<[string, Record<string, unknown>, string]> = [
       ['sendVideos', { answers: A, media: clip }, 'The file of the poll is a video, and this group'],
       ['sendGifs', { answers: A, answer_media: [loop, null] }, 'The file of answer 1 is an animation, and this group'],
-      ['sendAudios', { answers: A, media: tune }, 'The file of the poll is an audio, and this group'],
+      ['sendAudios', { answers: A, media: tune }, 'The file of the poll is an audio file, and this group'],
       ['sendStickers', { answers: A, answer_media: [null, { media: wave, as: 'sticker' }] }, 'The file of answer 2 is a sticker, and this group'],
       ['sendDocs', { answers: A, correct: [1], media: picture, solution_media: { media: paper, as: 'document' } }, 'The file of the explanation is a document, and this group'],
     ];

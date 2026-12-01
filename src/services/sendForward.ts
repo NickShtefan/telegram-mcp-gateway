@@ -18,6 +18,8 @@ type Text = { text?: string | null } | null | undefined;
 type Peer = { className?: string; userId?: unknown; chatId?: unknown; channelId?: unknown } | null | undefined;
 type Media = {
   className?: string; ttlSeconds?: unknown; spoiler?: unknown; attachedMedia?: unknown;
+  /** A Live Photo and the video that moves it; the cover of a video and the second it starts at. */
+  livePhoto?: unknown; video?: { id?: unknown; size?: unknown } | null | boolean; videoCover?: { id?: unknown } | null; videoTimestamp?: number | null;
   photo?: { id?: unknown } | null;
   document?: { id?: unknown; mimeType?: string; size?: unknown; attributes?: Array<{ className?: string; roundMessage?: unknown; voice?: unknown; fileName?: string }> } | null;
   poll?: { id?: unknown; quiz?: unknown; closed?: unknown; publicVoters?: unknown; multipleChoice?: unknown; question?: Text; answers?: Array<{ text?: Text; media?: unknown }> } | null;
@@ -115,7 +117,12 @@ function attachmentOf(media: Media): Attachment | { unshown: string } {
     case undefined: case 'MessageMediaEmpty': return { word: null, identity: '', facts: [] };
     // The card is made of a link in the text and may still be loading in the new message: it is shown, not compared.
     case 'MessageMediaWebPage': return { word: null, identity: '', facts: media.webpage?.url ? [`link card ${quote(media.webpage.url)}`] : [] };
-    case 'MessageMediaPhoto': return { word: 'photo', identity: `photo:${String(media.photo?.id ?? '')}`, facts: media.spoiler === true ? ['under a spoiler'] : [] };
+    case 'MessageMediaPhoto': {
+      // A Live Photo is a photo with a video that moves it: the video is content of its own, named and compared like the photo.
+      const moving = media.livePhoto === true && media.video !== null && typeof media.video === 'object' ? media.video : null;
+      return { word: moving ? 'Live Photo' : 'photo', identity: `photo:${String(media.photo?.id ?? '')}${moving ? `+motion:${String(moving.id ?? '')}` : ''}`,
+        facts: [...(moving ? [`moving by a video of ${String(moving.size ?? 0)} bytes`] : []), ...(media.spoiler === true ? ['under a spoiler'] : [])] };
+    }
     case 'MessageMediaDocument': {
       const attributes = media.document?.attributes ?? [];
       const has = (name: string) => attributes.find(attribute => attribute.className === name);
@@ -123,8 +130,12 @@ function attachmentOf(media: Media): Attachment | { unshown: string } {
         : has('DocumentAttributeVideo') ? (has('DocumentAttributeAnimated') ? 'animation' : has('DocumentAttributeVideo')!.roundMessage === true ? 'video note' : 'video')
           : has('DocumentAttributeAnimated') ? 'animation' : has('DocumentAttributeAudio') ? (has('DocumentAttributeAudio')!.voice === true ? 'voice message' : 'audio') : 'file';
       const name = has('DocumentAttributeFilename')?.fileName;
-      return { word, identity: `document:${String(media.document?.id ?? '')}`,
-        facts: [...(name ? [`named ${quote(name)}`] : []), `type ${quote(media.document?.mimeType ?? '')}`, `${String(media.document?.size ?? 0)} bytes`, ...(media.spoiler === true ? ['under a spoiler'] : [])] };
+      // The cover of a video and the second it starts at belong to what the message shows: both are named and compared.
+      const cover = media.videoCover ? `+cover:${String(media.videoCover.id ?? '')}` : '';
+      const start = media.videoTimestamp ? `+start:${media.videoTimestamp}` : '';
+      return { word, identity: `document:${String(media.document?.id ?? '')}${cover}${start}`,
+        facts: [...(name ? [`named ${quote(name)}`] : []), `type ${quote(media.document?.mimeType ?? '')}`, `${String(media.document?.size ?? 0)} bytes`,
+          ...(cover ? ['with a cover picture of its own'] : []), ...(start ? [`starts to play at second ${media.videoTimestamp}`] : []), ...(media.spoiler === true ? ['under a spoiler'] : [])] };
     }
     case 'MessageMediaPoll': {
       const poll = media.poll;

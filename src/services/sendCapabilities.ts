@@ -43,6 +43,7 @@ const KINDS: Record<SendKind, string> = {
     'filename: display name of a document, audio, video or animation. mime: type of a document or audio file when the detected one is wrong. title, performer: audio tags.',
     'width, height, duration (seconds): only for a file that does not state them; a video, animation or video note needs all three. A GIF takes none.',
     'ttl_seconds: 1 to 60, a self-destructing photo or video in a private chat with a person; it cannot be scheduled.',
+    'cover: asset ID of a JPEG or PNG shown for a video before it plays. start_at: the second at which a video starts to play. motion: asset ID of an MP4 or MOV that makes a photo a Live Photo.',
     'Caption: format and entities as in kind=text, up to the account caption limit. A video note and a sticker take no caption. There is no link_preview.',
     'reply_to, quote, topic, silent, clear_draft, schedule, verify and idempotency_key work as in kind=text.',
     'The file reaches Telegram only after tg_confirm, at about 24 MiB per minute; the preview states the time. When that outlasts the call, tg_confirm answers "Confirmed and still running": read the result with op=status and do not confirm again. tg_confirm action=reject stops an upload.',
@@ -50,7 +51,7 @@ const KINDS: Record<SendKind, string> = {
   ].join('\n'),
   album: [
     'kind=album: 2 to 10 staged files as one grouped post. Each item becomes a message with its own ID. Stage the files with tg-mcp upload as for kind=media. request_json keys:',
-    'album: the items in the order shown (required; it also selects this kind). An item is an asset ID, or an object {"media":"as_...", ...} with its own as, caption, spoiler, filename, mime, title, performer, width, height, duration, meaning what they mean in kind=media.',
+    'album: the items in the order shown (required; it also selects this kind). An item is an asset ID, or an object {"media":"as_...", ...} with its own as, caption, spoiler, filename, mime, title, performer, width, height, duration, cover, start_at, meaning what they mean in kind=media.',
     'Groups Telegram accepts: photos and videos together, or only documents, or only audio files. "as" is photo, video, document or audio. A GIF animation, voice message, video note or sticker goes on its own.',
     'content is the caption of the first item (or give "caption" in that item, not both). One caption in an album of photos and videos shows under the whole album; with several, each shows when its item is opened. Documents and audio show each caption below its file.',
     'caption_above: true puts the caption above an album of photos and videos. format applies to every caption; with "plain" an item takes its own "entities", also for a first caption written in content.',

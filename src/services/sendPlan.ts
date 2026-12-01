@@ -16,7 +16,7 @@ import type { HistoryService } from './history.js';
 import { entityOf, parseSpans, type Span } from './postEntities.js';
 import type { SendOutcome, SendService } from './send.js';
 import { compileMarkup, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
-import { allowsCaption, describeMedia, mediaSpec, named, uploadMinutes } from './sendMedia.js';
+import { allowsCaption, companionSpec, describeMedia, mediaSpec, named, uploadMinutes } from './sendMedia.js';
 import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, labelProblem, MAX_TEXT_CONTENT, planAttachments, planDigest, planMessages, requestFingerprint, resolveMoment,
   pollContent, resolveSchedule, retainedSince, SEND_CONTRACT, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ContactSpec, type ForwardPlan, type PollAttachmentRequest, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
   type PrepareRequest, type SendPlan, type SpecialPlan, type TextPlan } from './sendPayload.js';
@@ -333,7 +333,7 @@ export class SendPlans {
       `To: ${input.destination}. From: ${this.deps.accountLabel(plan.account)}, Telegram ID ${plan.telegram_user_id}.`,
       plan.schedule_at === null ? `When: ${upload > 1 ? `after confirmation and the upload of the ${files}, about ${upload} minutes` : 'immediately after confirmation'}. Result: ${result}.`
         : `When: scheduled for ${utc(plan.schedule_at)} UTC${hostTime(plan.schedule_at)}. Result: ${queued}.`,
-      ...(plan.kind === 'media' ? [`Attachment: ${describeMedia(plan.media)}. The file is ${uploaded}`] : []),
+      ...(plan.kind === 'media' ? [`Attachment: ${describeMedia(plan.media)}. ${attached.length > 1 ? 'The files are' : 'The file is'} ${uploaded}`] : []),
       ...(plan.kind === 'album' ? [`Attachments: ${messages.length}, shown in this order. The files are ${uploaded}`, ...plan.items.map((item, index) => `${index + 1}. ${describeMedia(item.media)}`)] : []),
       ...(special ? describeSpecial(special, utc, special.kind === 'poll' && special.poll.solution !== null
         ? { shown: special.poll.solution_entities.length ? renderHtml(special.poll.solution, special.poll.solution_entities) : special.poll.solution, ranges: special.poll.solution_entities.length } : null) : []),
@@ -544,7 +544,15 @@ export class SendPlans {
     // A staged file is identified by its content: staging the same bytes again is the same request.
     const staged = request.kind === 'album' ? request.album!.map(item => send.asset(input.userId, input.accountId, item.media))
       : request.kind === 'media' ? [send.asset(input.userId, input.accountId, request.media!)] : [];
-    const fileOf = (index: number) => ({ sha256: staged[index]!.sha256, bytes: staged[index]!.bytes, filename: staged[index]!.filename });
+    // The cover of a video and the moving part of a Live Photo are staged files of their own, named by the file they belong to.
+    const naming: Array<{ cover?: string; motion?: string }> = request.kind === 'album' ? request.album! : request.kind === 'media' ? [request] : [];
+    const seconds = naming.map(item => ({
+      cover: item.cover === undefined ? undefined : send.asset(input.userId, input.accountId, item.cover),
+      motion: item.motion === undefined ? undefined : send.asset(input.userId, input.accountId, item.motion),
+    }));
+    const content = (record: { sha256: string; bytes: number } | undefined) => (record ? { sha256: record.sha256, bytes: record.bytes } : undefined);
+    const fileOf = (index: number) => ({ sha256: staged[index]!.sha256, bytes: staged[index]!.bytes, filename: staged[index]!.filename,
+      ...(seconds[index]!.cover ? { cover: content(seconds[index]!.cover) } : {}), ...(seconds[index]!.motion ? { motion: content(seconds[index]!.motion) } : {}) });
     const special = (specialKinds as readonly string[]).includes(request.kind!) ? this.specialSpec(input) : null;
     const fingerprint = requestFingerprint({ account: input.accountId, telegramUserId, chat: chat.peerKey, request,
       text: request.kind === 'album' ? '' : drafts[0]!.text, entities: request.kind === 'album' ? [] : drafts[0]!.spans, // The files of a poll are part of the request by their content, not by the handle they were staged under.
@@ -570,7 +578,19 @@ export class SendPlans {
         }
       })
       : request.kind === 'media' ? [mediaSpec(staged[0]!, request, { privateChat, caption: drafts[0]!.text !== '' })] : [];
-    const specs = attachments.map(attachment => attachment.spec);
+    const specs = attachments.map((attachment, index) => {
+      const where = request.kind === 'album' ? `Item ${index + 1}: ` : '';
+      // The second file is what it is: a picture for a cover, a video for the moving part. A refusal names the item and the role.
+      const second = (role: 'cover' | 'motion') => {
+        const record = seconds[index]![role];
+        if (!record) return {};
+        try { return { [role]: companionSpec(record, role) }; } catch (err) {
+          if (err instanceof GatewayError && err.code === 'INVALID_ARGUMENT') throw new GatewayError('INVALID_ARGUMENT', `${where}${err.message}`);
+          throw err;
+        }
+      };
+      return { ...attachment.spec, ...second('cover'), ...second('motion') };
+    });
     for (const [index, spec] of specs.entries()) {
       if (drafts[index]!.text !== '' && !allowsCaption(spec.as)) invalid(`A ${spec.as.replace('_', ' ')} takes no caption. Omit content.`);
     }
@@ -619,6 +639,10 @@ export class SendPlans {
     for (const [index, spec] of specs.entries()) {
       const hidden = describeHidden([spec.filename, spec.title ?? '', spec.performer ?? ''].join(''));
       if (hidden) notes.push(`${specs.length > 1 ? `Item ${index + 1}: in` : 'In'} the file name or audio tags: ${hidden}`);
+      for (const [role, second] of [['the cover', spec.cover], ['the moving part', spec.motion]] as const) {
+        const unseen = second ? describeHidden(second.filename) : null;
+        if (unseen) notes.push(`${specs.length > 1 ? `Item ${index + 1}: in` : 'In'} the file name of ${role}: ${unseen}`);
+      }
     }
     if (plan.kind === 'poll' && plan.schedule_at !== null && (special!.spec as PollSpec).close_period !== null) {
       notes.push(`close_in runs from the publication of a scheduled poll: it closes ${span((special!.spec as PollSpec).close_period!)} after ${utc(plan.schedule_at)} UTC.`);

@@ -226,6 +226,41 @@ describe('a forward', () => {
     expect(callsOf('messages.Forward').length).toBe(cases.length + 1);
   });
 
+  it('shows and compares the cover of a video, the second it starts at and the moving part of a Live Photo', async () => {
+    const video = (id: number, size: number) => new Api.Document({ id: bigInt(id), accessHash: bigInt(1), fileReference: Buffer.from('r'), date: 1, dcId: 2, mimeType: 'video/mp4', size: bigInt(size),
+      attributes: [new Api.DocumentAttributeVideo({ w: 320, h: 240, duration: 12 }), new Api.DocumentAttributeFilename({ fileName: 'clip.mp4' })] });
+    const picture = (id: number) => photo(id).photo!;
+    put(SOURCE, 140, { message: 'It moves', media: new Api.MessageMediaPhoto({ photo: picture(41), livePhoto: true, video: video(42, 7000) }) });
+    put(SOURCE, 141, { message: 'Covered', media: new Api.MessageMediaDocument({ document: video(43, 5000), video: true, videoCover: picture(44), videoTimestamp: 3 }) });
+    const reply = await prepare({ ids: [140, 141] });
+    expect(reply.isError, reply.text).toBe(false);
+    // What moves a Live Photo, and what a video shows before it plays and where it starts, is content the owner approves.
+    expect(reply.text).toMatch(/item 1: message 140[^\n]*, Live Photo, moving by a video of 7000 bytes, /);
+    expect(reply.text).toMatch(/item 2: message 141[^\n]*video[^\n]*5000 bytes[^\n]*with a cover picture of its own[^\n]*starts to play at second 3/);
+    expect((await confirm(reply)).structured).toMatchObject({ state: 'verified', differences: [] });
+    // A still photo in place of the Live Photo, another moving part, a video without its cover, with another one or with another second are not the source.
+    const cases: Array<[number, (message: Api.Message) => void]> = [
+      [140, message => { message.media = new Api.MessageMediaPhoto({ photo: picture(41) }); }],
+      [140, message => { message.media = new Api.MessageMediaPhoto({ photo: picture(41), livePhoto: true, video: video(99, 7000) }); }],
+      [141, message => { message.media = new Api.MessageMediaDocument({ document: video(43, 5000), video: true, videoTimestamp: 3 }); }],
+      [141, message => { message.media = new Api.MessageMediaDocument({ document: video(43, 5000), video: true, videoCover: picture(98), videoTimestamp: 3 }); }],
+      [141, message => { message.media = new Api.MessageMediaDocument({ document: video(43, 5000), video: true, videoCover: picture(44), videoTimestamp: 5 }); }],
+      [141, message => { message.media = new Api.MessageMediaDocument({ document: video(43, 5000), video: true, videoCover: picture(44) }); }],
+    ];
+    for (const [index, [id, change]] of cases.entries()) {
+      gw.tg.on('messages.ForwardMessages', req => forward(req, change));
+      const done = await confirm(await prepare({ ids: [id], as: 'copy' }, { idempotency_key: `changed-${index}` }));
+      expect(done.structured, String(index)).toMatchObject({ state: 'acknowledged_unverified', differences: ['item 1: attachment'] });
+    }
+    // A source that gains a cover after the preview is no longer the approved one.
+    gw.tg.on('messages.ForwardMessages', req => forward(req));
+    put(SOURCE, 142, { message: 'Plain video', media: new Api.MessageMediaDocument({ document: video(45, 5000), video: true }) });
+    const plain = await prepare({ ids: [142] });
+    expect(plain.text).not.toContain('cover picture');
+    (chats.get(SOURCE)!.get(142)!.media as Api.MessageMediaDocument).videoCover = picture(46);
+    expect((await confirm(plain)).text).toContain('Message 142 of the source chat changed since the preview.');
+  });
+
   it('keeps an album an album, and refuses a part of one with the messages that complete it', async () => {
     for (const id of [140, 141, 142]) put(SOURCE, id, { message: id === 140 ? 'Three charts' : '', media: photo(id), groupedId: bigInt(555) });
     expect(await refusal({ ids: [140, 141] })).toContain('Message 140 belongs to an album with message 142. List all messages of the album so that it stays one, or leave the whole album out.');

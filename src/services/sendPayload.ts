@@ -159,7 +159,8 @@ function check<T extends z.ZodType>(schema: T, data: unknown, what: string): z.i
     const shape = item ? ALBUM_ITEM_KEYS : attachment ? POLL_ATTACHMENT_KEYS : nested ?? (schema instanceof z.ZodObject && !issue.path.length ? Object.keys(schema.shape) : []);
     // The likeliest first mistake with a poll is to write its question next to its answers.
     const hint = issue.path[0] === 'poll' && issue.keys.includes('question') ? ' The question of a poll is the "content" of the request.'
-      : attachment && issue.keys.includes('spoiler') ? ' Telegram shows the files of a poll openly: it keeps no spoiler there.' : '';
+      : attachment && issue.keys.includes('spoiler') ? ' Telegram shows the files of a poll openly: it keeps no spoiler there.'
+        : item && issue.keys.includes('motion') ? ' A Live Photo is sent on its own, not in an album.' : '';
     invalid(`${path}: unknown key ${issue.keys.map(k => `"${k}"`).join(', ')}.${shape.length ? ` Keys: ${shape.join(', ')}.` : ''}${hint}`);
   }
   return invalid(`${path}: ${issue.message}.`);
@@ -191,21 +192,28 @@ const mediaOptions = {
   width: z.number().int().positive().max(100_000).optional(),
   height: z.number().int().positive().max(100_000).optional(),
   duration: z.number().int().nonnegative().max(86_400 * 7).optional(),
+  // A second staged file that belongs to the first: the cover of a video, or the moving part of a Live Photo.
+  cover: assetId.optional(),
+  motion: assetId.optional(),
+  start_at: z.number().int().positive().max(86_400 * 7).optional(),
 };
-/** One file of an album, with its own presentation and caption. */
+/** The keys of an attachment that name or need a second file, or a place in a video. A file of a poll takes none of them. */
+const COMPANION_KEYS = ['cover', 'motion', 'start_at'] as const;
+/** One file of an album, with its own presentation and caption. A Live Photo is sent on its own, so an item names no moving part. */
+const { motion: _alone, ...albumItemOptions } = mediaOptions;
 const albumItemSchema = z.strictObject({
   media: assetId,
   as: z.enum(albumPresentations).optional(),
   caption: z.string().min(1).max(32_768).optional(),
   entities: z.array(entitySchema).max(200).optional(),
-  ...mediaOptions,
+  ...albumItemOptions,
 });
 export type AlbumItemRequest = z.infer<typeof albumItemSchema>;
 ALBUM_ITEM_KEYS.push(...Object.keys(albumItemSchema.shape));
 
 /** A staged file attached to a poll: to its description, to the explanation of a quiz or to an answer. */
 /** A file of a poll takes the options of an attachment except the spoiler: Telegram shows the files of a poll openly and drops one that is asked for. */
-const { spoiler: _noSpoiler, ...pollFileOptions } = mediaOptions;
+const { spoiler: _noSpoiler, cover: _noCover, motion: _noMotion, start_at: _noStart, ...pollFileOptions } = mediaOptions;
 const pollAttachmentSchema = z.strictObject({ media: assetId, as: z.enum(pollPresentations).optional(), ...pollFileOptions });
 export type PollAttachmentRequest = z.infer<typeof pollAttachmentSchema>;
 const POLL_ATTACHMENT_KEYS = Object.keys(pollAttachmentSchema.shape);
@@ -297,13 +305,28 @@ const prepareSchema = z.strictObject({
 });
 export type PrepareRequest = z.infer<typeof prepareSchema>;
 /** Options of one attachment: the keys a media request and an album item share. */
-export type MediaOptions = Pick<PrepareRequest, 'spoiler' | 'caption_above' | 'filename' | 'mime' | 'title' | 'performer' | 'width' | 'height' | 'duration' | 'ttl_seconds'> & { as?: MediaPresentation };
-const MEDIA_KEYS = ['media', 'as', 'spoiler', 'caption_above', 'filename', 'mime', 'title', 'performer', 'width', 'height', 'duration', 'ttl_seconds'] as const;
+export type MediaOptions = Pick<PrepareRequest, 'spoiler' | 'caption_above' | 'filename' | 'mime' | 'title' | 'performer' | 'width' | 'height' | 'duration' | 'ttl_seconds' | 'cover' | 'motion' | 'start_at'> & { as?: MediaPresentation };
+const MEDIA_KEYS = ['media', 'as', 'spoiler', 'caption_above', 'filename', 'mime', 'title', 'performer', 'width', 'height', 'duration', 'ttl_seconds', ...COMPANION_KEYS] as const;
 /** Kinds that carry no file and no text of their own: a key of the same name holds what they send. */
 export const specialKinds = ['poll', 'contact', 'location', 'dice'] as const;
 export type SpecialKind = typeof specialKinds[number];
 /** Keys that describe one file: in an album they belong to an item, not to the request. */
-const ITEM_KEYS = ['media', 'as', 'spoiler', 'filename', 'mime', 'title', 'performer', 'width', 'height', 'duration'] as const;
+const ITEM_KEYS = ['media', 'as', 'spoiler', 'filename', 'mime', 'title', 'performer', 'width', 'height', 'duration', ...COMPANION_KEYS] as const;
+
+/** The staged file one attachment names in two of its roles, with those roles, or null. */
+function sameAssetTwice(file: { media?: string; cover?: string; motion?: string }): { asset: string; roles: string } | null {
+  const roles = [['the file itself', file.media], ['its cover', file.cover], ['its moving part', file.motion]].filter((role): role is [string, string] => role[1] !== undefined);
+  for (const [index, [name, asset]] of roles.entries()) {
+    const other = roles.slice(index + 1).find(role => role[1] === asset);
+    if (other) return { asset, roles: `${name} and ${other[0]}` };
+  }
+  return null;
+}
+
+/** Every staged file one attachment names: itself, its cover and its moving part. A file is attached once. */
+function assetsOf(file: { media?: string; cover?: string; motion?: string }): string[] {
+  return [file.media, file.cover, file.motion].filter((asset): asset is string => asset !== undefined);
+}
 
 function checkNames(what: string, value: { filename?: string; title?: string; performer?: string }): void {
   const name = value.filename === undefined ? null : fileNameProblem(value.filename);
@@ -430,18 +453,32 @@ export function parsePrepareRequest(json: string | undefined): PrepareRequest {
     if (request.album !== undefined) invalid('request_json.album belongs to "kind":"album".');
     if (request.media === undefined) invalid('"kind":"media" needs "media": the asset ID printed by tg-mcp upload.');
     checkNames('request_json', request);
+    const twice = sameAssetTwice(request);
+    if (twice) invalid(`request_json names asset ${twice.asset} twice: ${twice.roles} are two staged files.`);
     if (request.ttl_seconds !== undefined && request.schedule) invalid('Self-destructing media cannot be scheduled.');
     return { ...request, kind };
   }
   if (request.album === undefined) invalid(`"kind":"album" needs "album": ${ALBUM_MIN} to ${ALBUM_MAX} asset IDs, or objects such as {"media":"as_...","caption":"..."}.`);
   if (request.ttl_seconds !== undefined) invalid('An album has no ttl_seconds: a self-destruct timer applies to one photo or video sent on its own.');
+  // A Live Photo is sent on its own: its key is not pointed into an item, where it would be refused again.
+  if (request.motion !== undefined) invalid('request_json.motion makes one photo a Live Photo, which is sent on its own and not in an album. Omit "motion", or send the photo with "kind":"media".');
   const stray = ITEM_KEYS.find(key => request[key] !== undefined);
   if (stray) invalid(`request_json.${stray} describes one file: in an album it goes into the item, for example {"media":"as_...","${stray === 'media' ? 'caption' : stray}":...}.`);
   if (request.entities) invalid('request_json.entities describes one caption: in an album it goes into the item, next to its "caption".');
   const seen = new Set<string>();
+  /** Every staged file the album has named so far, with the item that named it. */
+  const used = new Map<string, number>();
   for (const [index, item] of request.album.entries()) {
     if (seen.has(item.media)) invalid(`request_json.album.${index}: asset ${item.media} is already item ${[...seen].indexOf(item.media) + 1}. Each item is a file of its own.`);
     seen.add(item.media);
+    const own = sameAssetTwice(item);
+    if (own) invalid(`request_json.album.${index} names asset ${own.asset} twice: ${own.roles} are two staged files.`);
+    for (const asset of assetsOf(item)) {
+      // The upload helper returns the same asset for the same bytes under the same name: a second use needs a copy under another name.
+      if (used.has(asset)) invalid(`request_json.album.${index}: asset ${asset} is already named by item ${used.get(asset)! + 1}. A staged file is attached once; for the same picture in two places, stage a copy of it under another name.`);
+      used.set(asset, index);
+    }
+
     checkNames(`request_json.album.${index}`, item);
     if (item.entities && request.format !== 'plain') invalid(`request_json.album.${index}.entities needs "format":"plain". Markdown and HTML carry their own formatting.`);
     // The caption of the first item may be written in content, so its ranges may stand without a caption here.
@@ -572,6 +609,12 @@ export interface MediaSpec {
   title: string | null;
   performer: string | null;
   ttl_seconds: number | null;
+  /** The cover of a video: a photo of its own, stored by Telegram before the video is sent. The key is present only when a cover is set. */
+  cover?: MediaSpec;
+  /** The moving part of a Live Photo: a video of its own, stored by Telegram before the photo is sent. Present only for a Live Photo. */
+  motion?: MediaSpec;
+  /** The second at which the video starts to play, when one is set. */
+  start_at?: number;
 }
 
 /** One message with one attachment; `text` and `entities` are its caption. */
@@ -678,8 +721,10 @@ export function planMessages(plan: SendPlan): Array<{ text: string; entities: Sp
 
 /** Every file a plan uploads before its request, in the order it uploads them. */
 export function planAttachments(plan: SendPlan): MediaSpec[] {
-  if (plan.kind === 'media') return [plan.media];
-  if (plan.kind === 'album') return plan.items.map(item => item.media);
+  // The cover of a video and the moving part of a Live Photo are stored before the file they belong to.
+  const withCompanions = (media: MediaSpec): MediaSpec[] => [...(media.cover ? [media.cover] : []), ...(media.motion ? [media.motion] : []), media];
+  if (plan.kind === 'media') return withCompanions(plan.media);
+  if (plan.kind === 'album') return plan.items.flatMap(item => withCompanions(item.media));
   if (plan.kind === 'poll') return [plan.poll.media, plan.poll.solution_media, ...(plan.poll.answer_media ?? [])].filter((file): file is MediaSpec => !!file);
   return [];
 }
@@ -706,7 +751,8 @@ export function canonicalJson(value: unknown): string {
  * it is read from is left out, so staging the same bytes again does not make a different plan.
  */
 export function planDigest(plan: SendPlan): string {
-  const content = ({ asset: _handle, ...media }: MediaSpec) => media;
+  // A file is what it holds, also the cover or the moving part that belongs to another file.
+  const content = ({ asset: _handle, cover, motion, ...media }: MediaSpec): unknown => ({ ...media, ...(cover ? { cover: content(cover) } : {}), ...(motion ? { motion: content(motion) } : {}) });
   if (plan.kind === 'poll') return sha256Hex(canonicalJson({ ...plan, poll: pollContent(plan.poll) }));
   if (plan.kind === 'media') return sha256Hex(canonicalJson({ ...plan, media: content(plan.media) }));
   if (plan.kind === 'album') return sha256Hex(canonicalJson({ ...plan, items: plan.items.map(item => ({ ...item, media: content(item.media) })) }));
@@ -716,6 +762,9 @@ export function planDigest(plan: SendPlan): string {
 /** Longest `content` accepted for one text message before it is compiled: the text limit with room for markup. */
 export const MAX_TEXT_CONTENT = 32_768;
 
+/** A staged file by its content, with the content of the cover or the moving part it names. */
+export interface StagedFile { sha256: string; bytes: number; filename: string; cover?: { sha256: string; bytes: number }; motion?: { sha256: string; bytes: number } }
+
 /**
  * Identity of a request as the client wrote it, computed before any Telegram call. Two calls with
  * the same fingerprint ask for the same thing even when their resolved plans differ, for example
@@ -723,9 +772,9 @@ export const MAX_TEXT_CONTENT = 32_768;
  */
 export function requestFingerprint(input: { account: string; telegramUserId: string; chat: string; text: string; entities: Span[]; request: PrepareRequest;
   /** The staged file by content: staging the same bytes again is the same request. */
-  file?: { sha256: string; bytes: number; filename: string };
+  file?: StagedFile;
   /** The items of an album in order, each with its file by content and its compiled caption. */
-  album?: Array<{ file: { sha256: string; bytes: number; filename: string }; text: string; entities: Span[] }>;
+  album?: Array<{ file: StagedFile; text: string; entities: Span[] }>;
   /** The poll, contact, location or dice in its approved form: two spellings of one message are one request. */
   special?: PollSpec | ContactSpec | LocationSpec | string;
   /** The source chat by its numeric key and the messages in the order of that chat. */
@@ -741,7 +790,9 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
     schedule: !r.schedule ? null : r.schedule.in !== undefined ? { in: delaySeconds(r.schedule.in) } : { at: resolveSchedule(r.schedule, 0) },
     media: r.media === undefined ? null : { sha256: input.file?.sha256 ?? null, bytes: input.file?.bytes ?? null, as: r.as ?? null, spoiler: r.spoiler === true,
       caption_above: r.caption_above === true, filename: r.filename ?? input.file?.filename ?? null, mime: r.mime ?? null, title: r.title ?? null,
-      performer: r.performer ?? null, width: r.width ?? null, height: r.height ?? null, duration: r.duration ?? null, ttl_seconds: r.ttl_seconds ?? null },
+      performer: r.performer ?? null, width: r.width ?? null, height: r.height ?? null, duration: r.duration ?? null, ttl_seconds: r.ttl_seconds ?? null,
+      // Present only when the request names them, so the fingerprint of every other request is what it was.
+      cover: input.file?.cover, motion: input.file?.motion, start_at: r.start_at },
     // Present only for a poll, contact, location or dice, so the fingerprint of every other request is what it was.
     special: input.special,
     // Present only for a forward, for the same reason.
@@ -750,7 +801,8 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
       const staged = input.album?.[index];
       return { sha256: staged?.file.sha256 ?? null, bytes: staged?.file.bytes ?? null, text: staged?.text ?? '', entities: staged?.entities ?? [], as: item.as ?? null,
         spoiler: item.spoiler === true, filename: item.filename ?? staged?.file.filename ?? null, mime: item.mime ?? null, title: item.title ?? null,
-        performer: item.performer ?? null, width: item.width ?? null, height: item.height ?? null, duration: item.duration ?? null };
+        performer: item.performer ?? null, width: item.width ?? null, height: item.height ?? null, duration: item.duration ?? null,
+        cover: staged?.file.cover, start_at: item.start_at };
     }) },
   }));
 }
