@@ -183,7 +183,8 @@ try {
   const writes = new Set(['messages.SendMessage', 'messages.SendMedia', 'messages.SendMultiMedia', 'messages.DeleteScheduledMessages']);
   let permitted = null;
   const channelOf = peer => (peer?.className === 'InputPeerChannel' || peer?.className === 'InputChannel' ? String(BigInt(String(peer.channelId)) + 1000000000000n) : '');
-  tg.invoke = (id, request, options = {}) => {
+  /** The gateway reports a write the guard refused as an outcome it cannot know. The reason is kept and fails the run. */
+  const guard = (id, request) => {
     check(id === accountId, 'Account switch refused.');
     const method = request.className;
     check(reads.has(method) || writes.has(method) || (parts.has(method) && permitted?.upload === true && (method !== 'messages.UploadMedia' || permitted.method === 'messages.SendMultiMedia')),
@@ -194,6 +195,13 @@ try {
     if (writes.has(method)) {
       check(permitted && permitted.method === method && permitted.accept(request), 'The write does not match the approved scenario step.');
       permitted = null;
+    }
+  };
+  tg.invoke = (id, request, options = {}) => {
+    try { guard(id, request); } catch (error) {
+      receipt.refused_by_guard = { method: String(request?.className), reason: String(error?.message ?? error).slice(0, 300) };
+      console.error('The harness refused ' + receipt.refused_by_guard.method + ': ' + receipt.refused_by_guard.reason);
+      throw error;
     }
     return realInvoke(id, request, { ...options, expectedTelegramUserId: actor.tgUserId });
   };
@@ -419,15 +427,7 @@ try {
 
   }
 
-  {
-  // Messages without text or file: a poll, a quiz, a contact, a venue, a point and a dice.
-  const special = async (row, content, request, accept) => {
-    if (!section('special', row)) return null;
-    const sent = await publish(row, content, { ...request, silent: true }, '', 'messages.SendMedia', accept);
-    check(sent.result.state === 'verified', row + ' was not verified: ' + JSON.stringify(sent.result));
-    return sent;
-  };
-  // Every row pins what may be sent: the texts, the numbers and the options of its request, also the options it does not use.
+  // Every poll row, published or queued, pins what may be sent: the texts, the numbers and the options of its request, also the options it does not use.
   const pollShape = poll => JSON.stringify({ question: poll.question ?? null, answers: poll.answers ?? [], flags: [...(poll.flags ?? [])].sort(), countries: poll.countries ?? null, period: poll.period ?? null,
     date: poll.date ?? null, correct: poll.correct ?? null, solution: poll.solution ?? null, ranges: poll.ranges ?? [], media: poll.media ?? false });
   const POLL_FLAGS = ['closed', 'publicVoters', 'multipleChoice', 'quiz', 'openAnswers', 'revotingDisabled', 'shuffleAnswers', 'hideResultsUntilClose', 'subscribersOnly'];
@@ -436,6 +436,15 @@ try {
     solution: r.media.solution, ranges: (r.media.solutionEntities ?? []).map(entity => entity.className + ':' + entity.offset + ':' + entity.length),
     media: [r.media.attachedMedia, r.media.solutionMedia, ...(r.media.poll.answers ?? []).map(answer => answer.media)].some(Boolean) }));
   const pollIs = poll => r => sentPoll(r) === pollShape(poll);
+
+  {
+  // Messages without text or file: a poll, a quiz, a contact, a venue, a point and a dice.
+  const special = async (row, content, request, accept) => {
+    if (!section('special', row)) return null;
+    const sent = await publish(row, content, { ...request, silent: true }, '', 'messages.SendMedia', accept);
+    check(sent.result.state === 'verified', row + ' was not verified: ' + JSON.stringify(sent.result));
+    return sent;
+  };
   const poll = await special('poll_regular', tag + ' which day suits a release?', { poll: { answers: ['Monday', 'Wednesday', 'Friday'], multiple: true, close_in: '1d' } },
     pollIs({ question: tag + ' which day suits a release?', answers: ['Monday', 'Wednesday', 'Friday'], flags: ['multipleChoice'], period: 86_400 }));
   check(!poll || poll.prepared.text.includes('Answers, 3: 1. "Monday"  2. "Wednesday"  3. "Friday"'), 'The preview does not list the answers of the poll.');
@@ -546,6 +555,7 @@ try {
   }
 
   storage.users.update(userId, { managedWrites: hadWrites });
+  check(!receipt.refused_by_guard, 'The harness refused a request: ' + JSON.stringify(receipt.refused_by_guard));
   // A run that published nothing has verified nothing.
   receipt.stage = only === 'limits' ? 'limits_read' : 'verified';
   save(receiptPath, receipt);
