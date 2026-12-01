@@ -200,6 +200,71 @@ describe('album requests', () => {
     expect(failure(() => parsePrepareRequest(JSON.stringify({ kind: 'text', album: [a, b] })))).toContain('request_json.album belongs to "kind":"album".');
   });
 
+  it('keeps the fingerprint of a request that names no second file, and tells requests apart by the content of the second file', () => {
+    const base = { account: 'agent', telegramUserId: '1001', chat: '-1000000000500' };
+    const file = { sha256: 'a'.repeat(64), bytes: 5000, filename: 'chart.png' };
+    const items = [{ file, text: 'First', entities: [] }, { file: { ...file, sha256: 'b'.repeat(64), filename: 'two.png' }, text: 'Second', entities: [] }];
+    // Computed with the release before a cover, a starting second and a moving part existed: a stored request is still recognized.
+    expect(requestFingerprint({ ...base, request: parsePrepareRequest('{"silent":true}'), text: 'Hello', entities: [] })).toBe('551f1993d8feb9ebcfcf9e683df09aee1c7f35ff9ee06b613ee3a209b38b50c4');
+    expect(requestFingerprint({ ...base, request: parsePrepareRequest('{"media":"as_0123456789ab","spoiler":true}'), text: 'Caption', entities: [], file })).toBe('782a7d6e75003b5f8769aa06ea40eb58fcf4d752fa2a67981f8ef4205f238dff');
+    expect(requestFingerprint({ ...base, request: parsePrepareRequest('{"album":["as_0123456789ab",{"media":"as_ba9876543210","caption":"Second"}]}'), text: '', entities: [], album: items }))
+      .toBe('2723ebd42532be977930e02f45d34661faede07b00657cda60d8c9cc8a7cf48b');
+    expect(requestFingerprint({ ...base, request: parsePrepareRequest('{"reply_to":7,"quote":"words"}'), text: 'Hello', entities: [] })).toBe('1f3bf7f9c1657bd38faa48b49f8a36f69a40b802b790a7e13b3c53097f804d6b');
+
+    const second = (sha: string) => ({ sha256: sha.repeat(64), bytes: 700 });
+    const video = (request: string, extra: Record<string, unknown> = {}) => requestFingerprint({ ...base, request: parsePrepareRequest(request), text: '', entities: [], file: { ...file, filename: 'talk.mp4', ...extra } });
+    const covered = video('{"media":"as_0123456789ab","cover":"as_ba9876543210","start_at":5}', { cover: second('c') });
+    // The handle of the cover is no part of the request; its content, the starting second and the presence of a cover are.
+    expect(video('{"media":"as_0123456789ab","cover":"as_111111111111","start_at":5}', { cover: second('c') })).toBe(covered);
+    const others = [video('{"media":"as_0123456789ab","cover":"as_ba9876543210","start_at":5}', { cover: second('d') }), video('{"media":"as_0123456789ab","cover":"as_ba9876543210","start_at":6}', { cover: second('c') }),
+      video('{"media":"as_0123456789ab","cover":"as_ba9876543210"}', { cover: second('c') }), video('{"media":"as_0123456789ab","start_at":5}'), video('{"media":"as_0123456789ab"}'),
+      video('{"media":"as_0123456789ab","motion":"as_ba9876543210"}', { motion: second('c') }), video('{"media":"as_0123456789ab","motion":"as_ba9876543210"}', { motion: second('d') })];
+    expect(new Set([covered, ...others]).size).toBe(others.length + 1);
+    // The same for the item of an album.
+    const album = (request: string, cover?: { sha256: string; bytes: number }) => requestFingerprint({ ...base, request: parsePrepareRequest(request), text: '', entities: [],
+      album: [items[0]!, { ...items[1]!, file: { ...items[1]!.file, ...(cover ? { cover } : {}) } }] });
+    const withCover = album('{"album":["as_0123456789ab",{"media":"as_ba9876543210","cover":"as_cccccccccccc","start_at":3}]}', second('c'));
+    expect(album('{"album":["as_0123456789ab",{"media":"as_ba9876543210","cover":"as_dddddddddddd","start_at":3}]}', second('c'))).toBe(withCover);
+    const changed = [album('{"album":["as_0123456789ab",{"media":"as_ba9876543210","cover":"as_cccccccccccc","start_at":3}]}', second('d')),
+      album('{"album":["as_0123456789ab",{"media":"as_ba9876543210","cover":"as_cccccccccccc","start_at":4}]}', second('c')),
+      album('{"album":["as_0123456789ab",{"media":"as_ba9876543210","cover":"as_cccccccccccc"}]}', second('c')), album('{"album":["as_0123456789ab",{"media":"as_ba9876543210","start_at":3}]}'),
+      album('{"album":["as_0123456789ab","as_ba9876543210"]}')];
+    expect(new Set([withCover, ...changed]).size).toBe(changed.length + 1);
+  });
+
+  it('identifies a cover and a moving part by their content, and uploads them before the file they belong to', () => {
+    const common = { contract: 1 as const, account: 'agent', telegram_user_id: '1001', chat: '-1000000000500', text: 'Hello', entities: [], reply_to: null, topic: null, silent: false,
+      clear_draft: false, schedule_at: null, verify: 'required' as const, max_stars: 0 as const };
+    const spec = (asset: string, sha: string, filename: string, as: MediaPlan['media']['as']): MediaPlan['media'] => ({ asset, sha256: sha.repeat(64), bytes: 5000, filename, as,
+      mime: as === 'photo' ? 'image/png' : 'video/mp4', width: 640, height: 400, duration: as === 'photo' ? null : 12, spoiler: false, title: null, performer: null, ttl_seconds: null });
+    const video: MediaPlan = { ...common, kind: 'media', caption_above: false, media: { ...spec('as_0123456789ab', 'a', 'talk.mp4', 'video'), cover: spec('as_ba9876543210', 'b', 'cover.png', 'photo'), start_at: 5 } };
+    expect(planAttachments(video).map(file => file.filename)).toEqual(['cover.png', 'talk.mp4']);
+    // Other handles for the same bytes are the same message.
+    expect(planDigest({ ...video, media: { ...video.media, asset: 'as_111111111111', cover: { ...video.media.cover!, asset: 'as_222222222222' } } })).toBe(planDigest(video));
+    const { cover: _cover, ...uncovered } = video.media;
+    const { start_at: _start, ...unstarted } = video.media;
+    const changes: MediaPlan[] = [
+      { ...video, media: { ...video.media, cover: { ...video.media.cover!, sha256: 'c'.repeat(64) } } }, { ...video, media: { ...video.media, start_at: 6 } },
+      { ...video, media: uncovered }, { ...video, media: unstarted },
+    ];
+    const digests = new Set(changes.map(planDigest));
+    expect(digests.size).toBe(changes.length);
+    expect(digests.has(planDigest(video))).toBe(false);
+    // A Live Photo: the moving part is stored before the photo, and is a part of what is approved.
+    const live: MediaPlan = { ...common, kind: 'media', caption_above: false, media: { ...spec('as_0123456789ab', 'a', 'still.png', 'photo'), motion: spec('as_ba9876543210', 'b', 'moving.mp4', 'video') } };
+    expect(planAttachments(live).map(file => file.filename)).toEqual(['moving.mp4', 'still.png']);
+    expect(planDigest({ ...live, media: { ...live.media, motion: { ...live.media.motion!, asset: 'as_333333333333' } } })).toBe(planDigest(live));
+    const { motion: _motion, ...still } = live.media;
+    expect(planDigest({ ...live, media: still })).not.toBe(planDigest(live));
+    expect(planDigest({ ...live, media: { ...live.media, motion: { ...live.media.motion!, bytes: 5001 } } })).not.toBe(planDigest(live));
+    // In an album each item brings its cover before itself.
+    const album: AlbumPlan = { contract: 1, kind: 'album', account: 'agent', telegram_user_id: '1001', chat: '-1000000000500', reply_to: null, topic: null, silent: false, clear_draft: false,
+      schedule_at: null, verify: 'required', max_stars: 0, caption_above: false, items: [{ media: spec('as_aaaaaaaaaaaa', 'd', 'first.png', 'photo'), text: '', entities: [] }, { media: video.media, text: '', entities: [] }] };
+    expect(planAttachments(album).map(file => file.filename)).toEqual(['first.png', 'cover.png', 'talk.mp4']);
+    expect(planDigest({ ...album, items: [album.items[0]!, { ...album.items[1]!, media: { ...video.media, cover: { ...video.media.cover!, asset: 'as_444444444444' } } }] })).toBe(planDigest(album));
+    expect(planDigest({ ...album, items: [album.items[0]!, { ...album.items[1]!, media: uncovered }] })).not.toBe(planDigest(album));
+  });
+
   it('identifies the files of a poll by their content and their place, not by their staging handles', () => {
     const spec = (asset: string, sha: string, filename: string): MediaPlan['media'] => ({ asset, sha256: sha.repeat(64), bytes: 5000, filename, as: 'photo', mime: 'image/png',
       width: 640, height: 400, duration: null, spoiler: false, title: null, performer: null, ttl_seconds: null });

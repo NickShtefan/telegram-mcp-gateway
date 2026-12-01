@@ -110,6 +110,8 @@ gw.tg.on('messages.UploadMedia', req => {
   held.set(String(id), kept);
   return kept;
 });
+/** What Telegram stored for a photo or a document a request names by its ID: the cover of a video, the moving part of a Live Photo. */
+const storedFile = (input: { id: unknown } | undefined): Api.MessageMediaPhoto | Api.MessageMediaDocument | undefined => (input ? held.get(String(input.id)) : undefined);
 /** A stored file as a poll shows it, under the spoiler the request asked for. */
 function shownFile(input: { id: { id: unknown }; spoiler?: boolean } | undefined): Api.TypeMessageMedia | undefined {
   const kept = input ? held.get(String(input.id.id)) : undefined;
@@ -130,9 +132,13 @@ gw.tg.on('messages.SendMedia', req => {
     ? new Api.MessageMediaWebPage({ forceLargeMedia: req.media.forceLargeMedia, forceSmallMedia: req.media.forceSmallMedia,
       webpage: new Api.WebPage({ id: bigInt(id), url: req.media.url, displayUrl: req.media.url, hash: 0 }) })
     : req.media.className === 'InputMediaUploadedPhoto'
-    ? new Api.MessageMediaPhoto({ spoiler: req.media.spoiler, photo: new Api.Photo({ id: bigInt(id), accessHash: bigInt(1), fileReference: Buffer.from('fixture'), date: 1, sizes: [], dcId: 1 }) })
+    // A photo that names a stored video is a Live Photo and keeps that video as its moving part.
+    ? new Api.MessageMediaPhoto({ spoiler: req.media.spoiler, photo: new Api.Photo({ id: bigInt(id), accessHash: bigInt(1), fileReference: Buffer.from('fixture'), date: 1, sizes: [], dcId: 1 }),
+      ...(req.media.livePhoto && storedFile(req.media.video)?.className === 'MessageMediaDocument' ? { livePhoto: true, video: (storedFile(req.media.video) as Api.MessageMediaDocument).document } : {}) })
+    // A video keeps the stored photo it names as its cover, and the second it starts at.
     : new Api.MessageMediaDocument({ spoiler: req.media.spoiler, document: new Api.Document({ id: bigInt(id), accessHash: bigInt(1), fileReference: Buffer.from('fixture'),
-      date: 1, mimeType: req.media.mimeType, size: bigInt(size), dcId: 1, attributes: req.media.attributes }) }));
+      date: 1, mimeType: req.media.mimeType, size: bigInt(size), dcId: 1, attributes: req.media.attributes }),
+      ...(storedFile(req.media.videoCover)?.className === 'MessageMediaPhoto' ? { videoCover: (storedFile(req.media.videoCover) as Api.MessageMediaPhoto).photo } : {}), videoTimestamp: req.media.videoTimestamp }));
   if (media.className === 'MessageMediaPoll') {
     // The files of a poll stand where the request attached them.
     (media as { attachedMedia?: Api.TypeMessageMedia }).attachedMedia = shownFile(req.media.attachedMedia);

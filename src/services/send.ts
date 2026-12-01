@@ -20,7 +20,7 @@ import { entityFingerprints } from './linkEdit.js';
 import { messageLink } from './links.js';
 import type { AssetService } from './assets.js';
 import { checkSpans, coverageEntities, describeEntity, entityOf, isAutomatic, type Span } from './postEntities.js';
-import { allowsCaption, heldMedia, mediaDifferences, named, PART_BYTES, uploadedMedia, uploadMinutes, uploadParts } from './sendMedia.js';
+import { allowsCaption, heldMedia, mediaDifferences, named, PART_BYTES, uploadedMedia, uploadMinutes, uploadParts, type HeldCompanions, type StoredCompanions } from './sendMedia.js';
 import { forwardDifferences, forwardHint, sourceMessage, type ForwardedMessage, type SourceMessage } from './sendForward.js';
 import { quoteDifferences, quoteHint, sourceDigest } from './sendQuote.js';
 import { planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, type AlbumPlan, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type SendPlan } from './sendPayload.js';
@@ -115,13 +115,19 @@ function itemPlan(plan: AlbumPlan, index: number): MediaPlan {
   return { ...shared, kind: 'media', media: item.media, text: item.text, entities: item.entities };
 }
 
+/**
+ * What the gateway journals on a step before its message is sent, besides the progress of the upload: the photos and documents
+ * Telegram stored for the files of a poll, and for the cover of a video or the moving part of a Live Photo.
+ */
+interface StepNotes { poll_files?: PollFileIds; companions?: StoredCompanions }
+
 /** Rights a group can take from a member, as Telegram names them in the banned rights of a chat. */
 type GroupRight = 'sendPolls' | 'sendPhotos' | 'sendVideos' | 'sendGifs' | 'sendAudios' | 'sendDocs' | 'sendStickers';
 /** The right a file of a poll needs in a group, by what the file is shown as. Only the right of that very kind is read: a group that sets it forbids the file for certain. */
 const FILE_RIGHT: Partial<Record<MediaSpec['as'], GroupRight>> = { photo: 'sendPhotos', video: 'sendVideos', animation: 'sendGifs', audio: 'sendAudios', document: 'sendDocs', sticker: 'sendStickers' };
 
 /** Names of plan fields the delivered message does not match. Counters, file references and the card's site content are not compared. */
-export function planDifferences(plan: SinglePlan, message: Delivered, namespace: 'published' | 'scheduled', files: PollFileIds | null = null): string[] {
+export function planDifferences(plan: SinglePlan, message: Delivered, namespace: 'published' | 'scheduled', kept: StepNotes | null = null): string[] {
   const diff: string[] = [];
   // The text of a poll's message is its description: a difference there is named so.
   if (message.message !== plan.text) diff.push(plan.kind === 'poll' ? 'description' : 'text');
@@ -129,10 +135,10 @@ export function planDifferences(plan: SinglePlan, message: Delivered, namespace:
   if (!manual || JSON.stringify(fingerprints(manual)) !== JSON.stringify(fingerprints(plan.entities.map(entityOf)))) diff.push(plan.kind === 'poll' ? 'description_formatting' : 'entities');
   const media = message.media;
   if (plan.kind === 'media') {
-    diff.push(...mediaDifferences(plan.media, media));
+    diff.push(...mediaDifferences(plan.media, media, kept?.companions ?? {}));
     if ((message.invertMedia === true) !== plan.caption_above) diff.push('caption_position');
   } else if (plan.kind !== 'text') {
-    diff.push(...specialDifferences(plan, media, plan.kind === 'poll' ? plan.poll.solution_entities.map(entityOf) : [], manualEntities, files));
+    diff.push(...specialDifferences(plan, media, plan.kind === 'poll' ? plan.poll.solution_entities.map(entityOf) : [], manualEntities, kept?.poll_files ?? null));
   } else if (!plan.link_preview) {
     if (media && media.className !== 'MessageMediaEmpty') diff.push('link_preview');
   } else {
@@ -494,6 +500,15 @@ export class SendService {
         if (Math.ceil(media.bytes / PART_BYTES) > limits.parts) {
           throw new GatewayError('INVALID_ARGUMENT', `${where}The file has ${media.bytes} bytes; this account may upload up to ${limits.parts * PART_BYTES} bytes${limits.premium ? '' : ' (Telegram Premium doubles that)'}.`);
         }
+        // The cover of a video and the moving part of a Live Photo are staged files of their own, checked like the first.
+        for (const [role, second] of [['The cover', media.cover], ['The moving part of the Live Photo', media.motion]] as const) {
+          if (!second) continue;
+          const [held] = this.deps.assets.resolve(userId, plan.account, [second.asset]);
+          if (held!.sha256 !== second.sha256 || held!.bytes !== second.bytes) throw new GatewayError('EDIT_CONFLICT', `${where}${role}: the staged file is not the approved one. Prepare the request again.`);
+          if (Math.ceil(second.bytes / PART_BYTES) > limits.parts) {
+            throw new GatewayError('INVALID_ARGUMENT', `${where}${role} has ${second.bytes} bytes; this account may upload up to ${limits.parts * PART_BYTES} bytes${limits.premium ? '' : ' (Telegram Premium doubles that)'}.`);
+          }
+        }
       }
     }
     for (const [index, message] of messages.entries()) {
@@ -543,14 +558,14 @@ export class SendService {
     }
   }
 
-  private request(plan: SinglePlan, chat: EntityRecord, randomId: string, file?: Api.TypeInputFile, pollFiles?: PollFiles): Api.messages.SendMessage | Api.messages.SendMedia {
+  private request(plan: SinglePlan, chat: EntityRecord, randomId: string, file?: Api.TypeInputFile, pollFiles?: PollFiles, companions?: HeldCompanions): Api.messages.SendMessage | Api.messages.SendMedia {
     const entities = this.entities(plan.account, plan.entities);
     const common = {
       peer: toInputPeer(chat), message: plan.text, randomId: bigInt(randomId), entities: entities.length ? entities : undefined,
       silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined, replyTo: this.replyTo(plan), scheduleDate: plan.schedule_at ?? undefined,
     };
     if (plan.kind === 'media') {
-      return new Api.messages.SendMedia({ ...common, media: uploadedMedia(plan.media, file!), invertMedia: plan.caption_above || undefined });
+      return new Api.messages.SendMedia({ ...common, media: uploadedMedia(plan.media, file!, companions), invertMedia: plan.caption_above || undefined });
     }
     if (plan.kind !== 'text') {
       return new Api.messages.SendMedia({ ...common, media: specialMedia(plan, plan.kind === 'poll' ? this.entities(plan.account, plan.poll.solution_entities) : [], pollFiles) });
@@ -578,23 +593,59 @@ export class SendService {
     if (plan.kind !== 'media' && plan.kind !== 'album' && attachments.length === 0) return this.request(plan, chat, steps[0]!.randomId);
     const total = attachments.reduce((parts, file) => parts + Math.ceil(file.bytes / PART_BYTES), 0);
     let uploaded = 0;
+    /** What is journaled on the first step with the progress of the upload. */
+    const notes: StepNotes = {};
     const onPart = (): void => {
       uploaded++;
       // Progress for status calls, counted over every file of the plan; a lost note costs nothing.
       if (uploaded % 8 === 0 || uploaded === total) {
-        try { this.deps.store.updateStep(intent.id, steps[0]!.step, steps[0]!.member, { evidence: { uploaded_parts: uploaded, parts: total } }); } catch { /* best effort */ }
+        try { this.deps.store.updateStep(intent.id, steps[0]!.step, steps[0]!.member, { evidence: { ...notes, uploaded_parts: uploaded, parts: total } }); } catch { /* best effort */ }
       }
     };
-    if (plan.kind === 'media') return this.request(plan, chat, steps[0]!.randomId, await this.upload(intent, plan, plan.media, onPart));
+    /** Journal what Telegram stored for a step before its message is sent: the read-back, now or after a restart, compares with it. */
+    const journal = (index: number, noted: StepNotes): void => {
+      const evidence = index === 0 ? { ...Object.assign(notes, noted), uploaded_parts: uploaded, parts: total } : { ...noted };
+      this.deps.store.updateStep(intent.id, steps[index]!.step, steps[index]!.member, { evidence });
+      steps[index]!.evidence = evidence;
+    };
     // An album and a poll are built from media Telegram already holds: each uploaded file is first stored there without a message.
-    const hold = async (media: MediaSpec, where: string): Promise<{ input: Api.TypeInputMedia; id: string | null }> => {
+    // So are the cover of a video and the moving part of a Live Photo, which the file they belong to then names.
+    const hold = async (media: MediaSpec, where: string, second: HeldCompanions = {}): Promise<{ input: Api.TypeInputMedia; id: string | null }> => {
       const file = await this.upload(intent, plan, media, onPart);
-      const stored = await this.deps.tg.invoke(intent.accountId, new Api.messages.UploadMedia({ peer: toInputPeer(chat), media: uploadedMedia(media, file) }), {
+      const stored = await this.deps.tg.invoke(intent.accountId, new Api.messages.UploadMedia({ peer: toInputPeer(chat), media: uploadedMedia(media, file, second) }), {
         expectedTelegramUserId: plan.telegram_user_id, waitBudgetMs: SEND_AFTER_UPLOAD_WAIT_MS,
         beforeInvoke: () => { this.assertNotCancelled(intent.id); this.assertAccess(intent.userId, plan); },
       });
-      return { input: heldMedia(media, stored, where), id: storedId(stored) };
+      return { input: heldMedia(media, stored, where, second), id: storedId(stored) };
     };
+    const companions = async (media: MediaSpec, where: string): Promise<{ held: HeldCompanions; ids: StoredCompanions } | null> => {
+      if (!media.cover && !media.motion) return null;
+      const held: HeldCompanions = {};
+      const ids: StoredCompanions = {};
+      // A refusal of Telegram for the second file says which file it is about: the code alone does not.
+      const second = async (file: MediaSpec, role: string): Promise<{ input: Api.TypeInputMedia; id: string | null }> => {
+        try { return await hold(file, role); } catch (err) {
+          if (!isGatewayError(err) || err.message.startsWith(role)) throw err;
+          throw new GatewayError(err.code, `${role}: ${err.message}`, { telegramCode: err.telegramCode, retryAfter: err.retryAfter, outcomeUnknown: err.outcomeUnknown });
+        }
+      };
+      if (media.cover) {
+        const kept = await second(media.cover, `${where}The cover`);
+        held.cover = (kept.input as Api.InputMediaPhoto).id;
+        ids.cover = kept.id;
+      }
+      if (media.motion) {
+        const kept = await second(media.motion, `${where}The moving part of the Live Photo`);
+        held.motion = (kept.input as Api.InputMediaDocument).id;
+        ids.motion = kept.id;
+      }
+      return { held, ids };
+    };
+    if (plan.kind === 'media') {
+      const second = await companions(plan.media, '');
+      if (second) journal(0, { companions: second.ids });
+      return this.request(plan, chat, steps[0]!.randomId, await this.upload(intent, plan, plan.media, onPart), undefined, second?.held);
+    }
     if (plan.kind === 'poll') {
       const files: PollFiles = { answers: [] };
       const ids: PollFileIds = { answers: plan.poll.answers.map(() => null) };
@@ -604,15 +655,16 @@ export class SendService {
         else if (place === 'media') { files.media = kept.input; if (kept.id) ids.media = kept.id; }
         else { files.solution = kept.input; if (kept.id) ids.solution = kept.id; }
       }
-      // What Telegram stored is journaled before the poll is sent: the read-back, now or after a restart, compares each place with it.
-      const kept = { uploaded_parts: uploaded, parts: total, poll_files: ids };
-      this.deps.store.updateStep(intent.id, steps[0]!.step, steps[0]!.member, { evidence: kept });
-      steps[0]!.evidence = kept;
+      journal(0, { poll_files: ids });
       return this.request(plan, chat, steps[0]!.randomId, undefined, files);
     }
     if (plan.kind !== 'album') throw new GatewayError('UNAVAILABLE', 'This kind of message takes no file.');
     const held: Api.TypeInputMedia[] = [];
-    for (const [index, item] of plan.items.entries()) held.push((await hold(item.media, `Item ${index + 1}`)).input);
+    for (const [index, item] of plan.items.entries()) {
+      const second = await companions(item.media, `Item ${index + 1}: `);
+      if (second) journal(index, { companions: second.ids });
+      held.push((await hold(item.media, `Item ${index + 1}`, second?.held)).input);
+    }
     return new Api.messages.SendMultiMedia({
       peer: toInputPeer(chat), silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined, replyTo: this.replyTo(plan),
       scheduleDate: plan.schedule_at ?? undefined, invertMedia: plan.caption_above || undefined,
@@ -633,8 +685,8 @@ export class SendService {
    * `members` are the messages of the plan in order: one, or one per item of an album.
    */
   async verify(userId: string, plan: SendPlan, members: Array<Pick<StepRecord, 'messageId' | 'namespace'> & { evidence?: StepRecord['evidence'] }>): Promise<SendOutcome> {
-    // What Telegram stored for the files of a poll was journaled before the poll was sent.
-    const kept = (members[0]?.evidence as { poll_files?: PollFileIds } | null | undefined)?.poll_files ?? null;
+    // What Telegram stored for the files of a poll, for a cover or for the moving part of a Live Photo was journaled on the step of its message before that was sent.
+    const noted = (index: number): StepNotes | null => (members[index]?.evidence ?? null) as StepNotes | null;
     // An album and a forward are several messages, each with its own ID.
     const album = plan.kind === 'album' || plan.kind === 'forward';
     const ids = members.map(member => member.messageId);
@@ -695,7 +747,7 @@ export class SendService {
         }
         const single = plan.kind === 'album' ? itemPlan(plan, index) : plan;
         // Telegram marks the caption position on the messages that carry a caption.
-        const diff = planDifferences(single, message, namespace, kept).filter(name => !(album && single.text === '' && name === 'caption_position'));
+        const diff = planDifferences(single, message, namespace, noted(index)).filter(name => !(album && single.text === '' && name === 'caption_position'));
         differences.push(...(album ? diff.map(name => `item ${index + 1}: ${name}`) : diff));
       });
       if (plan.kind === 'album') {
@@ -787,7 +839,9 @@ export class SendService {
       const duplicate = isGatewayError(err) && err.telegramCode === 'RANDOM_ID_DUPLICATE';
       if (duplicate || (isGatewayError(err) && err.outcomeUnknown) || !isGatewayError(err)) {
         // No message ID came back, so delivery is neither proven nor excluded.
-        mark({ state: 'unknown', evidence: { code: isGatewayError(err) ? err.code : 'UNAVAILABLE', duplicate } });
+        // What was journaled about the stored files of each step is kept: a later reading of the chat can still be compared with it.
+        store.updateSteps(intent.id, steps.map(step => ({ step: step.step, member: step.member,
+          patch: { state: 'unknown' as const, evidence: { ...(step.evidence ?? {}), code: isGatewayError(err) ? err.code : 'UNAVAILABLE', duplicate } } })));
         // The messages may be in the chat: count them against the daily limits as if they were.
         for (const _step of steps) this.journalWrite(intent, plan, null);
         return { state: 'unknown', result: { code: isGatewayError(err) ? err.code : 'UNAVAILABLE',

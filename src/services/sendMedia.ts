@@ -43,6 +43,9 @@ export function uploadMinutes(bytes: number | number[]): number {
 
 /** A presentation with its article, for a sentence: "a photo", "an animation". */
 export function named(as: MediaPresentation): string {
+  // "an audio" and "a voice" are no words for a file: it is music, or a voice message.
+  if (as === 'audio') return 'an audio file';
+  if (as === 'voice') return 'a voice message';
   const word = as.replace('_', ' ');
   return `${/^[aeiou]/.test(word) ? 'an' : 'a'} ${word}`;
 }
@@ -94,13 +97,13 @@ export function mediaSpec(record: AssetRecord, request: MediaOptions, context: M
   const visual = as === 'photo' || as === 'video' || as === 'animation';
   const timed = as === 'video' || as === 'animation' || as === 'video_note' || as === 'audio' || as === 'voice';
   const sized = as === 'video' || as === 'animation' || as === 'video_note';
-  const named = as === 'document' || as === 'audio' || as === 'video' || as === 'animation';
+  const takesName = as === 'document' || as === 'audio' || as === 'video' || as === 'animation';
   if (request.spoiler === true && !visual) invalid('spoiler applies to a photo, video or animation.');
   if (request.caption_above === true && !(visual && context.caption)) invalid('caption_above applies to a photo, video or animation that has a caption.');
   if (request.ttl_seconds !== undefined && !((as === 'photo' || as === 'video') && context.privateChat)) {
     invalid('ttl_seconds applies to a photo or video in a private chat with another person.');
   }
-  if (request.filename !== undefined && !named) invalid(`A ${as.replace('_', ' ')} keeps no file name. Use "as":"document" to keep one.`);
+  if (request.filename !== undefined && !takesName) invalid(`A ${as.replace('_', ' ')} keeps no file name. Use "as":"document" to keep one.`);
   if (request.mime !== undefined && as !== 'document' && as !== 'audio') invalid('mime applies to "as":"document" or "audio"; other presentations take their type from the file.');
   if ((request.title !== undefined || request.performer !== undefined) && as !== 'audio') invalid('title and performer apply to "as":"audio".');
   if ((request.width !== undefined || request.height !== undefined) && !sized) invalid('width and height apply to a video, animation or video note.');
@@ -109,6 +112,12 @@ export function mediaSpec(record: AssetRecord, request: MediaOptions, context: M
     invalid('A GIF takes its size and length from the file. Omit width, height and duration.');
   }
   if (as === 'animation' && type !== 'gif' && sniffed.hasAudio === true) invalid('An animation has no sound, and this file has an audio track. Use "as":"video".');
+  // A cover and a starting moment belong to a video; a moving part makes a Live Photo of a photo.
+  const sentAs = named(as);
+  if (request.cover !== undefined && as !== 'video') invalid(`cover is the picture shown for "as":"video" before it plays; this file is sent as ${sentAs}. Omit "cover".`);
+  if (request.start_at !== undefined && as !== 'video') invalid(`start_at is a moment of "as":"video"; this file is sent as ${sentAs}. Omit "start_at".`);
+  if (request.motion !== undefined && as !== 'photo') invalid(`motion is the moving part of a Live Photo, which is "as":"photo"; this file is sent as ${sentAs}. Omit "motion".`);
+  if (request.motion !== undefined && request.ttl_seconds !== undefined) invalid('A Live Photo takes no ttl_seconds. Omit one of "motion" and "ttl_seconds".');
 
   // What the file states wins: a value in the request only fills what the container leaves out.
   const stated = { width: sniffed.width || null, height: sniffed.height || null, duration: sniffed.duration ?? null };
@@ -126,6 +135,11 @@ export function mediaSpec(record: AssetRecord, request: MediaOptions, context: M
   if (sized && type !== 'gif') {
     const missing = [!width ? 'width' : '', !height ? 'height' : '', duration === null ? 'duration' : ''].filter(Boolean);
     if (missing.length) invalid(`The file does not state its ${missing.join(', ')}. Add ${missing.map(name => `"${name}"`).join(', ')} to request_json.`);
+  }
+  // The second a video starts at lies inside it: a video of a second or less has none to start at.
+  if (request.start_at !== undefined && duration !== null && duration < 2) invalid(`This video lasts ${duration} s: it is too short for a starting second. Omit "start_at".`);
+  if (request.start_at !== undefined && duration !== null && request.start_at >= duration) {
+    invalid(`start_at is a second inside the video, from 1 to ${duration - 1}; this video lasts ${duration} s.`);
   }
   if ((as === 'audio' || as === 'voice') && duration === null) notes.push('The file does not state its length, so players show 0:00. Add "duration" in seconds to set it.');
   if (as === 'photo') {
@@ -148,7 +162,30 @@ export function mediaSpec(record: AssetRecord, request: MediaOptions, context: M
   return { notes, spec: {
     asset: record.id, sha256: record.sha256, bytes: record.bytes, filename, as, mime, width, height, duration,
     spoiler: request.spoiler === true, title: request.title ?? null, performer: request.performer ?? null, ttl_seconds: request.ttl_seconds ?? null,
+    ...(request.start_at !== undefined ? { start_at: request.start_at } : {}),
   } };
+}
+
+/**
+ * The approved description of a second file that belongs to an attachment: the cover of a video, which is a photo, or the
+ * moving part of a Live Photo, which is a video. It is a file of its own with a digest of its own, and it is what it is:
+ * no option of the request changes it. A refusal names the role of the file.
+ */
+export function companionSpec(record: AssetRecord, role: 'cover' | 'motion'): MediaSpec {
+  const what = role === 'cover' ? 'The cover' : 'The moving part of the Live Photo';
+  let spec: MediaSpec;
+  try {
+    spec = mediaSpec(record, { as: role === 'cover' ? 'photo' : 'video' }, { privateChat: false, caption: false }).spec;
+  } catch (err) {
+    if (!(err instanceof GatewayError) || err.code !== 'INVALID_ARGUMENT') throw err;
+    // The advice of a single attachment does not fit a file whose role is fixed, and neither does what it says the file cannot be sent as.
+    const reason = err.message.replace(/ (?:Use|Add) "[^.]*\./g, '').replace(/^"as":"(?:photo|video)" needs /, 'it has to be ')
+      .replace(', so it cannot be sent as a photo.', '.').replace(/^(?:The|A) /, word => word.toLowerCase());
+    throw new GatewayError('INVALID_ARGUMENT', `${what}: ${reason}${role === 'motion' ? ' A Live Photo moves by an MP4 or MOV file that states its size and length.' : ' A cover is a JPEG or PNG picture.'}`);
+  }
+  // A moving part that lasts no time moves nothing. How long one may last is Telegram's to say: it is not known to the gateway.
+  if (role === 'motion' && !spec.duration) throw new GatewayError('INVALID_ARGUMENT', `${what}: the video states a length of 0 s. A Live Photo moves by a video of a second or more.`);
+  return spec;
 }
 
 /** Presentations that take no caption. */
@@ -174,9 +211,13 @@ export function describeMedia(spec: MediaSpec): string {
       : convertedGif(spec) ? ['Telegram converts a GIF to a silent MP4'] : []),
     ...(spec.spoiler ? ['hidden behind a spoiler'] : []), ...(spec.ttl_seconds !== null ? [`self-destructs ${spec.ttl_seconds} s after opening`] : []),
     ...(spec.title ? [`title ${JSON.stringify(spec.title)}`] : []), ...(spec.performer ? [`performer ${JSON.stringify(spec.performer)}`] : []),
+    ...(spec.start_at !== undefined ? [`starts to play at second ${spec.start_at}`] : []),
     `SHA-256 ${spec.sha256.slice(0, 16)}`, `asset ${spec.asset}`,
   ];
-  return facts.join(', ');
+  // The second file is named with its own digest: it is content the owner approves like the first.
+  const second = (file: MediaSpec): string => [JSON.stringify(file.filename), size(file.bytes), file.mime, ...(file.width && file.height ? [`${file.width}x${file.height}`] : []),
+    ...(file.duration !== null ? [`${file.duration} s`] : []), `SHA-256 ${file.sha256.slice(0, 16)}`, `asset ${file.asset}`].join(', ');
+  return facts.join(', ') + (spec.cover ? `; cover shown before it plays: ${second(spec.cover)}` : '') + (spec.motion ? `; a Live Photo, moving by ${second(spec.motion)}` : '');
 }
 
 export interface UploadProgress { uploaded: number; parts: number }
@@ -208,10 +249,10 @@ export async function uploadParts(tg: Tg, accountId: string, read: RandomRead, s
 }
 
 /** The media object of the send request for an uploaded file. */
-export function uploadedMedia(spec: MediaSpec, file: Api.TypeInputFile): Api.TypeInputMedia {
+export function uploadedMedia(spec: MediaSpec, file: Api.TypeInputFile, held: HeldCompanions = {}): Api.TypeInputMedia {
   const ttlSeconds = spec.ttl_seconds ?? undefined;
   const spoiler = spec.spoiler || undefined;
-  if (spec.as === 'photo') return new Api.InputMediaUploadedPhoto({ file, spoiler, ttlSeconds });
+  if (spec.as === 'photo') return new Api.InputMediaUploadedPhoto({ file, spoiler, ttlSeconds, ...(held.motion ? { livePhoto: true, video: held.motion } : {}) });
   const attributes: Api.TypeDocumentAttribute[] = [new Api.DocumentAttributeFilename({ fileName: spec.filename })];
   const motion = spec.as === 'video' || spec.as === 'video_note' || (spec.as === 'animation' && spec.mime !== 'image/gif');
   if (motion) {
@@ -225,11 +266,17 @@ export function uploadedMedia(spec: MediaSpec, file: Api.TypeInputFile): Api.Typ
     attributes.push(new Api.DocumentAttributeSticker({ alt: '', stickerset: new Api.InputStickerSetEmpty() }));
     if (spec.width && spec.height) attributes.push(new Api.DocumentAttributeImageSize({ w: spec.width, h: spec.height }));
   }
-  return new Api.InputMediaUploadedDocument({ file, mimeType: spec.mime, attributes, spoiler, ttlSeconds,
+  return new Api.InputMediaUploadedDocument({ file, mimeType: spec.mime, attributes, spoiler, ttlSeconds, videoCover: held.cover, videoTimestamp: spec.start_at,
     // forceFile keeps an image or a video a plain file. nosoundVideo keeps a video without an audio track a video:
     // without it Telegram shows such a file as a GIF animation, which is what an MP4 animation asks for by leaving the flag out.
     forceFile: spec.as === 'document' || undefined, nosoundVideo: spec.as === 'video' || undefined });
 }
+
+/** What Telegram stored for the second files of an attachment, as journaled before the message was sent: "photo:ID" or "document:ID". */
+export interface StoredCompanions { cover?: string | null; motion?: string | null }
+
+/** The second files of an attachment as Telegram holds them after their upload: the cover as a photo, the moving part as a document. */
+export interface HeldCompanions { cover?: Api.TypeInputPhoto; motion?: Api.TypeInputDocument }
 
 type Attribute = Api.TypeDocumentAttribute;
 const find = <T extends Attribute['className']>(attributes: Attribute[], name: T) => attributes.find(a => a.className === name) as Extract<Attribute, { className: T }> | undefined;
@@ -238,13 +285,16 @@ const find = <T extends Attribute['className']>(attributes: Attribute[], name: T
  * The media of an album item or of a place in a poll: what Telegram stored for an uploaded file, named again by its ID.
  * Neither an album nor a poll takes an upload directly, and storing a file sends no message. `where` names the item or the place.
  */
-export function heldMedia(spec: MediaSpec, stored: Api.TypeMessageMedia, where: string): Api.TypeInputMedia {
+export function heldMedia(spec: MediaSpec, stored: Api.TypeMessageMedia | null | undefined, where: string, held: HeldCompanions = {}): Api.TypeInputMedia {
   const spoiler = spec.spoiler || undefined;
+  if (!stored) throw new GatewayError('UNAVAILABLE', `${where}: Telegram did not return the file it stored. Nothing was sent.`);
   // Telegram decides what an upload becomes. The message is sent only when that is what the owner approved for the file.
   const refuse = (kept: string): never => {
     throw new GatewayError('TELEGRAM_ERROR', `${where}: Telegram stored this file as ${kept}, not as the approved ${spec.as.replace('_', ' ')}. Nothing was sent. `
       // An answer of a poll takes pictures and a sticker only: what Telegram keeps as a file has no place there.
-      + (where.startsWith('Item') ? 'Give the item another "as", or send the file on its own.' : /answer \d+$/.test(where) ? 'Use another file for this answer.' : 'Give the file another "as".'));
+      // The role of a cover and of a moving part is fixed, like the place of an answer's file: only another file helps there.
+      + (/(?:cover|Live Photo)$/.test(where) ? 'Use another file for it.' : where.startsWith('Item') ? 'Give the item another "as", or send the file on its own.'
+        : /answer \d+$/.test(where) ? 'Use another file for this answer.' : 'Give the file another "as".'));
   };
   if (stored.className === 'MessageMediaPhoto' && stored.photo?.className === 'Photo') {
     if (spec.as !== 'photo') refuse('a photo');
@@ -256,7 +306,8 @@ export function heldMedia(spec: MediaSpec, stored: Api.TypeMessageMedia, where: 
     // A video that Telegram turned into a GIF animation cannot be an album item.
     if (spec.as === 'video' && find(stored.document.attributes, 'DocumentAttributeAnimated')) refuse('a GIF animation');
     const { id, accessHash, fileReference } = stored.document;
-    return new Api.InputMediaDocument({ id: new Api.InputDocument({ id, accessHash, fileReference }), spoiler });
+    // A stored video is named again with its cover and its starting moment: they belong to the message, not to the file.
+    return new Api.InputMediaDocument({ id: new Api.InputDocument({ id, accessHash, fileReference }), spoiler, videoCover: held.cover, videoTimestamp: spec.start_at });
   }
   throw new GatewayError('UNAVAILABLE', `${where}: Telegram did not return the file it stored. Nothing was sent.`);
 }
@@ -268,12 +319,16 @@ export function heldMedia(spec: MediaSpec, stored: Api.TypeMessageMedia, where: 
  * proportions and the flags are compared; every other presentation keeps its bytes, so its size,
  * type and name are compared exactly.
  */
-export function mediaDifferences(spec: MediaSpec, media: Api.TypeMessageMedia | undefined): string[] {
+export function mediaDifferences(spec: MediaSpec, media: Api.TypeMessageMedia | undefined, kept: StoredCompanions = {}): string[] {
   const diff: string[] = [];
   if (spec.as === 'photo') {
     if (media?.className !== 'MessageMediaPhoto' || media.photo?.className !== 'Photo') return ['media'];
     if ((media.spoiler === true) !== spec.spoiler) diff.push('spoiler');
     if ((media.ttlSeconds ?? null) !== spec.ttl_seconds) diff.push('ttl_seconds');
+    // A Live Photo keeps its moving part, the very file Telegram stored for it; a photo approved without one has none.
+    const moving = media.livePhoto === true && media.video?.className === 'Document' ? media.video : undefined;
+    if (spec.motion ? !moving : !!moving) diff.push(spec.motion ? 'motion (missing)' : 'motion (not approved)');
+    else if (moving && kept.motion != null && `document:${String(moving.id)}` !== kept.motion) diff.push('motion (another file)');
     const sizes = media.photo.sizes.flatMap(s => ('w' in s && 'h' in s ? [{ w: s.w, h: s.h }] : []));
     const largest = sizes.sort((a, b) => b.w * b.h - a.w * a.h)[0];
     // Telegram scales a photo down but keeps its proportions.
@@ -301,5 +356,16 @@ export function mediaDifferences(spec: MediaSpec, media: Api.TypeMessageMedia | 
   if (audio && (audio.duration !== (spec.duration ?? 0) || (spec.as === 'audio' && ((audio.title ?? null) !== spec.title || (audio.performer ?? null) !== spec.performer)))) diff.push('audio_attributes');
   if ((media.spoiler === true) !== spec.spoiler) diff.push('spoiler');
   if ((media.ttlSeconds ?? null) !== spec.ttl_seconds) diff.push('ttl_seconds');
+  // The cover of a video is a photo of its own: it is there when one was approved, it has the proportions of the approved picture,
+  // and it is the photo Telegram stored for it. A video approved without a cover has none.
+  const cover = media.videoCover?.className === 'Photo' ? media.videoCover : undefined;
+  if (spec.cover ? !cover : !!cover) diff.push(spec.cover ? 'cover (missing)' : 'cover (not approved)');
+  else if (spec.cover && cover) {
+    const largest = cover.sizes.flatMap(s => ('w' in s && 'h' in s ? [{ w: s.w, h: s.h }] : [])).sort((a, b) => b.w * b.h - a.w * a.h)[0];
+    if (largest && spec.cover.width && spec.cover.height && Math.abs(largest.w / largest.h - spec.cover.width / spec.cover.height) > 0.03) diff.push('cover (proportions)');
+    else if (kept.cover != null && `photo:${String(cover.id)}` !== kept.cover) diff.push('cover (another file)');
+  }
+  // A video without a starting moment comes back without one, or with zero.
+  if ((media.videoTimestamp || null) !== (spec.start_at ?? null)) diff.push('start_at');
   return diff;
 }

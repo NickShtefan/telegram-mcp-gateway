@@ -32,7 +32,7 @@ import { openStorage } from '../../dist/storage/sqlite.js';
 
 const [sha, only = ''] = process.argv.slice(2);
 const SECTIONS = ['text', 'media', 'album', 'special', 'forward', 'schedule'];
-const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audio_mp3', 'video_mp4', 'video_soundless', 'animation_mp4', 'voice_opus',
+const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audio_mp3', 'video_mp4', 'video_cover', 'live_photo', 'video_soundless', 'animation_mp4', 'voice_opus',
   'poll_regular', 'poll_quiz', 'poll_options', 'poll_quiz_multiple', 'poll_hidden', 'poll_described', 'poll_files', 'poll_other_files', 'quiz_file', 'quiz_file_only', 'contact', 'location_venue', 'location_point', 'dice'];
 const selected = only === '' ? SECTIONS : only.split(',');
 /** Whether a section runs, or one named row of it. */
@@ -42,7 +42,7 @@ const state = join(root, 'state');
 const channel = { handle: '@devwip', id: '-1002659288352' };
 const accountId = 'devwip_test';
 const userId = 'live_owner';
-const scenario = 'send-text-media-album-special-forward-v10';
+const scenario = 'send-text-media-album-special-forward-v11';
 const consent = { policy: 'devwip-channel-tests-v2', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 // A run that only reads the limits keeps the record of the last run that published.
 const receiptPath = join(state, only === 'limits' ? 'send-limits.json' : 'send-result.json');
@@ -277,7 +277,7 @@ try {
   }
 
   /** Posts of this run that a later row forwards. */
-  const published = { photo: null, album: null, poll: null };
+  const published = { photo: null, album: null, poll: null, cover: null, live: null };
 
   // Row 0: reference and refusals that must not reach Telegram writes.
   receipt.stage = 'contract';
@@ -436,6 +436,39 @@ try {
   await encodedRow('video_mp4', 'clip.mp4', [...picture, '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3', ...h264, '-c:a', 'aac', '-shortest'], bytes =>
     media('video_mp4', 'pr-live-' + marker + '.mp4', bytes, 'mp4', tag + ' video', {}, tag + ' video',
       r => r.media?.mimeType === 'video/mp4' && size(r, 320, 240) && r.media.forceFile === undefined));
+  // A video with a cover of its own and a second it starts to play at. The cover is a photo Telegram stores before the video is sent;
+  // the request has to name exactly that photo, and the harness reads the delivered post itself.
+  await encodedRow('video_cover', 'covered.mp4', [...picture, '-f', 'lavfi', '-i', 'sine=frequency=550:duration=3', ...h264, '-c:a', 'aac', '-shortest'], async bytes => {
+    const video = await stage('pr-live-' + marker + '-covered.mp4', bytes, 'mp4');
+    const cover = await stage('pr-live-' + marker + '-cover-of-video.png', pngImage(320, 240, tag + ' cover of a video'), 'png');
+    const sent = await publish('video_cover', tag + ' video with a cover', { media: video, cover, start_at: 2, silent: true }, tag + ' video with a cover', 'messages.SendMedia',
+      r => r.media?.className === 'InputMediaUploadedDocument' && r.media.mimeType === 'video/mp4' && size(r, 320, 240) && r.media.videoTimestamp === 2
+        && r.media.videoCover?.className === 'InputPhoto' && storedIds.length === 1 && storedIds[0] !== '' && String(r.media.videoCover.id) === storedIds[0], 'stored');
+    check(sent.prepared.text.includes('cover shown before it plays: "pr-live-' + marker + '-cover-of-video.png"') && sent.prepared.text.includes('starts to play at second 2'), 'video_cover: the preview does not show the cover and the starting second.');
+    const shown = (await postsOf([sent.result.message_id ?? 0]))[0]?.media;
+    receipt.rows.push({ row: 'video_cover_stored', cover: shown?.videoCover?.className ?? null, same_photo: String(shown?.videoCover?.id ?? '') === storedIds[0], timestamp: shown?.videoTimestamp ?? null });
+    check(sent.result.state === 'verified', 'video_cover was not verified: ' + JSON.stringify(sent.result));
+    check(String(shown?.videoCover?.id ?? '') === storedIds[0] && shown.videoTimestamp === 2, 'video_cover: the delivered video does not carry the stored cover and the starting second.');
+    published.cover = { id: sent.result.message_id, photo: storedIds[0] };
+  });
+  // A Live Photo: a still picture with a short video that moves it. The video is stored first, and the photo has to name exactly that stored file.
+  if (section('media', 'live_photo')) {
+    const still = encoded([...picture, '-frames:v', '1', '-q:v', '3'], 'still.jpg', tag + ' live still');
+    const moving = encoded([...picture, ...h264, '-an'], 'moving.mp4', tag + ' live motion');
+    if (still && moving) {
+      const photo = await stage('pr-live-' + marker + '-live.jpg', still, 'jpeg');
+      const motion = await stage('pr-live-' + marker + '-live.mp4', moving, 'mp4');
+      const sent = await publish('live_photo', tag + ' live photo', { media: photo, motion, silent: true }, tag + ' live photo', 'messages.SendMedia',
+        r => r.media?.className === 'InputMediaUploadedPhoto' && r.media.livePhoto === true && r.media.video?.className === 'InputDocument' && storedIds.length === 1 && storedIds[0] !== ''
+          && String(r.media.video.id) === storedIds[0], 'stored');
+      const shown = sent.result.message_id ? (await postsOf([sent.result.message_id]))[0]?.media : undefined;
+      receipt.rows.push({ row: 'live_photo_stored', media: shown?.className ?? null, live: shown?.livePhoto === true, video: shown?.video?.className ?? null, same_document: String(shown?.video?.id ?? '') === storedIds[0] });
+      check(sent.result.state === 'verified', 'live_photo was not verified: ' + JSON.stringify(sent.result));
+      check(sent.prepared.text.includes('a Live Photo, moving by "pr-live-' + marker + '-live.mp4"'), 'live_photo: the preview does not name the moving part.');
+      check(shown?.livePhoto === true && String(shown.video?.id ?? '') === storedIds[0], 'live_photo: the delivered photo does not move by the stored video.');
+      published.live = { id: sent.result.message_id, video: storedIds[0] };
+    } else receipt.rows.push({ row: 'live_photo', skipped: 'ffmpeg with the needed encoder is not available' });
+  }
   // A recording without a sound track stays a video only because the request says so: read-back proves Telegram kept it one.
   await encodedRow('video_soundless', 'mute.mp4', [...picture, ...h264, '-an'], bytes =>
     media('video_soundless', 'pr-live-' + marker + '-mute.mp4', bytes, 'mp4', tag + ' video without sound', {}, tag + ' video without sound',
@@ -490,6 +523,20 @@ try {
     const mixed = await publish('album_mixed', tag + ' photo and video', { album: staged, silent: true }, null, 'messages.SendMultiMedia',
       r => r.multiMedia?.length === 2 && r.multiMedia[0].media?.className === 'InputMediaPhoto' && r.multiMedia[1].media?.className === 'InputMediaDocument' && r.multiMedia[0].message === tag + ' photo and video', true);
     check(mixed.result.state === 'verified' && mixed.result.message_ids?.length === 2, 'album_mixed was not verified: ' + JSON.stringify(mixed.result));
+    // The same pair where the video has a cover of its own and a second it starts at: the cover is stored first, the video names it when it is stored and again in the album.
+    const names2 = ['pr-live-' + marker + '-first.png', 'pr-live-' + marker + '-covered-item.mp4', 'pr-live-' + marker + '-item-cover.png'];
+    const item = encoded(['-f', 'lavfi', '-i', 'testsrc=duration=3:size=320x240:rate=15', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-an'], 'covered.mp4', tag + ' covered item');
+    const parts = [await stage(names2[0], pngImage(320, 240, tag + ' first of covered'), 'png'), await stage(names2[1], item, 'mp4'), await stage(names2[2], pngImage(320, 240, tag + ' cover of an item'), 'png')];
+    const covered = await publish('album_cover', tag + ' album with a covered video', { album: [parts[0], { media: parts[1], cover: parts[2], start_at: 1 }], silent: true }, null, 'messages.SendMultiMedia',
+      // Three files are stored: the photo, the cover, then the video. The video of the album names the stored cover.
+      r => r.multiMedia?.length === 2 && r.multiMedia[0].media?.className === 'InputMediaPhoto' && r.multiMedia[1].media?.className === 'InputMediaDocument' && storedIds.length === 3
+        && r.multiMedia[0].message === tag + ' album with a covered video' && r.multiMedia[1].message === ''
+        && r.multiMedia[1].media.videoCover?.className === 'InputPhoto' && String(r.multiMedia[1].media.videoCover.id) === storedIds[1] && r.multiMedia[1].media.videoTimestamp === 1
+        && String(r.multiMedia[0].media.id?.id) === storedIds[0] && String(r.multiMedia[1].media.id?.id) === storedIds[2] && r.multiMedia[0].media.videoCover === undefined, true);
+    const shown = (await postsOf(covered.result.message_ids ?? []))[1]?.media;
+    receipt.rows.push({ row: 'album_cover_stored', cover: shown?.videoCover?.className ?? null, same_photo: String(shown?.videoCover?.id ?? '') === storedIds[1], timestamp: shown?.videoTimestamp ?? null });
+    check(covered.result.state === 'verified' && covered.result.message_ids?.length === 2, 'album_cover was not verified: ' + JSON.stringify(covered.result));
+    check(String(shown?.videoCover?.id ?? '') === storedIds[1] && shown.videoTimestamp === 1, 'album_cover: the delivered video of the album does not carry the stored cover and the starting second.');
   } else receipt.rows.push({ row: 'album_mixed', skipped: 'ffmpeg with libx264 is not available' });
 
   }
@@ -666,6 +713,18 @@ try {
     await forwarded('forward_poll', { ids: [published.poll], as: 'copy' }, forwardIs([published.poll], { copy: true }), 1, posts => !posts[0].fwdFrom && posts[0].media?.className === 'MessageMediaPoll'
       && posts[0].media.poll.question.text === tag + ' which day suits a release?');
   } else receipt.rows.push({ row: 'forward_poll', skipped: 'the poll row did not run' });
+  // A video with a cover and a Live Photo, sent on: the preview names the cover, the starting second and the moving part, and the delivered
+  // message has to carry the same stored photo and video as its source.
+  if (published.cover) {
+    const sent = await forwarded('forward_cover', { ids: [published.cover.id], as: 'copy' }, forwardIs([published.cover.id], { copy: true }), 1,
+      posts => !posts[0].fwdFrom && String(posts[0].media?.videoCover?.id ?? '') === published.cover.photo && posts[0].media.videoTimestamp === 2);
+    check(sent.prepared.text.includes('with a cover picture of its own') && sent.prepared.text.includes('starts to play at second 2'), 'forward_cover: the preview does not name the cover and the starting second.');
+  } else receipt.rows.push({ row: 'forward_cover', skipped: 'the video with a cover did not run' });
+  if (published.live) {
+    const sent = await forwarded('forward_live', { ids: [published.live.id] }, forwardIs([published.live.id]), 1,
+      posts => posts[0].media?.livePhoto === true && String(posts[0].media.video?.id ?? '') === published.live.video);
+    check(sent.prepared.text.includes('Live Photo, moving by a video of '), 'forward_live: the preview does not name the moving part.');
+  } else receipt.rows.push({ row: 'forward_live', skipped: 'the Live Photo did not run' });
   // An answer forwarded together with the message it answers. Whether Telegram keeps the link between the two is recorded; the gateway takes either.
   const answerText = tag + ' answer to the source of a forward';
   const answer = await publish('forward_answer', answerText, { silent: true, reply_to: sourceId }, answerText, 'messages.SendMessage', r => r.noWebpage === true && r.replyTo?.replyToMsgId === sourceId);

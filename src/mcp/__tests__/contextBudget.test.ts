@@ -58,7 +58,7 @@ describe('context cost of connecting to the gateway', () => {
     // The media reference is fetched only by a session that sends a file.
     expect(index.text).not.toContain('kind=media: one message');
     const media = await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"media"}' });
-    expect(bytes(media.text)).toBeLessThanOrEqual(1_950);
+    expect(bytes(media.text)).toBeLessThanOrEqual(2_120);
     // The reference tells the model how to stage a file and what the confirmation of a long upload answers, in the words the gateway uses.
     expect(index.text).toContain('tg-mcp upload --client <codex|claude|cursor|hermes|opencode|openclaw> <file>...');
     expect(media.text).toContain('tg_confirm answers "Confirmed and still running"');
