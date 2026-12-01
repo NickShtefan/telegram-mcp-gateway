@@ -37,6 +37,15 @@ function destinationLabel(chat: EntityRecord): string {
   return `${name} (${chatTypeOf(chat)}, ID ${chat.peerKey})`;
 }
 
+/** The source chat of a forward: resolved afresh and readable by the profile. */
+async function openSource(ctx: ToolContext, ref: string, accountId: string): Promise<EntityRecord> {
+  const found = await ctx.services.resolver.resolve(accountId, ref, { refreshUsername: true });
+  ctx.services.scopes.assertAllowed(ctx.principal.userId, accountId, found.chat, 'read');
+  // A link to one message would be read as its chat, and the message it names silently dropped.
+  if (found.parsed.messageId !== undefined) invalid(`request_json.forward.from is the source chat, not a message. Give the chat there and message ${found.parsed.messageId} in "ids".`);
+  return found.chat;
+}
+
 /** Positive markers of this contract, also for clients that only show structured results. */
 function markers(operation: SendOp, intent?: IntentRecord, extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -149,7 +158,7 @@ export async function structuredSend(ctx: ToolContext, args: SendArgs): Promise<
       canPost: broadcast ? await send.canPost(identity, chat) : null, canVerify: send.canVerify(userId, { account: accountId, chat: chat.peerKey }),
       ...(limits ? { media: { caption: limits.caption, uploadBytes: limits.parts * PART_BYTES, premium: limits.premium,
         stagingFileBytes: assets.policy.fileMaxBytes, stagingQuotaBytes: assets.policy.quotaBytes } }
-        : kind === 'poll' || kind === 'contact' || kind === 'location' || kind === 'dice' ? {} : { textLimit: await send.textLimit(identity) }),
+        : kind === 'poll' || kind === 'contact' || kind === 'location' || kind === 'dice' || kind === 'forward' ? {} : { textLimit: await send.textLimit(identity) }),
       ...(special && kind === 'poll' ? { poll: { answers: special.pollAnswers, closeSeconds: special.pollClosePeriod, countries: special.pollCountries,
         allowed: await send.pollRight(identity, chat) } } : {}),
       ...(special && kind === 'dice' ? { dice: special.dice } : {}),
@@ -164,7 +173,11 @@ export async function structuredSend(ctx: ToolContext, args: SendArgs): Promise<
     const request = parsePrepareRequest(args.request_json);
     const accountId = ctx.account(args.account);
     const { chat } = await ctx.openChat(args.chat, accountId, 'write');
-    const prepared = await sendPlans.prepare({ userId, accountId, chat, destination: destinationLabel(chat), content: args.content, request });
+    // The source of a forward is opened under the read rights of the profile, like any chat it reads.
+    // Its handle is looked up afresh, as the destination's is: a name that moved to another chat must not point at the former one.
+    const source = request.kind === 'forward' ? await openSource(ctx, String(request.forward!.from), accountId) : undefined;
+    const prepared = await sendPlans.prepare({ userId, accountId, chat, destination: destinationLabel(chat), content: args.content, request,
+      ...(source ? { source: { chat: source, describe: destinationLabel } } : {}) });
     if (prepared.fresh) return pageOutput('prepare', prepared.page);
     const sent = DELIVERED.includes(prepared.intent.state) || prepared.intent.state === 'unknown';
     return intentOutput('prepare', prepared.intent, 'Nothing new was prepared. This request repeats', ctx.now(), sent

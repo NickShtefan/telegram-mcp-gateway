@@ -70,6 +70,9 @@ describe('context cost of connecting to the gateway', () => {
       expect(index.text, kind).not.toContain(`kind=${kind}:`);
       expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: JSON.stringify({ kind }) })).text), kind).toBeLessThanOrEqual(ceiling);
     }
+    // A forward has a reference of its own, fetched only by a session that forwards.
+    expect(index.text).not.toContain('kind=forward:');
+    expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"forward"}' })).text)).toBeLessThanOrEqual(1_220);
     expect(gw.tg.calls).toHaveLength(0);
     await writer.close();
   });

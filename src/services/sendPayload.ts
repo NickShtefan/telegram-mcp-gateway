@@ -14,7 +14,7 @@ export const SEND_CONTRACT = 1;
 export const SEND_INTENT = 'send_intent';
 export const sendOps = ['prepare', 'preview', 'status', 'capabilities', 'upload_status', 'upload_abort'] as const;
 export type SendOp = typeof sendOps[number];
-export const sendKinds = ['text', 'media', 'album', 'poll', 'contact', 'location', 'dice'] as const;
+export const sendKinds = ['text', 'media', 'album', 'poll', 'contact', 'location', 'dice', 'forward'] as const;
 export type SendKind = typeof sendKinds[number];
 /** How one attachment is presented in Telegram. `document` delivers the original file. */
 export const mediaPresentations = ['photo', 'video', 'animation', 'document', 'audio', 'voice', 'video_note', 'sticker'] as const;
@@ -23,6 +23,8 @@ export type MediaPresentation = typeof mediaPresentations[number];
 export const albumPresentations = ['photo', 'video', 'document', 'audio'] as const;
 export const ALBUM_MIN = 2;
 export const ALBUM_MAX = 10;
+/** Telegram forwards up to 100 messages in one request. */
+export const FORWARD_MAX = 100;
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
@@ -231,6 +233,15 @@ const locationSchema = z.strictObject({
   proximity_radius: z.number().int().min(1).max(100_000).optional(),
 });
 
+/** Existing messages of one chat, sent on to another as forwards or as copies. */
+const forwardSchema = z.strictObject({
+  from: z.union([z.string().min(1).max(128), z.number().int()]),
+  ids: z.array(messageId).min(1, 'name at least one message ID of the source chat').max(FORWARD_MAX, `one request forwards up to ${FORWARD_MAX} messages`),
+  as: z.enum(['forward', 'copy']).optional(),
+  drop_captions: z.boolean().optional(),
+});
+
+NESTED_KEYS.forward = Object.keys(forwardSchema.shape);
 NESTED_KEYS.poll = Object.keys(pollSchema.shape);
 NESTED_KEYS.contact = Object.keys(contactSchema.shape);
 NESTED_KEYS.location = Object.keys(locationSchema.shape);
@@ -263,6 +274,8 @@ const prepareSchema = z.strictObject({
   contact: contactSchema.optional(),
   location: locationSchema.optional(),
   dice: z.string().min(1).max(16).optional(),
+  // kind=forward
+  forward: forwardSchema.optional(),
 });
 export type PrepareRequest = z.infer<typeof prepareSchema>;
 /** Options of one attachment: the keys a media request and an album item share. */
@@ -331,6 +344,20 @@ function checkSpecial(request: PrepareRequest, kind: SpecialKind): PrepareReques
   return request;
 }
 
+/** Rules of a forward that need no network. A forward sends messages that exist: it takes nothing that would write a new one. */
+function checkForward(request: PrepareRequest): PrepareRequest {
+  const forward = request.forward;
+  if (forward === undefined) invalid('"kind":"forward" needs "forward", for example {"from":"@source","ids":[120]}.');
+  const stray = [...MEDIA_KEYS, 'album' as const, 'format' as const, 'entities' as const, 'link_preview' as const, 'preview_size' as const, 'preview_position' as const,
+    'reply_to' as const, 'clear_draft' as const].find(key => request[key] !== undefined && !(key === 'link_preview' && request.link_preview === 'off'));
+  if (stray) invalid(`request_json.${stray} does not apply to "kind":"forward".`);
+  const twice = forward.ids.find((id, index) => forward.ids.indexOf(id) !== index);
+  if (twice !== undefined) invalid(`request_json.forward.ids names message ${twice} twice.`);
+  if (forward.drop_captions === true && forward.as !== 'copy') invalid('request_json.forward.drop_captions applies to a copy: add "as":"copy", or omit it.');
+  if (typeof forward.from === 'string' && forward.from.trim() === '') invalid('request_json.forward.from is the source chat: an @username or a numeric chat ID.');
+  return request;
+}
+
 export function parsePrepareRequest(json: string | undefined): PrepareRequest {
   const raw = parseObject(json);
   // An item written as a bare asset ID is an item without options.
@@ -339,12 +366,15 @@ export function parsePrepareRequest(json: string | undefined): PrepareRequest {
   if (request.schedule && (request.schedule.at === undefined) === (request.schedule.in === undefined)) {
     invalid('request_json.schedule takes exactly one of "at" (a date-time) or "in" (a delay such as "2h").');
   }
-  const special = specialKinds.filter(key => request[key] !== undefined);
+  // Each of these keys selects its kind.
+  const keyed = [...specialKinds, 'forward' as const];
+  const special = keyed.filter(key => request[key] !== undefined);
   if (special.length > 1) invalid(`request_json names ${special.map(key => `"${key}"`).join(' and ')}: a message is one of them.`);
   const kind = request.kind ?? special[0] ?? (request.album !== undefined ? 'album' : request.media !== undefined ? 'media' : 'text');
-  for (const key of specialKinds) if (request[key] !== undefined && key !== kind) invalid(`request_json.${key} belongs to "kind":"${key}".`);
+  for (const key of keyed) if (request[key] !== undefined && key !== kind) invalid(`request_json.${key} belongs to "kind":"${key}".`);
   // The kind is known before any key is judged, so no refusal points to a key the kind does not take.
   if ((specialKinds as readonly string[]).includes(kind)) return { ...checkSpecial(request, kind as SpecialKind), kind };
+  if (kind === 'forward') return { ...checkForward(request), kind };
   if (request.entities && request.format !== 'plain') invalid('request_json.entities needs "format":"plain". Markdown and HTML carry their own formatting.');
   if (request.link_preview === undefined || request.link_preview === 'off') {
     if (request.preview_size || request.preview_position) invalid('preview_size and preview_position need link_preview set to "auto" or a URL.');
@@ -442,6 +472,12 @@ export function resolveMoment(at: string | number, what: string): number {
   // Date.parse normalizes impossible dates such as February 30; compare the calendar day back.
   if (Number.isNaN(ms) || new Date(Date.parse(`${iso[1]}-${iso[2]}-${iso[3]}T00:00:00Z`)).toISOString().slice(0, 10) !== `${iso[1]}-${iso[2]}-${iso[3]}`) return fail();
   return Math.floor(ms / 1000);
+}
+
+/** UTC date and time for a line the owner reads; seconds appear only when they are not zero. */
+export function utc(unix: number): string {
+  const iso = new Date(unix * 1000).toISOString();
+  return iso.slice(0, unix % 60 === 0 ? 16 : 19).replace('T', ' ');
 }
 
 // ---------- canonical plan ----------
@@ -545,11 +581,40 @@ export interface ContactPlan extends SpecialBase { kind: 'contact'; contact: Con
 export interface LocationPlan extends SpecialBase { kind: 'location'; location: LocationSpec }
 export interface DicePlan extends SpecialBase { kind: 'dice'; dice: string }
 export type SpecialPlan = PollPlan | ContactPlan | LocationPlan | DicePlan;
-export type SendPlan = TextPlan | MediaPlan | AlbumPlan | SpecialPlan;
+/** One message of the source chat as it stood when the plan was approved, and what its forward or copy carries. */
+export interface ForwardItem {
+  id: number;
+  /** Digest of the source message as the owner was shown it: text, formatting, attachment, buttons, origin and last edit. A source that changed is not the approved one. */
+  sha256: string;
+  /** Digest of the text the delivered message carries: the source text, or nothing when the captions of a copy are dropped. The text itself is not kept in the plan. */
+  text_sha256: string;
+  /** Digest of the formatting the delivered message carries. */
+  formatting: string;
+  /** What identifies the attachment: the stored file or poll, or the fields of a contact or place. Empty for a text message. */
+  attachment: string;
+  /** The album of the source the message belongs to, or null. */
+  album: string | null;
+  /** The position, among the items, of the message this one answers, or null: Telegram keeps that link when both are forwarded together. */
+  reply: number | null;
+}
+/** Existing messages of one chat sent on to another. Each becomes a message of its own with its own ID. */
+export interface ForwardPlan extends Omit<TextPlan, 'kind' | 'link_preview' | 'text' | 'entities'> {
+  kind: 'forward';
+  /** Canonical numeric key of the source chat. */
+  source: string;
+  /** A copy carries the content without the line that names its origin. */
+  copy: boolean;
+  drop_captions: boolean;
+  /** In the order of the source chat. */
+  items: ForwardItem[];
+}
+export type SendPlan = TextPlan | MediaPlan | AlbumPlan | SpecialPlan | ForwardPlan;
 
 /** The messages a plan creates, in order: one for text and media, one per item for an album. */
 export function planMessages(plan: SendPlan): Array<{ text: string; entities: Span[]; media: MediaSpec | null }> {
   if (plan.kind === 'album') return plan.items;
+  // A forwarded message is not written by the gateway: its formatting stays what the source has.
+  if (plan.kind === 'forward') return plan.items.map(() => ({ text: '', entities: [], media: null }));
   return [{ text: plan.text, entities: plan.entities, media: plan.kind === 'media' ? plan.media : null }];
 }
 
@@ -588,10 +653,12 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
   /** The items of an album in order, each with its file by content and its compiled caption. */
   album?: Array<{ file: { sha256: string; bytes: number; filename: string }; text: string; entities: Span[] }>;
   /** The poll, contact, location or dice in its approved form: two spellings of one message are one request. */
-  special?: PollSpec | ContactSpec | LocationSpec | string }): string {
+  special?: PollSpec | ContactSpec | LocationSpec | string;
+  /** The source chat by its numeric key and the messages in the order of that chat. */
+  forward?: { source: string; ids: number[]; copy: boolean; drop_captions: boolean } }): string {
   const r = input.request;
   return sha256Hex(canonicalJson({
-    contract: SEND_CONTRACT, kind: r.kind ?? specialKinds.find(key => r[key] !== undefined) ?? (r.album !== undefined ? 'album' : r.media !== undefined ? 'media' : 'text'), account: input.account, telegram_user_id: input.telegramUserId, chat: input.chat,
+    contract: SEND_CONTRACT, kind: r.kind ?? specialKinds.find(key => r[key] !== undefined) ?? (r.forward !== undefined ? 'forward' : r.album !== undefined ? 'album' : r.media !== undefined ? 'media' : 'text'), account: input.account, telegram_user_id: input.telegramUserId, chat: input.chat,
     text: input.text, entities: input.entities, link_preview: r.link_preview ?? 'off', preview_size: r.preview_size ?? null,
     preview_position: r.preview_position ?? null, reply_to: r.reply_to ?? null, topic: r.topic ?? null, silent: r.silent === true,
     clear_draft: r.clear_draft === true, verify: r.verify ?? 'required',
@@ -601,6 +668,8 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
       performer: r.performer ?? null, width: r.width ?? null, height: r.height ?? null, duration: r.duration ?? null, ttl_seconds: r.ttl_seconds ?? null },
     // Present only for a poll, contact, location or dice, so the fingerprint of every other request is what it was.
     special: input.special,
+    // Present only for a forward, for the same reason.
+    forward: input.forward,
     album: !r.album ? null : { caption_above: r.caption_above === true, items: r.album.map((item, index) => {
       const staged = input.album?.[index];
       return { sha256: staged?.file.sha256 ?? null, bytes: staged?.file.bytes ?? null, text: staged?.text ?? '', entities: staged?.entities ?? [], as: item.as ?? null,

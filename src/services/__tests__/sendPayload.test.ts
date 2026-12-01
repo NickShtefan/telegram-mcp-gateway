@@ -289,6 +289,33 @@ describe('requests without text or file', () => {
   });
 });
 
+describe('a forward', () => {
+  const base = { account: 'agent', telegramUserId: '1001', chat: '-1000000000500', text: '', entities: [] };
+
+  it('is selected by its key and takes nothing that would write a new message', () => {
+    expect(parsePrepareRequest('{"forward":{"from":"@source","ids":[120,121]}}')).toMatchObject({ kind: 'forward' });
+    expect(parsePrepareRequest('{"forward":{"from":-1000000000800,"ids":[5],"as":"copy","drop_captions":true},"silent":true,"schedule":{"in":"2h"},"topic":7}')).toMatchObject({ kind: 'forward' });
+    expect(failure(() => parsePrepareRequest('{"kind":"forward"}'))).toContain('"kind":"forward" needs "forward", for example {"from":"@source","ids":[120]}.');
+    expect(failure(() => parsePrepareRequest('{"forward":{"from":"@source","ids":[1,1]}}'))).toContain('request_json.forward.ids names message 1 twice.');
+    expect(failure(() => parsePrepareRequest('{"forward":{"from":"@source","ids":[1],"drop_captions":true}}'))).toContain('request_json.forward.drop_captions applies to a copy');
+    expect(failure(() => parsePrepareRequest('{"forward":{"from":"  ","ids":[1]}}'))).toContain('request_json.forward.from is the source chat');
+    expect(failure(() => parsePrepareRequest('{"forward":{"chat":"@source","ids":[1]}}'))).toContain('request_json.forward: unknown key "chat". Keys: from, ids, as, drop_captions.');
+    for (const key of ['reply_to', 'clear_draft', 'format', 'entities', 'media', 'album', 'preview_size']) {
+      const value = key === 'reply_to' ? 5 : key === 'clear_draft' ? true : key === 'entities' ? [] : key === 'album' ? ['as_0123456789ab', 'as_0123456789ac'] : key === 'media' ? 'as_0123456789ab' : key === 'format' ? 'html' : 'large';
+      expect(failure(() => parsePrepareRequest(JSON.stringify({ forward: { from: '@source', ids: [1] }, [key]: value }))), key).toContain(`request_json.${key} does not apply to "kind":"forward".`);
+    }
+    expect(failure(() => parsePrepareRequest('{"forward":{"from":"@source","ids":[1]},"poll":{"answers":["a","b"]}}'))).toContain('request_json names "poll" and "forward": a message is one of them.');
+  });
+
+  it('is fingerprinted by its source and messages, and leaves other requests as they were', () => {
+    const of = (forward: { source: string; ids: number[]; copy: boolean; drop_captions: boolean }, request = {}) => requestFingerprint({ ...base, request, forward });
+    const plain = { source: '-1000000000800', ids: [120, 121], copy: false, drop_captions: false };
+    expect(of(plain)).toBe(of({ ...plain }));
+    expect(new Set([of(plain), of({ ...plain, ids: [120] }), of({ ...plain, copy: true }), of({ ...plain, copy: true, drop_captions: true }), of({ ...plain, source: '-1000000000801' }), of(plain, { silent: true })]).size).toBe(6);
+    expect(requestFingerprint({ ...base, text: 'Question?', request: { silent: true }, forward: undefined })).toBe('20d6efeacebce71592991f341d362dff7b410cf57b7deb5e9dbbef9717ce8d40');
+  });
+});
+
 describe('names of files and audio tags', () => {
   const c = (code: number) => String.fromCharCode(code);
 

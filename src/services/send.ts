@@ -21,7 +21,8 @@ import { messageLink } from './links.js';
 import type { AssetService } from './assets.js';
 import { checkSpans, coverageEntities, describeEntity, entityOf, isAutomatic, type Span } from './postEntities.js';
 import { allowsCaption, heldMedia, mediaDifferences, PART_BYTES, uploadedMedia, uploadParts } from './sendMedia.js';
-import { planMessages, SCHEDULE_HORIZON_SECONDS, type AlbumPlan, type MediaPlan, type MediaSpec, type SendPlan } from './sendPayload.js';
+import { forwardDifferences, forwardHint, sourceMessage, type ForwardedMessage, type SourceMessage } from './sendForward.js';
+import { planMessages, SCHEDULE_HORIZON_SECONDS, utc, type AlbumPlan, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type SendPlan } from './sendPayload.js';
 import { checkSpecial, listedDice, specialDifferences, specialHint, specialMedia, type SpecialLimits } from './sendSpecial.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
 import type { WriteService } from './write.js';
@@ -102,9 +103,9 @@ function manualEntities(entities: Api.TypeMessageEntity[] | undefined): Api.Type
 }
 
 type Delivered = Api.Message & { invertMedia?: boolean; silent?: boolean };
-/** A plan that becomes exactly one message. */
-type SinglePlan = Exclude<SendPlan, AlbumPlan>;
-type SendRequest = Api.messages.SendMessage | Api.messages.SendMedia | Api.messages.SendMultiMedia;
+/** A plan that becomes exactly one message the gateway writes. */
+type SinglePlan = Exclude<SendPlan, AlbumPlan | ForwardPlan>;
+type SendRequest = Api.messages.SendMessage | Api.messages.SendMedia | Api.messages.SendMultiMedia | Api.messages.ForwardMessages;
 
 /** One item of an album seen as the message it becomes: a delivered item is compared like a single attachment. */
 function itemPlan(plan: AlbumPlan, index: number): MediaPlan {
@@ -138,6 +139,13 @@ export function planDifferences(plan: SinglePlan, message: Delivered, namespace:
       if ((message.invertMedia === true) !== (plan.link_preview.position === 'top')) diff.push('preview_position');
     }
   }
+  diff.push(...deliveryDifferences(plan, message, namespace));
+  return diff;
+}
+
+/** Where and how a message arrived: its reply target, topic, sender, notification and date. The same for a message the gateway wrote and for a forward. */
+function deliveryDifferences(plan: Pick<SendPlan, 'reply_to' | 'topic' | 'telegram_user_id' | 'silent' | 'schedule_at'>, message: Delivered, namespace: 'published' | 'scheduled'): string[] {
+  const diff: string[] = [];
   const reply = message.replyTo?.className === 'MessageReplyHeader' ? message.replyTo : undefined;
   if (plan.reply_to !== null && reply?.replyToMsgId !== plan.reply_to) diff.push('reply_to');
   // A message is in a topic only when Telegram marks the reply header as a forum topic.
@@ -238,14 +246,8 @@ export class SendService {
    */
   async pollRight(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord): Promise<boolean | null> {
     if (chat.kind === 'user' || (chat.kind === 'channel' && chat.meta.broadcast === true)) return null;
-    const options = { expectedTelegramUserId: plan.telegram_user_id };
-    const id = parsePeerKey(chat.peerKey).id.toString();
-    const found = chat.kind === 'channel'
-      ? await this.deps.tg.invoke(plan.account, new Api.channels.GetChannels({ id: [toInputChannel(chat)] }), options)
-      : await this.deps.tg.invoke(plan.account, new Api.messages.GetChats({ id: [bigInt(id)] }), options);
-    // The reply may carry other chats, such as the supergroup a basic group became: only the one that was asked for counts.
-    const group = found.chats.find(item => item.id.toString() === id);
-    if (!group || (group.className !== 'Channel' && group.className !== 'Chat')) {
+    const group = await this.shown(plan, chat);
+    if (!group) {
       throw new GatewayError('WRITE_FORBIDDEN', 'Telegram does not show this group to the account, so a poll cannot be sent there.');
     }
     if (group.className === 'Chat' && (group.deactivated === true || group.left === true || group.migratedTo)) {
@@ -254,6 +256,101 @@ export class SendService {
     if (group.creator === true || group.adminRights) return true;
     const own = group.className === 'Channel' ? group.bannedRights : undefined;
     return !(group.defaultBannedRights?.sendPolls === true || own?.sendPolls === true);
+  }
+
+  /** A group or channel as Telegram shows it to the account now, or undefined when it shows none. */
+  private async shown(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord): Promise<Api.Channel | Api.Chat | undefined> {
+    const options = { expectedTelegramUserId: plan.telegram_user_id };
+    const id = parsePeerKey(chat.peerKey).id.toString();
+    const found = chat.kind === 'channel'
+      ? await this.deps.tg.invoke(plan.account, new Api.channels.GetChannels({ id: [toInputChannel(chat)] }), options)
+      : await this.deps.tg.invoke(plan.account, new Api.messages.GetChats({ id: [bigInt(id)] }), options);
+    // The reply may carry other chats, such as the supergroup a basic group became: only the one that was asked for counts.
+    const group = found.chats.find(item => item.id.toString() === id);
+    return group && (group.className === 'Channel' || group.className === 'Chat') ? group : undefined;
+  }
+
+  /** Read access of the profile to the source of a forward, by its local rights: nothing of a source is shown without it. */
+  sourceOf(userId: string, plan: Pick<ForwardPlan, 'account' | 'source'>): EntityRecord {
+    return this.deps.chat(userId, plan.account, plan.source, 'read');
+  }
+
+  /**
+   * The messages of a forward as they stand in the source now, in the order of that chat. The profile must be
+   * allowed to read the source; a chat or a message that protects its content is refused, for a copy as for a forward.
+   */
+  async forwardSources(userId: string, plan: Pick<ForwardPlan, 'account' | 'telegram_user_id' | 'source' | 'copy' | 'drop_captions'>, ids: number[]): Promise<SourceMessage[]> {
+    const source = this.sourceOf(userId, plan);
+    const options = { expectedTelegramUserId: plan.telegram_user_id };
+    const protectedChat = 'The source chat protects its content: Telegram lets its messages be neither forwarded nor copied.';
+    // The public name of the source as Telegram gives it now, for the addresses of its messages.
+    let handle: string | null = null;
+    if (source.kind === 'user') {
+      // Either side of a private chat can switch its protection on.
+      const full = await this.deps.tg.invoke(plan.account, new Api.users.GetFullUser({ id: toInputUser(source) }), options);
+      if (full.fullUser.noforwardsMyEnabled === true || full.fullUser.noforwardsPeerEnabled === true) throw new GatewayError('WRITE_FORBIDDEN', protectedChat);
+    } else {
+      const group = await this.shown(plan, source);
+      if (!group) throw new GatewayError('ACCESS_DENIED', 'Telegram does not show the source chat to the account.');
+      if (group.noforwards === true) throw new GatewayError('WRITE_FORBIDDEN', protectedChat);
+      if (group.className === 'Channel') handle = group.username ?? group.usernames?.find(name => name.active)?.username ?? null;
+    }
+    const page = await this.deps.history.byIds(plan.account, source, ids, options);
+    // Access may have been revoked while the read was in flight: nothing of the source is used afterwards.
+    this.sourceOf(userId, plan);
+    const messages = page.raw as ForwardedMessage[];
+    const listed = [...ids].sort((a, b) => a - b);
+    return listed.map(id => {
+      const read = sourceMessage(messages.find(candidate => candidate.id === id), id, plan, listed, utc, handle ? messageLink({ username: handle, peerKey: source.peerKey, messageId: id }) : null);
+      if (typeof read === 'string') throw new GatewayError('INVALID_ARGUMENT', read);
+      return read;
+    });
+  }
+
+  /**
+   * An album of the source stays an album only when all of its messages are forwarded: a part of one is refused
+   * with the IDs that complete it. One reading of the neighbourhood serves every album that lies whole inside it.
+   */
+  async assertWholeAlbums(userId: string, plan: Pick<ForwardPlan, 'account' | 'telegram_user_id' | 'source'>, items: ForwardItem[]): Promise<void> {
+    const source = this.sourceOf(userId, plan);
+    const listed = new Set(items.map(item => item.id));
+    const whole = new Map<string, number[]>();
+    for (const anchor of items) {
+      if (!anchor.album || whole.has(anchor.album)) continue;
+      const window = (await this.deps.history.around(plan.account, source, anchor.id, 9, 9, undefined, { expectedTelegramUserId: plan.telegram_user_id })).messages
+        .slice().sort((a, b) => a.id - b.id);
+      const edges = new Set([window[0]?.groupedId, window[window.length - 1]?.groupedId]);
+      for (const group of new Set(window.flatMap(message => (message.groupedId ? [message.groupedId] : [])))) {
+        // The messages of an album follow each other: one that touches the edge of the reading may continue beyond it.
+        if (group === anchor.album || !edges.has(group)) whole.set(group, window.filter(message => message.groupedId === group).map(message => message.id));
+      }
+      if (!whole.has(anchor.album)) throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${anchor.id} was not found in the source chat.`);
+    }
+    for (const [album, members] of whole) {
+      const anchor = items.find(item => item.album === album);
+      if (!anchor) continue;
+      const missing = members.filter(id => !listed.has(id));
+      if (missing.length) {
+        throw new GatewayError('INVALID_ARGUMENT', `Message ${anchor.id} belongs to an album with ${missing.length === 1 ? 'message' : 'messages'} ${missing.join(', ')}. `
+          + 'List all messages of the album so that it stays one, or leave the whole album out.');
+      }
+    }
+  }
+
+  /** A channel shows no voters: a poll that does cannot be sent there, as a forward or as a copy. */
+  assertForwardable(sources: SourceMessage[], destination: EntityRecord): void {
+    const open = sources.find(source => source.publicPoll);
+    if (open && destination.kind === 'channel' && destination.meta.broadcast === true) {
+      throw new GatewayError('INVALID_ARGUMENT', `Message ${open.item.id} of the source chat is a poll with public voters: a channel takes none. Leave it out, or forward it to a group.`);
+    }
+  }
+
+  /** The source of an approved forward is still what the owner saw. */
+  private async assertSource(userId: string, plan: ForwardPlan, destination: EntityRecord): Promise<void> {
+    const sources = await this.forwardSources(userId, plan, plan.items.map(item => item.id));
+    const changed = plan.items.find((item, index) => sources[index]!.item.sha256 !== item.sha256);
+    if (changed) throw new GatewayError('EDIT_CONFLICT', `Message ${changed.id} of the source chat changed since the preview. Prepare the request again.`);
+    this.assertForwardable(sources, destination);
   }
 
   private async assertPollRight(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord): Promise<void> {
@@ -306,6 +403,9 @@ export class SendService {
       const length = [...plan.text].length;
       const limit = await this.textLimit(plan);
       if (length > limit) throw new GatewayError('INVALID_ARGUMENT', `The text is ${length} characters; this account's limit for one message is ${limit}.`);
+    } else if (plan.kind === 'forward') {
+      // At preparation the plan was made of the source a moment ago; at confirmation the source is read again.
+      if (phase === 'submit') await this.assertSource(userId, plan, chat);
     } else if (plan.kind !== 'media' && plan.kind !== 'album') {
       // A poll and a dice have limits in the configuration of the sending account; a contact and a location need none of it.
       const limits = plan.kind === 'poll' || plan.kind === 'dice' ? known ?? await this.deps.write.specialLimits(plan.account, plan.telegram_user_id) : null;
@@ -375,6 +475,15 @@ export class SendService {
    * of them are not messages: a failure here leaves nothing visible in the chat.
    */
   private async build(intent: IntentRecord, plan: SendPlan, chat: EntityRecord, steps: StepRecord[]): Promise<SendRequest> {
+    if (plan.kind === 'forward') {
+      // One request ID per source message, in the same order: Telegram answers each with the ID of the message it made.
+      const source = this.sourceOf(intent.userId, plan);
+      return new Api.messages.ForwardMessages({
+        fromPeer: toInputPeer(source), id: plan.items.map(item => item.id), randomId: steps.map(step => bigInt(step.randomId)), toPeer: toInputPeer(chat),
+        silent: plan.silent || undefined, dropAuthor: plan.copy || undefined, dropMediaCaptions: plan.drop_captions || undefined,
+        topMsgId: plan.topic ?? undefined, scheduleDate: plan.schedule_at ?? undefined,
+      });
+    }
     if (plan.kind !== 'media' && plan.kind !== 'album') return this.request(plan, chat, steps[0]!.randomId);
     const total = planMessages(plan).reduce((parts, message) => parts + Math.ceil(message.media!.bytes / PART_BYTES), 0);
     let uploaded = 0;
@@ -416,19 +525,20 @@ export class SendService {
    * `members` are the messages of the plan in order: one, or one per item of an album.
    */
   async verify(userId: string, plan: SendPlan, members: Array<Pick<StepRecord, 'messageId' | 'namespace'>>): Promise<SendOutcome> {
-    const album = plan.kind === 'album';
+    // An album and a forward are several messages, each with its own ID.
+    const album = plan.kind === 'album' || plan.kind === 'forward';
     const ids = members.map(member => member.messageId);
     const delivered = ids.filter((id): id is number => id !== null);
     const spaces = new Set(members.filter(member => member.messageId !== null).map(member => member.namespace));
     const namespace = spaces.size === 1 ? [...spaces][0] ?? null : null;
     // Items of an album that came back without an ID: what exists is reported as it is, and nothing is sent again.
     const missing = album && delivered.length > 0 ? ids.flatMap((id, index) => (id === null ? [index + 1] : [])) : [];
-    const base = { message_id: delivered[0] ?? null, ...(album ? { message_ids: ids } : {}), namespace: namespace ?? members[0]?.namespace ?? null,
+    const base = { message_id: delivered[0] ?? null, ...(album ? { message_ids: ids } : {}), ...(plan.kind === 'forward' ? { forwarded: ids.length } : {}), namespace: namespace ?? members[0]?.namespace ?? null,
       ...(plan.schedule_at !== null ? { schedule_date: plan.schedule_at } : {}), ...(missing.length ? { missing_items: missing } : {}) };
     const settled = (state: IntentState): IntentState => (missing.length ? 'partial' : state);
     const unverified = (extra: Record<string, unknown>): SendOutcome => ({ state: settled('acknowledged_unverified'), result: { ...base, ...extra } });
     if (delivered.length === 0) return unverified({ reason: 'Telegram acknowledged the request without returning a message ID.' });
-    if (namespace === null) return unverified({ reason: 'Telegram returned the items of the album in different ID spaces.' });
+    if (namespace === null) return unverified({ reason: `Telegram returned the ${plan.kind === 'forward' ? 'messages' : 'items of the album'} in different ID spaces.` });
     // An unscheduled message that came back as a queue entry: Telegram is still processing its video and publishes it itself.
     const processing = plan.schedule_at === null && namespace === 'scheduled';
     if (plan.verify === 'receipt_only') return unverified({ reason: processing ? PROCESSING : 'receipt_only', ...(processing ? { processing_pending: true } : {}) });
@@ -463,17 +573,40 @@ export class SendService {
         const message = messages.find(m => m.id === id);
         if (!message) { differences.push(`item ${index + 1}: not found`); return; }
         found.push(message);
+        if (plan.kind === 'forward') {
+          // Telegram may keep the link between a message and its answer when both are forwarded in one request: that link, and no other.
+          const answered = message.replyTo?.className === 'MessageReplyHeader' ? message.replyTo.replyToMsgId : undefined;
+          const expected = plan.items[index]!.reply === null ? null : ids[plan.items[index]!.reply!] ?? null;
+          const kept = answered !== undefined && expected !== null && answered === expected;
+          const diff = [...forwardDifferences(plan, plan.items[index]!, message as unknown as ForwardedMessage),
+            ...deliveryDifferences(plan, message, namespace).filter(name => !(kept && name === 'reply_to'))];
+          differences.push(...diff.map(name => `item ${index + 1}: ${name}`));
+          return;
+        }
         const single = plan.kind === 'album' ? itemPlan(plan, index) : plan;
         // Telegram marks the caption position on the messages that carry a caption.
         const diff = planDifferences(single, message, namespace).filter(name => !(album && single.text === '' && name === 'caption_position'));
         differences.push(...(album ? diff.map(name => `item ${index + 1}: ${name}`) : diff));
       });
-      if (album) {
+      if (plan.kind === 'album') {
         // The items form one album when they share a group and stand in the approved order.
         const groups = new Set(found.map(message => message.groupedId?.toString() ?? ''));
         if (groups.size !== 1 || groups.has('')) differences.push('grouping');
-        if (delivered.some((id, index) => index > 0 && id <= delivered[index - 1]!)) differences.push('order');
       }
+      if (plan.kind === 'forward') {
+        // Messages that were one album in the source are one album again, and nothing else is grouped with them.
+        const group = (index: number): string => found.find(message => message.id === ids[index])?.groupedId?.toString() ?? '';
+        const made = new Map<string, string>();
+        const grouped = plan.items.every((item, index) => {
+          if (ids[index] === null) return true;
+          if (item.album === null) return group(index) === '';
+          if (group(index) === '') return false;
+          if (!made.has(item.album)) { made.set(item.album, group(index)); return [...made.values()].filter(value => value === group(index)).length === 1; }
+          return made.get(item.album) === group(index);
+        });
+        if (!grouped) differences.push('grouping');
+      }
+      if (album && delivered.some((id, index) => index > 0 && id <= delivered[index - 1]!)) differences.push('order');
       if (differences.length) return unverified({ differences, ...linked });
       // What Telegram decided at delivery is part of the result: the value a dice rolled.
       const rolled = plan.kind === 'dice' && found[0]?.media?.className === 'MessageMediaDice' && namespace === 'published' ? { dice_value: found[0].media.value } : {};
@@ -500,7 +633,8 @@ export class SendService {
       if (!isGatewayError(err)) this.deps.log.error('a send failed before submission', { intent: intent.id, error: (err as Error)?.stack ?? String(err) });
       const raw = isGatewayError(err) ? err : new GatewayError('UNAVAILABLE', 'The gateway could not prepare the request (details are in its log). Nothing was sent.');
       // A refusal of a poll, contact, location or dice whose Telegram code says little is answered with what it means for the request.
-      const hint = plan.kind === 'poll' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' ? specialHint(raw.telegramCode) : undefined;
+      const hint = plan.kind === 'poll' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' ? specialHint(raw.telegramCode)
+        : plan.kind === 'forward' ? forwardHint(raw.telegramCode) : undefined;
       const error = hint ? new GatewayError(raw.code, `${hint} (Telegram: ${raw.telegramCode})`, { telegramCode: raw.telegramCode, retryAfter: raw.retryAfter }) : raw;
       mark({ state: 'not_sent', evidence: { code: error.code, telegram_code: error.telegramCode ?? null } });
       return { state: 'not_sent', error, result: { code: error.code, message: error.message,
@@ -527,7 +661,12 @@ export class SendService {
         write: true, singleAttempt: true, expectedTelegramUserId: plan.telegram_user_id,
         // A finished transfer is not thrown away for a busy minute of the queue: the send may wait for the next one.
         ...(plan.kind === 'media' || plan.kind === 'album' ? { waitBudgetMs: SEND_AFTER_UPLOAD_WAIT_MS } : {}),
-        beforeInvoke: () => { this.assertAccess(intent.userId, plan); this.checkSchedule(plan, 'submit'); },
+        beforeInvoke: () => {
+          this.assertAccess(intent.userId, plan);
+          // A forward reads its source to the last moment under the rights of the profile.
+          if (plan.kind === 'forward') this.sourceOf(intent.userId, plan);
+          this.checkSchedule(plan, 'submit');
+        },
       });
     } catch (err) {
       const duplicate = isGatewayError(err) && err.telegramCode === 'RANDOM_ID_DUPLICATE';

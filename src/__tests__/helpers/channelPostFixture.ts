@@ -8,6 +8,7 @@ import { createMcpServer } from '../../mcp/server.js';
 import { rawChannel, rawMessage } from './fakeTg.js';
 import { makeTestGateway } from './gateway.js';
 import { storedSpecial } from './specialMedia.js';
+import { forwardedMessage } from './forwarded.js';
 import { cardUrls, httpUrl } from '../../services/webPreview.js';
 
 const gw = makeTestGateway();
@@ -104,6 +105,24 @@ gw.tg.on('messages.SendMedia', req => {
       date: 1, mimeType: req.media.mimeType, size: bigInt(size), dcId: 1, attributes: req.media.attributes }) }));
   posts.set(id, rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities ?? [], silent: req.silent, media, invertMedia: req.invertMedia }));
   return { className: 'UpdateShortSentMessage', id };
+});
+// A forward within the fixture channel: each source post becomes a new post that names its origin, unless it is a copy.
+gw.tg.on('channels.GetChannels', () => ({ chats: [channel], users: [] }));
+gw.tg.on('messages.ForwardMessages', req => {
+  const updates: unknown[] = [];
+  // The posts of one album of the source form one new album.
+  const groups = new Map<string, ReturnType<typeof bigInt>>();
+  (req.id as number[]).forEach((source, index) => {
+    const id = 42 + posts.size + scheduled.size;
+    const original = posts.get(source) as unknown as Api.Message;
+    const album = original.groupedId ? String(original.groupedId) : null;
+    if (album && !groups.has(album)) groups.set(album, bigInt(9000 + id));
+    const message = forwardedMessage(original, req,
+      { id, peerId: new Api.PeerChannel({ channelId: bigInt(500) }), now: Math.floor(Date.now() / 1000), origin: new Api.PeerChannel({ channelId: bigInt(500) }), groupedId: album ? groups.get(album) : undefined });
+    (req.scheduleDate ? scheduled : posts).set(id, message as never);
+    updates.push({ className: 'UpdateMessageID', id, randomId: req.randomId[index] }, { className: req.scheduleDate ? 'UpdateNewScheduledMessage' : 'UpdateNewChannelMessage', message });
+  });
+  return { className: 'Updates', chats: [], users: [], updates };
 });
 gw.tg.on('messages.EditMessage', req => {
   if (req.scheduleDate && req.id===32) {
