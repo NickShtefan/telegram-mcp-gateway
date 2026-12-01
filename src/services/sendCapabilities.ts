@@ -16,7 +16,7 @@ const INDEX = [
   'op=prepare: chat, content (the text) and optional request_json (a JSON object written as a string; unknown keys are refused). Returns the preview.',
   'A long preview continues with op=preview and request_json {"intent_id":"in_...","page":1}. The approval_id arrives with the last page; then tg_confirm.',
   'op=status with request_json {"intent_id":"in_..."} reads the state and re-checks a delivered message. It never sends.',
-  'Files: run "tg-mcp upload --client <codex|claude|cursor|hermes|opencode|openclaw> <file>..." in a shell, naming the client you run in; it prints one asset ID (as_...) per file for "kind":"media" or "album". op=upload_status lists the staged files, or one with request_json {"asset_id":"as_..."}; op=upload_abort removes one.',
+  'Files: run "tg-mcp upload --client <codex|claude|cursor|hermes|opencode|openclaw> <file>..." in a shell, naming the client you run in; it prints one asset ID (as_...) per file for "kind":"media" or "album" and for the files of a poll. op=upload_status lists the staged files, or one with request_json {"asset_id":"as_..."}; op=upload_abort removes one.',
   'Omit the legacy text, reply_to and link_preview arguments whenever op is set.',
 ].join('\n');
 
@@ -64,9 +64,11 @@ const KINDS: Record<SendKind, string> = {
     'multiple: true lets a voter pick several answers. public_voters: true shows who voted; a poll in a channel is always anonymous.',
     'correct: numbers of the right answers, for example [2]. It makes the poll a quiz; several need "multiple":true. solution: an explanation of up to 200 characters shown after an answer, in Markdown.',
     'close_in: a delay such as "10m", "2h" or "3d" after which the poll closes, or close_at: a date-time. Without either it stays open.',
+    'description: a text shown with the poll, in Markdown, up to the account caption limit (given with chat).',
+    'media: a file shown with the poll (photo, video, animation, audio or document): an asset ID of tg-mcp upload (op=capabilities without a kind gives the command), or {"media":"as_...","as":"photo"} with its options. solution_media: the same for the explanation of a quiz. answer_media: one entry per answer: an asset ID or such an object (photo, video, animation or sticker), or null. A poll with files cannot be closed by tg_edit_post or forwarded by this gateway.',
     'open_answers: voters can add answers (needs public_voters; not for a quiz). revoting_disabled: a vote cannot be changed. shuffle: answers in a random order for each voter. hide_results: results hidden until it closes.',
     'In a channel only: subscribers_only (voters subscribed for over 24 hours) and countries (voters from these two-letter codes, for example ["DE","AT"]).',
-    'reply_to, topic, silent, clear_draft, schedule, verify and idempotency_key work as in kind=text. A poll takes no format, entities, link_preview or file.',
+    'reply_to, topic, silent, clear_draft, schedule, verify and idempotency_key work as in kind=text. A poll takes no format, entities or link_preview.',
     'Example: {"op":"prepare","chat":"@channel","content":"Which day suits the release?","request_json":"{\\"poll\\":{\\"answers\\":[\\"Monday\\",\\"Wednesday\\",\\"Friday\\"],\\"close_in\\":\\"2d\\"}}"}',
   ].join('\n'),
   forward: [
@@ -116,11 +118,11 @@ export interface DestinationFacts {
   /** null: this chat type has no posting right the gateway can read in advance. */
   canPost: boolean | null;
   canVerify: boolean;
-  /** Text limit of a message, or the caption and upload limits when the reference is about media. */
+  /** Text limit of a message, or the caption and upload limits when the reference is about media or about a poll, which takes a description and files. */
   textLimit?: number;
   media?: { caption: number; uploadBytes: number; premium: boolean; stagingFileBytes: number; stagingQuotaBytes: number };
   /** A limit is null when Telegram's configuration does not hold a number for it. `allowed` is null where no right can be read in advance. */
-  poll?: { answers: number | null; closeSeconds: number | null; countries: number | null; allowed: boolean | null };
+  poll?: { answers: number | null; closeSeconds: number | null; countries: number | null; allowed: boolean | null; forbiddenFiles: string[] };
   dice?: string[];
   minLeadSeconds: number;
   newDialogsLeft: number | null;
@@ -135,11 +137,14 @@ export function destinationReference(facts: DestinationFacts): string {
     `Read-back: ${facts.canVerify ? 'available' : 'unavailable, this profile cannot read the chat; use "verify":"receipt_only"'} (gateway scopes).`,
     ...(facts.textLimit !== undefined ? [`Text limit: ${facts.textLimit} characters per message (Telegram configuration of this account).`] : []),
     ...(facts.media ? [
-      `Caption limit: ${facts.media.caption} characters (Telegram configuration of this ${facts.media.premium ? 'Premium ' : ''}account).`,
+      // The description of a poll is the text of a message with media: the caption limit bounds it.
+      `${facts.poll ? 'Description limit, the caption limit' : 'Caption limit'}: ${facts.media.caption} characters (Telegram configuration of this ${facts.media.premium ? 'Premium ' : ''}account).`,
       `Upload limit: ${facts.media.uploadBytes} bytes per file (Telegram), ${facts.media.stagingFileBytes} bytes per staged file and ${facts.media.stagingQuotaBytes} bytes staged per profile (gateway owner settings).`,
     ] : []),
     ...(facts.poll ? [
-      ...(facts.poll.allowed === null ? [] : [`Polls: ${facts.poll.allowed ? 'allowed for this account' : 'refused, this group does not let the account send polls'} (Telegram group rights).`]),
+      ...(facts.poll.allowed === null ? [] : [`Polls: ${facts.poll.allowed ? 'allowed for this account' : 'refused, this group does not let the account send polls'} (Telegram group rights).`
+        // A file the group forbids would be refused only after it was staged: the kinds are named in advance.
+        + (facts.poll.allowed && facts.poll.forbiddenFiles.length ? ` Files this group forbids in a poll: ${facts.poll.forbiddenFiles.join(', ')}.` : '')]),
       `Poll limits: up to ${facts.poll.answers ?? 'an unknown number of'} answers, a closing timer of up to ${facts.poll.closeSeconds === null ? 'an unknown length' : span(facts.poll.closeSeconds)}, `
         + `countries to limit voters to: up to ${facts.poll.countries ?? 'an unknown number'} (Telegram configuration of this account).`,
     ] : []),

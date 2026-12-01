@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { autoKey, canonicalJson, fileNameProblem, idempotencyLookups, labelProblem, NAMESPACE_MS, namespaceOf, parseAssetRequest, parseLookupRequest, parsePrepareRequest,
-  parseStrictJson, planDigest, planMessages, requestFingerprint, resolveSchedule, retainedSince, type AlbumPlan, type MediaPlan, type TextPlan } from '../sendPayload.js';
+  parseStrictJson, planAttachments, planDigest, planMessages, pollContent, requestFingerprint, resolveSchedule, retainedSince, type AlbumPlan, type MediaPlan, type PollSpec, type SendPlan, type TextPlan } from '../sendPayload.js';
 
 const failure = (run: () => unknown): string => {
   try { run(); } catch (err) { return `${(err as { code?: string }).code}: ${(err as Error).message}`; }
@@ -200,6 +200,37 @@ describe('album requests', () => {
     expect(failure(() => parsePrepareRequest(JSON.stringify({ kind: 'text', album: [a, b] })))).toContain('request_json.album belongs to "kind":"album".');
   });
 
+  it('identifies the files of a poll by their content and their place, not by their staging handles', () => {
+    const spec = (asset: string, sha: string, filename: string): MediaPlan['media'] => ({ asset, sha256: sha.repeat(64), bytes: 5000, filename, as: 'photo', mime: 'image/png',
+      width: 640, height: 400, duration: null, spoiler: false, title: null, performer: null, ttl_seconds: null });
+    const bare: PollSpec = { question: 'Which cover?', answers: ['Red', 'Green', 'Blue'], multiple: false, public_voters: false, quiz: true, correct: [1], solution: 'Green.', solution_entities: [],
+      open_answers: false, revoting_disabled: false, shuffle: false, hide_results: false, subscribers_only: false, countries: [], close_period: null, close_date: null };
+    const poll: PollSpec = { ...bare, media: spec(a, 'a', 'cover.png'), solution_media: spec(b, 'b', 'proof.png'), answer_media: [null, spec('as_cccccccccccc', 'c', 'green.png'), null] };
+    const planOf = (value: PollSpec): SendPlan => ({ contract: 1, kind: 'poll', account: 'agent', telegram_user_id: '1001', chat: '-1000000000500', reply_to: null, topic: null, silent: false,
+      clear_draft: false, schedule_at: null, verify: 'required', max_stars: 0, text: '', entities: [], poll: value });
+    // A poll without files is its own content: plans stored before polls took files keep their digest.
+    expect(pollContent(bare)).toStrictEqual(bare);
+    expect(planDigest(planOf(bare))).toBe(planDigest(planOf({ ...bare })));
+    expect(JSON.stringify(pollContent(poll))).not.toContain('as_');
+    expect(pollContent(poll)).toMatchObject({ media: { sha256: 'a'.repeat(64), filename: 'cover.png' }, solution_media: { sha256: 'b'.repeat(64) }, answer_media: [null, { sha256: 'c'.repeat(64) }, null] });
+    // Every file the plan uploads, in the order of the upload: the poll's, the explanation's, then the answers'.
+    expect(planAttachments(planOf(poll)).map(file => file.filename)).toEqual(['cover.png', 'proof.png', 'green.png']);
+    expect(planAttachments(planOf(bare))).toEqual([]);
+    // The same bytes staged again get other handles: the poll is the same.
+    const restaged: PollSpec = { ...poll, media: { ...poll.media!, asset: 'as_111111111111' }, solution_media: { ...poll.solution_media!, asset: 'as_222222222222' },
+      answer_media: [null, { ...poll.answer_media![1]!, asset: 'as_333333333333' }, null] };
+    expect(planDigest(planOf(restaged))).toBe(planDigest(planOf(poll)));
+    // Another file, another place, another answer or another presentation is another poll.
+    const changes: PollSpec[] = [
+      bare, { ...poll, media: { ...poll.media!, sha256: 'd'.repeat(64) } }, { ...poll, media: { ...poll.media!, spoiler: true } },
+      { ...poll, media: poll.solution_media, solution_media: poll.media }, { ...poll, answer_media: [poll.answer_media![1]!, null, null] },
+      { ...poll, answer_media: undefined }, { ...poll, solution_media: undefined },
+    ];
+    const digests = new Set(changes.map(change => planDigest(planOf(change))));
+    expect(digests.size).toBe(changes.length);
+    expect(digests.has(planDigest(planOf(poll)))).toBe(false);
+  });
+
   it('identifies an album by the content, order, presentation and caption of its items', () => {
     const spec = (asset: string, sha: string, filename: string): MediaPlan['media'] => ({ asset, sha256: sha.repeat(64), bytes: 5000, filename, as: 'photo', mime: 'image/png',
       width: 640, height: 400, duration: null, spoiler: false, title: null, performer: null, ttl_seconds: null });
@@ -265,7 +296,7 @@ describe('requests without text or file', () => {
 
   it('answers a mistaken key with the keys that exist where it stands', () => {
     expect(failure(() => parsePrepareRequest('{"poll":{"question":"Q?","answers":["Yes","No"]}}')))
-      .toContain('request_json.poll: unknown key "question". Keys: answers, multiple, public_voters, correct, solution, open_answers, revoting_disabled, shuffle, hide_results, subscribers_only, countries, close_in, close_at. The question of a poll is the "content" of the request.');
+      .toContain('request_json.poll: unknown key "question". Keys: answers, multiple, public_voters, correct, solution, description, media, solution_media, answer_media, open_answers, revoting_disabled, shuffle, hide_results, subscribers_only, countries, close_in, close_at. The question of a poll is the "content" of the request.');
     expect(failure(() => parsePrepareRequest('{"contact":{"phone":"+15550100","first_name":"Ann","email":"a@example.org"}}'))).toContain('unknown key "email". Keys: phone, first_name, last_name, vcard.');
     expect(failure(() => parsePrepareRequest('{"location":{"lat":1,"lon":1,"altitude":5}}'))).toContain('unknown key "altitude". Keys: lat, lon, accuracy, title, address, live_for, heading, proximity_radius.');
     // The kind is known before a key is judged: no answer sends the model to a key the kind does not take.

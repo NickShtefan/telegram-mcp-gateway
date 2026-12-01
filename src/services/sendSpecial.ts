@@ -10,7 +10,8 @@ import { hidingCharacters } from '../policy/envelope.js';
 import type { EntityRecord } from '../storage/port.js';
 import { coverageEntities } from './postEntities.js';
 import { entityFingerprints } from './linkEdit.js';
-import type { LocationSpec, PollSpec, SpecialPlan } from './sendPayload.js';
+import { describeMedia, mediaDifferences } from './sendMedia.js';
+import type { LocationSpec, MediaSpec, PollSpec, SpecialPlan } from './sendPayload.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
@@ -34,7 +35,7 @@ function known(limit: number | null, key: string): number {
 export const POLL_QUESTION_MAX = 255;
 export const POLL_SOLUTION_MAX = 200;
 /** Shortest timer Telegram accepts for a poll. */
-const POLL_CLOSE_MIN = 5;
+export const POLL_CLOSE_MIN = 5;
 /** Telegram shows a location as live for one minute to one day. */
 const LIVE_MIN = 60;
 const LIVE_MAX = 86_400;
@@ -174,6 +175,18 @@ export function timedFrom(poll: PollSpec, scheduleAt: number | null): PollSpec {
   return scheduleAt === null || poll.close_period === null ? poll : { ...poll, close_period: null, close_date: scheduleAt + poll.close_period };
 }
 
+/** Why a file cannot be attached where the request puts it, or null. An answer takes pictures and a sticker; the description and the explanation take no sticker. */
+export function pollFileProblem(poll: PollSpec): string | null {
+  for (const { file, where, answer } of pollFilePlaces(poll)) {
+    const allowed = answer === undefined ? ['photo', 'video', 'animation', 'audio', 'document'] : ['photo', 'video', 'animation', 'sticker'];
+    // A WebP or WebM file is a document unless the request says it is a sticker.
+    const sticker = answer !== undefined && file.as === 'document' && /^(?:image\/webp|video\/webm)$/.test(file.mime) ? ` Write the entry as {"media":"${file.asset}","as":"sticker"}.` : '';
+    if (!allowed.includes(file.as)) return `${where} is ${/^[aeiou]/.test(file.as) ? 'an' : 'a'} ${file.as.replace('_', ' ')}; ${answer === undefined ? 'a poll and its explanation take' : 'an answer takes'} ${allowed.join(', ').replace(/, ([^,]*)$/, ' or $1')}.${sticker}`;
+    if (file.ttl_seconds !== null) return `${where} cannot self-destruct.`;
+  }
+  return null;
+}
+
 /** Texts of the author in a special message, for the note about invisible characters. */
 export function specialTexts(plan: SpecialPlan): string[] {
   if (plan.kind === 'poll') return [plan.poll.question, ...plan.poll.answers, plan.poll.solution ?? ''];
@@ -186,8 +199,67 @@ function geoPoint(location: LocationSpec): Api.InputGeoPoint {
   return new Api.InputGeoPoint({ lat: location.lat, long: location.lon, accuracyRadius: location.accuracy ?? undefined });
 }
 
-/** The media object of the send request. `solution` are the ranges of a quiz explanation as Telegram takes them. */
-export function specialMedia(plan: SpecialPlan, solution: Api.TypeMessageEntity[] = []): Api.TypeInputMedia {
+/** The files of a poll as Telegram holds them after their upload, in the places they are attached to. */
+export interface PollFiles { media?: Api.TypeInputMedia; solution?: Api.TypeInputMedia; answers: Array<Api.TypeInputMedia | undefined> }
+/** What Telegram stored for each file of a poll, by place: the photo or document it named. A delivered poll carries the same ones. */
+export interface PollFileIds { media?: string; solution?: string; answers: Array<string | null> }
+
+/** The photo or document a piece of media is, or null. */
+export function storedId(held: unknown): string | null {
+  const media = held as { className?: string; photo?: { id?: unknown } | null; document?: { id?: unknown } | null } | null | undefined;
+  if (media?.className === 'MessageMediaPhoto' && media.photo?.id !== undefined) return `photo:${String(media.photo.id)}`;
+  if (media?.className === 'MessageMediaDocument' && media.document?.id !== undefined) return `document:${String(media.document.id)}`;
+  return null;
+}
+
+/** A poll has to be open for a moment after it is published. Checked again when the request leaves: the upload of its files takes time. */
+export function assertOpens(plan: SpecialPlan, now: number): void {
+  if (plan.kind !== 'poll' || plan.poll.close_date === null) return;
+  const open = plan.poll.close_date - (plan.schedule_at ?? now);
+  const meanwhile = pollFilePlaces(plan.poll).length ? 'while the files were uploaded' : 'before the request left';
+  if (open < POLL_CLOSE_MIN) invalid(`The poll would close ${open < 0 ? `${span(-open)} before` : `${span(open)} after`} it is ${plan.schedule_at === null ? 'sent' : 'published'}: its closing date came too near ${meanwhile}. Prepare it again with a later close_at, or with close_in.`);
+}
+
+/**
+ * Why a poll with files cannot keep its closing date, or null. The poll is sent after the upload of its files: a closing
+ * date inside the time the upload is expected to take would send it closed, and would be found only after the upload.
+ * `minutes` is that time. A scheduled poll is covered by the lead time of its schedule.
+ */
+export function uploadTimeProblem(plan: SpecialPlan, minutes: number, now: number): string | null {
+  if (plan.kind !== 'poll' || plan.schedule_at !== null || plan.poll.close_date === null) return null;
+  const files = pollFilePlaces(plan.poll).length;
+  if (files === 0 || plan.poll.close_date - now >= minutes * 60 + POLL_CLOSE_MIN) return null;
+  return `The upload of ${files > 1 ? 'these files' : 'this file'} takes about ${minutes} ${minutes === 1 ? 'minute' : 'minutes'} after confirmation, and the poll has to be open when it is sent. `
+    + `Give a close_at at least ${minutes + 1} minutes ahead, or use close_in, which counts from the moment the poll is sent.`;
+}
+
+/**
+ * The advice of a refusal about one file, rewritten for a file of a poll. It was written for a single attachment: the options
+ * of a poll's file stand in the object of that file, a poll has no video note, and an answer takes no document and no audio.
+ */
+export function pollFileAdvice(message: string, asset: string, answer: boolean): string {
+  let advice = message.replace(' to request_json.', ` to the object of this file, {"media":"${asset}", ...}.`).replace('a video, animation or video note.', 'a video or animation.');
+  if (!answer) return advice;
+  for (const [written, fitting] of [
+    [' Use "as":"document" to keep one.', ' Omit "filename".'],
+    ['mime applies to "as":"document" or "audio"; other presentations take their type from the file.', 'mime does not apply to the file of an answer: its type is taken from the file. Omit "mime".'],
+    ['title and performer apply to "as":"audio".', 'title and performer do not apply to the file of an answer. Omit them.'],
+    ['duration applies to video and audio presentations.', 'duration applies to a video or animation.'],
+  ] as const) advice = advice.replace(written, fitting);
+  return advice.replace(/ Use "as":"document"[^.]*\./, ' An answer takes a photo, video, animation or sticker.');
+}
+
+/** Where the files of a poll are attached, in the order they are uploaded: to the description, to the explanation, to answers. */
+export function pollFilePlaces(poll: PollSpec): Array<{ file: MediaSpec; where: string; place: 'media' | 'solution' | 'answer'; answer?: number }> {
+  return [
+    ...(poll.media ? [{ file: poll.media, where: 'The file of the poll', place: 'media' as const }] : []),
+    ...(poll.solution_media ? [{ file: poll.solution_media, where: 'The file of the explanation', place: 'solution' as const }] : []),
+    ...(poll.answer_media ?? []).flatMap((file, index) => (file ? [{ file, where: `The file of answer ${index + 1}`, place: 'answer' as const, answer: index }] : [])),
+  ];
+}
+
+/** The media object of the send request. `solution` are the ranges of a quiz explanation as Telegram takes them; `files` the uploaded files of a poll. */
+export function specialMedia(plan: SpecialPlan, solution: Api.TypeMessageEntity[] = [], files: PollFiles = { answers: [] }): Api.TypeInputMedia {
   if (plan.kind === 'poll') {
     const poll = plan.poll;
     const text = (value: string) => new Api.TextWithEntities({ text: value, entities: [] });
@@ -195,14 +267,14 @@ export function specialMedia(plan: SpecialPlan, solution: Api.TypeMessageEntity[
       // Telegram assigns the poll its ID and hash and every answer its identifier. An answer of a new poll is named by its position.
       poll: new Api.Poll({
         id: bigInt.zero, hash: bigInt.zero, question: text(poll.question),
-        answers: poll.answers.map(answer => new Api.InputPollAnswer({ text: text(answer) })),
+        answers: poll.answers.map((answer, index) => new Api.InputPollAnswer({ text: text(answer), media: files.answers[index] })),
         publicVoters: poll.public_voters || undefined, multipleChoice: poll.multiple || undefined, quiz: poll.quiz || undefined,
         openAnswers: poll.open_answers || undefined, revotingDisabled: poll.revoting_disabled || undefined, shuffleAnswers: poll.shuffle || undefined,
         hideResultsUntilClose: poll.hide_results || undefined, subscribersOnly: poll.subscribers_only || undefined,
         countriesIso2: poll.countries.length ? poll.countries : undefined, closePeriod: poll.close_period ?? undefined, closeDate: poll.close_date ?? undefined,
       }),
-      correctAnswers: poll.quiz ? poll.correct : undefined,
-      solution: poll.solution ?? undefined, solutionEntities: poll.solution !== null ? solution : undefined,
+      correctAnswers: poll.quiz ? poll.correct : undefined, attachedMedia: files.media,
+      solution: poll.solution ?? undefined, solutionEntities: poll.solution !== null ? solution : undefined, solutionMedia: files.solution,
     });
   }
   if (plan.kind === 'contact') {
@@ -249,6 +321,10 @@ export function describeSpecial(plan: SpecialPlan, utc: (unix: number) => string
       ...(poll.quiz ? [`Correct: answer ${poll.correct.map(index => index + 1).join(' and ')}.`] : []),
       ...(poll.solution !== null && solution ? [`Explanation shown after an answer, ${[...poll.solution].length} characters, ${
         solution.ranges ? `${solution.ranges} formatted ranges shown as HTML tags` : 'no formatting'}: ${quoted(solution.shown)}`] : []),
+      // Every file is named with its digest, like any attachment: the preview shows no picture.
+      ...(poll.media ? [`File shown with the poll: ${describeMedia(poll.media)}.`] : []),
+      ...(poll.solution_media ? [`File shown with the explanation: ${describeMedia(poll.solution_media)}.`] : []),
+      ...(poll.answer_media ?? []).flatMap((file, index) => (file ? [`File of answer ${index + 1}: ${describeMedia(file)}.`] : [])),
     ];
   }
   if (plan.kind === 'contact') {
@@ -277,7 +353,7 @@ const ranges = (entities: Api.TypeMessageEntity[] | undefined | null): string =>
  * as false: all of them mean "absent".
  */
 export function specialDifferences(plan: SpecialPlan, media: Api.TypeMessageMedia | undefined, solution: Api.TypeMessageEntity[] = [],
-  manual: (entities: Api.TypeMessageEntity[] | undefined) => Api.TypeMessageEntity[] | null = entities => entities ?? []): string[] {
+  manual: (entities: Api.TypeMessageEntity[] | undefined) => Api.TypeMessageEntity[] | null = entities => entities ?? [], stored: PollFileIds | null = null): string[] {
   const diff: string[] = [];
   if (plan.kind === 'poll') {
     if (media?.className !== 'MessageMediaPoll') return ['poll'];
@@ -307,6 +383,26 @@ export function specialDifferences(plan: SpecialPlan, media: Api.TypeMessageMedi
     // Results without a marked answer do not show the key (Telegram may send them reduced): that is "not returned", not "wrong".
     const key = (results.results ?? []).flatMap((voters, index) => (voters.correct ? [index] : []));
     if (poll.quiz && key.length && key.join(',') !== poll.correct.join(',')) diff.push('correct');
+    // The files of the poll. Each is compared like a single attachment and, where the gateway knows what Telegram stored for it,
+    // by that very photo or document: two pictures of one shape that changed places are not the approved poll.
+    const present = (file: Api.TypeMessageMedia | null | undefined): Api.TypeMessageMedia | undefined => (file && file.className !== 'MessageMediaEmpty' ? file : undefined);
+    // A difference names its place and says what differs there: "media (spoiler)", "answer 2 media (another file)".
+    const place = (name: string, file: MediaSpec | null | undefined, shown: Api.TypeMessageMedia | undefined, kept: string | null | undefined): void => {
+      if (!file) { if (shown !== undefined) diff.push(`${name} (not approved)`); return; }
+      if (shown === undefined) { diff.push(`${name} (missing)`); return; }
+      const reasons = mediaDifferences(file, shown).map(reason => (reason === 'media' ? 'another kind' : reason));
+      if (reasons.length === 0 && kept != null && storedId(shown) !== kept) reasons.push('another file');
+      if (reasons.length) diff.push(`${name} (${reasons.join(', ')})`);
+    };
+    place('media', poll.media, present((media as { attachedMedia?: Api.TypeMessageMedia | null }).attachedMedia), stored?.media);
+    poll.answers.forEach((_answer, index) => {
+      place(`answer ${index + 1} media`, poll.answer_media?.[index], present((sent.answers[index] as { media?: Api.TypeMessageMedia | null } | undefined)?.media), stored?.answers[index]);
+    });
+    // The author of a quiz is shown the file of the explanation with the key and the explanation: when those came back, so must the file.
+    // A reader who is shown neither is not shown the file either: that is "not returned", not "missing".
+    const explained = present((results as { solutionMedia?: Api.TypeMessageMedia | null }).solutionMedia);
+    const authorView = (results.results ?? []).some(voters => voters.correct) || results.solution != null;
+    if (!poll.solution_media || explained !== undefined || authorView) place('solution_media', poll.solution_media, explained, stored?.solution);
     if (poll.solution !== null && results.solution != null) {
       // A link or a mention that Telegram marks by itself in the explanation is not formatting of the author.
       const delivered = manual(results.solutionEntities ?? undefined);

@@ -20,10 +20,10 @@ import { entityFingerprints } from './linkEdit.js';
 import { messageLink } from './links.js';
 import type { AssetService } from './assets.js';
 import { checkSpans, coverageEntities, describeEntity, entityOf, isAutomatic, type Span } from './postEntities.js';
-import { allowsCaption, heldMedia, mediaDifferences, PART_BYTES, uploadedMedia, uploadParts } from './sendMedia.js';
+import { allowsCaption, heldMedia, mediaDifferences, named, PART_BYTES, uploadedMedia, uploadMinutes, uploadParts } from './sendMedia.js';
 import { forwardDifferences, forwardHint, sourceMessage, type ForwardedMessage, type SourceMessage } from './sendForward.js';
-import { planMessages, SCHEDULE_HORIZON_SECONDS, utc, type AlbumPlan, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type SendPlan } from './sendPayload.js';
-import { checkSpecial, listedDice, specialDifferences, specialHint, specialMedia, type SpecialLimits } from './sendSpecial.js';
+import { planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, type AlbumPlan, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type SendPlan } from './sendPayload.js';
+import { assertOpens, checkSpecial, listedDice, pollFilePlaces, pollFileProblem, specialDifferences, specialHint, specialMedia, storedId, uploadTimeProblem, type PollFileIds, type PollFiles, type SpecialLimits } from './sendSpecial.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
 import type { WriteService } from './write.js';
 
@@ -114,18 +114,24 @@ function itemPlan(plan: AlbumPlan, index: number): MediaPlan {
   return { ...shared, kind: 'media', media: item.media, text: item.text, entities: item.entities };
 }
 
+/** Rights a group can take from a member, as Telegram names them in the banned rights of a chat. */
+type GroupRight = 'sendPolls' | 'sendPhotos' | 'sendVideos' | 'sendGifs' | 'sendAudios' | 'sendDocs' | 'sendStickers';
+/** The right a file of a poll needs in a group, by what the file is shown as. Only the right of that very kind is read: a group that sets it forbids the file for certain. */
+const FILE_RIGHT: Partial<Record<MediaSpec['as'], GroupRight>> = { photo: 'sendPhotos', video: 'sendVideos', animation: 'sendGifs', audio: 'sendAudios', document: 'sendDocs', sticker: 'sendStickers' };
+
 /** Names of plan fields the delivered message does not match. Counters, file references and the card's site content are not compared. */
-export function planDifferences(plan: SinglePlan, message: Delivered, namespace: 'published' | 'scheduled'): string[] {
+export function planDifferences(plan: SinglePlan, message: Delivered, namespace: 'published' | 'scheduled', files: PollFileIds | null = null): string[] {
   const diff: string[] = [];
-  if (message.message !== plan.text) diff.push('text');
+  // The text of a poll's message is its description: a difference there is named so.
+  if (message.message !== plan.text) diff.push(plan.kind === 'poll' ? 'description' : 'text');
   const manual = manualEntities(message.entities);
-  if (!manual || JSON.stringify(fingerprints(manual)) !== JSON.stringify(fingerprints(plan.entities.map(entityOf)))) diff.push('entities');
+  if (!manual || JSON.stringify(fingerprints(manual)) !== JSON.stringify(fingerprints(plan.entities.map(entityOf)))) diff.push(plan.kind === 'poll' ? 'description_formatting' : 'entities');
   const media = message.media;
   if (plan.kind === 'media') {
     diff.push(...mediaDifferences(plan.media, media));
     if ((message.invertMedia === true) !== plan.caption_above) diff.push('caption_position');
   } else if (plan.kind !== 'text') {
-    diff.push(...specialDifferences(plan, media, plan.kind === 'poll' ? plan.poll.solution_entities.map(entityOf) : [], manualEntities));
+    diff.push(...specialDifferences(plan, media, plan.kind === 'poll' ? plan.poll.solution_entities.map(entityOf) : [], manualEntities, files));
   } else if (!plan.link_preview) {
     if (media && media.className !== 'MessageMediaEmpty') diff.push('link_preview');
   } else {
@@ -245,6 +251,21 @@ export class SendService {
    * them anyway; for a member the default rights of the group and the member's own restrictions decide.
    */
   async pollRight(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord): Promise<boolean | null> {
+    return (await this.pollRights(plan, chat))?.allowed ?? null;
+  }
+
+  /** The same right together with the kinds of file the group forbids in a poll, from one reading of the group. */
+  async pollRights(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord): Promise<{ allowed: boolean; forbidden: string[] } | null> {
+    const banned = await this.groupBans(plan, chat);
+    if (banned === null) return null;
+    return { allowed: !banned('sendPolls'), forbidden: (Object.entries(FILE_RIGHT) as Array<[string, GroupRight]>).flatMap(([as, right]) => (banned(right) ? [as] : [])) };
+  }
+
+  /**
+   * What a group forbids the account, by the name of the right, or null where no right can be read in advance
+   * (a private chat, a channel). The creator and the admins of a group are forbidden nothing.
+   */
+  private async groupBans(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord): Promise<((right: GroupRight) => boolean) | null> {
     if (chat.kind === 'user' || (chat.kind === 'channel' && chat.meta.broadcast === true)) return null;
     const group = await this.shown(plan, chat);
     if (!group) {
@@ -253,9 +274,9 @@ export class SendService {
     if (group.className === 'Chat' && (group.deactivated === true || group.left === true || group.migratedTo)) {
       throw new GatewayError('WRITE_FORBIDDEN', group.migratedTo ? 'This group became a supergroup. Send the poll to the supergroup.' : 'The account is no longer in this group.');
     }
-    if (group.creator === true || group.adminRights) return true;
+    if (group.creator === true || group.adminRights) return () => false;
     const own = group.className === 'Channel' ? group.bannedRights : undefined;
-    return !(group.defaultBannedRights?.sendPolls === true || own?.sendPolls === true);
+    return right => group.defaultBannedRights?.[right] === true || own?.[right] === true;
   }
 
   /** A group or channel as Telegram shows it to the account now, or undefined when it shows none. */
@@ -353,9 +374,18 @@ export class SendService {
     this.assertForwardable(sources, destination);
   }
 
-  private async assertPollRight(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord): Promise<void> {
-    if (await this.pollRight(plan, chat) === false) {
+  /** The group lets the account send a poll, and every kind of file the poll carries: read once, before approval and again before the upload. */
+  private async assertPollRight(plan: Extract<SendPlan, { kind: 'poll' }>, chat: EntityRecord): Promise<void> {
+    const banned = await this.groupBans(plan, chat);
+    if (banned === null) return;
+    if (banned('sendPolls')) {
       throw new GatewayError('WRITE_FORBIDDEN', 'This group does not let the account send polls. An admin of the group can send one, or can allow polls to its members.');
+    }
+    for (const { file, where } of pollFilePlaces(plan.poll)) {
+      const right = FILE_RIGHT[file.as];
+      if (right && banned(right)) {
+        throw new GatewayError('WRITE_FORBIDDEN', `${where} is ${named(file.as)}, and this group does not let the account send one. Leave the file out, or ask an admin of the group to send the poll.`);
+      }
     }
   }
 
@@ -407,10 +437,35 @@ export class SendService {
       // At preparation the plan was made of the source a moment ago; at confirmation the source is read again.
       if (phase === 'submit') await this.assertSource(userId, plan, chat);
     } else if (plan.kind !== 'media' && plan.kind !== 'album') {
-      // A poll and a dice have limits in the configuration of the sending account; a contact and a location need none of it.
-      const limits = plan.kind === 'poll' || plan.kind === 'dice' ? known ?? await this.deps.write.specialLimits(plan.account, plan.telegram_user_id) : null;
-      checkSpecial(plan, limits, chat, Math.floor(this.deps.now() / 1000));
-      if (plan.kind === 'poll') await this.assertPollRight(plan, chat);
+      const places = plan.kind === 'poll' ? pollFilePlaces(plan.poll) : [];
+      // The description of a poll is the text of a message that carries media: Telegram bounds it like a caption, and the files by the
+      // upload limit, both by the configuration of the account. A poll without either asks for neither.
+      const media = plan.kind === 'poll' && (plan.text !== '' || places.length) ? await this.deps.write.mediaLimits(plan.account, plan.telegram_user_id) : null;
+      // A poll and a dice have limits in the same configuration, which is read once; a contact and a location need none of it.
+      const limits = plan.kind === 'poll' || plan.kind === 'dice' ? known ?? await this.deps.write.specialLimits(plan.account, plan.telegram_user_id, media?.app) : null;
+      // The moment is taken after the readings above: they take time.
+      const now = Math.floor(this.deps.now() / 1000);
+      checkSpecial(plan, limits, chat, now);
+      if (plan.kind === 'poll') {
+        // The closing date is weighed against the upload before approval and again at confirmation: found only after the upload, it would cost the whole transfer.
+        const problem = pollFileProblem(plan.poll) ?? uploadTimeProblem(plan, uploadMinutes(places.map(place => place.file.bytes)), now);
+        if (problem) throw new GatewayError('INVALID_ARGUMENT', problem);
+        await this.assertPollRight(plan, chat);
+        const length = [...plan.text].length;
+        if (media && length > media.caption) {
+          throw new GatewayError('INVALID_ARGUMENT', `The description of the poll is ${length} characters after its markup is read; this account's limit for it, the caption limit, is ${media.caption}.`);
+        }
+        if (media && places.length) {
+          // The staged bytes must still be the approved ones, and still held for this profile and account.
+          const staged = this.deps.assets.resolve(userId, plan.account, places.map(place => place.file.asset));
+          for (const [index, { file, where }] of places.entries()) {
+            if (staged[index]!.sha256 !== file.sha256 || staged[index]!.bytes !== file.bytes) throw new GatewayError('EDIT_CONFLICT', `${where}: the staged file is not the approved one. Prepare the request again.`);
+            if (Math.ceil(file.bytes / PART_BYTES) > media.parts) {
+              throw new GatewayError('INVALID_ARGUMENT', `${where} has ${file.bytes} bytes; this account may upload up to ${media.parts * PART_BYTES} bytes${media.premium ? '' : ' (Telegram Premium doubles that)'}.`);
+            }
+          }
+        }
+      }
       if (plan.kind === 'poll' && plan.poll.solution !== null) {
         checkSpans(plan.poll.solution, plan.poll.solution_entities);
         await this.deps.write.checkOutgoingEntities({ accountId: plan.account, telegramUserId: plan.telegram_user_id }, plan.poll.solution, plan.poll.solution_entities, undefined, 'message');
@@ -453,7 +508,7 @@ export class SendService {
       : plan.topic !== null ? new Api.InputReplyToMessage({ replyToMsgId: plan.topic }) : undefined;
   }
 
-  private request(plan: SinglePlan, chat: EntityRecord, randomId: string, file?: Api.TypeInputFile): Api.messages.SendMessage | Api.messages.SendMedia {
+  private request(plan: SinglePlan, chat: EntityRecord, randomId: string, file?: Api.TypeInputFile, pollFiles?: PollFiles): Api.messages.SendMessage | Api.messages.SendMedia {
     const entities = this.entities(plan.account, plan.entities);
     const common = {
       peer: toInputPeer(chat), message: plan.text, randomId: bigInt(randomId), entities: entities.length ? entities : undefined,
@@ -463,7 +518,7 @@ export class SendService {
       return new Api.messages.SendMedia({ ...common, media: uploadedMedia(plan.media, file!), invertMedia: plan.caption_above || undefined });
     }
     if (plan.kind !== 'text') {
-      return new Api.messages.SendMedia({ ...common, media: specialMedia(plan, plan.kind === 'poll' ? this.entities(plan.account, plan.poll.solution_entities) : []) });
+      return new Api.messages.SendMedia({ ...common, media: specialMedia(plan, plan.kind === 'poll' ? this.entities(plan.account, plan.poll.solution_entities) : [], pollFiles) });
     }
     if (!plan.link_preview) return new Api.messages.SendMessage({ ...common, noWebpage: true });
     return new Api.messages.SendMedia({ ...common, media: cardMedia(plan.link_preview.url, plan.link_preview.size),
@@ -484,8 +539,9 @@ export class SendService {
         topMsgId: plan.topic ?? undefined, scheduleDate: plan.schedule_at ?? undefined,
       });
     }
-    if (plan.kind !== 'media' && plan.kind !== 'album') return this.request(plan, chat, steps[0]!.randomId);
-    const total = planMessages(plan).reduce((parts, message) => parts + Math.ceil(message.media!.bytes / PART_BYTES), 0);
+    const attachments = planAttachments(plan);
+    if (plan.kind !== 'media' && plan.kind !== 'album' && attachments.length === 0) return this.request(plan, chat, steps[0]!.randomId);
+    const total = attachments.reduce((parts, file) => parts + Math.ceil(file.bytes / PART_BYTES), 0);
     let uploaded = 0;
     const onPart = (): void => {
       uploaded++;
@@ -495,16 +551,33 @@ export class SendService {
       }
     };
     if (plan.kind === 'media') return this.request(plan, chat, steps[0]!.randomId, await this.upload(intent, plan, plan.media, onPart));
-    // An album is built from media Telegram already holds: each uploaded file is first stored there without a message.
-    const held: Api.TypeInputMedia[] = [];
-    for (const [index, item] of plan.items.entries()) {
-      const file = await this.upload(intent, plan, item.media, onPart);
-      const stored = await this.deps.tg.invoke(intent.accountId, new Api.messages.UploadMedia({ peer: toInputPeer(chat), media: uploadedMedia(item.media, file) }), {
+    // An album and a poll are built from media Telegram already holds: each uploaded file is first stored there without a message.
+    const hold = async (media: MediaSpec, where: string): Promise<{ input: Api.TypeInputMedia; id: string | null }> => {
+      const file = await this.upload(intent, plan, media, onPart);
+      const stored = await this.deps.tg.invoke(intent.accountId, new Api.messages.UploadMedia({ peer: toInputPeer(chat), media: uploadedMedia(media, file) }), {
         expectedTelegramUserId: plan.telegram_user_id, waitBudgetMs: SEND_AFTER_UPLOAD_WAIT_MS,
         beforeInvoke: () => { this.assertNotCancelled(intent.id); this.assertAccess(intent.userId, plan); },
       });
-      held.push(heldMedia(item.media, stored, index + 1));
+      return { input: heldMedia(media, stored, where), id: storedId(stored) };
+    };
+    if (plan.kind === 'poll') {
+      const files: PollFiles = { answers: [] };
+      const ids: PollFileIds = { answers: plan.poll.answers.map(() => null) };
+      for (const { file, where, place, answer } of pollFilePlaces(plan.poll)) {
+        const kept = await hold(file, where);
+        if (place === 'answer') { files.answers[answer!] = kept.input; ids.answers[answer!] = kept.id; }
+        else if (place === 'media') { files.media = kept.input; if (kept.id) ids.media = kept.id; }
+        else { files.solution = kept.input; if (kept.id) ids.solution = kept.id; }
+      }
+      // What Telegram stored is journaled before the poll is sent: the read-back, now or after a restart, compares each place with it.
+      const kept = { uploaded_parts: uploaded, parts: total, poll_files: ids };
+      this.deps.store.updateStep(intent.id, steps[0]!.step, steps[0]!.member, { evidence: kept });
+      steps[0]!.evidence = kept;
+      return this.request(plan, chat, steps[0]!.randomId, undefined, files);
     }
+    if (plan.kind !== 'album') throw new GatewayError('UNAVAILABLE', 'This kind of message takes no file.');
+    const held: Api.TypeInputMedia[] = [];
+    for (const [index, item] of plan.items.entries()) held.push((await hold(item.media, `Item ${index + 1}`)).input);
     return new Api.messages.SendMultiMedia({
       peer: toInputPeer(chat), silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined, replyTo: this.replyTo(plan),
       scheduleDate: plan.schedule_at ?? undefined, invertMedia: plan.caption_above || undefined,
@@ -524,7 +597,9 @@ export class SendService {
    * Read the exact delivered IDs in their own ID space and compare each message with the plan.
    * `members` are the messages of the plan in order: one, or one per item of an album.
    */
-  async verify(userId: string, plan: SendPlan, members: Array<Pick<StepRecord, 'messageId' | 'namespace'>>): Promise<SendOutcome> {
+  async verify(userId: string, plan: SendPlan, members: Array<Pick<StepRecord, 'messageId' | 'namespace'> & { evidence?: StepRecord['evidence'] }>): Promise<SendOutcome> {
+    // What Telegram stored for the files of a poll was journaled before the poll was sent.
+    const kept = (members[0]?.evidence as { poll_files?: PollFileIds } | null | undefined)?.poll_files ?? null;
     // An album and a forward are several messages, each with its own ID.
     const album = plan.kind === 'album' || plan.kind === 'forward';
     const ids = members.map(member => member.messageId);
@@ -585,7 +660,7 @@ export class SendService {
         }
         const single = plan.kind === 'album' ? itemPlan(plan, index) : plan;
         // Telegram marks the caption position on the messages that carry a caption.
-        const diff = planDifferences(single, message, namespace).filter(name => !(album && single.text === '' && name === 'caption_position'));
+        const diff = planDifferences(single, message, namespace, kept).filter(name => !(album && single.text === '' && name === 'caption_position'));
         differences.push(...(album ? diff.map(name => `item ${index + 1}: ${name}`) : diff));
       });
       if (plan.kind === 'album') {
@@ -660,12 +735,14 @@ export class SendService {
       reply = await this.deps.tg.invoke(intent.accountId, request, {
         write: true, singleAttempt: true, expectedTelegramUserId: plan.telegram_user_id,
         // A finished transfer is not thrown away for a busy minute of the queue: the send may wait for the next one.
-        ...(plan.kind === 'media' || plan.kind === 'album' ? { waitBudgetMs: SEND_AFTER_UPLOAD_WAIT_MS } : {}),
+        ...(planAttachments(plan).length ? { waitBudgetMs: SEND_AFTER_UPLOAD_WAIT_MS } : {}),
         beforeInvoke: () => {
           this.assertAccess(intent.userId, plan);
           // A forward reads its source to the last moment under the rights of the profile.
           if (plan.kind === 'forward') this.sourceOf(intent.userId, plan);
           this.checkSchedule(plan, 'submit');
+          // The upload of its files took time: a poll whose closing date came too near meanwhile is not sent.
+          if (plan.kind === 'poll') assertOpens(plan, Math.floor(this.deps.now() / 1000));
         },
       });
     } catch (err) {
@@ -693,7 +770,7 @@ export class SendService {
       const ids = evidence.flatMap(item => item.messageId ?? []);
       throw new GatewayError('UNAVAILABLE', `Telegram accepted the message${ids.length ? ` as ID ${ids.join(', ')}` : ''}, but the gateway could not record it. Do not send it again; check the chat.`, { outcomeUnknown: true });
     }
-    const outcome = await this.verify(intent.userId, plan, evidence);
+    const outcome = await this.verify(intent.userId, plan, evidence.map((item, index) => ({ ...item, evidence: steps[index]!.evidence })));
     // The value a dice rolled comes with Telegram's acknowledgement: it is reported also when the message is not read back.
     if (plan.kind === 'dice' && outcome.result.dice_value === undefined && evidence[0]!.namespace === 'published') {
       const carried = (reply as UpdatesLike | null)?.updates?.find(update => update?.message?.id === evidence[0]!.messageId)?.message as { media?: { className?: string; value?: unknown } } | undefined;

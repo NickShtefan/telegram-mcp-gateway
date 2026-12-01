@@ -520,11 +520,11 @@ export class WriteService {
   }
 
   /** Caption length and upload size this account may use: both depend on its Premium status. */
-  async mediaLimits(accountId: string, expectedTelegramUserId: string): Promise<{ caption: number; parts: number; premium: boolean }> {
+  async mediaLimits(accountId: string, expectedTelegramUserId: string): Promise<{ caption: number; parts: number; premium: boolean; app: Api.help.TypeAppConfig }> {
     const limits = await this.contentLimits(accountId, expectedTelegramUserId, true);
     const premium = limits.premium === true;
-    // Telegram's documented defaults apply when the configuration omits the key.
-    return { caption: limits.length, premium, parts: appInteger(limits.app!, premium ? 'upload_max_fileparts_premium' : 'upload_max_fileparts_default', premium ? 8000 : 4000) };
+    // Telegram's documented defaults apply when the configuration omits the key. The configuration is handed on: a caller that reads more limits does not ask for it twice.
+    return { caption: limits.length, premium, app: limits.app!, parts: appInteger(limits.app!, premium ? 'upload_max_fileparts_premium' : 'upload_max_fileparts_default', premium ? 8000 : 4000) };
   }
 
   /**
@@ -532,8 +532,9 @@ export class WriteService {
    * defaults apply to a missing key. A key that holds something else than a number gives null, so that it
    * refuses only a request that depends on it.
    */
-  async specialLimits(accountId: string, expectedTelegramUserId: string): Promise<{ pollAnswers: number | null; pollClosePeriod: number | null; pollCountries: number | null; dice: string[] }> {
-    const app = await this.deps.tg.invoke(accountId, new Api.help.GetAppConfig({ hash: 0 }), { expectedTelegramUserId });
+  async specialLimits(accountId: string, expectedTelegramUserId: string, read?: Api.help.TypeAppConfig): Promise<{ pollAnswers: number | null; pollClosePeriod: number | null; pollCountries: number | null; dice: string[] }> {
+    // `read` is the configuration a caller has just read for another limit of the same request.
+    const app = read ?? await this.deps.tg.invoke(accountId, new Api.help.GetAppConfig({ hash: 0 }), { expectedTelegramUserId });
     const entries = app.className === 'help.AppConfig' && app.config.className === 'JsonObject' ? app.config.value : [];
     const listed = entries.find(entry => entry.key === 'emojies_send_dice')?.value;
     const dice = listed?.className === 'JsonArray' ? listed.value.flatMap(item => (item.className === 'JsonString' ? [item.value] : [])) : [];

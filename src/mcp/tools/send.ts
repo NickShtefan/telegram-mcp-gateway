@@ -150,8 +150,13 @@ export async function structuredSend(ctx: ToolContext, args: SendArgs): Promise<
     const { chat } = await ctx.openChat(args.chat, accountId, 'write');
     const identity = { account: accountId, telegram_user_id: (await ctx.services.runtime.tg.whoami(accountId)).tgUserId };
     const broadcast = chat.kind === 'channel' && chat.meta.broadcast === true;
-    const limits = kind === 'media' || kind === 'album' ? await write.mediaLimits(accountId, identity.telegram_user_id) : null;
-    const special = kind === 'poll' || kind === 'dice' ? await write.specialLimits(accountId, identity.telegram_user_id) : null;
+    // A poll takes a description and files, so it has the caption and upload limits too. When Telegram's configuration holds no usable
+    // caption limit, a poll without either still works: its other facts are stated and this one is left out.
+    const limits = kind === 'media' || kind === 'album' ? await write.mediaLimits(accountId, identity.telegram_user_id)
+      : kind === 'poll' ? await write.mediaLimits(accountId, identity.telegram_user_id).catch(err => { if (err instanceof GatewayError && err.code === 'UNAVAILABLE') return null; throw err; }) : null;
+    // One reading of the account configuration serves both kinds of limit.
+    const special = kind === 'poll' || kind === 'dice' ? await write.specialLimits(accountId, identity.telegram_user_id, limits?.app) : null;
+    const rights = special && kind === 'poll' ? await send.pollRights(identity, chat) : null;
     parts.push(destinationReference({
       destination: destinationLabel(chat), account: `account ${accountId}, Telegram ID ${identity.telegram_user_id}`,
       // Only a broadcast channel has a posting right the gateway can read in advance.
@@ -160,7 +165,7 @@ export async function structuredSend(ctx: ToolContext, args: SendArgs): Promise<
         stagingFileBytes: assets.policy.fileMaxBytes, stagingQuotaBytes: assets.policy.quotaBytes } }
         : kind === 'poll' || kind === 'contact' || kind === 'location' || kind === 'dice' || kind === 'forward' ? {} : { textLimit: await send.textLimit(identity) }),
       ...(special && kind === 'poll' ? { poll: { answers: special.pollAnswers, closeSeconds: special.pollClosePeriod, countries: special.pollCountries,
-        allowed: await send.pollRight(identity, chat) } } : {}),
+        allowed: rights?.allowed ?? null, forbiddenFiles: rights?.forbidden ?? [] } } : {}),
       ...(special && kind === 'dice' ? { dice: special.dice } : {}),
       minLeadSeconds: send.minLeadSeconds, newDialogsLeft: write.newDialogsLeft(accountId, chat),
     }));

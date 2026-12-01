@@ -1,0 +1,55 @@
+import bigInt from 'big-integer';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { rawChannel } from '../../__tests__/helpers/fakeTg.js';
+import { makeTestGateway, type TestClient, type TestGateway } from '../../__tests__/helpers/gateway.js';
+
+/** Markers the next previews draw, in order. With none left the real generator answers. */
+const drawn = vi.hoisted(() => ({ next: [] as string[] }));
+vi.mock('node:crypto', async original => {
+  const real = await original<typeof import('node:crypto')>();
+  return { ...real, randomBytes: (size: number) => (size === 3 && drawn.next.length ? Buffer.from(drawn.next.shift()!, 'hex') : real.randomBytes(size)) };
+});
+
+let gw: TestGateway;
+let agent: TestClient;
+
+beforeEach(async () => {
+  gw = makeTestGateway({ now: () => Date.UTC(2026, 10, 30, 12, 0, 0) });
+  gw.config.toolsets = ['core', 'write'];
+  agent = await gw.client('user_a', ['core', 'write']);
+  gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: BigInt(500) }, chats: [rawChannel(500, { username: 'fixture_channel', title: 'Fixture Channel' })], users: [] }));
+  gw.tg.on('help.GetConfig', () => ({ messageLengthMax: 4096, captionLengthMax: 1024 }));
+  gw.tg.on('help.GetAppConfig', () => ({ className: 'help.AppConfig', hash: 0, config: { className: 'JsonObject', value: [] } }));
+  gw.tg.on('users.GetUsers', () => [{ className: 'User', id: bigInt(1001), premium: false }]);
+  gw.tg.on('channels.GetParticipant', () => ({ participant: { className: 'ChannelParticipantCreator' } }));
+});
+
+afterEach(async () => {
+  drawn.next = [];
+  await agent.close();
+  gw.cleanup();
+});
+
+const markerOf = (preview: string): string => /<<<([0-9a-f]{6})\n/.exec(preview)![1]!;
+
+describe('the marker of a preview', () => {
+  it('is drawn again while anything the preview shows contains it', async () => {
+    const prepare = (content: string, request: Record<string, unknown>) => agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', content, request_json: JSON.stringify(request) });
+    // The first marker stands in the target of a link, which is part of what is shown but not of the text.
+    drawn.next = ['abc123', 'def456'];
+    const linked = await prepare('Which day?', { poll: { answers: ['Monday', 'Friday'], description: 'See the [agenda](https://example.org/abc123).' } });
+    expect(linked.isError, linked.text).toBe(false);
+    expect(linked.text).toContain('<a href="https://example.org/abc123">agenda</a>');
+    expect(markerOf(linked.text)).toBe('def456');
+    // In an answer of the poll, which the preview quotes on a line of its own.
+    drawn.next = ['abc123', 'abc123', '0a1b2c'];
+    const answered = await prepare('Which code?', { poll: { answers: ['abc123', 'another'] } });
+    expect(markerOf(answered.text)).toBe('0a1b2c');
+    // In the text of a message, as before.
+    drawn.next = ['abc123', '9f8e7d'];
+    expect(markerOf((await prepare('The code is abc123.', {})).text)).toBe('9f8e7d');
+    // A marker that nothing contains is kept.
+    drawn.next = ['abc123'];
+    expect(markerOf((await prepare('Nothing of the kind.', {})).text)).toBe('abc123');
+  });
+});
