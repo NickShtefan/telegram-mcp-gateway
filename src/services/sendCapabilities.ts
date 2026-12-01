@@ -69,6 +69,15 @@ const KINDS: Record<SendKind, string> = {
     'reply_to, topic, silent, clear_draft, schedule, verify and idempotency_key work as in kind=text. A poll takes no format, entities, link_preview or file.',
     'Example: {"op":"prepare","chat":"@channel","content":"Which day suits the release?","request_json":"{\\"poll\\":{\\"answers\\":[\\"Monday\\",\\"Wednesday\\",\\"Friday\\"],\\"close_in\\":\\"2d\\"}}"}',
   ].join('\n'),
+  forward: [
+    'kind=forward: messages that exist in one chat, sent on to another. No content. request_json key "forward" is an object:',
+    'from: the source chat, an @username or a numeric ID; this profile must be allowed to read it. ids: 1 to 100 message IDs of that chat. They arrive in the order they have there, each as a message of its own.',
+    'as: "forward" (default) keeps the line that names the origin; "copy" sends the same content without it. drop_captions: true, with "copy" only, leaves the captions of attachments out.',
+    'An album stays an album when all of its messages are listed; a part of one is refused with the IDs that complete it. The preview shows every message in full, on up to 8 pages; more is refused, so forward long messages a few at a time.',
+    'A chat or a message with protected content can be neither forwarded nor copied. The source is read again at confirmation: a message that changed since the preview stops the request.',
+    'topic, silent, schedule, verify and idempotency_key work as in kind=text. A forward takes no reply_to, format, entities or file.',
+    'Example: {"op":"prepare","chat":"@channel","request_json":"{\\"forward\\":{\\"from\\":\\"@source\\",\\"ids\\":[120,121]}}"}',
+  ].join('\n'),
   contact: [
     'kind=contact: one message that shares a contact. No content. request_json key "contact" is an object:',
     'phone: the number in international form with its plus sign, such as "+15550100". first_name (required), last_name and vcard (a vCard text, shown in full in the preview) are sent as written.',

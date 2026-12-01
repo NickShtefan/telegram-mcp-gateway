@@ -21,7 +21,7 @@ import { Api } from 'teleproto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { loadConfig, loadSessionSecret } from '../../dist/core/config.js';
-import { peerKeyOfPeer, toInputPeer } from '../../dist/core/entities.js';
+import { peerKeyOfPeer, toInputChannel, toInputPeer } from '../../dist/core/entities.js';
 import { acquireLock } from '../../dist/core/lock.js';
 import { createLogger } from '../../dist/core/log.js';
 import { createMcpServer } from '../../dist/mcp/server.js';
@@ -31,7 +31,7 @@ import { MIGRATIONS } from '../../dist/storage/migrations.js';
 import { openStorage } from '../../dist/storage/sqlite.js';
 
 const [sha, only = ''] = process.argv.slice(2);
-const SECTIONS = ['text', 'media', 'album', 'special', 'schedule'];
+const SECTIONS = ['text', 'media', 'album', 'special', 'forward', 'schedule'];
 const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audio_mp3', 'video_mp4', 'video_soundless', 'animation_mp4', 'voice_opus',
   'poll_regular', 'poll_quiz', 'poll_options', 'poll_quiz_multiple', 'poll_hidden', 'contact', 'location_venue', 'location_point', 'dice'];
 const selected = only === '' ? SECTIONS : only.split(',');
@@ -42,7 +42,7 @@ const state = join(root, 'state');
 const channel = { handle: '@devwip', id: '-1002659288352' };
 const accountId = 'devwip_test';
 const userId = 'live_owner';
-const scenario = 'send-text-media-album-special-v7';
+const scenario = 'send-text-media-album-special-forward-v8';
 const consent = { policy: 'devwip-channel-tests-v2', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 // A run that only reads the limits keeps the record of the last run that published.
 const receiptPath = join(state, only === 'limits' ? 'send-limits.json' : 'send-result.json');
@@ -176,11 +176,11 @@ try {
   const realInvoke = tg.invoke.bind(tg);
   const realIdentity = tg.whoami.bind(tg);
   tg.whoami = id => { check(id === accountId, 'Account switch refused.'); return realIdentity(id); };
-  const reads = new Set(['contacts.ResolveUsername', 'channels.GetMessages', 'channels.GetParticipant', 'help.GetConfig', 'help.GetAppConfig', 'users.GetUsers',
+  const reads = new Set(['contacts.ResolveUsername', 'channels.GetMessages', 'channels.GetChannels', 'channels.GetParticipant', 'help.GetConfig', 'help.GetAppConfig', 'users.GetUsers',
     'messages.GetScheduledMessages', 'messages.GetScheduledHistory', 'messages.GetWebPagePreview', 'messages.GetHistory', 'updates.GetState']);
   /** File parts of a media row and the storing of an album file. They are no message; they are allowed only while that row's send is the open step. */
   const parts = new Set(['upload.SaveFilePart', 'upload.SaveBigFilePart', 'messages.UploadMedia']);
-  const writes = new Set(['messages.SendMessage', 'messages.SendMedia', 'messages.SendMultiMedia', 'messages.DeleteScheduledMessages']);
+  const writes = new Set(['messages.SendMessage', 'messages.SendMedia', 'messages.SendMultiMedia', 'messages.ForwardMessages', 'messages.DeleteScheduledMessages']);
   let permitted = null;
   const channelOf = peer => (peer?.className === 'InputPeerChannel' || peer?.className === 'InputChannel' ? String(BigInt(String(peer.channelId)) + 1000000000000n) : '');
   /** The gateway reports a write the guard refused as an outcome it cannot know. The reason is kept and fails the run. */
@@ -191,6 +191,9 @@ try {
       'Method outside the live scenario: ' + method);
     if (method === 'contacts.ResolveUsername') check(request.username?.toLowerCase() === channel.handle.slice(1), 'Only ' + channel.handle + ' may be resolved.');
     if (request.peer || request.channel) check(channelOf(request.peer ?? request.channel) === channel.id.slice(1), 'Request to another numeric chat refused.');
+    // A forward names two chats, and a channel lookup a list of them: each has to be the test channel.
+    if (method === 'messages.ForwardMessages') check(channelOf(request.fromPeer) === channel.id.slice(1) && channelOf(request.toPeer) === channel.id.slice(1), 'Forward from or to another chat refused.');
+    if (method === 'channels.GetChannels') check(request.id?.length === 1 && channelOf(request.id[0]) === channel.id.slice(1), 'Lookup of another channel refused.');
     if (method === 'users.GetUsers') check(request.id?.length === 1 && request.id[0].className === 'InputUserSelf', 'Only the own account may be read.');
     if (writes.has(method)) {
       check(permitted && permitted.method === method && permitted.accept(request), 'The write does not match the approved scenario step.');
@@ -241,11 +244,11 @@ try {
   const send = (content, request) => ({ op: 'prepare', account: accountId, chat: channel.handle, ...(content === '' ? {} : { content }), request_json: JSON.stringify(request) });
 
   /** Prepare, show the preview on stdout, confirm under the standing consent and return the outcome. */
-  async function publish(row, content, request, expectText, method = 'messages.SendMessage', extra = () => true, upload = false) {
+  async function publish(row, content, request, expectText, method = 'messages.SendMessage', extra = () => true, upload = false, keepJournal = false) {
     receipt.stage = row;
     await room();
     const prepared = await ok('tg_send', send(content, request));
-    check(prepared.data.operation === 'prepare' && prepared.data.contract_version === 1 && prepared.data.kind === (request.album ? 'album' : request.media ? 'media' : ['poll', 'contact', 'location', 'dice'].find(kind => request[kind] !== undefined) ?? 'text') && prepared.data.approval_id,
+    check(prepared.data.operation === 'prepare' && prepared.data.contract_version === 1 && prepared.data.kind === (request.album ? 'album' : request.media ? 'media' : ['poll', 'contact', 'location', 'dice', 'forward'].find(kind => request[kind] !== undefined) ?? 'text') && prepared.data.approval_id,
       row + ': the preparation lacks the contract markers or its approval.');
     check(prepared.text.includes('To: ' + channel.handle + ' (channel, ID ' + channel.id + ')') && prepared.text.includes('Telegram ID ' + actor.tgUserId),
       row + ': the preview names another destination or sender.');
@@ -255,7 +258,8 @@ try {
     // A message that is not scheduled carries no date: Telegram would queue it instead of publishing it.
     permit(method, r => (expectText === null || r.message === expectText) && r.silent === true && (request.schedule ? Number.isInteger(r.scheduleDate) : r.scheduleDate === undefined) && extra(r), upload);
     const done = await call('tg_confirm', { approval_id: prepared.data.approval_id });
-    unlinkSync(journalPath);
+    // A row that leaves an entry in the schedule queue keeps the journal until it has removed the entry: an interrupted run is then noticed.
+    if (!keepJournal) unlinkSync(journalPath);
     // A refusal answers as an error without a state: the record says whether anything was sent.
     const recorded = done.data.state ?? (await call('tg_send', { op: 'status', account: accountId, request_json: JSON.stringify({ intent_id: prepared.data.intent_id }) })).data.state;
     const result = { row, state: recorded ?? 'error', message_id: done.data.message_id ?? null, namespace: done.data.namespace ?? null,
@@ -265,6 +269,9 @@ try {
     save(receiptPath, receipt);
     return { prepared, done, result };
   }
+
+  /** Posts of this run that a later row forwards. */
+  const published = { photo: null, album: null, poll: null };
 
   // Row 0: reference and refusals that must not reach Telegram writes.
   receipt.stage = 'contract';
@@ -350,6 +357,7 @@ try {
     const photo = await media('photo_caption', 'pr-live-' + marker + '.png', image, 'png', '**' + tag + ' photo**\nSource: [Telegram](https://telegram.org/)', {}, tag + ' photo\nSource: Telegram',
       r => r.media?.className === 'InputMediaUploadedPhoto' && r.entities?.length === 2);
     check(photo.prepared.text.includes('Attachment: photo'), 'The preview does not name the presentation.');
+    published.photo = photo.result.message_id;
     // Staging the same bytes under the same name again transfers nothing and returns the same asset.
     const restaged = await assets.begin(userId, accountId, { filename: 'pr-live-' + marker + '.png', bytes: image.length, sha256: createHash('sha256').update(image).digest('hex') });
     check(restaged.reused === true && restaged.record.id === stagedAssets[0], 'An identical file was staged a second time.');
@@ -411,6 +419,7 @@ try {
   const photos = await album('album_photos', views.map((_, index) => 'pr-live-' + marker + '-view' + index + '.png'), views, 'png', '**' + tag + ' album**', [{}, {}, {}],
     [tag + ' album', '', ''], r => r.multiMedia.every(single => single.media?.className === 'InputMediaPhoto') && r.multiMedia[0].entities?.length === 1);
   check(photos.prepared.text.includes('One item has a caption: Telegram shows it under the whole album.'), 'The preview does not say where the caption shows.');
+  published.album = photos.result.message_ids;
   const sheets = [0, 1].map(index => Buffer.from('%PDF-1.4\n% ' + tag + ' sheet ' + index + '\n%%EOF\n', 'latin1'));
   await album('album_documents', sheets.map((_, index) => 'pr-live-' + marker + '-sheet' + index + '.pdf'), sheets, 'pdf', '', [{ caption: tag + ' first sheet' }, { caption: tag + ' second sheet' }],
     [tag + ' first sheet', tag + ' second sheet'], r => r.multiMedia.every(single => single.media?.className === 'InputMediaDocument'));
@@ -448,6 +457,7 @@ try {
   const poll = await special('poll_regular', tag + ' which day suits a release?', { poll: { answers: ['Monday', 'Wednesday', 'Friday'], multiple: true, close_in: '1d' } },
     pollIs({ question: tag + ' which day suits a release?', answers: ['Monday', 'Wednesday', 'Friday'], flags: ['multipleChoice'], period: 86_400 }));
   check(!poll || poll.prepared.text.includes('Answers, 3: 1. "Monday"  2. "Wednesday"  3. "Friday"'), 'The preview does not list the answers of the poll.');
+  if (poll) published.poll = poll.result.message_id;
   await special('poll_quiz', tag + ' what is 2 + 2?', { poll: { answers: ['3', '4', '5'], correct: [2], solution: 'Two and two make **four**.', shuffle: true } },
     pollIs({ question: tag + ' what is 2 + 2?', answers: ['3', '4', '5'], flags: ['quiz', 'shuffleAnswers'], correct: [1], solution: 'Two and two make four.', ranges: ['MessageEntityBold:17:4'] }));
   // Options no earlier row carries. A channel poll is anonymous, so it cannot let voters add answers: Telegram answered that
@@ -480,6 +490,91 @@ try {
   check(!rolled || (Number.isInteger(rolled.result.dice_value) && rolled.result.dice_value >= 1 && rolled.result.dice_value <= 6), 'The result does not carry the value the dice rolled: ' + JSON.stringify(rolled?.result));
   }
 
+  if (section('forward')) {
+  // Forwards and copies of posts of this run. The source is the test channel itself, so nothing leaves it and nothing foreign enters it.
+  const sourceText = tag + ' source of a forward';
+  const origin = await publish('forward_source', sourceText, { silent: true }, sourceText, 'messages.SendMessage', r => r.noWebpage === true);
+  check(origin.result.state === 'verified', 'forward_source was not verified: ' + JSON.stringify(origin.result));
+  const forwardIs = (ids, options = {}) => r => JSON.stringify([...r.id]) === JSON.stringify(ids) && r.randomId?.length === ids.length && (r.dropAuthor === true) === (options.copy === true)
+    && (r.dropMediaCaptions === true) === (options.dropCaptions === true) && (options.at === undefined ? r.scheduleDate === undefined : r.scheduleDate === options.at)
+    && [r.topMsgId, r.replyTo, r.sendAs, r.noforwards, r.withMyScore, r.background, r.quickReplyShortcut, r.effect, r.allowPaidStars, r.suggestedPost, r.scheduleRepeatPeriod,
+      r.videoTimestamp, r.allowPaidFloodskip, r.fromEphemeral].every(value => value === undefined);
+  const sourceOf = forward => ({ forward: { from: channel.handle, ...forward }, silent: true });
+  const names = (text, count) => text.includes('Forward: ' + count + (count === 1 ? ' message' : ' messages') + ' of ' + channel.handle + ' (channel, ID ' + channel.id + ')');
+  /** The delivered posts, read by the harness itself: what a forward did is not taken from the gateway's word alone. */
+  const delivered = async ids => {
+    const read = await tg.invoke(accountId, new Api.channels.GetMessages({ channel: toInputChannel(storage.entities.get(accountId, channel.id)), id: ids.map(id => new Api.InputMessageID({ id })) }));
+    return ids.map(id => read.messages.find(m => m.className === 'Message' && m.id === id && peerKeyOfPeer(m.peerId) === channel.id));
+  };
+  const forwarded = async (row, forward, accept, count, proves) => {
+    const sent = await publish(row, '', sourceOf(forward), null, 'messages.ForwardMessages', accept);
+    check(names(sent.prepared.text, count), row + ': the preview names another source.');
+    check(sent.result.state === 'verified' && sent.result.message_ids?.length === count, row + ' was not verified: ' + JSON.stringify(sent.result));
+    const posts = await delivered(sent.result.message_ids);
+    check(posts.every(Boolean) && proves(posts), row + ': the delivered posts are not what was approved.');
+    return sent;
+  };
+  const sourceId = origin.result.message_id;
+  const plain = await forwarded('forward_text', { ids: [sourceId] }, forwardIs([sourceId]), 1,
+    posts => posts[0].message === sourceText && posts[0].fwdFrom?.channelPost === sourceId && peerKeyOfPeer(posts[0].fwdFrom.fromId) === channel.id);
+  check(plain.prepared.text.includes('shown with the line that names the origin') && plain.prepared.text.includes('message ' + sourceId + ' https://t.me/' + channel.handle.slice(1) + '/' + sourceId)
+    && plain.prepared.text.includes('\n' + sourceText + '\n'), 'The preview of a forward does not show its source message.');
+  check((await ok('tg_send', send('', sourceOf({ ids: [sourceId] })))).text.includes('Nothing new was prepared'), 'A repeated forward created a second plan.');
+  await forwarded('forward_copy', { ids: [sourceId], as: 'copy' }, forwardIs([sourceId], { copy: true }), 1, posts => posts[0].message === sourceText && !posts[0].fwdFrom);
+  if (published.photo) {
+    // A copy of the photo of this run without its caption.
+    await forwarded('forward_photo', { ids: [published.photo], as: 'copy', drop_captions: true }, forwardIs([published.photo], { copy: true, dropCaptions: true }), 1,
+      posts => posts[0].message === '' && !posts[0].fwdFrom && posts[0].media?.className === 'MessageMediaPhoto');
+  } else receipt.rows.push({ row: 'forward_photo', skipped: 'the photo row did not run' });
+  if (published.album) {
+    // The album of three photos stays an album, and a part of it is refused before approval.
+    check((await call('tg_send', send('', sourceOf({ ids: published.album.slice(0, 2) })))).text.includes('belongs to an album with message ' + published.album[2]), 'A part of an album was accepted.');
+    await forwarded('forward_album', { ids: published.album }, forwardIs(published.album), 3,
+      posts => posts.every(post => post.fwdFrom && post.media?.className === 'MessageMediaPhoto' && post.groupedId) && new Set(posts.map(post => String(post.groupedId))).size === 1);
+  } else receipt.rows.push({ row: 'forward_album', skipped: 'the album row did not run' });
+  if (published.poll) {
+    // A copy of the poll of this run: a poll of its own that asks the same.
+    await forwarded('forward_poll', { ids: [published.poll], as: 'copy' }, forwardIs([published.poll], { copy: true }), 1, posts => !posts[0].fwdFrom && posts[0].media?.className === 'MessageMediaPoll'
+      && posts[0].media.poll.question.text === tag + ' which day suits a release?');
+  } else receipt.rows.push({ row: 'forward_poll', skipped: 'the poll row did not run' });
+  // An answer forwarded together with the message it answers. Whether Telegram keeps the link between the two is recorded; the gateway takes either.
+  const answerText = tag + ' answer to the source of a forward';
+  const answer = await publish('forward_answer', answerText, { silent: true, reply_to: sourceId }, answerText, 'messages.SendMessage', r => r.noWebpage === true && r.replyTo?.replyToMsgId === sourceId);
+  check(answer.result.state === 'verified', 'forward_answer was not verified: ' + JSON.stringify(answer.result));
+  const thread = await forwarded('forward_thread', { ids: [sourceId, answer.result.message_id], as: 'copy' }, forwardIs([sourceId, answer.result.message_id], { copy: true }), 2,
+    posts => posts[0].message === sourceText && posts[1].message === answerText && posts.every(post => !post.fwdFrom));
+  const pair = await delivered(thread.result.message_ids);
+  receipt.rows.push({ row: 'forward_thread_link', reply_to: pair[1].replyTo?.replyToMsgId ?? null, kept: pair[1].replyTo?.replyToMsgId === thread.result.message_ids[0] });
+
+  // A forward queued a week ahead, read back in the queue and removed again. The entry is looked for by what it holds and by
+  // the ID the result names, and removed before anything is judged: no outcome leaves it in the queue.
+  const when = clock.date + 7 * 86_400;
+  const later = await publish('forward_scheduled', '', { ...sourceOf({ ids: [sourceId] }), schedule: { at: when }, idempotency_key: 'forward-later-' + marker }, null, 'messages.ForwardMessages', forwardIs([sourceId], { at: when }), false, true);
+  save(journalPath, { sha, marker, row: 'remove_queue_entry', forwarded_from: sourceId });
+  const target = toInputPeer(storage.entities.get(accountId, channel.id));
+  const ours = m => m.className === 'Message' && m.fwdFrom?.channelPost === sourceId && m.message === sourceText;
+  const waiting = await tg.invoke(accountId, new Api.messages.GetScheduledHistory({ peer: target, hash: bigInt.zero }));
+  const found = waiting.messages.filter(ours).map(m => m.id);
+  const named = later.result.namespace === 'scheduled' ? (later.result.message_ids ?? []).filter(Number.isInteger) : [];
+  // An ID the result names is removed only when the entry behind it is the forward of this run: a wrong ID must not cost another post of the queue.
+  const candidates = [...new Set([...found, ...named])];
+  const entries = candidates.length ? await tg.invoke(accountId, new Api.messages.GetScheduledMessages({ peer: target, id: candidates })) : { messages: [] };
+  const own = candidates.filter(id => entries.messages.some(m => m.id === id && ours(m)));
+  for (const id of own) {
+    permit('messages.DeleteScheduledMessages', r => r.id.length === 1 && r.id[0] === id);
+    await tg.invoke(accountId, new Api.messages.DeleteScheduledMessages({ peer: target, id: [id] }), { write: true, singleAttempt: true });
+    receipt.rows.push({ row: 'remove_forward_scheduled', removed: true });
+  }
+  const left = await tg.invoke(accountId, new Api.messages.GetScheduledHistory({ peer: target, hash: bigInt.zero }));
+  const kept = own.length ? await tg.invoke(accountId, new Api.messages.GetScheduledMessages({ peer: target, id: own })) : { messages: [] };
+  check('messages' in left && !left.messages.some(ours) && !kept.messages.some(m => m.className === 'Message' && own.includes(m.id)), 'The scheduled forward is still in the queue.');
+  unlinkSync(journalPath);
+  save(receiptPath, receipt);
+  check(names(later.prepared.text, 1), 'forward_scheduled: the preview names another source.');
+  check(named.every(id => own.includes(id)), 'forward_scheduled: the result names a queue entry that is not the forward of this run.');
+  check(later.result.state === 'scheduled_verified' && found.length === 1 && named.length === 1 && found[0] === named[0], 'forward_scheduled was not verified as a queue entry: ' + JSON.stringify(later.result));
+  }
+
   // Delivered files lapse on their own an hour later; this run removes its staging at once.
   for (const id of stagedAssets) await assets.abort(userId, id);
   receipt.rows.push({ row: 'staging_removed', assets: stagedAssets.length });
@@ -488,7 +583,7 @@ try {
   // Row 6: a queue entry a week ahead, read back in the queue and then removed.
   const date = clock.date + 7 * 86_400;
   const queuedText = tag + ' scheduled send, removed after the check';
-  const queued = await publish('scheduled', queuedText, { silent: true, schedule: { at: date } }, queuedText, 'messages.SendMessage', r => r.scheduleDate === date && r.noWebpage === true);
+  const queued = await publish('scheduled', queuedText, { silent: true, schedule: { at: date } }, queuedText, 'messages.SendMessage', r => r.scheduleDate === date && r.noWebpage === true, false, true);
   check(queued.result.state === 'scheduled_verified' && queued.result.namespace === 'scheduled' && queued.result.link === null, 'scheduled was not verified as a queue entry: ' + JSON.stringify(queued.result));
   const entry = await ok('tg_get_message', { account: accountId, chat: channel.handle, view: 'scheduled', id: queued.result.message_id });
   check(entry.data.message_id === queued.result.message_id && entry.data.value === queuedText && entry.data.schedule_date === date, 'The queue view shows another entry.');
@@ -507,7 +602,7 @@ try {
   const question = tag + ' scheduled poll, removed after the check';
   const timer = async (row, poll, shape) => {
     const sent = await publish(row, question, { poll: { answers: ['Yes', 'No'], ...poll }, silent: true, schedule: { at: date }, idempotency_key: row + '-' + marker }, '', 'messages.SendMedia',
-      r => r.scheduleDate === date && pollIs({ question, answers: ['Yes', 'No'], ...shape })(r));
+      r => r.scheduleDate === date && pollIs({ question, answers: ['Yes', 'No'], ...shape })(r), false, true);
     // The entry is looked for in the queue by its question, which carries the marker of this run, and removed before the outcome
     // is judged: neither a difference nor an outcome without an ID leaves it there.
     save(journalPath, { sha, marker, row: 'remove_queue_entry', question });
@@ -537,7 +632,7 @@ try {
   const soon = Math.floor(Date.now() / 1000) + 90;
   const title = tag + ' poll scheduled a minute ahead';
   const timed = await publish('scheduled_poll_period', title, { poll: { answers: ['Yes', 'No'], close_in: '10m' }, silent: true, schedule: { at: soon } }, '', 'messages.SendMedia',
-    r => r.scheduleDate === soon && pollIs({ question: title, answers: ['Yes', 'No'], date: soon + 600 })(r));
+    r => r.scheduleDate === soon && pollIs({ question: title, answers: ['Yes', 'No'], date: soon + 600 })(r), false, true);
   check(timed.result.state === 'scheduled_verified' && timed.result.namespace === 'scheduled', 'scheduled_poll_period was not verified as a queue entry: ' + JSON.stringify(timed.result));
   const waiting = await tg.invoke(accountId, new Api.messages.GetScheduledMessages({ peer: peer(), id: [timed.result.message_id] }));
   const inQueue = waiting.messages.find(m => m.className === 'Message' && m.id === timed.result.message_id)?.media?.poll;
@@ -547,6 +642,8 @@ try {
   const recent = await tg.invoke(accountId, new Api.messages.GetHistory({ peer: peer(), offsetId: 0, offsetDate: 0, addOffset: 0, limit: 5, maxId: 0, minId: 0, hash: bigInt.zero }));
   const published = recent.messages.find(m => m.className === 'Message' && m.media?.className === 'MessageMediaPoll' && m.media.poll.question.text === title);
   check(published, 'The scheduled poll was not published within its time.');
+  // Telegram published the entry itself: nothing of it is left in the queue.
+  unlinkSync(journalPath);
   const runs = published.media.poll.closeDate - published.date;
   receipt.rows.push({ row: 'scheduled_poll_published', message_id: published.id, link: 'https://t.me/' + channel.handle.slice(1) + '/' + published.id, published_at: published.date,
     close_period: published.media.poll.closePeriod ?? null, close_date: published.media.poll.closeDate ?? null, seconds_open_after_publication: runs });
@@ -557,7 +654,7 @@ try {
   storage.users.update(userId, { managedWrites: hadWrites });
   check(!receipt.refused_by_guard, 'The harness refused a request: ' + JSON.stringify(receipt.refused_by_guard));
   // A run that published nothing has verified nothing.
-  receipt.stage = only === 'limits' ? 'limits_read' : 'verified';
+  receipt.stage = only === 'limits' ? 'limits_read' : receipt.rows.some(row => row.skipped) ? 'verified_with_skips' : 'verified';
   save(receiptPath, receipt);
 } catch (error) {
   receipt.failed_at = receipt.stage;
