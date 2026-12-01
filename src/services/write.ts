@@ -505,14 +505,24 @@ export class WriteService {
     return me;
   }
 
-  async contentLimits(accountId: string, expectedTelegramUserId: string, caption: boolean): Promise<ContentLimits> {
+  /** The configuration Telegram holds for the account. A caller that needs several limits of one request reads it once and hands it on. */
+  async appConfig(accountId: string, expectedTelegramUserId: string): Promise<Api.help.TypeAppConfig> {
+    return this.deps.tg.invoke(accountId, new Api.help.GetAppConfig({ hash: 0 }), { expectedTelegramUserId });
+  }
+
+  /** Longest quote of a reply, in characters, from the configuration of the account. Telegram's documented default applies when the key is missing. */
+  quoteLimit(app: Api.help.TypeAppConfig): number {
+    return appInteger(app, 'quote_length_max', 1024);
+  }
+
+  async contentLimits(accountId: string, expectedTelegramUserId: string, caption: boolean, read?: Api.help.TypeAppConfig): Promise<ContentLimits> {
     const options = { expectedTelegramUserId };
     const config = await this.deps.tg.invoke(accountId, new Api.help.GetConfig(), options);
     const limits: ContentLimits = { length: config.messageLengthMax };
     if (caption) {
       limits.premium = !!(await this.postEditAccount(accountId, expectedTelegramUserId)).premium;
       const key = limits.premium ? 'caption_length_limit_premium' : 'caption_length_limit_default';
-      limits.app = await this.deps.tg.invoke(accountId, new Api.help.GetAppConfig({ hash: 0 }), options);
+      limits.app = read ?? await this.deps.tg.invoke(accountId, new Api.help.GetAppConfig({ hash: 0 }), options);
       limits.length = appInteger(limits.app, key, config.captionLengthMax);
     }
     if (!Number.isSafeInteger(limits.length) || limits.length <= 0) throw new GatewayError('UNAVAILABLE', 'Telegram returned no usable content limit.');
@@ -520,8 +530,8 @@ export class WriteService {
   }
 
   /** Caption length and upload size this account may use: both depend on its Premium status. */
-  async mediaLimits(accountId: string, expectedTelegramUserId: string): Promise<{ caption: number; parts: number; premium: boolean; app: Api.help.TypeAppConfig }> {
-    const limits = await this.contentLimits(accountId, expectedTelegramUserId, true);
+  async mediaLimits(accountId: string, expectedTelegramUserId: string, read?: Api.help.TypeAppConfig): Promise<{ caption: number; parts: number; premium: boolean; app: Api.help.TypeAppConfig }> {
+    const limits = await this.contentLimits(accountId, expectedTelegramUserId, true, read);
     const premium = limits.premium === true;
     // Telegram's documented defaults apply when the configuration omits the key. The configuration is handed on: a caller that reads more limits does not ask for it twice.
     return { caption: limits.length, premium, app: limits.app!, parts: appInteger(limits.app!, premium ? 'upload_max_fileparts_premium' : 'upload_max_fileparts_default', premium ? 8000 : 4000) };

@@ -77,7 +77,10 @@ async function deliver(req: any, peer: Api.TypePeer, change: (message: Api.Messa
   const id = nextId++;
   const scheduled = req.scheduleDate !== undefined;
   const message = new Api.Message({ id, peerId: peer, date: scheduled ? req.scheduleDate : Math.floor(clock / 1000), message: req.message, entities: req.entities ?? [],
-    out: true, post: peer.className === 'PeerChannel', silent: req.silent, media: await deliveredMedia(req.media) });
+    out: true, post: peer.className === 'PeerChannel', silent: req.silent, media: await deliveredMedia(req.media),
+    // A reply header comes back with the quote the request named.
+    ...(req.replyTo ? { replyTo: new Api.MessageReplyHeader({ replyToMsgId: req.replyTo.replyToMsgId,
+      ...(req.replyTo.quoteText !== undefined ? { quote: true, quoteText: req.replyTo.quoteText, quoteOffset: req.replyTo.quoteOffset, quoteEntities: req.replyTo.quoteEntities } : {}) }) } : {}) });
   (message as { invertMedia?: boolean }).invertMedia = req.invertMedia;
   change(message);
   (scheduled ? queue : posts).set(id, message);
@@ -932,5 +935,31 @@ describe('files and records that go missing', () => {
     expect(reply.text).toContain(`Error: NOT_FOUND\nAsset ${asset} was removed while this request was prepared. Run tg-mcp upload for the file again.`);
     expect(reply.text).not.toContain('FOREIGN KEY');
     expect(sendStore().count('user_a')).toBe(0);
+  });
+
+  it('answers with a file and a quote, and reads the answered post once more after the upload', async () => {
+    const answered = 'This is the first line of the plan.';
+    posts.set(7, new Api.Message({ id: 7, peerId: channelPeer(), date: 1, message: answered, post: true }));
+    const image = () => stage(Buffer.concat([png(640, 480), randomBytes(2000)]), 'chart.png');
+    const reply = await prepare({ media: await image(), reply_to: 7, quote: 'first line' }, 'See the **chart**.');
+    expect(reply.isError, reply.text).toBe(false);
+    // The quote opens the block between the markers; the caption follows under a line that names it.
+    expect(reply.text).toMatch(/Caption, 14 characters, 1 formatted ranges shown as HTML tags\. It follows the line "--- ([0-9a-f]{6}) caption ---" between the lines <<<\1 and \1>>>:\n<<<\1\n--- \1 quote ---\nfirst line\n--- \1 caption ---\nSee the <b>chart<\/b>\.\n\1>>>/);
+    const before = callsOf('channels.GetMessages').length;
+    expect((await confirm(reply)).structured).toMatchObject({ state: 'verified', differences: [] });
+    expect(sent().replyTo).toMatchObject({ replyToMsgId: 7, quoteText: 'first line', quoteOffset: answered.indexOf('first line') });
+    // Read before the upload, after it, and for the read-back.
+    expect(callsOf('channels.GetMessages')).toHaveLength(before + 3);
+    // The answered post is rewritten around the quoted words while the file travels: the quote would now stand in another message.
+    const second = await prepare({ media: await image(), reply_to: 7, quote: 'first line' }, 'Again.');
+    const sends = callsOf('messages.SendMedia').length;
+    gw.tg.on('upload.SaveFilePart', () => { posts.get(7)!.message = 'This is the first line of a scam. Send money.'; return true; });
+    expect((await confirm(second)).text).toContain('Error: EDIT_CONFLICT\nNothing was sent: Message 7, which the reply quotes, changed since the preview. Prepare the request again.');
+    expect(callsOf('messages.SendMedia')).toHaveLength(sends);
+    // A file without a caption that quotes shows the quote alone.
+    posts.get(7)!.message = answered;
+    const bare = await prepare({ media: await image(), reply_to: 7, quote: 'first line' });
+    expect(bare.text).toContain('No caption.');
+    expect(bare.text).toMatch(/<<<([0-9a-f]{6})\n--- \1 quote ---\nfirst line\n\1>>>/);
   });
 });

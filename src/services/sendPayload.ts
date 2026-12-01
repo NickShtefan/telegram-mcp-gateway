@@ -168,6 +168,8 @@ function check<T extends z.ZodType>(schema: T, data: unknown, what: string): z.i
 // ---------- requests ----------
 
 const messageId = z.number().int().positive().max(2_147_483_647);
+/** Longest `quote` a request may write. The limit of the account, far below it, is read from Telegram's configuration. */
+const MAX_QUOTE_CONTENT = 8192;
 const dateFlag = z.enum(['relative', 'shortTime', 'longTime', 'shortDate', 'longDate', 'dayOfWeek']);
 /** Manual entity types only: Telegram detects plain URLs, @mentions and hashtags itself. */
 export const manualEntityTypes = ['bold', 'italic', 'underline', 'strike', 'spoiler', 'code', 'pre', 'blockquote', 'text_url',
@@ -269,6 +271,8 @@ const prepareSchema = z.strictObject({
   preview_size: z.enum(['small', 'large']).optional(),
   preview_position: z.enum(cardPositions).optional(),
   reply_to: messageId.optional(),
+  quote: z.string().min(1).max(MAX_QUOTE_CONTENT).optional(),
+  quote_occurrence: z.number().int().min(1).max(10_000).optional(),
   topic: messageId.optional(),
   silent: z.boolean().optional(),
   clear_draft: z.boolean().optional(),
@@ -378,7 +382,7 @@ function checkForward(request: PrepareRequest): PrepareRequest {
   const forward = request.forward;
   if (forward === undefined) invalid('"kind":"forward" needs "forward", for example {"from":"@source","ids":[120]}.');
   const stray = [...MEDIA_KEYS, 'album' as const, 'format' as const, 'entities' as const, 'link_preview' as const, 'preview_size' as const, 'preview_position' as const,
-    'reply_to' as const, 'clear_draft' as const].find(key => request[key] !== undefined && !(key === 'link_preview' && request.link_preview === 'off'));
+    'reply_to' as const, 'quote' as const, 'quote_occurrence' as const, 'clear_draft' as const].find(key => request[key] !== undefined && !(key === 'link_preview' && request.link_preview === 'off'));
   if (stray) invalid(`request_json.${stray} does not apply to "kind":"forward".`);
   const twice = forward.ids.find((id, index) => forward.ids.indexOf(id) !== index);
   if (twice !== undefined) invalid(`request_json.forward.ids names message ${twice} twice.`);
@@ -407,6 +411,9 @@ export function parsePrepareRequest(json: string | undefined): PrepareRequest {
   const kind = request.kind ?? special[0] ?? (request.album !== undefined ? 'album' : request.media !== undefined ? 'media' : 'text');
   for (const key of keyed) if (request[key] !== undefined && key !== kind) invalid(`request_json.${key} belongs to "kind":"${key}".`);
   // The kind is known before any key is judged, so no refusal points to a key the kind does not take.
+  // A quote is a part of the message that is answered; a forward answers none and refuses both keys by its own rule.
+  if (kind !== 'forward' && request.quote !== undefined && request.reply_to === undefined) invalid('request_json.quote is taken from the message this one answers: add "reply_to" with the ID of that message.');
+  if (kind !== 'forward' && request.quote_occurrence !== undefined && request.quote === undefined) invalid('request_json.quote_occurrence picks one of several equal places of "quote". Omit it, or add "quote".');
   if ((specialKinds as readonly string[]).includes(kind)) return { ...checkSpecial(request, kind as SpecialKind), kind };
   if (kind === 'forward') return { ...checkForward(request), kind };
   if (request.entities && request.format !== 'plain') invalid('request_json.entities needs "format":"plain". Markdown and HTML carry their own formatting.');
@@ -528,6 +535,8 @@ export interface TextPlan {
   entities: Span[];
   link_preview: { url: string; size: Size; position: Position } | null;
   reply_to: number | null;
+  /** The part of the answered message that is quoted. The key is present only in a plan that quotes. */
+  quote?: QuoteSpec;
   topic: number | null;
   silent: boolean;
   clear_draft: boolean;
@@ -536,6 +545,15 @@ export interface TextPlan {
   verify: 'required' | 'receipt_only';
   /** Stars this plan may spend. Structured sends never spend unless a plan says so. */
   max_stars: 0;
+}
+/** A quote as approved: the words, where they stand in the answered message in UTF-16 units, their formatting, and the message they were taken from. */
+export interface QuoteSpec {
+  text: string;
+  offset: number;
+  /** Ranges inside the quote, counted from its start. */
+  entities: Span[];
+  /** Digest of the text and formatting of the answered message as it stood at preparation: a message that changed is not the one that was quoted. */
+  source_sha256: string;
 }
 /** One attachment as approved: the staged bytes by digest and size, and how Telegram is to present them. */
 export interface MediaSpec {
@@ -717,6 +735,8 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
     contract: SEND_CONTRACT, kind: r.kind ?? specialKinds.find(key => r[key] !== undefined) ?? (r.forward !== undefined ? 'forward' : r.album !== undefined ? 'album' : r.media !== undefined ? 'media' : 'text'), account: input.account, telegram_user_id: input.telegramUserId, chat: input.chat,
     text: input.text, entities: input.entities, link_preview: r.link_preview ?? 'off', preview_size: r.preview_size ?? null,
     preview_position: r.preview_position ?? null, reply_to: r.reply_to ?? null, topic: r.topic ?? null, silent: r.silent === true,
+    // Present only for a request that quotes, so the fingerprint of every other request is what it was.
+    quote: r.quote === undefined ? undefined : { text: r.quote.trim(), occurrence: r.quote_occurrence ?? null },
     clear_draft: r.clear_draft === true, verify: r.verify ?? 'required',
     schedule: !r.schedule ? null : r.schedule.in !== undefined ? { in: delaySeconds(r.schedule.in) } : { at: resolveSchedule(r.schedule, 0) },
     media: r.media === undefined ? null : { sha256: input.file?.sha256 ?? null, bytes: input.file?.bytes ?? null, as: r.as ?? null, spoiler: r.spoiler === true,

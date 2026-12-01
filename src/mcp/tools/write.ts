@@ -147,7 +147,7 @@ const tgSend = defineTool({
   toolset: 'write',
   title: 'Send a message',
   description:
-    'Prepares a message and returns a preview; nothing is sent until tg_confirm, called after the owner agrees. Plain text: chat and text. Formatting, link cards, scheduling and silent delivery: op=prepare with content and request_json; op=capabilities returns the fields on demand. "chat" is a group, a channel where the account may post, or a person. People can be messaged only if the owner opened that chat or allowed private messages (tg_status shows the mode).',
+    'Prepares a message and returns a preview; nothing is sent until tg_confirm, called after the owner agrees. Plain text: chat and text. Formatting, link cards, a reply that quotes, scheduling and silent delivery: op=prepare with content and request_json; op=capabilities returns the fields on demand. "chat" is a group, a channel where the account may post, or a person. People can be messaged only if the owner opened that chat or allowed private messages (tg_status shows the mode).',
   strictInputWhen: 'op',
   strictInputHint: 'Settings such as format, silent or schedule are keys of request_json.',
   input: {
