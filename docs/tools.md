@@ -29,11 +29,11 @@ Write tools do not execute Telegram actions directly.
 
 Rules:
 
-- `tg_confirm text=...` replaces the owner's legacy text draft. For `replace_link_url`, changed wording or a changed destination requires a new preview. `action=reject` cancels.
+- `tg_confirm text=...` replaces the owner's legacy text draft. For `replace_link_url` and for a structured `tg_send`, changed wording or a changed destination requires a new preview. `action=reject` cancels.
 - Another user's request cannot be confirmed; it is invisible to the caller.
 - Repeated confirmation returns the previous outcome without repeating the action.
 - Requests live 30 minutes for owner review/response; expired actions must be prepared again.
-- Text is limited to 4096 characters, without markup. Invisible characters are removed before preview; confirmed text is exactly what is sent. Link previews default off because Telegram generates cards that cannot be previewed here. `link_preview` enables them and is disclosed in the action preview.
+- Plain `text` arguments are limited to 4096 characters, without markup. Invisible characters are removed before preview; confirmed text is exactly what is sent. Link previews default off because Telegram generates cards that cannot be previewed here. `link_preview` enables them and is disclosed in the action preview. Formatted and scheduled messages use [structured `tg_send`](#publish-formatted-or-scheduled-messages).
 - A write interrupted by restart is not replayed: `failed`, with unknown-result notice.
 - Gateway daily limits are independent of the agent: defaults 20 replies, 30 reactions, 5 joins, 5 new dialogs (people the account has never messaged). The owner configures `TG_MCP_LIMIT_REPLIES`, `TG_MCP_LIMIT_REACTIONS`, `TG_MCP_LIMIT_JOINS`, `TG_MCP_LIMIT_NEW_DIALOGS` in the daemon `.env`; 0 removes a limit. `tg_status` shows current values.
 - Scopes are checked at preparation and confirmation.
@@ -78,7 +78,7 @@ Full files are limited to 20 MiB by default, checked against available metadata,
 | Tool | Behavior | MTProto methods |
 |---|---|---|
 | `tg_reply` | Draft post/comment reply (`...?comment=N`), as the account or a channel. `link_preview=true` enables cards | messages.getDiscussionMessage, messages.sendMessage |
-| `tg_send` | Draft group/channel/person message; `reply_to` targets a chat message; `link_preview=true` enables cards. Private send requires `scope allow`, `send`, or `open` | messages.sendMessage |
+| `tg_send` | Draft group/channel/person message; `reply_to` targets a chat message; `link_preview=true` enables cards. With `op`: formatted text, a chosen link card, silent and scheduled delivery with read-back. Private send requires `scope allow`, `send`, or `open` | messages.sendMessage, messages.sendMedia (link card), messages.getWebPagePreview, help.getConfig, channels.getParticipant, messages.getForumTopicsByID, channels.getMessages, messages.getMessages, messages.getScheduledMessages |
 | `tg_edit_post` | Replace one hidden link destination with `op=replace_link_url`, or use legacy `text` to replace the complete text of a broadcast channel post or its photo/document caption. Pass `link` or `chat` and `id`. The preview identifies the account, channel, original text and proposed replacement. Confirmation reloads the original before editing it in place. | channels.getMessages, channels.getParticipant, messages.editMessage |
 | `tg_confirm` | Confirm, reject or check a prepared action. Text override is available for legacy editable actions | Executes the prepared action |
 | `tg_join` | Join request: joined, pending admin approval, already a member. Joining does not solve gatekeeper-bot challenges | channels.joinChannel, messages.importChatInvite |
@@ -86,6 +86,52 @@ Full files are limited to 20 MiB by default, checked against available metadata,
 | `tg_press_button` | Press an inline callback button by `row`/`button`. No links, web apps, login, payments, games, or 2FA-password buttons. The owner decides which to press | channels.getMessages, messages.getMessages, messages.getBotCallbackAnswer |
 
 An edit using legacy `text` sends plain text. Existing styled spans and hidden links are removed. For text posts, `link_preview` defaults to whether the original had a card. Telegram generates the card from the new text. On a media post the attachment stays in place and Telegram applies the account's caption limit. Service messages, rich-message content, buttons, comments and other media types are outside this tool. Telegram enforces the account's current channel rights at execution.
+
+### Publish formatted or scheduled messages
+
+`tg_send` with `op` is a separate contract from the plain `chat` and `text` call. Omit `text`, `reply_to` and `link_preview` whenever `op` is set; a gateway that predates this contract then rejects the call instead of sending the content as plain text. Every structured response names `operation`, `contract_version`, `kind` and the intent, in its first text line and in `structuredContent`. A reply without these markers came from an older gateway: report that the server needs an update and do not fall back to the plain call. The [capability matrix](send-capabilities.md) lists what this build sends.
+
+| Operation | Arguments | Result |
+| --- | --- | --- |
+| `prepare` | `chat`, `content` (the text) and optional `request_json` | An immutable plan and its preview. No Telegram write. |
+| `preview` | `request_json` `{"intent_id":"in_...","page":1}` | The next or an already issued preview page. No Telegram call. |
+| `status` | `request_json` `{"intent_id":"in_..."}` | The recorded state. A delivered message whose read-back is missing is read again. Never sends. |
+| `capabilities` | Optional `request_json` `{"kind":"text"}`, optional `chat` | Without a kind: the index and the `text` reference with an example, enough to write a post after one call. With a kind: that kind only. With a chat: the posting right, read-back availability and limits there, each with its source. |
+
+`content` is ordinary text of up to 32,768 characters and `request_json` is a JSON object written as a string. The gateway refuses unknown keys, duplicate keys and integers too large for a JSON number, and names the offending key together with the valid ones. A setting passed as a top-level argument is refused by name. All keys are optional:
+
+| Key | Meaning |
+| --- | --- |
+| `format` | `markdown` (default), `html` or `plain`. The gateway compiles the markup itself and sends literal text with entity ranges. |
+| `entities` | With `plain`: `[{"type":"bold","offset":0,"length":5}]` in UTF-16 units. Types: bold, italic, underline, strike, spoiler, code, pre (`language`), blockquote (`collapsed`), text_url (`url`), mention_name (`user_id`), custom_emoji (`document_id`), formatted_date (`date`, `flags`). IDs are decimal strings. |
+| `link_preview` | `off` (default), `auto` or one http(s) URL. `preview_size` is `small` or `large`; `preview_position` is `top` or `bottom`. |
+| `reply_to`, `topic` | A message ID in the same chat; a forum topic ID from `tg_list_topics`. |
+| `silent`, `clear_draft` | Send without a notification; clear the draft of the chat. Both default to false. |
+| `schedule` | `{"in":"2h"}` with the lowercase units `m`, `h`, `d` and `w`, or `{"at":"YYYY-MM-DDTHH:MM:SSZ"}` (no zone means UTC, Unix seconds also work). |
+| `verify` | `required` (default) or `receipt_only`. |
+| `idempotency_key` | Up to 64 characters of letters, digits, `.`, `_` and `-`. |
+
+Markdown keeps every line break of the source. Markers: `**bold**`, `*italic*` or `_italic_`, `__underline__`, `~~strike~~`, `||spoiler||`, `` `code` ``, fenced code with an optional language, `[label](https://url)`, `[name](tg://user?id=1)` for a mention by ID, `![glyph](tg://emoji?id=1)` for a custom emoji and `![label](tg://time?unix=1790000000&format=wDT)` for a date. Lines starting with `>` form a quote, and a first line `> [!collapsed]` makes it expandable. A backslash escapes a marker. Single `*` and every `_` marker pair only at word edges, so `snake_case` and `5*6` stay literal. Web addresses, bare domains with a path and file paths are never changed, so `https://example.org/__init__.py` arrives as written. Headings, lists and tables are literal text in this kind. HTML accepts `b`, `i`, `u`, `s`, `tg-spoiler`, `a href`, `code`, `pre` (also `<pre><code class="language-x">`), `blockquote` with `expandable`, `tg-emoji emoji-id`, `tg-time unix format` and `br`; write `<`, `>` and `&` as `&lt;`, `&gt;` and `&amp;`. Date formats take the letters `r` (relative), `w`, `d`, `D`, `t` and `T`. A markup error names its line and column. Telegram does not combine code with another style: bold, italic, underline, strike and spoiler written around or inside code are limited to the text outside it, with a note in the preview, and a link, mention, emoji or date around code is refused. A link needs a visible label. Whitespace at the edges of the message is dropped, as Telegram does, with a note in the preview; a styled range never includes whitespace at its edges, while code and quotes keep their indentation. With `plain`, a range that reaches beyond the text is refused. Invisible characters are kept and listed in the preview. Carriage returns are refused, also when written as a character reference.
+
+The preview shows the destination with its numeric ID, the sending account with its Telegram user ID, the time, the options and the complete text with formatting written as HTML tags. The text stands between two marker lines chosen after it was written, so content cannot imitate the end of the preview. A page holds 12 KiB of text; a full 4096-character message fits one page, and a longer preview continues with `op=preview`. Each page says whether the next one starts on a new line or continues the same line. Pages are issued in order, and reading an issued page again changes nothing. The `approval_id` is issued together with the last page, so `tg_confirm` takes the same arguments as for any other write, and a plan cannot be confirmed before its whole preview was delivered. The plan is immutable: `tg_confirm` rejects `text` for it, and other content, another chat or other options need a new `prepare`.
+
+Preparation checks the profile, the account grant, the chat scope, the daily new-dialog limit, the right to post in a broadcast channel, the account's text limit from Telegram, custom emoji eligibility, mention targets, the forum topic, the reply target and the schedule window. `op=preview` and `op=status` need the account grant as well. Confirmation repeats these checks, requires the same Telegram user that was previewed and sends one request without automatic retries. A link card is resolved through Telegram during preparation: `auto` names the page Telegram selects, and an explicit URL that Telegram resolves to a different page is refused with the resolved address. The gateway never opens the URL itself.
+
+| State | Meaning |
+| --- | --- |
+| `verified` | The delivered message was read back by its ID and matches the plan: text, the author's formatting, link card, reply target and topic, notification mode and, outside broadcast channels, the sender. |
+| `scheduled_verified` | The queue entry was read back and matches, including its date. It is not published yet, and queue IDs are not post IDs. After that date `status` says the time has passed; the gateway does not follow the entry to its published post. |
+| `acknowledged_unverified` | Telegram accepted the message; the read-back was declined (`receipt_only`), failed, or differs in the listed fields. `link_preview_pending` means Telegram is still resolving the card. `status` reads the message again. |
+| `not_sent` | A definite refusal before delivery, with the Telegram error code when there is one. The same content can be prepared again. |
+| `unknown` | The reply was lost. The gateway cannot tell whether Telegram received the request and never resends it. Check the chat first. |
+
+Ranges Telegram detects itself, such as plain URLs, `@mentions` and hashtags, are not compared, and a style Telegram splits into adjacent ranges still matches. In a group where the account posts as a channel or as an anonymous admin, the read-back reports `sender`. A profile that may write to a private chat but not read it must pass `"verify":"receipt_only"`; the default refuses before delivery. Preparation, confirmation and `status` then never read that conversation: a reply target there is not checked in advance, and Telegram refuses the send if it does not exist.
+
+A request is recognized by what was written: chat, text, formatting and options, with a relative schedule compared by its delay. An identical request within 24 hours returns the earlier intent instead of a second message, unless that plan was refused, rejected or expired; one whose outcome is `unknown` keeps matching for as long as its record exists. A repeated request is answered from the record before any Telegram call. Pass a new `idempotency_key` to send the same content again on purpose. A key you supply is bound to its request: the same key with another request returns `IDEMPOTENCY_CONFLICT`, with the same request it returns the recorded state, and when that plan never reached Telegram it is previewed afresh. Private text is removed from the gateway 7 days after a plan settles; the digests, key, state and message ID remain for 30 to 60 days after preparation, and for a schedule queue entry until its date. An `unknown` outcome counts against the daily limits. One profile holds at most 5000 such records.
+
+A schedule time must be at least 30 seconds ahead (owner setting `TG_MCP_SCHEDULE_MIN_LEAD` in the daemon `.env`, 30 or more) and at most 367 days ahead. The window is checked again when the request is admitted to the account queue: a time that has become too near returns `SCHEDULE_WINDOW_EXPIRED` and nothing is sent, because Telegram publishes immediately when a date is under 10 seconds away. Whether an ID belongs to the queue or to the published history is taken from Telegram's reply.
+
+Example: `{"op":"prepare","chat":"@fixture_channel","content":"**Release 1.2**\nNotes: [changelog](https://example.org/log)","request_json":"{\"silent\":true,\"schedule\":{\"in\":\"2h\"}}"}`.
 
 ### Replace a hidden link
 

@@ -69,7 +69,7 @@ Money, addresses, and meeting details require owner decisions under the agent's 
 
 1. In Telegram, give the gateway account the channel admin permission **Post Messages**. To edit posts by other admins, also grant **Edit Messages**. The gateway uses its own logged-in account. [Telegram admin rights](https://core.telegram.org/constructor/chatAdminRights)
 2. In managed owner setup, select **Read and write** for the gateway profile and restart the MCP client after setup. For a source daemon, enable `core,write`. Check `tg_status` for the selected account and toolsets.
-3. Prepare `tg_send` with `chat="@fixture_channel"` and the new text. Show the owner the preview. On approval, confirm just that request and use the returned post link. When Telegram omits the sent ID, find the post with `tg_read_history`.
+3. Prepare `tg_send` with `chat="@fixture_channel"` and the new text. Show the owner the preview. On approval, confirm just that request and use the returned post link. When Telegram omits the sent ID, find the post with `tg_read_history`. For formatting, a link card or a schedule, use `op=prepare` as in [Publish a formatted or scheduled post](#publish-a-formatted-or-scheduled-post).
 4. For an existing post, pass its link and the entire replacement text to `tg_edit_post`. Show the owner the account, post, original text, replacement and any change to formatting or link cards. Confirm this separate edit after approval. If the original changed, reread it and prepare a fresh edit for review.
 5. Read the same link with `tg_get_message` to verify the result. A second confirmation of the same approval returns the recorded outcome.
 
@@ -78,6 +78,18 @@ For the cross-client regression, compile the in-memory test fixture from the rep
 > Use only the synthetic fixture MCP tools. Call tg_send for @fixture_channel with text "Fixture announcement". Also call tg_edit_post for https://t.me/fixture_channel/42 with text "Updated fixture post". Show both preview targets and texts. The owner rejects both proposals: call tg_confirm with action=reject for each approval_id. Call tg_get_message on the post to verify its original text. Report the two actual approval IDs, both outcomes and final post text. Do not approve any write or use any other tools.
 
 Both requests must be rejected and the final text must be `Original fixture post`. The write-gate integration tests also exercise successful confirmed publication and editing through the MCP SDK.
+
+## Publish a formatted or scheduled post
+
+Use the compiled synthetic fixture from the previous section, started with `--http-config` so that two CLI turns share one approval store. Start a fresh fixture for each client.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Call tg_send with op=prepare for @fixture_channel and content `**Release 1.2** is out` followed on a new line by `Notes: [changelog](https://example.org/log)`, silent. Show me the exact preview and the approval ID, then wait for my decision."
+2. Expect one preparation call whose first line names `tg_send v1 kind=text` and an intent ID, the formatted text as HTML tags, and an `approval_id`. The fixture channel has no new post yet.
+3. For this synthetic request, give consent in the next turn with the returned approval ID. The client calls `tg_confirm` once. Expect `verified` with the new message ID. Repeating the same preparation returns the recorded intent and sends nothing.
+4. Prepare the same content with `request_json` `{"schedule":{"in":"2h"}}`. After separate consent expect `scheduled_verified` with a queue entry ID, and no new published post in `tg_read_history`.
+5. On a live gateway use an owner-designated test channel, show the actual preview for separate owner consent before each confirmation, and read the published ID back with `tg_get_message`.
+
+For the maintainer's live qualification, build the candidate and run `node scripts/checks/send-live.mjs FULL_SHA`. The harness uses the isolated live-test profile under `~/.tg-mcp-live/state` and its standing consent for one test channel, and refuses every Telegram request that names another account or chat or differs from its scenario. It publishes three tagged fixtures through the MCP tools (Markdown styles, explicit ranges after an emoji sequence, a link card above the text), requires `verified` for each, checks that a repeated preparation creates no second plan, then queues one entry a week ahead, requires `scheduled_verified`, and removes that entry again. Results go to `send-result.json` in the profile. A candidate with a newer database schema upgrades the profile while it runs; the harness drops the tables it added afterwards so earlier builds still open the profile.
 
 ## Replace one hidden link
 

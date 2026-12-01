@@ -348,4 +348,60 @@ export const MIGRATIONS: string[] = [
 
   // 9: explicitly enabled writes for each managed gateway profile.
   `ALTER TABLE users ADD COLUMN managed_writes INTEGER NOT NULL DEFAULT 0 CHECK (managed_writes IN (0, 1));`,
+
+  // 10: immutable publishing intents and their per-message delivery journal.
+  // Rows outlive the approval that executes them: the compact part (digest, key, state, result)
+  // keeps duplicate protection after the private plan and preview are pruned.
+  `
+  CREATE TABLE send_intents (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL,
+    -- Telegram user the plan was previewed for; every RPC of the plan requires the same identity
+    tg_user_id TEXT NOT NULL,
+    chat_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    contract INTEGER NOT NULL,
+    -- SHA-256 of the approved plan: what the owner consented to
+    digest TEXT NOT NULL,
+    -- SHA-256 of the request as written, before times and link cards were resolved: what a repeated call matches
+    request_digest TEXT NOT NULL,
+    idem_key TEXT NOT NULL,
+    -- 1: the gateway derived the key from the content; 0: the client supplied it
+    idem_auto INTEGER NOT NULL CHECK (idem_auto IN (0, 1)),
+    -- canonical approved plan and preview pages; NULL after the content retention period
+    plan TEXT,
+    preview TEXT,
+    pages INTEGER NOT NULL,
+    pages_issued INTEGER NOT NULL DEFAULT 0,
+    approval_id TEXT,
+    state TEXT NOT NULL,
+    -- outcome evidence without message content
+    result TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    -- a settled row is kept at least until this time: the date of a schedule queue entry
+    keep_until INTEGER,
+    UNIQUE (user_id, account_id, chat_key, idem_key)
+  );
+  CREATE INDEX send_intents_request ON send_intents(user_id, account_id, chat_key, request_digest, created_at);
+  CREATE INDEX send_intents_state ON send_intents(state);
+  CREATE INDEX send_intents_approval ON send_intents(approval_id);
+
+  CREATE TABLE send_steps (
+    intent_id TEXT NOT NULL REFERENCES send_intents(id) ON DELETE CASCADE,
+    step INTEGER NOT NULL,
+    member INTEGER NOT NULL DEFAULT 0,
+    -- stable decimal int64 chosen before the first network attempt and never regenerated
+    random_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    message_id INTEGER,
+    -- published or scheduled: the ID spaces overlap
+    namespace TEXT,
+    evidence TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (intent_id, step, member)
+  );
+  `,
 ];

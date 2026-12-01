@@ -321,6 +321,12 @@ export class WriteService {
     }
   }
 
+  /** New conversations this account may still start today; null when the cap does not apply to this peer. */
+  newDialogsLeft(accountId: string, peer: EntityRecord): number | null {
+    if (peer.kind !== 'user' || peer.meta.bot === true || this.limits.newDialogsPerDay <= 0 || this.deps.store.hasWrittenTo(accountId, peer.peerKey)) return null;
+    return Math.max(0, this.limits.newDialogsPerDay - this.deps.store.newDialogsSince(accountId, dayStart(this.now())));
+  }
+
   /** Sends a message to a chat or person. */
   async send(context: WriteContext, peer: EntityRecord, text: string, options: SendOptions = {}): Promise<SentMessage> {
     const message = assertMessageText(text);
@@ -514,8 +520,8 @@ export class WriteService {
   }
 
   /** EditMessage resends the entire vector, including emoji that another administrator originally posted. */
-  async checkOutgoingEntities(target: { accountId: string; telegramUserId: string }, value: string, spans: Span[], limits?: ContentLimits) {
-    checkEntityRules(spans);
+  async checkOutgoingEntities(target: { accountId: string; telegramUserId: string }, value: string, spans: Span[], limits?: ContentLimits, subject = 'edit') {
+    checkEntityRules(spans, subject);
     const emoji = spans.filter(s => s.type === 'custom_emoji');
     if (!emoji.length) return;
     const { accountId, telegramUserId: expectedTelegramUserId } = target;
@@ -523,7 +529,7 @@ export class WriteService {
     const app = limits?.app ?? await this.deps.tg.invoke(accountId, new Api.help.GetAppConfig({ hash: 0 }), options);
     // Telegram's documented default applies when the returned app configuration omits this key.
     const max = appInteger(app, 'message_animated_emoji_max', 100);
-    if (emoji.length > max) throw new GatewayError('INVALID_ARGUMENT', 'The edit exceeds the account limit of ' + max + ' custom emoji occurrences.');
+    if (emoji.length > max) throw new GatewayError('INVALID_ARGUMENT', 'The ' + subject + ' exceeds the account limit of ' + max + ' custom emoji occurrences.');
     const premium = limits?.premium ?? !!(await this.postEditAccount(accountId, expectedTelegramUserId)).premium;
     const ids = [...new Set(emoji.map(s => s.document_id!))];
     const docs = await this.deps.tg.invoke(accountId, new Api.messages.GetCustomEmojiDocuments({ documentId: ids.map(id => bigInt(id)) }), options);

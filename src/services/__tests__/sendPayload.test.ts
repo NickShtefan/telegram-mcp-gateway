@@ -1,0 +1,166 @@
+import { describe, expect, it } from 'vitest';
+import { autoKey, canonicalJson, idempotencyLookups, NAMESPACE_MS, namespaceOf, parseLookupRequest, parsePrepareRequest, parseStrictJson,
+  planDigest, requestFingerprint, resolveSchedule, retainedSince, type TextPlan } from '../sendPayload.js';
+
+const failure = (run: () => unknown): string => {
+  try { run(); } catch (err) { return `${(err as { code?: string }).code}: ${(err as Error).message}`; }
+  throw new Error('expected an error');
+};
+
+describe('strict request JSON', () => {
+  it('parses ordinary JSON exactly like JSON.parse', () => {
+    const source = '{"a":[1,-2.5,1e3,true,false,null,"x\\n\\u00e9 \\ud83d\\ude00"],"b":{"c":{}},"d":""}';
+    expect(parseStrictJson(source)).toEqual(JSON.parse(source));
+    expect(parseStrictJson(' [ ] ')).toEqual([]);
+  });
+
+  it('refuses duplicate keys at any depth instead of keeping the last one', () => {
+    expect(failure(() => parseStrictJson('{"silent":false,"silent":true}'))).toContain('duplicate key "silent" at position');
+    expect(failure(() => parseStrictJson('{"schedule":{"at":"a","at":"b"}}'))).toContain('duplicate key "at"');
+    // The same key spelled with an escape is still the same key.
+    expect(failure(() => parseStrictJson('{"kind":"text","k\\u0069nd":"rich"}'))).toContain('duplicate key "kind"');
+  });
+
+  it('refuses integers JSON cannot carry exactly, nonfinite numbers and malformed text', () => {
+    expect(failure(() => parseStrictJson('{"id":9007199254740993}'))).toContain('integer too large for a JSON number; pass large IDs as decimal strings');
+    expect(parseStrictJson('{"id":"9007199254740993","n":9007199254740991}')).toEqual({ id: '9007199254740993', n: 9007199254740991 });
+    expect(failure(() => parseStrictJson('{"n":1e999}'))).toContain('number out of range');
+    for (const bad of ['{"n":NaN}', '{"n":Infinity}', '{"n":01}', "{'a':1}", '{"a":1,}', '{"a":1} x', '{"a":"\t"}', '', '{"a":"\\x"}']) {
+      expect(failure(() => parseStrictJson(bad)), bad).toContain('INVALID_ARGUMENT: request_json is not valid');
+    }
+    expect(failure(() => parseStrictJson('{"a":"\\ud83d"}'))).toContain('unpaired UTF-16 surrogate');
+    expect(failure(() => parseStrictJson('['.repeat(30) + ']'.repeat(30)))).toContain('nesting deeper than 24 levels');
+    expect(failure(() => parseStrictJson('"' + 'x'.repeat(600_000) + '"'))).toContain('Pass long text in "content"');
+  });
+
+  it('does not let __proto__ reach an object prototype', () => {
+    const parsed = parseStrictJson('{"__proto__":{"polluted":true},"a":1}') as Record<string, unknown>;
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(Object.keys(parsed)).toEqual(['__proto__', 'a']);
+    expect(failure(() => parsePrepareRequest('{"__proto__":{"polluted":true}}'))).toContain('unknown key "__proto__"');
+  });
+});
+
+describe('prepare request', () => {
+  it('accepts an absent request and every documented key', () => {
+    expect(parsePrepareRequest(undefined)).toEqual({});
+    expect(parsePrepareRequest('  ')).toEqual({});
+    const full = { schema_version: 1, kind: 'text', format: 'plain', entities: [{ type: 'bold', offset: 0, length: 2 }], link_preview: 'https://example.org/a',
+      preview_size: 'large', preview_position: 'top', reply_to: 5, topic: 7, silent: true, clear_draft: true, schedule: { in: '2h' },
+      verify: 'receipt_only', idempotency_key: 'post-1' };
+    expect(parsePrepareRequest(JSON.stringify(full))).toEqual(full);
+  });
+
+  it('names the unknown key and lists the valid ones', () => {
+    const message = failure(() => parsePrepareRequest('{"replyTo":5}'));
+    expect(message).toContain('INVALID_ARGUMENT: request_json: unknown key "replyTo". Keys: schema_version, kind, format, entities');
+    expect(message).toContain('reply_to');
+    expect(failure(() => parsePrepareRequest('{"schedule":{"when":"x"}}'))).toContain('request_json.schedule: unknown key "when"');
+  });
+
+  it('points at the wrong value', () => {
+    expect(failure(() => parsePrepareRequest('{"reply_to":"5"}'))).toContain('request_json.reply_to:');
+    expect(failure(() => parsePrepareRequest('{"entities":[{"type":"url","offset":0,"length":1}],"format":"plain"}'))).toContain('request_json.entities.0.type:');
+    expect(failure(() => parsePrepareRequest('{"schema_version":2}'))).toContain('request_json.schema_version:');
+    expect(failure(() => parsePrepareRequest('{"kind":"dice"}'))).toContain('request_json.kind:');
+    expect(failure(() => parsePrepareRequest('[1]'))).toContain('request_json must be a JSON object');
+  });
+
+  it('refuses combinations that would be silently ignored', () => {
+    expect(failure(() => parsePrepareRequest('{"entities":[{"type":"bold","offset":0,"length":1}]}'))).toContain('entities needs "format":"plain"');
+    expect(failure(() => parsePrepareRequest('{"preview_size":"small"}'))).toContain('need link_preview set to "auto" or a URL');
+    expect(failure(() => parsePrepareRequest('{"link_preview":"off","preview_position":"top"}'))).toContain('need link_preview');
+    expect(failure(() => parsePrepareRequest('{"schedule":{}}'))).toContain('exactly one of "at"');
+    expect(failure(() => parsePrepareRequest('{"schedule":{"at":"2026-12-05T09:00:00Z","in":"2h"}}'))).toContain('exactly one of "at"');
+  });
+
+  it('validates intent lookups', () => {
+    expect(parseLookupRequest('{"intent_id":"in_0123456789ab","page":2}')).toEqual({ intent_id: 'in_0123456789ab', page: 2 });
+    expect(failure(() => parseLookupRequest('{"intent_id":"ap_0123456789"}'))).toContain('expected an intent ID such as in_1a2b3c4d5e6f');
+    expect(failure(() => parseLookupRequest('{}'))).toContain('request_json.intent_id:');
+  });
+});
+
+describe('schedule resolution', () => {
+  const now = Date.UTC(2026, 10, 30, 12, 0, 0);
+
+  it('resolves delays and absolute times to fixed Unix seconds', () => {
+    expect(resolveSchedule({ in: '30m' }, now)).toBe(now / 1000 + 1800);
+    expect(resolveSchedule({ in: '2h' }, now)).toBe(now / 1000 + 7200);
+    expect(resolveSchedule({ in: '1w' }, now)).toBe(now / 1000 + 604800);
+    const nine = Date.UTC(2026, 11, 5, 9, 0, 0) / 1000;
+    for (const at of ['2026-12-05T09:00:00Z', '2026-12-05 09:00', '2026-12-05T11:00:00+02:00', '2026-12-05T11:00+0200', String(nine)]) {
+      expect(resolveSchedule({ at }, now), at).toBe(nine);
+    }
+    expect(resolveSchedule({ at: nine }, now)).toBe(nine);
+  });
+
+  it('refuses dates without a time, impossible dates and unknown delay units', () => {
+    for (const at of ['2026-12-05', 'tomorrow', '2026-02-30T10:00:00Z', '2026-13-01T10:00:00Z', '09:00']) {
+      expect(failure(() => resolveSchedule({ at }, now)), at).toContain('schedule.at is a date-time');
+    }
+    for (const delay of ['2', '2y', 'soon', '6mo', '2H', '1M']) expect(failure(() => resolveSchedule({ in: delay }, now)), delay).toContain('schedule.in is a delay in lowercase units');
+    for (const at of [now, String(now)]) expect(failure(() => resolveSchedule({ at }, now)), String(at)).toContain('looks like milliseconds');
+  });
+});
+
+describe('plan digest', () => {
+  const plan: TextPlan = { contract: 1, kind: 'text', account: 'agent', telegram_user_id: '1001', chat: '-1000000000500', text: 'Hello', entities: [],
+    link_preview: null, reply_to: null, topic: null, silent: false, clear_draft: false, schedule_at: null, verify: 'required', max_stars: 0 };
+
+  it('is independent of key order and changes with every approved field', () => {
+    expect(canonicalJson({ b: 1, a: [{ d: 1, c: 2 }] })).toBe('{"a":[{"c":2,"d":1}],"b":1}');
+    const reordered = Object.fromEntries(Object.entries(plan).reverse()) as unknown as TextPlan;
+    expect(planDigest(reordered)).toBe(planDigest(plan));
+    const variants: Array<Partial<TextPlan>> = [{ text: 'Hello!' }, { chat: '-1000000000501' }, { account: 'user_a' }, { telegram_user_id: '1002' },
+      { silent: true }, { schedule_at: 1790000000 }, { verify: 'receipt_only' }, { reply_to: 5 }, { topic: 9 }, { clear_draft: true },
+      { entities: [{ type: 'bold', offset: 0, length: 5 }] }, { link_preview: { url: 'https://example.org/', size: 'auto', position: 'bottom' } }];
+    const digests = new Set(variants.map(change => planDigest({ ...plan, ...change })));
+    expect(digests.size).toBe(variants.length);
+    expect(digests.has(planDigest(plan))).toBe(false);
+  });
+});
+
+describe('request fingerprint', () => {
+  const base = { account: 'agent', telegramUserId: '1001', chat: '-1000000000500', text: 'Hello', entities: [] };
+
+  it('is the request as written: a relative schedule does not depend on the clock', () => {
+    const relative = requestFingerprint({ ...base, request: { schedule: { in: '2h' } } });
+    expect(requestFingerprint({ ...base, request: { schedule: { in: '120m' } } })).toBe(relative);
+    expect(requestFingerprint({ ...base, request: { schedule: { in: '3h' } } })).not.toBe(relative);
+    expect(requestFingerprint({ ...base, request: { schedule: { at: '2026-12-05T09:00:00Z' } } })).toBe(requestFingerprint({ ...base, request: { schedule: { at: 1796461200 } } }));
+    // Defaults written out are the same request as defaults left out; the client key is not part of it.
+    expect(requestFingerprint({ ...base, request: { link_preview: 'off', silent: false, verify: 'required', kind: 'text', idempotency_key: 'k' } })).toBe(requestFingerprint({ ...base, request: {} }));
+    const variants = [{ text: 'Hello!' }, { chat: '-1000000000501' }, { account: 'other' }, { telegramUserId: '1002' }, { entities: [{ type: 'bold', offset: 0, length: 5 }] }];
+    expect(new Set(variants.map(change => requestFingerprint({ ...base, ...change, request: {} }))).size).toBe(variants.length);
+    for (const request of [{ silent: true }, { reply_to: 5 }, { topic: 2 }, { link_preview: 'auto' }, { verify: 'receipt_only' as const }, { clear_draft: true }]) {
+      expect(requestFingerprint({ ...base, request })).not.toBe(requestFingerprint({ ...base, request: {} }));
+    }
+  });
+});
+
+describe('idempotency keys', () => {
+  const now = 20 * NAMESPACE_MS + 5 * 86_400_000;
+  const current = namespaceOf(now);
+  const previous = namespaceOf(now, -1);
+
+  it('searches a bare key in the current and the previous namespace', () => {
+    expect(idempotencyLookups('post-42', now)).toEqual({ create: `${current}:post-42`, lookups: [`${current}:post-42`, `${previous}:post-42`] });
+    expect(idempotencyLookups(`${current}:post-42`, now)).toEqual({ create: `${current}:post-42`, lookups: [`${current}:post-42`] });
+    expect(idempotencyLookups(`${previous}:post-42`, now).lookups).toEqual([`${previous}:post-42`]);
+  });
+
+  it('never revives a key from a retired namespace and rejects unknown namespaces', () => {
+    const retired = `${namespaceOf(now, -2)}:post-42`;
+    expect(failure(() => idempotencyLookups(retired, now))).toContain('IDEMPOTENCY_KEY_EXPIRED: This idempotency key belongs to a retired namespace');
+    expect(failure(() => idempotencyLookups(`${namespaceOf(now, 3)}:post-42`, now))).toContain('names a namespace this gateway never issued');
+    for (const bad of ['', 'has space', 'auto-abc', 'x'.repeat(65), 'ключ']) {
+      expect(failure(() => idempotencyLookups(bad, now)), bad).toContain('INVALID_ARGUMENT: idempotency_key takes');
+    }
+  });
+
+  it('keeps both active namespaces through housekeeping', () => {
+    expect(retainedSince(now)).toBe(19 * NAMESPACE_MS);
+    expect(autoKey('a'.repeat(64), now, 'f00d')).toBe(`${current}:auto-${'a'.repeat(20)}-f00d`);
+  });
+});

@@ -69,6 +69,8 @@ Code: `src/writegate/` and `services/write.ts`.
 
 Requests expire after 30 minutes. Repeated confirmation never executes twice; another user's request cannot be confirmed; a write interrupted by restart is not replayed (outcome unknown). The journal supplies daily limits for replies, new dialogs, joins, and reactions (owner-configurable).
 
+Structured sends (`tg_send` with `op`, code in `services/sendPayload.ts`, `sendMarkup.ts`, `sendPlan.ts`, `send.ts` and `writegate/sendStore.ts`) keep the approved content outside the approval. Preparation parses the request strictly, compiles Markdown or HTML locally into literal text and entity ranges, resolves the destination to its numeric key and the account to its Telegram user ID, and stores one immutable plan with its SHA-256 digest, its preview pages and one request ID per message. The approval is created when the last preview page is issued and carries identifiers only, so confirmation cannot replace text. Execution claims the intent atomically, repeats every authority check, records the submission boundary, submits once without SDK retries, records Telegram's acknowledgement and message ID, and then reads the message back in its own ID space (published history or schedule queue) to compare it with the plan. A restart settles an interrupted intent from this journal: not submitted, uncertain, or delivered and awaiting read-back. Status reads only. A request is also fingerprinted as written, before times and link cards are resolved: a repeated request or a reused client idempotency key resolves to the existing intent before any Telegram call, and the final lookup and insert share one database transaction. A reply to the confirming caller is built from the outcome of that execution and the step journal, so a storage failure after Telegram's acknowledgement is never reported as an unsent message.
+
 A hidden-link approval stores the versioned target, active Telegram user ID, revision, occurrence and expected semantic field fingerprints, including the presence and hash of a fact check. The account lane compares the approved Telegram identity with the connected client before sending each bound RPC, including verification reads. The raw Telegram message stays server-side. The service shares the existing per-post lock with legacy edits. Conditional edits disable SDK RPC retries, cancel the pending SDK request on transport loss and surface rate limits for a fresh decision. Explicit status calls reconcile unknown outcomes by reading the post.
 
 Content edits use the same post lock, active-account checks, one-shot conditional write and observed-state comparison. Their versioned approval stores the proposed literal string and validated entity spans separately from legacy drafts. The service converts the spans to TL objects and compares the coverage of splittable styles and the complete TL payloads of all other entities on read-back. Caption verification includes a fingerprint of the attachment with renewable download credentials excluded. Normalized message DTOs are only for reading.
@@ -95,6 +97,8 @@ Link-card edits use the same approval executor, cross-account post lock, active 
 | `export.ts` | JSONL/CSV export: authors hashed, phone numbers masked (`phones.ts`) |
 | `media.ts` | Photos, albums, video thumbnails in the shared directory; metadata and actual full-file size checks, cache checks and directory quotas |
 | `write.ts` | Replies, sends, channel post edits, reactions, joins and limits; inline-button press with message revalidation |
+| `sendPayload.ts`, `sendMarkup.ts` | Structured send contract: strict JSON and request schema, canonical plan and digest, idempotency keys; local Markdown/HTML compilation to text and entity ranges |
+| `sendPlan.ts`, `send.ts`, `sendCapabilities.ts` | Immutable intents, paged previews, status and restart recovery; request building, single submission, read-back comparison; on-demand reference |
 | `buttons.ts` | Keyboard button type/label/URL, row/position lookup, verification fingerprint |
 | `jobs.ts` | Long-running export/index jobs, database state, restart continuation |
 
@@ -120,6 +124,7 @@ One SQLite file (`gateway.sqlite`), built-in `node:sqlite`, schema versioned in 
 | `entities` | Per-account chats/users cache |
 | `scope_rules` | Chat access rules/private-chat mode |
 | `approvals` | Write requests/outcomes; resolved requests retained 7 days |
+| `send_intents`, `send_steps` | Structured send plans with digest, idempotency key, preview pages and state; per-message request ID, message ID, ID space and evidence. Private plan text is dropped 7 days after settlement, the compact record stays for duplicate protection |
 | `writes` | Executed-write journal for limits |
 | `jobs` | Export/index jobs |
 | `chat_snapshots` | Daily participant counts |
@@ -131,7 +136,7 @@ Agent files live separately in the shared directory: `exports/<user>/` and `medi
 
 ## Autonomous daemon housekeeping
 
-Without a tool call, the daemon only maintains existing account connections; it does not query Telegram. Once a minute it expires write requests; every six hours it removes old audit records. Agents start export/index jobs; interrupted jobs resume after restart.
+Without a tool call, the daemon only maintains existing account connections; it does not query Telegram. Once a minute it expires write requests and unconfirmed send plans and prunes settled plan text and retired records; every six hours it removes old audit records. Agents start export/index jobs; interrupted jobs resume after restart.
 
 ## Managed macOS updates
 

@@ -24,6 +24,9 @@ export type GatewayErrorCode =
   | 'NOT_FOUND'
   | 'LIMIT_REACHED'
   | 'UNAVAILABLE'
+  | 'IDEMPOTENCY_CONFLICT'
+  | 'IDEMPOTENCY_KEY_EXPIRED'
+  | 'SCHEDULE_WINDOW_EXPIRED'
   | 'TELEGRAM_ERROR';
 
 export interface GatewayErrorOptions {

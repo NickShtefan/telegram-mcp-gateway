@@ -60,7 +60,7 @@ export function coverageEntities(entities: Api.TypeMessageEntity[]): Api.TypeMes
 }
 
 /** TDLib's MAX_USER_ENTITY_COUNT covers manual non-emoji entities, including styles. */
-export function checkEntityRules(spans: Span[]) {
+export function checkEntityRules(spans: Span[], subject = 'edit') {
   let manual = 0;
   for (const s of spans) {
     if (!isAutomatic(s.type) && s.type !== 'custom_emoji') manual++;
@@ -71,7 +71,7 @@ export function checkEntityRules(spans: Span[]) {
     const max = flags.size ? 31 : 127;
     if (s.length > max) invalid('formatted_date exceeds its limit of ' + max + ' UTF-16 units.');
   }
-  if (manual > 100) invalid('The outgoing edit exceeds the limit of 100 manual non-emoji entities.');
+  if (manual > 100) invalid('The outgoing ' + subject + ' exceeds the limit of 100 manual non-emoji entities.');
 }
 
 export function describeEntity(e: Api.TypeMessageEntity): Span {

@@ -27,7 +27,10 @@ const poll = new Api.Poll({id:bigInt(333),creator:true,hash:bigInt.zero,
   answers:['A','B'].map((text,index)=>new Api.PollAnswer({text:new Api.TextWithEntities({text,entities:[]}),option:Buffer.from([index])}))});
 posts.set(33,rawMessage(500,33,{post:true,out:true,message:'',media:new Api.MessageMediaPoll({poll,results:new Api.PollResults({totalVoters:1})})}));
 gw.tg.on('messages.GetScheduledHistory',()=>({messages:[queue],chats:[channel]}));
-gw.tg.on('messages.GetScheduledMessages',req=>({messages:req.id.includes(32)?[queue]:[],chats:[channel]}));
+/** Queue entries created through structured sends. Queue IDs are separate from published IDs. */
+const scheduled = new Map<number, Record<string, unknown>>();
+gw.tg.on('messages.GetScheduledMessages',req=>({messages:[...(req.id.includes(32)?[queue]:[]),
+  ...req.id.flatMap((id: number)=>scheduled.has(id)?[scheduled.get(id)]:[])],chats:[channel]}));
 gw.tg.on('updates.GetState',()=>({date:Math.floor(Date.now()/1000)}));
 function fixturePhoto(id: number, spoiler = false) {
   return new Api.MessageMediaPhoto({spoiler,photo:new Api.Photo({ id:bigInt(id),accessHash:bigInt(1),
@@ -60,8 +63,15 @@ function automaticFixtureCard(message: string, entities: Api.TypeMessageEntity[]
 }
 gw.tg.on('messages.GetWebPagePreview', req => ({ media: automaticFixtureCard(req.message, req.entities) }));
 gw.tg.on('messages.SendMessage', req => {
-  const id = 42 + posts.size;
-  posts.set(id, rawMessage(500, id, { post: true, message: req.message }));
+  const id = 42 + posts.size + scheduled.size;
+  const stored = rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities, silent: req.silent,
+    ...(req.replyTo ? { replyTo: { className: 'MessageReplyHeader', replyToMsgId: req.replyTo.replyToMsgId } } : {}),
+    ...(req.scheduleDate ? { date: req.scheduleDate } : {}) });
+  if (req.scheduleDate) {
+    scheduled.set(id, stored);
+    return { className: 'Updates', updates: [{ className: 'UpdateMessageID', id, randomId: req.randomId }, { className: 'UpdateNewScheduledMessage', message: stored }] };
+  }
+  posts.set(id, stored);
   return { className: 'UpdateShortSentMessage', id };
 });
 gw.tg.on('messages.EditMessage', req => {

@@ -78,6 +78,9 @@ export async function runServe(options: ServeOptions): Promise<number> {
     // Writes executing at a crash have unknown outcomes and are never replayed.
     const interrupted = services.writeGate.approvals.recover();
     if (interrupted > 0) log.warn('write actions interrupted by a restart, their outcome is unknown', { count: interrupted });
+    // Structured sends are settled from their own journal: unsent, uncertain, or delivered and awaiting read-back.
+    const sends = services.writeGate.sendPlans.recover();
+    if (sends > 0) log.warn('structured sends interrupted by a restart were settled from their journal', { count: sends });
     http = await startHttpServer({
       services,
       host: config.host,
@@ -100,6 +103,7 @@ export async function runServe(options: ServeOptions): Promise<number> {
   const sweeper = setInterval(() => {
     try {
       services.writeGate.approvals.sweep();
+      services.writeGate.sendPlans.sweep();
       if (Date.now() - lastPrune >= PRUNE_EVERY_MS) {
         lastPrune = Date.now();
         const audit = runtime.storage.audit.prune(Date.now() - AUDIT_KEEP_MS);
