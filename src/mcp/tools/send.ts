@@ -11,7 +11,8 @@ import type { AssetView } from '../../services/assets.js';
 import { PART_BYTES, UPLOAD_PARTS_PER_MINUTE } from '../../services/sendMedia.js';
 import { parseAssetRequest, parseCapabilitiesRequest, parseLookupRequest, parsePrepareRequest, SEND_CONTRACT, type SendOp } from '../../services/sendPayload.js';
 import { describeAsset } from '../../transport/upload.js';
-import { describeOutcome, INTENT_STATE_TEXT, outcomeError, type PreviewPage } from '../../services/sendPlan.js';
+import { journaledParts } from '../../services/send.js';
+import { describeOutcome, INTENT_STATE_TEXT, outcomeError, partIds, type PreviewPage } from '../../services/sendPlan.js';
 import type { EntityRecord } from '../../storage/port.js';
 import type { IntentRecord, IntentState, StepRecord } from '../../writegate/sendStore.js';
 import type { ApprovalRecord } from '../../writegate/store.js';
@@ -72,6 +73,12 @@ const DELIVERED: IntentState[] = ['verified', 'scheduled_verified', 'acknowledge
 
 function stateLine(intent: IntentRecord, now: number, steps: StepRecord[] = []): string {
   if (intent.state === 'executing') {
+    // What is in the chat already is told while the rest still waits for its turn, and what can still be stopped.
+    const sent = intent.kind === 'parts' ? journaledParts(steps, true).filter(part => part.state !== 'prepared' && part.state !== 'executing') : [];
+    if (sent.length) {
+      return `being executed: Telegram accepted ${sent.map(partIds).join('; ')}. tg_confirm action=reject stops the parts that were not sent yet. `
+        + 'Read it again with op=status; do not confirm or prepare it again.';
+    }
     const progress = steps[0]?.evidence;
     const uploading = typeof progress?.uploaded_parts === 'number' && typeof progress.parts === 'number' && steps[0]!.state === 'planned';
     const left = uploading ? Math.ceil(((progress.parts as number) - (progress.uploaded_parts as number)) / UPLOAD_PARTS_PER_MINUTE) : 0;
@@ -98,6 +105,10 @@ function intentOutput(operation: SendOp, intent: IntentRecord, lead: string, now
       // An album: one ID per item in the order of the plan, null for an item Telegram returned no ID for.
       ...(Array.isArray(result.message_ids) ? { message_ids: result.message_ids } : {}),
       ...(Array.isArray(result.missing_items) ? { missing_items: result.missing_items } : {}),
+      // A plan of several parts: the state and the IDs of each part in order, and the part that stopped the ones after it.
+      ...(Array.isArray(result.parts) ? { parts: result.parts }
+        : intent.kind === 'parts' && intent.state === 'executing' && steps.some(step => step.state !== 'planned') ? { parts: journaledParts(steps, true) } : {}),
+      ...(result.stopped !== null && typeof result.stopped === 'object' ? { stopped: result.stopped } : {}),
       ...(typeof result.link === 'string' ? { link: result.link } : {}),
       ...(Array.isArray(result.links) ? { links: result.links } : {}),
       ...(Array.isArray(result.differences) ? { differences: result.differences } : {}),
@@ -144,7 +155,7 @@ export async function structuredSend(ctx: ToolContext, args: SendArgs): Promise<
     if (args.content !== undefined) invalid('op=capabilities takes no content.');
     const { kind } = parseCapabilitiesRequest(args.request_json);
     // Without a kind: the index and the reference of the common kind, so one call is enough to write a post.
-    const parts = kind ? [kindReference(kind)] : [capabilitiesIndex(), kindReference('text')];
+    const parts = kind ? [kindReference(kind, sendPlans.partsMax)] : [capabilitiesIndex(), kindReference('text', sendPlans.partsMax)];
     if (args.chat === undefined) return { text: parts.join('\n'), structuredContent: markers('capabilities') };
     const accountId = ctx.account(args.account);
     const { chat } = await ctx.openChat(args.chat, accountId, 'write');
@@ -152,7 +163,7 @@ export async function structuredSend(ctx: ToolContext, args: SendArgs): Promise<
     const broadcast = chat.kind === 'channel' && chat.meta.broadcast === true;
     // A poll takes a description and files, so it has the caption and upload limits too. When Telegram's configuration holds no usable
     // caption limit, a poll without either still works: its other facts are stated and this one is left out.
-    const limits = kind === 'media' || kind === 'album' ? await write.mediaLimits(accountId, identity.telegram_user_id)
+    const limits = kind === 'media' || kind === 'album' || kind === 'parts' ? await write.mediaLimits(accountId, identity.telegram_user_id)
       : kind === 'poll' ? await write.mediaLimits(accountId, identity.telegram_user_id).catch(err => { if (err instanceof GatewayError && err.code === 'UNAVAILABLE') return null; throw err; }) : null;
     // One reading of the account configuration serves both kinds of limit.
     const special = kind === 'poll' || kind === 'dice' ? await write.specialLimits(accountId, identity.telegram_user_id, limits?.app) : null;
@@ -162,12 +173,14 @@ export async function structuredSend(ctx: ToolContext, args: SendArgs): Promise<
       // Only a broadcast channel has a posting right the gateway can read in advance.
       canPost: broadcast ? await send.canPost(identity, chat) : null, canVerify: send.canVerify(userId, { account: accountId, chat: chat.peerKey }),
       ...(limits ? { media: { caption: limits.caption, uploadBytes: limits.parts * PART_BYTES, premium: limits.premium,
-        stagingFileBytes: assets.policy.fileMaxBytes, stagingQuotaBytes: assets.policy.quotaBytes } }
+        stagingFileBytes: assets.policy.fileMaxBytes, stagingQuotaBytes: assets.policy.quotaBytes },
+      // A part can be a text as well as a file with a caption.
+      ...(kind === 'parts' ? { textLimit: await send.textLimit(identity) } : {}) }
         : kind === 'poll' || kind === 'contact' || kind === 'location' || kind === 'dice' || kind === 'forward' ? {} : { textLimit: await send.textLimit(identity) }),
       ...(special && kind === 'poll' ? { poll: { answers: special.pollAnswers, closeSeconds: special.pollClosePeriod, countries: special.pollCountries,
         allowed: rights?.allowed ?? null, forbiddenFiles: rights?.forbidden ?? [] } } : {}),
       ...(special && kind === 'dice' ? { dice: special.dice } : {}),
-      minLeadSeconds: send.minLeadSeconds, newDialogsLeft: write.newDialogsLeft(accountId, chat),
+      minLeadSeconds: kind === 'parts' ? null : send.minLeadSeconds, newDialogsLeft: write.newDialogsLeft(accountId, chat),
     }));
     return { accountId, peerKey: chat.peerKey, text: parts.join('\n'), structuredContent: markers('capabilities') };
   }
@@ -218,9 +231,12 @@ export async function sendApprovalResult(ctx: ToolContext, before: ApprovalRecor
   if (args.text !== undefined) invalid('A structured send cannot be reworded at confirmation. Prepare the new content and show its preview.');
   const planned = sendPlans.journal(before.id, userId).intent;
   if (args.action === 'reject' && before.state !== 'pending' && sendPlans.cancel(before.id, userId)) {
-    // The file is still being uploaded: the executor stops before the send request.
-    return intentOutput('status', planned, 'Stopping', now,
-      ['The upload is being stopped and no message is sent, unless the send request left at this very moment. Read the result with op=status.']);
+    // The file is still being uploaded, or parts still wait for their turn: the executor stops before the next send request.
+    const { steps } = sendPlans.journal(before.id, userId);
+    const started = planned.kind === 'parts' && steps.some(step => step.state !== 'planned');
+    return intentOutput('status', planned, 'Stopping', now, [started
+      ? 'The parts that were not sent yet are being stopped, unless one left at this very moment. What was sent stays in the chat. Read the result with op=status.'
+      : 'The upload is being stopped and no message is sent, unless the send request left at this very moment. Read the result with op=status.'], steps);
   }
   if (args.action === 'status' || before.state !== 'pending') {
     const { intent, steps } = await sendPlans.status(userId, planned.id);
@@ -248,9 +264,10 @@ export async function sendApprovalResult(ctx: ToolContext, before: ApprovalRecor
   let record: { intent: IntentRecord; steps: StepRecord[] } | undefined;
   try { record = sendPlans.journal(before.id, userId); } catch { record = undefined; }
   const cause = failure ? (failure as Error).message : String(after?.result?.message ?? after?.result?.error ?? 'storage error');
-  if (record && DELIVERED.includes(record.intent.state)) return intentOutput('status', record.intent, 'Done:', now);
+  // Storage failed after Telegram accepted a later part: what the execution itself still knew, such as its ID, is passed on.
+  if (record && DELIVERED.includes(record.intent.state)) return intentOutput('status', record.intent, 'Done:', now, after?.result?.outcome_unknown === true ? [cause] : []);
   // A concurrent confirmation owns the execution: report its progress instead of a second run.
-  if (!failure && after?.state === 'executing') return intentOutput('status', record?.intent ?? planned, 'In progress:', now);
+  if (!failure && after?.state === 'executing') return intentOutput('status', record?.intent ?? planned, 'In progress:', now, [], record?.steps ?? []);
   const uncertain = record ? journalError(record.steps, cause) : undefined;
   if (uncertain) throw uncertain;
   // Nothing in the journal left the gateway: an expired approval, a refusal before the plan started, or storage that failed first.

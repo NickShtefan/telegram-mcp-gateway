@@ -24,6 +24,8 @@ export interface GatewayConfig {
   writeLimits: WriteLimitsConfig;
   /** Seconds a schedule date must be ahead when a structured send is submitted. Default 30. */
   scheduleMinLeadSeconds?: number;
+  /** Most parts of one request of several parts; 0 removes the limit. Default 10. */
+  sendPartsMax?: number;
   /** Owner limits for files staged by clients. Missing values use the defaults of the staging service. */
   uploads?: { fileMaxBytes?: number; quotaBytes?: number };
 }
@@ -120,6 +122,19 @@ function parseScheduleLead(env: NodeJS.ProcessEnv): number {
   return Number(raw);
 }
 
+/** Parts one approval may cover when the owner sets nothing. */
+export const DEFAULT_PARTS_MAX = 10;
+
+function parsePartsMax(env: NodeJS.ProcessEnv): number {
+  const raw = (env.TG_MCP_LIMIT_PARTS ?? '').trim();
+  if (raw === '') return DEFAULT_PARTS_MAX;
+  // A request of several parts has at least two, so 1 would allow none of them: it is a mistake, not a limit.
+  if (!/^\d{1,3}$/.test(raw) || Number(raw) === 1) {
+    throw new GatewayError('INVALID_ARGUMENT', `TG_MCP_LIMIT_PARTS must be a whole number of parts, at least 2 (0 turns the limit off), got "${raw}".`);
+  }
+  return Number(raw);
+}
+
 const MIB = 1024 * 1024;
 
 /** Staging limits in MiB. An invalid number must not silently lift or restore a limit. */
@@ -156,6 +171,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     apiHash,
     writeLimits: parseWriteLimits(env),
     scheduleMinLeadSeconds: parseScheduleLead(env),
+    sendPartsMax: parsePartsMax(env),
     uploads: parseUploadLimits(env),
   };
 }

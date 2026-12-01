@@ -14,7 +14,7 @@ export const SEND_CONTRACT = 1;
 export const SEND_INTENT = 'send_intent';
 export const sendOps = ['prepare', 'preview', 'status', 'capabilities', 'upload_status', 'upload_abort'] as const;
 export type SendOp = typeof sendOps[number];
-export const sendKinds = ['text', 'media', 'album', 'poll', 'contact', 'location', 'dice', 'forward'] as const;
+export const sendKinds = ['text', 'media', 'album', 'poll', 'contact', 'location', 'dice', 'forward', 'parts'] as const;
 export type SendKind = typeof sendKinds[number];
 /** How one attachment is presented in Telegram. `document` delivers the original file. */
 export const mediaPresentations = ['photo', 'video', 'animation', 'document', 'audio', 'voice', 'video_note', 'sticker'] as const;
@@ -27,6 +27,12 @@ export const ALBUM_MIN = 2;
 export const ALBUM_MAX = 10;
 /** Telegram forwards up to 100 messages in one request. */
 export const FORWARD_MAX = 100;
+/** A request of several parts has at least two; how many it may have is an owner setting, checked when it is prepared. */
+export const PARTS_MIN = 2;
+/** How many parts a request may have, in words: `max` is the owner setting, 0 for no limit. */
+export const partsRange = (max: number): string => (max > 0 ? `${PARTS_MIN} to ${max}` : `${PARTS_MIN} or more`);
+/** What a part can be. Every other kind is sent with a request of its own. */
+export const partKinds = ['text', 'media', 'album'] as const;
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
@@ -145,7 +151,7 @@ const ALBUM_ITEM_KEYS: string[] = [];
 const NESTED_KEYS: Record<string, string[]> = {};
 
 /** One compact line a model can act on: where the problem is and which keys exist. */
-function check<T extends z.ZodType>(schema: T, data: unknown, what: string): z.infer<T> {
+function check<T extends z.ZodType>(schema: T, data: unknown, what: string, keys?: string[]): z.infer<T> {
   const result = schema.safeParse(data);
   if (result.success) return result.data;
   // An unknown key is usually the cause of a missing one ("options" written for "answers"): it is named first.
@@ -156,7 +162,7 @@ function check<T extends z.ZodType>(schema: T, data: unknown, what: string): z.i
     const item = issue.path.length === 2 && issue.path[0] === 'album';
     const nested = issue.path.length === 1 ? NESTED_KEYS[String(issue.path[0])] : undefined;
     const attachment = issue.path[0] === 'poll' && ['media', 'solution_media', 'answer_media'].includes(String(issue.path[1]));
-    const shape = item ? ALBUM_ITEM_KEYS : attachment ? POLL_ATTACHMENT_KEYS : nested ?? (schema instanceof z.ZodObject && !issue.path.length ? Object.keys(schema.shape) : []);
+    const shape = item ? ALBUM_ITEM_KEYS : attachment ? POLL_ATTACHMENT_KEYS : nested ?? (!issue.path.length ? keys ?? (schema instanceof z.ZodObject ? Object.keys(schema.shape) : []) : []);
     // The likeliest first mistake with a poll is to write its question next to its answers.
     const hint = issue.path[0] === 'poll' && issue.keys.includes('question') ? ' The question of a poll is the "content" of the request.'
       : attachment && issue.keys.includes('spoiler') ? ' Telegram shows the files of a poll openly: it keeps no spoiler there.'
@@ -302,8 +308,16 @@ const prepareSchema = z.strictObject({
   dice: z.string().min(1).max(16).optional(),
   // kind=forward
   forward: forwardSchema.optional(),
+  // kind=parts: each part is an object here and is read as a request of its own afterwards
+  parts: z.array(z.custom<PartRequest>(value => value !== null && typeof value === 'object' && !Array.isArray(value), 'expected an object such as {"text":"..."}'))
+    .min(PARTS_MIN, `a request of several parts has at least ${PARTS_MIN} parts; send one message with a request of its own`).optional(),
 });
 export type PrepareRequest = z.infer<typeof prepareSchema>;
+/**
+ * One part of a request of several parts: a text, media or album request of its own. `text` stands for what `content` is to a
+ * request sent on its own; `reply_part` is the earlier part it answers, counted from 0.
+ */
+export interface PartRequest { text?: string; reply_part?: number; request: PrepareRequest }
 /** Options of one attachment: the keys a media request and an album item share. */
 export type MediaOptions = Pick<PrepareRequest, 'spoiler' | 'caption_above' | 'filename' | 'mime' | 'title' | 'performer' | 'width' | 'height' | 'duration' | 'ttl_seconds' | 'cover' | 'motion' | 'start_at'> & { as?: MediaPresentation };
 const MEDIA_KEYS = ['media', 'as', 'spoiler', 'caption_above', 'filename', 'mime', 'title', 'performer', 'width', 'height', 'duration', 'ttl_seconds', ...COMPANION_KEYS] as const;
@@ -414,8 +428,79 @@ function checkForward(request: PrepareRequest): PrepareRequest {
   return request;
 }
 
+/** Keys that hold for every part of a request of several parts: they stand next to "parts", not inside a part. */
+const SHARED_KEYS = ['silent', 'topic', 'clear_draft', 'verify', 'idempotency_key'] as const;
+/** Keys of one part, for the message about an unknown one. */
+const PART_KEYS = ['text', 'kind', 'format', 'entities', 'link_preview', 'preview_size', 'preview_position', 'reply_to', 'quote', 'quote_occurrence', ...MEDIA_KEYS, 'album'];
+
+/**
+ * A refusal about one part of a request says which part it is about: the path of a key is extended to the part, and a
+ * message without a path is opened with the part.
+ */
+export function partError(index: number, err: unknown): unknown {
+  if (!(err instanceof GatewayError)) return err;
+  const where = `request_json.parts.${index}`;
+  // Only the path a refusal opens with is a path: the rest of it may repeat what the request wrote.
+  const message = /^request_json\b/.test(err.message) ? err.message.replace('request_json', where)
+    : `Part ${index + 1}: ${err.message.replace(/ to request_json\.$/, ' to that part.')}`;
+  return new GatewayError(err.code, message, { telegramCode: err.telegramCode, retryAfter: err.retryAfter, outcomeUnknown: err.outcomeUnknown });
+}
+
+function inPart<T>(index: number, read: () => T): T {
+  try { return read(); } catch (err) { throw partError(index, err); }
+}
+
+/**
+ * A request of several parts. What stands next to "parts" holds for every part; each part is read as a text, media or
+ * album request of its own, with "text" for its content and "reply_to" for a message of the chat or an earlier part.
+ */
+function readParts(request: PrepareRequest): PrepareRequest {
+  if (request.parts === undefined) {
+    invalid(`"kind":"parts" needs "parts": ${PARTS_MIN} or more parts, for example [{"text":"First"},{"text":"Second","reply_to":{"part":1}}].`);
+  }
+  if (request.kind !== undefined && request.kind !== 'parts') invalid('request_json.parts belongs to "kind":"parts".');
+  if (request.schedule) invalid('A request of several parts is sent at once, one part after another: it takes no "schedule". Schedule each message with a request of its own.');
+  const alone = [...specialKinds, 'forward' as const].find(key => request[key] !== undefined);
+  if (alone) invalid(`request_json.${alone}: a ${alone} is sent with a request of its own, not next to "parts".`);
+  const kept: string[] = ['schema_version', 'kind', 'parts', ...SHARED_KEYS];
+  const stray = Object.keys(request).find(key => request[key as keyof PrepareRequest] !== undefined && !kept.includes(key));
+  if (stray) invalid(`request_json.${stray} belongs to one part: write it inside the part it applies to.`);
+  const parts = (request.parts as unknown as Array<Record<string, unknown>>).map((written, index): PartRequest => {
+    const where = `request_json.parts.${index}`;
+    const { text, reply_to: answered, ...rest } = written;
+    if (text !== undefined && typeof text !== 'string') invalid(`${where}.text is the text of the part: a string.`);
+    const shared = [...SHARED_KEYS, 'schema_version'].find(key => rest[key] !== undefined);
+    if (shared) invalid(`${where}.${shared} holds for the whole request: write it next to "parts".`);
+    if (rest.schedule !== undefined) invalid(`${where}.schedule: a request of several parts is sent at once and takes no schedule.`);
+    const other = [...specialKinds, 'forward'].find(key => rest[key] !== undefined)
+      ?? (typeof rest.kind === 'string' && (sendKinds as readonly string[]).includes(rest.kind) && !(partKinds as readonly string[]).includes(rest.kind) ? rest.kind : undefined);
+    if (rest.parts !== undefined || other === 'parts') invalid(`${where}: a part holds no parts of its own. List every part in the one "parts" of the request.`);
+    if (other) invalid(`${where}: a part is a text, a media message or an album. A ${other} is sent with a request of its own.`);
+    let reply_part: number | undefined;
+    if (answered !== null && typeof answered === 'object') {
+      const named = (answered as { part?: unknown }).part;
+      if (Array.isArray(answered) || Object.keys(answered).join() !== 'part' || typeof named !== 'number' || !Number.isInteger(named)) {
+        invalid(`${where}.reply_to is the ID of a message of the chat, or an earlier part of this request written as {"part":1}.`);
+      }
+      if (index === 0) invalid(`${where}.reply_to names a part, and the first part has none before it. Give the ID of a message of the chat, or omit "reply_to".`);
+      if (named < 1 || named > index) invalid(`${where}.reply_to names part ${named}: part ${index + 1} answers a part before it, from 1 to ${index}.`);
+      const quoting = (['quote', 'quote_occurrence'] as const).find(key => rest[key] !== undefined);
+      if (quoting) invalid(`${where}.${quoting} is about words of a message that is in the chat already. Omit "quote" and "quote_occurrence", or give "reply_to" the ID of such a message.`);
+      reply_part = named - 1;
+    } else if (answered !== undefined) rest.reply_to = answered;
+    const parsed = inPart(index, () => readRequest(rest, PART_KEYS));
+    if (parsed.kind === 'text' && (text === undefined || text === '')) invalid(`${where} needs "text": the text of the message.`);
+    return { ...(text === undefined ? {} : { text }), ...(reply_part === undefined ? {} : { reply_part }), request: parsed };
+  });
+  return { ...request, kind: 'parts', parts };
+}
+
 export function parsePrepareRequest(json: string | undefined): PrepareRequest {
-  const raw = parseObject(json);
+  return readRequest(parseObject(json));
+}
+
+/** One request as it was written, with its kind found and the rules of that kind applied. `keys` are the keys that exist at its place. */
+function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequest {
   // An item written as a bare asset ID is an item without options.
   if (Array.isArray(raw.album)) raw.album = raw.album.map(item => (typeof item === 'string' ? { media: item } : item));
   if (raw.poll !== null && typeof raw.poll === 'object' && !Array.isArray(raw.poll)) {
@@ -423,10 +508,12 @@ export function parsePrepareRequest(json: string | undefined): PrepareRequest {
     for (const key of ['media', 'solution_media']) if (typeof poll[key] === 'string') poll[key] = { media: poll[key] };
     if (Array.isArray(poll.answer_media)) poll.answer_media = poll.answer_media.map(item => (typeof item === 'string' ? { media: item } : item));
   }
-  const request = check(prepareSchema, raw, 'request_json');
+  const request = check(prepareSchema, raw, 'request_json', keys);
   if (request.schedule && (request.schedule.at === undefined) === (request.schedule.in === undefined)) {
     invalid('request_json.schedule takes exactly one of "at" (a date-time) or "in" (a delay such as "2h").');
   }
+  // "parts" selects its kind before any other key is judged: every other key is judged inside its part.
+  if (request.parts !== undefined || request.kind === 'parts') return readParts(request);
   // Each of these keys selects its kind.
   const keyed = [...specialKinds, 'forward' as const];
   const special = keyed.filter(key => request[key] !== undefined);
@@ -709,10 +796,27 @@ export interface ForwardPlan extends Omit<TextPlan, 'kind' | 'link_preview' | 't
   /** In the order of the source chat. */
   items: ForwardItem[];
 }
-export type SendPlan = TextPlan | MediaPlan | AlbumPlan | SpecialPlan | ForwardPlan;
+/** What a part of a request of several parts becomes: a whole plan of its own kind. */
+export type PartPlan = TextPlan | MediaPlan | AlbumPlan;
+/**
+ * Several messages and albums sent one after another to one chat, each with its own request. A part is sent only after the
+ * part before it was accepted, and a part that is refused stops the parts after it.
+ */
+export interface PartsPlan extends Omit<TextPlan, 'kind' | 'link_preview' | 'text' | 'entities' | 'reply_to' | 'quote'> {
+  kind: 'parts';
+  /** The plan itself answers nothing: each part names what it answers. */
+  reply_to: null;
+  quote?: undefined;
+  /** In the order they are sent. Each part repeats the account, the chat and the options of the plan, so it is a plan of its own. */
+  parts: PartPlan[];
+  /** For each part, the earlier part whose first message it answers, counted from 0, or null. A part answers either that or the message its own `reply_to` names. */
+  answers: Array<number | null>;
+}
+export type SendPlan = TextPlan | MediaPlan | AlbumPlan | SpecialPlan | ForwardPlan | PartsPlan;
 
 /** The messages a plan creates, in order: one for text and media, one per item for an album. */
 export function planMessages(plan: SendPlan): Array<{ text: string; entities: Span[]; media: MediaSpec | null }> {
+  if (plan.kind === 'parts') return plan.parts.flatMap(planMessages);
   if (plan.kind === 'album') return plan.items;
   // A forwarded message is not written by the gateway: its formatting stays what the source has.
   if (plan.kind === 'forward') return plan.items.map(() => ({ text: '', entities: [], media: null }));
@@ -723,6 +827,7 @@ export function planMessages(plan: SendPlan): Array<{ text: string; entities: Sp
 export function planAttachments(plan: SendPlan): MediaSpec[] {
   // The cover of a video and the moving part of a Live Photo are stored before the file they belong to.
   const withCompanions = (media: MediaSpec): MediaSpec[] => [...(media.cover ? [media.cover] : []), ...(media.motion ? [media.motion] : []), media];
+  if (plan.kind === 'parts') return plan.parts.flatMap(planAttachments);
   if (plan.kind === 'media') return withCompanions(plan.media);
   if (plan.kind === 'album') return plan.items.flatMap(item => withCompanions(item.media));
   if (plan.kind === 'poll') return [plan.poll.media, plan.poll.solution_media, ...(plan.poll.answer_media ?? [])].filter((file): file is MediaSpec => !!file);
@@ -751,12 +856,18 @@ export function canonicalJson(value: unknown): string {
  * it is read from is left out, so staging the same bytes again does not make a different plan.
  */
 export function planDigest(plan: SendPlan): string {
+  return sha256Hex(canonicalJson(planContent(plan)));
+}
+
+/** A plan with every file named by what it holds. */
+function planContent(plan: SendPlan): unknown {
   // A file is what it holds, also the cover or the moving part that belongs to another file.
   const content = ({ asset: _handle, cover, motion, ...media }: MediaSpec): unknown => ({ ...media, ...(cover ? { cover: content(cover) } : {}), ...(motion ? { motion: content(motion) } : {}) });
-  if (plan.kind === 'poll') return sha256Hex(canonicalJson({ ...plan, poll: pollContent(plan.poll) }));
-  if (plan.kind === 'media') return sha256Hex(canonicalJson({ ...plan, media: content(plan.media) }));
-  if (plan.kind === 'album') return sha256Hex(canonicalJson({ ...plan, items: plan.items.map(item => ({ ...item, media: content(item.media) })) }));
-  return sha256Hex(canonicalJson(plan));
+  if (plan.kind === 'poll') return { ...plan, poll: pollContent(plan.poll) };
+  if (plan.kind === 'media') return { ...plan, media: content(plan.media) };
+  if (plan.kind === 'album') return { ...plan, items: plan.items.map(item => ({ ...item, media: content(item.media) })) };
+  if (plan.kind === 'parts') return { ...plan, parts: plan.parts.map(planContent) };
+  return plan;
 }
 
 /** Longest `content` accepted for one text message before it is compiled: the text limit with room for markup. */
@@ -805,6 +916,14 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
         cover: staged?.file.cover, start_at: item.start_at };
     }) },
   }));
+}
+
+/**
+ * Identity of a request of several parts as the client wrote it: each part by the fingerprint it has as a request of its own,
+ * with the earlier part it answers. The account, the chat and the options that hold for every part are in each fingerprint.
+ */
+export function partsFingerprint(parts: Array<{ fingerprint: string; reply_part: number | null }>): string {
+  return sha256Hex(canonicalJson({ contract: SEND_CONTRACT, kind: 'parts', parts }));
 }
 
 // ---------- idempotency ----------

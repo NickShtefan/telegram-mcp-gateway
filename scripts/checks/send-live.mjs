@@ -31,7 +31,7 @@ import { MIGRATIONS } from '../../dist/storage/migrations.js';
 import { openStorage } from '../../dist/storage/sqlite.js';
 
 const [sha, only = ''] = process.argv.slice(2);
-const SECTIONS = ['text', 'media', 'album', 'special', 'forward', 'schedule'];
+const SECTIONS = ['text', 'media', 'album', 'special', 'parts', 'forward', 'schedule'];
 const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audio_mp3', 'video_mp4', 'video_cover', 'live_photo', 'video_soundless', 'animation_mp4', 'voice_opus',
   'poll_regular', 'poll_quiz', 'poll_options', 'poll_quiz_multiple', 'poll_hidden', 'poll_described', 'poll_files', 'poll_other_files', 'quiz_file', 'quiz_file_only', 'contact', 'location_venue', 'location_point', 'dice'];
 const selected = only === '' ? SECTIONS : only.split(',');
@@ -42,7 +42,7 @@ const state = join(root, 'state');
 const channel = { handle: '@devwip', id: '-1002659288352' };
 const accountId = 'devwip_test';
 const userId = 'live_owner';
-const scenario = 'send-text-media-album-special-forward-v11';
+const scenario = 'send-text-media-album-special-parts-forward-v12';
 const consent = { policy: 'devwip-channel-tests-v2', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 // A run that only reads the limits keeps the record of the last run that published.
 const receiptPath = join(state, only === 'limits' ? 'send-limits.json' : 'send-result.json');
@@ -184,12 +184,13 @@ try {
   let permitted = null;
   /** The photos and documents Telegram stored without a message since the open step began, in the order they were stored. */
   let storedIds = [];
+  let sentIds = [];
   const channelOf = peer => (peer?.className === 'InputPeerChannel' || peer?.className === 'InputChannel' ? String(BigInt(String(peer.channelId)) + 1000000000000n) : '');
   /** The gateway reports a write the guard refused as an outcome it cannot know. The reason is kept and fails the run. */
   const guard = (id, request) => {
     check(id === accountId, 'Account switch refused.');
     const method = request.className;
-    check(reads.has(method) || writes.has(method) || (parts.has(method) && permitted?.upload === true && (method !== 'messages.UploadMedia' || permitted.method === 'messages.SendMultiMedia' || permitted.stores === true)),
+    check(reads.has(method) || writes.has(method) || (parts.has(method) && permitted?.upload === true && (method !== 'messages.UploadMedia' || permitted.stores === true)),
       'Method outside the live scenario: ' + method);
     if (method === 'contacts.ResolveUsername') check(request.username?.toLowerCase() === channel.handle.slice(1), 'Only ' + channel.handle + ' may be resolved.');
     if (request.peer || request.channel) check(channelOf(request.peer ?? request.channel) === channel.id.slice(1), 'Request to another numeric chat refused.');
@@ -199,7 +200,8 @@ try {
     if (method === 'users.GetUsers') check(request.id?.length === 1 && request.id[0].className === 'InputUserSelf', 'Only the own account may be read.');
     if (writes.has(method)) {
       check(permitted && permitted.method === method && permitted.accept(request), 'The write does not match the approved scenario step.');
-      permitted = null;
+      // A plan of several parts opens the write of its next part; every other step is closed by its one write.
+      permitted = permitted.then ?? null;
     }
   };
   tg.invoke = (id, request, options = {}) => {
@@ -208,13 +210,22 @@ try {
       console.error('The harness refused ' + receipt.refused_by_guard.method + ': ' + receipt.refused_by_guard.reason);
       throw error;
     }
-    const answer = realInvoke(id, request, { ...options, expectedTelegramUserId: actor.tgUserId });
+    let answer = realInvoke(id, request, { ...options, expectedTelegramUserId: actor.tgUserId });
+    // The IDs Telegram gave to the messages of each write of the open step, in the order of the writes: a later part has to answer exactly these.
+    if (writes.has(request.className)) answer = answer.then(reply => { sentIds.push((reply?.updates ?? []).filter(update => update.className === 'UpdateMessageID').map(update => update.id)); return reply; });
     // What Telegram stored for a file of the open step: the send request has to name exactly these, each in its place.
     return request.className !== 'messages.UploadMedia' ? answer
       : answer.then(media => { storedIds.push(String(media?.photo?.id ?? media?.document?.id ?? '')); return media; });
   };
   // `upload` allows the parts of a file while the step is open; 'stored' also allows a file to be stored without a message, as the files of a poll are.
-  const permit = (method, accept, upload = false) => { check(!permitted, 'A previous write step is still open.'); storedIds = []; permitted = { method, accept, upload: upload !== false, stores: upload === 'stored' }; };
+  const permit = (method, accept, upload = false) => { check(!permitted, 'A previous write step is still open.'); storedIds = []; sentIds = []; permitted = { method, accept, upload: upload !== false, stores: upload === 'stored' || method === 'messages.SendMultiMedia' }; };
+  /** The writes of a plan of several parts, in order: each is open only after the one before it was made. Every file is uploaded and stored while the first is open, and none after it. */
+  const permitSeries = steps => {
+    check(!permitted, 'A previous write step is still open.');
+    storedIds = [];
+    sentIds = [];
+    permitted = steps.reduceRight((then, step, index) => ({ ...step, upload: index === 0, stores: index === 0, then }), null);
+  };
 
   services = buildServices(runtime, { ownerToolsets: true });
   ({ server } = createMcpServer({ services, principal: services.access.principalOf(userId), toolsets: ['core', 'write'], version: 'live-' + sha.slice(0, 7), log: runtime.log }));
@@ -664,6 +675,59 @@ try {
     r => r.media?.className === 'InputMediaGeoPoint' && near(r.media.geoPoint.lat, 48.85837) && near(r.media.geoPoint.long, 2.294481) && r.media.geoPoint.accuracyRadius === 25);
   const rolled = await special('dice', '', { dice: '🎲', idempotency_key: 'roll-' + marker }, r => r.media?.className === 'InputMediaDice' && r.media.emoticon.replace(/\uFE0F/g, '') === '🎲');
   check(!rolled || (Number.isInteger(rolled.result.dice_value) && rolled.result.dice_value >= 1 && rolled.result.dice_value <= 6), 'The result does not carry the value the dice rolled: ' + JSON.stringify(rolled?.result));
+  }
+
+  if (section('parts')) {
+    // A plan of several parts under one approval: a text, a photo that answers it and an album that answers the text too, not the photo before it.
+    receipt.stage = 'parts_thread';
+    await room();
+    const files = [await stage('pr-live-' + marker + '-part-photo.png', pngImage(320, 240, tag + ' part photo'), 'png'),
+      await stage('pr-live-' + marker + '-part-a.png', pngImage(320, 240, tag + ' part a'), 'png'), await stage('pr-live-' + marker + '-part-b.png', pngImage(320, 240, tag + ' part b'), 'png')];
+    const texts = [tag + ' thread, part one', tag + ' thread, part two', tag + ' thread, part three'];
+    const request = { silent: true, parts: [{ text: tag + ' thread, **part one**' }, { media: files[0], text: texts[1], reply_to: { part: 1 } }, { album: [files[1], files[2]], text: texts[2], reply_to: { part: 1 } }] };
+    // What a plan of several parts does not take is refused before any approval.
+    check((await call('tg_send', send('', { ...request, schedule: { in: '2h' } }))).text.includes('it takes no "schedule"'), 'parts_thread: a schedule was accepted for a plan of several parts.');
+    check((await call('tg_send', send('A text', request))).text.includes('Omit content'), 'parts_thread: content was accepted next to parts.');
+    const prepared = await ok('tg_send', send('', request));
+    check(prepared.data.operation === 'prepare' && prepared.data.contract_version === 1 && prepared.data.kind === 'parts' && prepared.data.approval_id, 'parts_thread: the preparation lacks the contract markers or its approval.');
+    check(prepared.text.includes('To: ' + channel.handle + ' (channel, ID ' + channel.id + ')') && prepared.text.includes('Telegram ID ' + actor.tgUserId), 'parts_thread: the preview names another destination or sender.');
+    check(prepared.text.includes('Result: 4 messages in 3 parts') && prepared.text.split('answers part 1').length === 3 && prepared.text.includes('<b>part one</b>'),
+      'parts_thread: the preview does not state the parts, what they answer and their texts.');
+    console.log(JSON.stringify({ row: 'parts_thread', intent: prepared.data.intent_id, digest: prepared.data.digest, preview_bytes: Buffer.byteLength(prepared.text), authorization: consent.policy }));
+    save(journalPath, { sha, marker, row: 'parts_thread', intent_id: prepared.data.intent_id });
+    const plain = reply => reply?.className === 'InputReplyToMessage' && [reply.topMsgId, reply.replyToPeerId, reply.quoteText, reply.monoforumPeerId, reply.todoItemId, reply.pollOption].every(value => value === undefined);
+    permitSeries([
+      { method: 'messages.SendMessage', accept: r => r.message === texts[0] && r.silent === true && r.scheduleDate === undefined && r.replyTo === undefined
+        && shape(r.entities) === 'MessageEntityBold:' + (tag + ' thread, ').length + ':8' && storedIds.length === 2 },
+      // Each later part answers the first message of the part it names, by the ID Telegram returned for it a moment ago.
+      { method: 'messages.SendMedia', accept: r => r.message === texts[1] && r.silent === true && r.scheduleDate === undefined && r.media?.className === 'InputMediaUploadedPhoto'
+        && sentIds.length === 1 && sentIds[0].length === 1 && plain(r.replyTo) && r.replyTo.replyToMsgId === sentIds[0][0] },
+      { method: 'messages.SendMultiMedia', accept: r => r.silent === true && r.scheduleDate === undefined && r.multiMedia?.length === 2 && r.multiMedia[0].message === texts[2] && r.multiMedia[1].message === ''
+        && r.multiMedia.every(single => single.media?.className === 'InputMediaPhoto') && String(r.multiMedia[0].media.id?.id) === storedIds[0] && String(r.multiMedia[1].media.id?.id) === storedIds[1]
+        && sentIds.length === 2 && sentIds[1].length === 1 && plain(r.replyTo) && r.replyTo.replyToMsgId === sentIds[0][0] },
+    ]);
+    const done = await call('tg_confirm', { approval_id: prepared.data.approval_id });
+    unlinkSync(journalPath);
+    check(!permitted, 'parts_thread: a part of the plan was not sent.');
+    const reported = done.data.parts ?? [];
+    const ids = reported.flatMap(part => part.message_ids ?? [part.message_id]);
+    receipt.rows.push({ row: 'parts_thread', state: done.data.state ?? 'error', namespace: reported.some(part => part.namespace === 'scheduled') ? 'scheduled' : 'published',
+      differences: done.data.differences ?? null, message_ids: ids, parts: reported.map(part => ({ part: part.part, state: part.state, message_ids: part.message_ids ?? [part.message_id] })),
+      ...(done.error ? { error: done.text.replace(/\s+/g, ' ').slice(0, 300) } : {}) });
+    save(receiptPath, receipt);
+    check(done.data.state === 'verified' && reported.length === 3 && reported.every(part => part.state === 'verified') && ids.length === 4 && ids.every(Number.isInteger), 'parts_thread was not verified: ' + done.text.replace(/\s+/g, ' ').slice(0, 400));
+    check(JSON.stringify(sentIds.flat()) === JSON.stringify(ids), 'parts_thread: the reported IDs are not the ones Telegram returned for the writes.');
+    // The harness reads the posts itself: their texts, their order, what each answers and that the album is one group.
+    const read = await postsOf(ids);
+    const answered = read.map(post => (post?.replyTo?.className === 'MessageReplyHeader' ? post.replyTo.replyToMsgId ?? null : null));
+    receipt.rows.push({ row: 'parts_thread_read', texts: read.map(post => post?.message ?? null), answers: answered, grouped: read.map(post => (post?.groupedId ? String(post.groupedId) : null)) });
+    check(read.every(Boolean) && JSON.stringify(read.map(post => post.message)) === JSON.stringify([texts[0], texts[1], texts[2], '']), 'parts_thread: the posts do not carry the approved texts in the approved order.');
+    check(ids.every((id, index) => index === 0 || id > ids[index - 1]), 'parts_thread: the posts are not in the order of the parts.');
+    check(answered[0] === null && answered[1] === ids[0] && answered[2] === ids[0] && answered[3] === ids[0], 'parts_thread: the posts do not answer the parts they were approved to answer: ' + JSON.stringify(answered));
+    check(!read[0].groupedId && !read[1].groupedId && read[2].groupedId && String(read[2].groupedId) === String(read[3].groupedId), 'parts_thread: the album of the third part is not one group.');
+    // The same request again is the same plan: nothing new is prepared and nothing is sent.
+    const again = await ok('tg_send', send('', request));
+    check(again.text.includes('Nothing new was prepared') && again.data.intent_id === prepared.data.intent_id, 'parts_thread: a repeated request was prepared again.');
   }
 
   if (section('forward')) {

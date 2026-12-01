@@ -818,6 +818,10 @@ describe('text, entities and options', () => {
     expect(gw.tg.last('messages.SendMessage').request).toMatchObject({ clearDraft: true, replyTo: { replyToMsgId: 7 } });
     expect((await prepare('To nothing', { reply_to: 8 })).text).toContain('Error: MESSAGE_NOT_FOUND\nMessage 8 was not found in this chat');
     expect((await prepare('Topic in a channel', { topic: 3 })).text).toContain('topic applies to forum chats only');
+    // What is wrong with the chat is said before what is wrong with a file or a poll that would not be sent there anyway.
+    const elsewhere = (request: Record<string, unknown>) => agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', content: 'Which?', request_json: json({ topic: 3, ...request }) });
+    expect((await elsewhere({ media: 'as_0123456789ab' })).text).toContain('topic applies to forum chats only');
+    expect((await elsewhere({ poll: { answers: ['Yes', 'No'], close_in: 'soon' } })).text).toContain('topic applies to forum chats only');
 
     gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: 600n }, users: [],
       chats: [rawChannel(600, { username: 'fixture_forum', broadcast: false, megagroup: true, forum: true })] }));
@@ -847,7 +851,7 @@ describe('capabilities on demand', () => {
     expect(index.isError, index.text).toBe(false);
     expect(index.text).toContain('tg_send contract v1');
     expect(index.text).toContain('teleproto 1.229.1, layer 229');
-    expect(index.text).toContain('Kinds in this build: text, media, album, poll, contact, location, dice, forward.');
+    expect(index.text).toContain('Kinds in this build: text, media, album, poll, contact, location, dice, forward, parts (parts: several messages under one approval).');
     expect(index.structured).toEqual({ operation: 'capabilities', contract_version: 1 });
     // One call is enough to write a first post: the index carries the reference of the common kind.
     expect(index.text).toContain('kind=text: one message.');
@@ -856,7 +860,7 @@ describe('capabilities on demand', () => {
     expect(kind.text).toContain('idempotency_key');
     expect(kind.text).not.toContain('tg_send contract v1');
     expect(gw.tg.calls.length).toBe(before);
-    expect((await agent.call('tg_send', { op: 'capabilities', request_json: '{"kind":"rich"}' })).text).toContain('Kind "rich" is not available in this gateway build. Kinds: text, media, album, poll, contact, location, dice, forward.');
+    expect((await agent.call('tg_send', { op: 'capabilities', request_json: '{"kind":"rich"}' })).text).toContain('Kind "rich" is not available in this gateway build. Kinds: text, media, album, poll, contact, location, dice, forward, parts.');
   });
 
   it('every example in the reference is a valid call', async () => {

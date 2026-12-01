@@ -18,7 +18,7 @@ import { CONTENT_EDIT, type ContentPlan } from '../services/contentEdit.js';
 import { LINK_EDIT, type LinkPlan } from '../services/linkEdit.js';
 import type { EntityRecord } from '../storage/port.js';
 import { SqliteStorage } from '../storage/sqlite.js';
-import { DEFAULT_SCHEDULE_LEAD_SECONDS } from '../core/config.js';
+import { DEFAULT_PARTS_MAX, DEFAULT_SCHEDULE_LEAD_SECONDS } from '../core/config.js';
 import { SendService } from '../services/send.js';
 import { SEND_INTENT } from '../services/sendPayload.js';
 import { SendPlans } from '../services/sendPlan.js';
@@ -172,7 +172,7 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     chat: (userId, accountId, chatKey, action) => chatOf({ userId }, accountId, chatKey, action),
     mentionUser: (accountId, id) => storage.entities.get(accountId, id),
     minLeadSeconds: runtime.config.scheduleMinLeadSeconds ?? DEFAULT_SCHEDULE_LEAD_SECONDS, log: log.child('send') });
-  const sendPlans = new SendPlans({ send, store: sendStore, approvals, tg: runtime.tg, history: deps.history, now, log: log.child('send'),
+  const sendPlans = new SendPlans({ partsMax: runtime.config.sendPartsMax ?? DEFAULT_PARTS_MAX, send, store: sendStore, approvals, tg: runtime.tg, history: deps.history, now, log: log.child('send'),
     transaction: fn => storage.transaction(fn),
     hasAccount: (userId, accountId) => storage.accounts.hasAccess(userId, accountId),
     holdAssets: (intentId, assetIds) => assetStore.hold(intentId, assetIds),
