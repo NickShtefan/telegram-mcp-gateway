@@ -32,6 +32,7 @@ import { createLogger } from '../core/log.js';
 import { DEFAULT_HOST, DEFAULT_PORT } from '../core/config.js';
 import { runStdioProxy } from '../transport/stdio.js';
 import { runSetup, type SetupCliDeps } from './setup.js';
+import { runUpload } from './upload.js';
 
 import { RELEASE_VERSION as VERSION } from '../core/version.js';
 
@@ -42,6 +43,9 @@ Usage:
   tg-mcp serve [--host <h>] [--port <n>] [--toolsets core,...] [--owner-toolsets] [--files-dir <path>]
                                                    run the daemon that owns the Telegram sessions
   tg-mcp stdio [--url <http://127.0.0.1:7777/mcp>] stdio MCP server for agents: proxies to the daemon, token in TG_MCP_TOKEN
+  tg-mcp upload --client <name> [--account <id>] [--json] <file>...
+                                                   stage local files for publishing; prints one asset ID per file. --client names the
+                                                   client whose gateway registration is used; without it the token comes from TG_MCP_TOKEN
   tg-mcp login --account <id> [--phone <number>]   log in to a Telegram account (code and 2FA are asked interactively)
   tg-mcp doctor [--connect]                        check the installation; --connect also opens the sessions
   tg-mcp user add <id> [--account <id>]... [--default-account <id>]
@@ -89,6 +93,19 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
 
   // These read-only commands must never create TG_MCP_HOME or initialize SQLite.
   if (command === 'setup') return runSetup(rest, io, deps.setup);
+
+  if (command === 'upload') {
+    // Like the proxy, the uploader runs as the agent user and never opens the gateway home.
+    // It takes no endpoint argument: the gateway is the one of the named client's registration, or of the environment.
+    try {
+      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true,
+        options: { client: { type: 'string' }, account: { type: 'string' }, json: { type: 'boolean', default: false } } });
+      return await runUpload({ files: positionals, client: values.client, account: values.account, json: values.json, env: deps.env ?? process.env, io });
+    } catch (err) {
+      io.err(`error: ${(err as Error).message}`);
+      return 1;
+    }
+  }
 
   if (command === 'stdio') {
     // The proxy runs as the agent user and never touches the gateway home.

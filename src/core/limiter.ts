@@ -8,7 +8,8 @@
  * - account pause on FLOOD_WAIT, retries within the limit;
  * - wait budget: when the pause exceeds what the caller can wait,
  *   return retry_after immediately rather than hanging;
- * - agent calls take priority over background export/index jobs.
+ * - agent calls take priority over background export, index and upload work,
+ *   which also leaves them a share of every minute.
  */
 import { classifyError, floodInfo, GatewayError } from './errors.js';
 import { createLogger, type Logger } from './log.js';
@@ -22,6 +23,8 @@ export interface LimiterOptions {
   minIntervalMs?: number;
   /** Calls per account per minute. */
   perMinute?: number;
+  /** Calls of every minute that background work leaves to agent calls. Default: a fifth of perMinute. */
+  interactiveReserve?: number;
   /** Nobody waits through FLOOD_WAIT above this limit, including background jobs. */
   floodCapSeconds?: number;
   maxFloodRetries?: number;
@@ -97,6 +100,7 @@ export class AccountLimiter {
   private readonly lanes = new Map<string, Lane>();
   private readonly minIntervalMs: number;
   private readonly perMinute: number;
+  private readonly interactiveReserve: number;
   private readonly floodCapSeconds: number;
   private readonly maxFloodRetries: number;
   private readonly defaultDeadlineMs: number;
@@ -110,6 +114,7 @@ export class AccountLimiter {
   constructor(options: LimiterOptions) {
     this.minIntervalMs = options.minIntervalMs ?? 500;
     this.perMinute = options.perMinute ?? 60;
+    this.interactiveReserve = Math.max(0, Math.min(this.perMinute - 1, Math.floor(options.interactiveReserve ?? this.perMinute / 5)));
     this.floodCapSeconds = options.floodCapSeconds ?? 300;
     this.maxFloodRetries = options.maxFloodRetries ?? 3;
     this.defaultDeadlineMs = options.defaultDeadlineMs ?? 20_000;
@@ -177,7 +182,7 @@ export class AccountLimiter {
             if (this.stopped || !parent.active) { item.reject(new GatewayError('UNAVAILABLE', 'Authentication operation ended.')); return; }
             let wait: number;
             while (!this.stopped && parent.active && (wait = this.requiredWait(lane, this.now())) > 0) {
-              if (wait > item.startBy - this.now()) { item.reject(this.waitTooLongError(lane)); return; }
+              if (wait > item.startBy - this.now()) { item.reject(this.waitTooLongError(lane, item.priority)); return; }
               await this.interruptibleSleep(lane, wait);
             }
             if (this.stopped || !parent.active) { item.reject(new GatewayError('UNAVAILABLE', 'Authentication operation ended.')); return; }
@@ -262,7 +267,7 @@ export class AccountLimiter {
       const index = lane.queue.indexOf(item);
       if (index === -1) return;
       lane.queue.splice(index, 1);
-      item.reject(this.waitTooLongError(lane));
+      item.reject(this.waitTooLongError(lane, item.priority));
     }, ms + 1);
     if (typeof item.expiryTimer.unref === 'function') item.expiryTimer.unref();
   }
@@ -282,13 +287,13 @@ export class AccountLimiter {
         if (!item) break;
 
         const now = this.now();
-        const waitMs = this.requiredWait(lane, now);
+        const waitMs = this.requiredWait(lane, now, item.priority);
         const budgetLeft = item.startBy - now;
 
         if (waitMs > budgetLeft) {
           lane.queue.shift();
           this.clearExpiry(item);
-          item.reject(this.waitTooLongError(lane));
+          item.reject(this.waitTooLongError(lane, item.priority));
           continue;
         }
 
@@ -309,12 +314,14 @@ export class AccountLimiter {
     }
   }
 
-  private requiredWait(lane: Lane, now: number): number {
+  private requiredWait(lane: Lane, now: number, priority: Priority = 'interactive'): number {
     let wait = 0;
     if (lane.floodWaitUntil > now) wait = Math.max(wait, lane.floodWaitUntil - now);
     const sinceLast = now - lane.lastCallAt;
     if (lane.lastCallAt > 0 && sinceLast < this.minIntervalMs) wait = Math.max(wait, this.minIntervalMs - sinceLast);
-    if (this.windowCount(lane, now) >= this.perMinute) wait = Math.max(wait, lane.windowStart + WINDOW_MS - now);
+    // Background work stops short of the minute's limit, so a long transfer never closes the account to the agent.
+    const limit = priority === 'background' ? this.perMinute - this.interactiveReserve : this.perMinute;
+    if (this.windowCount(lane, now) >= limit) wait = Math.max(wait, lane.windowStart + WINDOW_MS - now);
     return wait;
   }
 
@@ -422,11 +429,11 @@ export class AccountLimiter {
     );
   }
 
-  private waitTooLongError(lane: Lane): GatewayError {
+  private waitTooLongError(lane: Lane, priority: Priority): GatewayError {
     const now = this.now();
     const floodLeft = lane.floodWaitUntil - now;
     if (floodLeft > 0) return this.pausedError(floodLeft);
-    const retryAfter = Math.max(1, Math.ceil(this.requiredWait(lane, now) / 1000));
+    const retryAfter = Math.max(1, Math.ceil(this.requiredWait(lane, now, priority) / 1000));
     return new GatewayError(
       'FLOOD_WAIT',
       `The gateway queue for this account is busy (own rate limit of ${this.perMinute} calls per minute). Retry after retry_after seconds.`,

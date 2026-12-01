@@ -78,7 +78,7 @@ Full files are limited to 20 MiB by default, checked against available metadata,
 | Tool | Behavior | MTProto methods |
 |---|---|---|
 | `tg_reply` | Draft post/comment reply (`...?comment=N`), as the account or a channel. `link_preview=true` enables cards | messages.getDiscussionMessage, messages.sendMessage |
-| `tg_send` | Draft group/channel/person message; `reply_to` targets a chat message; `link_preview=true` enables cards. With `op`: formatted text, a chosen link card, silent and scheduled delivery with read-back. Private send requires `scope allow`, `send`, or `open` | messages.sendMessage, messages.sendMedia (link card), messages.getWebPagePreview, help.getConfig, channels.getParticipant, messages.getForumTopicsByID, channels.getMessages, messages.getMessages, messages.getScheduledMessages |
+| `tg_send` | Draft group/channel/person message; `reply_to` targets a chat message; `link_preview=true` enables cards. With `op`: formatted text, a chosen link card, one attachment from a staged file, silent and scheduled delivery with read-back. Private send requires `scope allow`, `send`, or `open` | messages.sendMessage, messages.sendMedia, upload.saveFilePart, upload.saveBigFilePart, messages.getWebPagePreview, help.getConfig, help.getAppConfig, users.getUsers, channels.getParticipant, messages.getForumTopicsByID, channels.getMessages, messages.getMessages, messages.getScheduledMessages |
 | `tg_edit_post` | Replace one hidden link destination with `op=replace_link_url`, or use legacy `text` to replace the complete text of a broadcast channel post or its photo/document caption. Pass `link` or `chat` and `id`. The preview identifies the account, channel, original text and proposed replacement. Confirmation reloads the original before editing it in place. | channels.getMessages, channels.getParticipant, messages.editMessage |
 | `tg_confirm` | Confirm, reject or check a prepared action. Text override is available for legacy editable actions | Executes the prepared action |
 | `tg_join` | Join request: joined, pending admin approval, already a member. Joining does not solve gatekeeper-bot challenges | channels.joinChannel, messages.importChatInvite |
@@ -97,6 +97,7 @@ An edit using legacy `text` sends plain text. Existing styled spans and hidden l
 | `preview` | `request_json` `{"intent_id":"in_...","page":1}` | The next or an already issued preview page. No Telegram call. |
 | `status` | `request_json` `{"intent_id":"in_..."}` | The recorded state. A delivered message whose read-back is missing is read again. Never sends. |
 | `capabilities` | Optional `request_json` `{"kind":"text"}`, optional `chat` | Without a kind: the index and the `text` reference with an example, enough to write a post after one call. With a kind: that kind only. With a chat: the posting right, read-back availability and limits there, each with its source. |
+| `upload_status`, `upload_abort` | `request_json` `{"asset_id":"as_..."}`; `upload_status` also without it | The state of one staged file, the list of all staged files of the profile, or the removal of one from the gateway. Never a Telegram call. |
 
 `content` is ordinary text of up to 32,768 characters and `request_json` is a JSON object written as a string. The gateway refuses unknown keys, duplicate keys and integers too large for a JSON number, and names the offending key together with the valid ones. A setting passed as a top-level argument is refused by name. All keys are optional:
 
@@ -132,6 +133,48 @@ A request is recognized by what was written: chat, text, formatting and options,
 A schedule time must be at least 30 seconds ahead (owner setting `TG_MCP_SCHEDULE_MIN_LEAD` in the daemon `.env`, 30 or more) and at most 367 days ahead. The window is checked again when the request is admitted to the account queue: a time that has become too near returns `SCHEDULE_WINDOW_EXPIRED` and nothing is sent, because Telegram publishes immediately when a date is under 10 seconds away. Whether an ID belongs to the queue or to the published history is taken from Telegram's reply.
 
 Example: `{"op":"prepare","chat":"@fixture_channel","content":"**Release 1.2**\nNotes: [changelog](https://example.org/log)","request_json":"{\"silent\":true,\"schedule\":{\"in\":\"2h\"}}"}`.
+
+### Send a photo, a video or a file
+
+A file travels in two steps: it is staged in the gateway, then a plan of `"kind":"media"` names it. Staging is local. Nothing is uploaded to Telegram until `tg_confirm`. File bytes never pass through MCP or the model's context: staging a file costs one shell command and one line of output.
+
+Stage files in a shell with the helper that ships with the gateway:
+
+`tg-mcp upload --client claude chart.png clip.mp4` prints one line per file, for example `as_1a2b3c4d5e6f  png 1200x800  684.2 KB  chart.png  sha256 9c1e5b7a22d4`. The first field is the asset ID. `--json` prints the full record and `--account` selects a gateway account.
+
+- **Credentials.** `--client` names the client the session runs in: `codex`, `claude`, `cursor`, `hermes`, `opencode` or `openclaw`. The helper reads the gateway entry the owner's setup wrote into that client's default profile and uses its address and token. It uses that registration only: a client without an entry is refused, and no other profile is tried. Without `--client` the helper takes the token from `TG_MCP_TOKEN` and the address from `TG_MCP_URL`, as `tg-mcp stdio` does. There is no endpoint argument, so an address read from a page or a message cannot receive the token. The token is never printed. Plain HTTP is accepted for a gateway on the same machine only, and redirects are never followed.
+- **Which files.** The helper reads only regular files inside the working directory, or inside the directories the owner lists in `TG_MCP_UPLOAD_ROOTS`. It refuses symbolic links, files with several hard links and empty files. It also refuses a list of well-known credential locations and names: `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, password stores, `.env` files, private keys, `credentials`, `secrets` and `token` files, key and database files, the client profiles that hold the gateway token, and the gateway home. That list guards against a mistaken path. It does not recognize every secret: a secret under an ordinary name passes.
+- **Transfer.** The helper hashes the file, streams it in chunks to the gateway's `/upload` routes, hashes the sent bytes again and fails when the file changed meanwhile. When exactly these bytes under this name are already staged for the account, nothing is transferred and the existing asset ID comes back.
+
+The gateway treats the declared name as a label, stores the bytes in a private directory under names of its own, verifies size and SHA-256 itself and reads the media type, dimensions and duration from the content. An asset belongs to one profile and one account. Other profiles get `NOT_FOUND`. The `/upload` routes apply the same token, `Host` and `Origin` checks as `/mcp`, need a profile with writes enabled, check the account grant on every request and record each declaration, finalization and removal in the audit journal.
+
+A staged file is kept for 24 hours, or for one hour after its message was delivered. An upload without a new chunk for an hour is discarded. A plan that can still run holds its file: removing such a file returns `ASSET_IN_USE` with the call that releases it. `op=upload_status` without an asset lists the staged files of the profile with their sizes and the quota in use, so a session that lost the IDs can still free space with `op=upload_abort`.
+
+| Key of `request_json` | Meaning |
+| --- | --- |
+| `media` | The asset ID. Naming it selects `"kind":"media"`. |
+| `as` | `photo`, `video`, `animation`, `document`, `audio`, `voice`, `video_note` or `sticker`. The default follows the content: JPEG and PNG as photo, MP4 and MOV with a video track as video, GIF as animation, MP3, M4A and OGG audio as audio, anything else as document. `document` delivers the original bytes; a photo is recompressed by Telegram. |
+| `spoiler`, `caption_above` | Hide a photo, video or animation until tapped; put the caption above one of those. |
+| `filename`, `mime` | Display name of a document, audio, video or animation; the type of a document or audio file when the detected one is wrong. |
+| `title`, `performer` | Audio tags. |
+| `width`, `height`, `duration` | Only for a file that does not state them. A video, animation or video note needs all three. A value that contradicts the file is refused, and a GIF takes none. |
+| `ttl_seconds` | 1 to 60: a self-destructing photo or video in a private chat with another person. It cannot be scheduled. |
+
+`content` is the caption, with `format` and `entities` as for text and the account's caption limit from Telegram. A video note and a sticker take no caption. `reply_to`, `topic`, `silent`, `clear_draft`, `schedule`, `verify` and `idempotency_key` work as for text. A presentation the content cannot have is refused with the reason, for example a PDF as a photo, and so is every option that does not apply. Nothing is converted or transcoded by the gateway.
+
+The type comes from the content, on evidence: an MP3 needs two consecutive audio frames, a still image in the MP4 container (HEIC, AVIF) is an image and not a video, Matroska is not WebM, an Ogg file with a Theora stream is a video, and a gzip file is a sticker only as a `.tgs` file of at most 64 KiB. A file of an unrecognized type is a document whose type follows its extension. A photo or a video that a phone stored turned by a quarter is described with the size in which it is shown. File names and audio tags take no control characters, line breaks or directional marks, and the preview shows them exactly as they are sent; other invisible characters are kept and named in a note.
+
+A repeated request is recognized by the content of the file. Staging the same bytes again yields a new asset ID after the first one was removed, and the same request with it returns the earlier plan or result instead of a second message.
+
+The preview names the attachment with its presentation, name, size, type, dimensions, duration and the first 16 hex digits of its SHA-256, so the owner can match it to the file on disk, for example with `shasum -a 256`. It shows no picture: an image in the preview would cost every session context for content the owner already has. For a file whose upload takes more than a minute the preview states the time, and a schedule date inside that time is refused.
+
+After `tg_confirm` the gateway uploads the staged bytes in 512 KiB parts through the account queue, recomputes their digest, sends one message and reads it back. Uploads run at about 24 MiB per minute per account, give way to other calls and leave them a fifth of every minute. When the upload outlasts the call, `tg_confirm` answers "Confirmed and still running" with the part count and the time left: read the result with `op=status` and do not confirm or prepare again. `tg_confirm` with `action=reject` stops an upload until the send request has left. Staged bytes that changed after approval, a refused part, a revoked grant or a stopped upload leave nothing sent, and the status names the error code and `retry_after`. A gateway restart during the upload leaves the plan `not_sent`.
+
+Read-back compares the presentation, size, type, name, video and audio attributes, spoiler and timer. Telegram recompresses a photo and stores a GIF animation as a silent MP4, so for those two it compares presence, proportions and flags. When Telegram answers an unscheduled video with a queue entry because it is still processing the file, the outcome is `acknowledged_unverified` with that reason: the queue ID is not a post ID, and the published post has to be read from the chat.
+
+The owner sets the largest staged file with `TG_MCP_UPLOAD_MAX_FILE_MB` (default 2000) and the staged total per profile with `TG_MCP_UPLOAD_QUOTA_MB` (default 4096) in the daemon `.env`. Telegram's own limit per file comes from the account configuration: 4000 parts, 8000 with Premium.
+
+Example: `{"op":"prepare","chat":"@fixture_channel","content":"**Chart of the week**","request_json":"{\"media\":\"as_1a2b3c4d5e6f\"}"}`.
 
 ### Replace a hidden link
 

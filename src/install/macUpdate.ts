@@ -17,10 +17,12 @@ import { provisionPlanSchema, receiptSchema, type ProvisionPlan, type ProvisionR
 const journalSchema = z.strictObject({
   format_version: z.literal(1), stagingId: z.uuid(), phase: z.enum(['staging', 'switching']), previous: receiptSchema, target: provisionPlanSchema,
   legacyOwner: z.boolean(), coreOnly: z.boolean(),
+  // A journal from before the agent command changed has no such field: its previous release used the earlier command.
+  legacyAgent: z.boolean().default(true),
 });
 type Journal = z.infer<typeof journalSchema>;
-type PreviousFormat = Pick<Journal, 'legacyOwner' | 'coreOnly'>;
-const currentFormat: PreviousFormat = { legacyOwner: false, coreOnly: false };
+type PreviousFormat = Pick<Journal, 'legacyOwner' | 'coreOnly' | 'legacyAgent'>;
+const currentFormat: PreviousFormat = { legacyOwner: false, coreOnly: false, legacyAgent: false };
 const invalid = (): never => { throw new SetupError('invalid_state'); };
 const denied = (): never => { throw new SetupError('protection_unverified'); };
 
@@ -34,7 +36,7 @@ function bindings(layout: InstallLayout, port: number, format: PreviousFormat) {
   const definition = serviceDefinition(layout, port);
   return [
     { path: layout.definition, mode: 0o644, text: format.coreOnly ? definition.replace('<string>--owner-toolsets</string>', '') : definition },
-    { path: join(layout.prefix, 'bin', 'tg-mcp'), mode: 0o755, text: agentCommand(layout, port) },
+    { path: join(layout.prefix, 'bin', 'tg-mcp'), mode: 0o755, text: agentCommand(layout, port, format.legacyAgent) },
     { path: join(layout.prefix, 'bin', 'tg-mcp-owner'), mode: 0o755, text: ownerCommand(layout, format.legacyOwner) },
   ];
 }
@@ -47,10 +49,10 @@ async function readBinding(file: ReturnType<typeof bindings>[number]): Promise<s
 
 async function previousFormat(layout: InstallLayout, port: number): Promise<PreviousFormat> {
   const current = bindings(layout, port, currentFormat);
-  const legacy = bindings(layout, port, { legacyOwner: true, coreOnly: true });
+  const legacy = bindings(layout, port, { legacyOwner: true, coreOnly: true, legacyAgent: true });
   const data = await Promise.all(current.map(readBinding));
   if (data.some((value, i) => value !== current[i]!.text && value !== legacy[i]!.text)) denied();
-  return { legacyOwner: data[2] === legacy[2]!.text, coreOnly: data[0] === legacy[0]!.text };
+  return { legacyOwner: data[2] === legacy[2]!.text, coreOnly: data[0] === legacy[0]!.text, legacyAgent: data[1] === legacy[1]!.text };
 }
 
 /** Each file must still be a known endpoint of this exact transaction, including during recovery. */
@@ -137,7 +139,7 @@ export async function applyMacUpdate(target: ProvisionPlan, ops: UpdateOperation
         // A failed repair can leave the prior daemon unhealthy after its files have already
         // been restored. Prove all active bindings before replacing the interrupted intent.
         const active = await ops.inspectPrevious(saved);
-        if (active.coreOnly !== journal.coreOnly || active.legacyOwner !== journal.legacyOwner) denied();
+        if (active.coreOnly !== journal.coreOnly || active.legacyOwner !== journal.legacyOwner || active.legacyAgent !== journal.legacyAgent) denied();
         await ops.discardStaging(journal.stagingId);
       } else if (target.source_sha === journal.previous.plan.source_sha) invalid();
       replaces = journal;

@@ -12,12 +12,34 @@ import type { Span } from './postEntities.js';
 export const SEND_CONTRACT = 1;
 /** Approval kind of a structured send. Its payload carries identifiers only, never content. */
 export const SEND_INTENT = 'send_intent';
-export const sendOps = ['prepare', 'preview', 'status', 'capabilities'] as const;
+export const sendOps = ['prepare', 'preview', 'status', 'capabilities', 'upload_status', 'upload_abort'] as const;
 export type SendOp = typeof sendOps[number];
-export const sendKinds = ['text'] as const;
+export const sendKinds = ['text', 'media'] as const;
 export type SendKind = typeof sendKinds[number];
+/** How one attachment is presented in Telegram. `document` delivers the original file. */
+export const mediaPresentations = ['photo', 'video', 'animation', 'document', 'audio', 'voice', 'video_note', 'sticker'] as const;
+export type MediaPresentation = typeof mediaPresentations[number];
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
+
+/**
+ * Characters that could forge or disguise a line of the owner's preview when they sit in a name:
+ * controls and line breaks, line and paragraph separators, and directional marks and overrides.
+ */
+const DISGUISING = /[\p{Cc}\p{Cs}\u2028\u2029\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u;
+
+/** Why a string cannot be the display name of a file, or null. The name is a label and never a path. */
+export function fileNameProblem(name: unknown): string | null {
+  if (typeof name !== 'string' || name === '' || name === '.' || name === '..' || Buffer.byteLength(name) > 255) return 'a single file name of up to 255 bytes';
+  if (/[/\\]/.test(name)) return 'a file name without path separators';
+  if (DISGUISING.test(name)) return 'a file name without control characters, line breaks or directional marks';
+  return null;
+}
+
+/** Why a string cannot be a one-line tag such as an audio title, or null. */
+export function labelProblem(value: string): string | null {
+  return DISGUISING.test(value) ? 'one line without control characters, line breaks or directional marks' : null;
+}
 
 // ---------- strict JSON ----------
 
@@ -151,8 +173,22 @@ const prepareSchema = z.strictObject({
   schedule: z.strictObject({ at: z.union([z.string().min(1).max(40), z.number().int().positive()]).optional(), in: z.string().min(2).max(12).optional() }).optional(),
   verify: z.enum(['required', 'receipt_only']).optional(),
   idempotency_key: z.string().min(1).max(96).optional(),
+  // kind=media
+  media: z.string().regex(/^as_[0-9a-f]{12}$/, 'expected an asset ID such as as_1a2b3c4d5e6f, printed by tg-mcp upload').optional(),
+  as: z.enum(mediaPresentations).optional(),
+  spoiler: z.boolean().optional(),
+  caption_above: z.boolean().optional(),
+  filename: z.string().min(1).max(255).optional(),
+  mime: z.string().regex(/^[a-z0-9][a-z0-9.+-]{0,62}\/[a-z0-9][a-z0-9.+-]{0,62}$/, 'expected a MIME type such as application/pdf').optional(),
+  title: z.string().min(1).max(128).optional(),
+  performer: z.string().min(1).max(128).optional(),
+  width: z.number().int().positive().max(100_000).optional(),
+  height: z.number().int().positive().max(100_000).optional(),
+  duration: z.number().int().nonnegative().max(86_400 * 7).optional(),
+  ttl_seconds: z.number().int().min(1).max(60).optional(),
 });
 export type PrepareRequest = z.infer<typeof prepareSchema>;
+const MEDIA_KEYS = ['media', 'as', 'spoiler', 'caption_above', 'filename', 'mime', 'title', 'performer', 'width', 'height', 'duration', 'ttl_seconds'] as const;
 
 export function parsePrepareRequest(json: string | undefined): PrepareRequest {
   const request = check(prepareSchema, parseObject(json), 'request_json');
@@ -163,7 +199,22 @@ export function parsePrepareRequest(json: string | undefined): PrepareRequest {
   if (request.schedule && (request.schedule.at === undefined) === (request.schedule.in === undefined)) {
     invalid('request_json.schedule takes exactly one of "at" (a date-time) or "in" (a delay such as "2h").');
   }
-  return request;
+  const kind = request.kind ?? (request.media !== undefined ? 'media' : 'text');
+  if (kind === 'text') {
+    const stray = MEDIA_KEYS.find(key => request[key] !== undefined);
+    if (stray) invalid(`request_json.${stray} belongs to "kind":"media".`);
+  } else {
+    if (request.media === undefined) invalid('"kind":"media" needs "media": the asset ID printed by tg-mcp upload.');
+    if (request.link_preview !== undefined && request.link_preview !== 'off') invalid('A media message carries no link card. Omit link_preview.');
+    const name = request.filename === undefined ? null : fileNameProblem(request.filename);
+    if (name) invalid(`request_json.filename is ${name}.`);
+    for (const key of ['title', 'performer'] as const) {
+      const problem = request[key] === undefined ? null : labelProblem(request[key]);
+      if (problem) invalid(`request_json.${key} is ${problem}.`);
+    }
+    if (request.ttl_seconds !== undefined && request.schedule) invalid('Self-destructing media cannot be scheduled.');
+  }
+  return { ...request, kind };
 }
 
 const lookupSchema = z.strictObject({
@@ -175,6 +226,12 @@ export type LookupRequest = z.infer<typeof lookupSchema>;
 
 export function parseLookupRequest(json: string | undefined): LookupRequest {
   return check(lookupSchema, parseObject(json), 'request_json');
+}
+
+const assetSchema = z.strictObject({ asset_id: z.string().regex(/^as_[0-9a-f]{12}$/, 'expected an asset ID such as as_1a2b3c4d5e6f').optional() });
+/** `asset_id` of one staged file. Without it, upload_status lists every staged file of the profile. */
+export function parseAssetRequest(json: string | undefined): { asset_id?: string } {
+  return check(assetSchema, parseObject(json), 'request_json');
 }
 
 const capabilitiesSchema = z.strictObject({ kind: z.string().max(32).optional() });
@@ -244,7 +301,32 @@ export interface TextPlan {
   /** Stars this plan may spend. Structured sends never spend unless a plan says so. */
   max_stars: 0;
 }
-export type SendPlan = TextPlan;
+/** One attachment as approved: the staged bytes by digest and size, and how Telegram is to present them. */
+export interface MediaSpec {
+  /** Staging handle the bytes are read from at execution. A binding, not content: the digest does not cover it. */
+  asset: string;
+  sha256: string;
+  bytes: number;
+  filename: string;
+  as: MediaPresentation;
+  mime: string;
+  width: number | null;
+  height: number | null;
+  /** Whole seconds. */
+  duration: number | null;
+  spoiler: boolean;
+  title: string | null;
+  performer: string | null;
+  ttl_seconds: number | null;
+}
+
+/** One message with one attachment; `text` and `entities` are its caption. */
+export interface MediaPlan extends Omit<TextPlan, 'kind' | 'link_preview'> {
+  kind: 'media';
+  media: MediaSpec;
+  caption_above: boolean;
+}
+export type SendPlan = TextPlan | MediaPlan;
 
 /** Stable serialization: object keys sorted, arrays in order. */
 export function canonicalJson(value: unknown): string {
@@ -256,8 +338,14 @@ export function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
+/**
+ * Digest of the approved content. A file is identified by its SHA-256 and size; the staging handle
+ * it is read from is left out, so staging the same bytes again does not make a different plan.
+ */
 export function planDigest(plan: SendPlan): string {
-  return sha256Hex(canonicalJson(plan));
+  if (plan.kind !== 'media') return sha256Hex(canonicalJson(plan));
+  const { asset: _handle, ...media } = plan.media;
+  return sha256Hex(canonicalJson({ ...plan, media }));
 }
 
 /** Longest `content` accepted for one text message before it is compiled: the text limit with room for markup. */
@@ -268,14 +356,19 @@ export const MAX_TEXT_CONTENT = 32_768;
  * the same fingerprint ask for the same thing even when their resolved plans differ, for example
  * because "in 2h" was read at different moments or Telegram now picks another link card.
  */
-export function requestFingerprint(input: { account: string; telegramUserId: string; chat: string; text: string; entities: Span[]; request: PrepareRequest }): string {
+export function requestFingerprint(input: { account: string; telegramUserId: string; chat: string; text: string; entities: Span[]; request: PrepareRequest;
+  /** The staged file by content: staging the same bytes again is the same request. */
+  file?: { sha256: string; bytes: number; filename: string } }): string {
   const r = input.request;
   return sha256Hex(canonicalJson({
-    contract: SEND_CONTRACT, kind: r.kind ?? 'text', account: input.account, telegram_user_id: input.telegramUserId, chat: input.chat,
+    contract: SEND_CONTRACT, kind: r.kind ?? (r.media !== undefined ? 'media' : 'text'), account: input.account, telegram_user_id: input.telegramUserId, chat: input.chat,
     text: input.text, entities: input.entities, link_preview: r.link_preview ?? 'off', preview_size: r.preview_size ?? null,
     preview_position: r.preview_position ?? null, reply_to: r.reply_to ?? null, topic: r.topic ?? null, silent: r.silent === true,
     clear_draft: r.clear_draft === true, verify: r.verify ?? 'required',
     schedule: !r.schedule ? null : r.schedule.in !== undefined ? { in: delaySeconds(r.schedule.in) } : { at: resolveSchedule(r.schedule, 0) },
+    media: r.media === undefined ? null : { sha256: input.file?.sha256 ?? null, bytes: input.file?.bytes ?? null, as: r.as ?? null, spoiler: r.spoiler === true,
+      caption_above: r.caption_above === true, filename: r.filename ?? input.file?.filename ?? null, mime: r.mime ?? null, title: r.title ?? null,
+      performer: r.performer ?? null, width: r.width ?? null, height: r.height ?? null, duration: r.duration ?? null, ttl_seconds: r.ttl_seconds ?? null },
   }));
 }
 

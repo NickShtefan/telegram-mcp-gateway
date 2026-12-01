@@ -104,6 +104,36 @@ describe('AccountLimiter: lane and pauses', () => {
     expect(times).toHaveLength(4);
     expect(times[3]! - times[0]!).toBeGreaterThanOrEqual(60_000);
   });
+
+  it('background work leaves a share of every minute to agent calls', async () => {
+    const { limiter } = makeLimiter({ minIntervalMs: 0, perMinute: 10 });
+    const done: string[] = [];
+    const parts = Array.from({ length: 12 }, (_, i) => limiter.run('a', async () => void done.push('part' + i), { label: 'upload.SaveFilePart', priority: 'background' }));
+    await vi.advanceTimersByTimeAsync(1_000);
+    // A fifth of the minute stays free: the transfer pauses at 8 of 10 calls.
+    expect(done).toHaveLength(8);
+    // An agent call does not wait for the next minute, and neither does a second one.
+    await expect(limiter.run('a', async () => 'read', { label: 'messages.GetHistory' })).resolves.toBe('read');
+    await expect(limiter.run('a', async () => 'send', { label: 'messages.SendMedia' })).resolves.toBe('send');
+    expect(limiter.status('a').callsInWindow).toBe(10);
+    expect(done).toHaveLength(8);
+    // The limit of the minute itself still holds for the agent.
+    await expect(limiter.run('a', async () => 'late', { label: 'messages.GetHistory', waitBudgetMs: 1_000 })).rejects.toMatchObject({ code: 'FLOOD_WAIT' });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await Promise.all(parts);
+    expect(done).toHaveLength(12);
+  });
+
+  it('the reserve can be switched off and never exceeds the limit', async () => {
+    const all = makeLimiter({ minIntervalMs: 0, perMinute: 4, interactiveReserve: 0 }).limiter;
+    const ran: number[] = [];
+    void Promise.all([1, 2, 3, 4].map(n => all.run('a', async () => void ran.push(n), { label: 'bg', priority: 'background' })));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(ran).toHaveLength(4);
+
+    const tiny = makeLimiter({ minIntervalMs: 0, perMinute: 1, interactiveReserve: 50 }).limiter;
+    await expect(tiny.run('a', async () => 'ok', { label: 'bg', priority: 'background' })).resolves.toBe('ok');
+  });
 });
 
 describe('AccountLimiter: FLOOD_WAIT', () => {

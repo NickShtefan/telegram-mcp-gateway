@@ -13,6 +13,7 @@ import type { Logger } from '../core/log.js';
 import { createMcpServer } from '../mcp/server.js';
 import type { Principal } from '../policy/access.js';
 import type { GatewayServices } from '../services/index.js';
+import { handleUpload } from './upload.js';
 
 export interface HttpServerOptions {
   services: GatewayServices;
@@ -104,7 +105,9 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
       // Liveness only: no account information without authentication.
       return sendJson(res, 200, { ok: true });
     }
-    if (path !== '/mcp') return rpcError(res, 404, 'Not found. The MCP endpoint is /mcp.');
+    // Staging of files for publishing. The same Host, Origin and bearer checks apply as for /mcp.
+    const upload = path === '/upload' || path?.startsWith('/upload/') === true;
+    if (path !== '/mcp' && !upload) return rpcError(res, 404, 'Not found. The MCP endpoint is /mcp.');
 
     const hostHeader = (req.headers.host ?? '').toLowerCase();
     if (!hosts.has(hostHeader)) return rpcError(res, 403, 'Forbidden host.');
@@ -118,6 +121,17 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
       principal = services.access.authenticate(bearerToken(req));
     } catch {
       return rpcError(res, 401, 'Missing or invalid gateway token.', { 'WWW-Authenticate': 'Bearer realm="tg-mcp"' });
+    }
+
+    const toolsets = options.ownerToolsets ? (principal.managedWrites ? ['core', 'write'] : ['core']) : options.toolsets;
+    if (upload) {
+      if (!toolsets.includes('write')) {
+        return sendJson(res, 403, { error: { code: 'ACCESS_DENIED', message: 'Staging files needs a profile with writes enabled.' } });
+      }
+      return handleUpload(req, res, { assets: services.writeGate.assets, principal, readBody, log: log.child('upload'), now: () => Date.now(),
+        account: requested => services.access.resolveAccount(principal, requested),
+        audit: entry => services.audit.record({ userId: principal.userId, accountId: entry.accountId, tool: 'upload', args: { action: entry.op, ...entry.args },
+          startedAt: entry.startedAt, error: entry.error }) });
     }
 
     if (req.method !== 'POST') {
@@ -142,7 +156,7 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
     const { server } = createMcpServer({
       services,
       principal,
-      toolsets: options.ownerToolsets ? (principal.managedWrites ? ['core', 'write'] : ['core']) : options.toolsets,
+      toolsets,
       version: options.version,
       log: log.child('mcp'),
     });

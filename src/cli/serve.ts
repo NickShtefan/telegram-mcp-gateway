@@ -104,6 +104,8 @@ export async function runServe(options: ServeOptions): Promise<number> {
     try {
       services.writeGate.approvals.sweep();
       services.writeGate.sendPlans.sweep();
+      // Local files only: idle uploads and lapsed assets no plan holds.
+      void services.writeGate.assets.sweep().catch(err => log.warn('staging sweep failed', { error: (err as Error).message }));
       if (Date.now() - lastPrune >= PRUNE_EVERY_MS) {
         lastPrune = Date.now();
         const audit = runtime.storage.audit.prune(Date.now() - AUDIT_KEEP_MS);

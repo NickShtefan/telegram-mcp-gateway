@@ -74,6 +74,32 @@ gw.tg.on('messages.SendMessage', req => {
   posts.set(id, stored);
   return { className: 'UpdateShortSentMessage', id };
 });
+/** Parts of files uploaded for structured media sends, by Telegram file ID. */
+const uploads = new Map<string, Buffer[]>();
+for (const method of ['upload.SaveFilePart', 'upload.SaveBigFilePart']) {
+  gw.tg.on(method, req => {
+    const parts = uploads.get(String(req.fileId)) ?? [];
+    parts[req.filePart] = Buffer.from(req.bytes);
+    uploads.set(String(req.fileId), parts);
+    return true;
+  });
+}
+gw.tg.on('help.GetAppConfig', () => ({ className: 'help.AppConfig', hash: 0, config: { className: 'JsonObject', value: [] } }));
+gw.tg.on('users.GetUsers', () => [{ className: 'User', id: bigInt(1001), premium: false }]);
+gw.tg.on('messages.SendMedia', req => {
+  const id = 42 + posts.size + scheduled.size;
+  const size = Buffer.concat(uploads.get(String(req.media.file?.id)) ?? []).length;
+  // A link card is sent through the same method as a file: it comes back as the page, not as a document.
+  const media = req.media.className === 'InputMediaWebPage'
+    ? new Api.MessageMediaWebPage({ forceLargeMedia: req.media.forceLargeMedia, forceSmallMedia: req.media.forceSmallMedia,
+      webpage: new Api.WebPage({ id: bigInt(id), url: req.media.url, displayUrl: req.media.url, hash: 0 }) })
+    : req.media.className === 'InputMediaUploadedPhoto'
+    ? new Api.MessageMediaPhoto({ spoiler: req.media.spoiler, photo: new Api.Photo({ id: bigInt(id), accessHash: bigInt(1), fileReference: Buffer.from('fixture'), date: 1, sizes: [], dcId: 1 }) })
+    : new Api.MessageMediaDocument({ spoiler: req.media.spoiler, document: new Api.Document({ id: bigInt(id), accessHash: bigInt(1), fileReference: Buffer.from('fixture'),
+      date: 1, mimeType: req.media.mimeType, size: bigInt(size), dcId: 1, attributes: req.media.attributes }) });
+  posts.set(id, rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities ?? [], silent: req.silent, media, invertMedia: req.invertMedia }));
+  return { className: 'UpdateShortSentMessage', id };
+});
 gw.tg.on('messages.EditMessage', req => {
   if (req.scheduleDate && req.id===32) {
     queue.date=req.scheduleDate;

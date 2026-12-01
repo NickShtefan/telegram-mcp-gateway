@@ -7,7 +7,10 @@ import { GatewayError, type GatewayErrorCode } from '../../core/errors.js';
 import { safeLabel } from '../../policy/envelope.js';
 import { chatTypeOf } from '../../services/resolve.js';
 import { capabilitiesIndex, destinationReference, kindReference } from '../../services/sendCapabilities.js';
-import { parseCapabilitiesRequest, parseLookupRequest, parsePrepareRequest, SEND_CONTRACT, type SendOp } from '../../services/sendPayload.js';
+import type { AssetView } from '../../services/assets.js';
+import { PART_BYTES, UPLOAD_PARTS_PER_MINUTE } from '../../services/sendMedia.js';
+import { parseAssetRequest, parseCapabilitiesRequest, parseLookupRequest, parsePrepareRequest, SEND_CONTRACT, type SendOp } from '../../services/sendPayload.js';
+import { describeAsset } from '../../transport/upload.js';
 import { describeOutcome, INTENT_STATE_TEXT, outcomeError, type PreviewPage } from '../../services/sendPlan.js';
 import type { EntityRecord } from '../../storage/port.js';
 import type { IntentRecord, IntentState, StepRecord } from '../../writegate/sendStore.js';
@@ -57,7 +60,14 @@ function pageOutput(operation: SendOp, page: PreviewPage): ToolOutput {
 const SETTLED: IntentState[] = ['verified', 'scheduled_verified', 'acknowledged_unverified', 'unknown', 'not_sent'];
 const DELIVERED: IntentState[] = ['verified', 'scheduled_verified', 'acknowledged_unverified'];
 
-function stateLine(intent: IntentRecord, now: number): string {
+function stateLine(intent: IntentRecord, now: number, steps: StepRecord[] = []): string {
+  if (intent.state === 'executing') {
+    const progress = steps[0]?.evidence;
+    const uploading = typeof progress?.uploaded_parts === 'number' && typeof progress.parts === 'number' && steps[0]!.state === 'planned';
+    const left = uploading ? Math.ceil(((progress.parts as number) - (progress.uploaded_parts as number)) / UPLOAD_PARTS_PER_MINUTE) : 0;
+    return `being executed${uploading ? `: uploaded ${progress.uploaded_parts} of ${progress.parts} file parts, about ${left} min left; tg_confirm action=reject stops it before the message is sent` : ''}. `
+      + 'Read it again with op=status; do not confirm or prepare it again.';
+  }
   if (intent.state === 'prepared') {
     return intent.approvalId
       ? `prepared. approval_id ${intent.approvalId} waits for the owner's decision. Re-read the preview with op=preview and "page":0.`
@@ -67,25 +77,52 @@ function stateLine(intent: IntentRecord, now: number): string {
   return `${INTENT_STATE_TEXT[intent.state]}.`;
 }
 
-function intentOutput(operation: SendOp, intent: IntentRecord, lead: string, now: number, extra: string[] = []): ToolOutput {
+function intentOutput(operation: SendOp, intent: IntentRecord, lead: string, now: number, extra: string[] = [], steps: StepRecord[] = []): ToolOutput {
   const result = intent.result ?? {};
   return {
     accountId: intent.accountId, peerKey: intent.chatKey,
-    text: [`${lead} intent ${intent.id} (tg_send v${intent.contract}, kind=${intent.kind}, digest ${intent.digest.slice(0, 12)}): ${stateLine(intent, now)}`, ...extra].join('\n'),
+    text: [`${lead} intent ${intent.id} (tg_send v${intent.contract}, kind=${intent.kind}, digest ${intent.digest.slice(0, 12)}): ${stateLine(intent, now, steps)}`, ...extra].join('\n'),
     structuredContent: markers(operation, intent, {
       ...(intent.approvalId ? { approval_id: intent.approvalId } : {}),
       ...(typeof result.message_id === 'number' ? { message_id: result.message_id, namespace: result.namespace } : {}),
       ...(typeof result.link === 'string' ? { link: result.link } : {}),
       ...(Array.isArray(result.differences) ? { differences: result.differences } : {}),
+      ...(intent.state === 'not_sent' && typeof result.code === 'string' ? { code: result.code } : {}),
+      ...(intent.state === 'not_sent' && typeof result.retry_after === 'number' ? { retry_after: result.retry_after } : {}),
     }),
   };
 }
 
+/** One line about a staged file: what it is, how far it is and how long the gateway keeps it. */
+function assetLine(view: AssetView): string {
+  const facts = describeAsset(view);
+  const { record } = view;
+  const shape = [facts.type, facts.width !== undefined ? `${facts.width}x${facts.height}` : '', facts.duration !== undefined ? `${facts.duration} s` : ''].filter(Boolean).join(' ');
+  return `Asset ${record.id}: ${view.lifecycle}${view.holders.length ? `, held by ${view.holders.join(', ')}` : ''}. ${JSON.stringify(record.filename)}, `
+    + `${record.state === 'uploading' ? `${record.received} of ` : ''}${record.bytes} bytes${shape ? `, ${shape}` : ''}, SHA-256 ${record.sha256.slice(0, 16)}, `
+    + `kept until ${new Date(record.expiresAt).toISOString().slice(0, 16).replace('T', ' ')} UTC${view.holders.length ? ' or as long as a plan holds it' : ''}.`;
+}
+
 export async function structuredSend(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> {
-  const { sendPlans, send, write } = ctx.services.writeGate;
+  const { sendPlans, send, write, assets } = ctx.services.writeGate;
   const userId = ctx.principal.userId;
   if (args.text !== undefined || args.reply_to !== undefined || args.link_preview !== undefined) {
     invalid('With op, omit the legacy text, reply_to and link_preview arguments. Pass the text in "content" and settings in request_json.');
+  }
+
+  if (args.op === 'upload_status' || args.op === 'upload_abort') {
+    if (args.chat !== undefined || args.content !== undefined) invalid(`op=${args.op} takes request_json only.`);
+    // Staging is local to the gateway: none of these operations contacts Telegram.
+    const { asset_id } = parseAssetRequest(args.request_json);
+    if (asset_id === undefined) {
+      if (args.op === 'upload_abort') invalid('op=upload_abort needs request_json {"asset_id":"as_..."}. op=upload_status without it lists the staged files.');
+      const { assets: views, bytes, quotaBytes } = assets.list(userId);
+      return { count: views.length, structuredContent: { operation: args.op, contract_version: SEND_CONTRACT, bytes, quota_bytes: quotaBytes, assets: views.map(describeAsset) },
+        text: [`Staged files of this profile: ${views.length}, ${bytes} of ${quotaBytes} bytes used.`, ...views.map(assetLine)].join('\n') };
+    }
+    const view = args.op === 'upload_abort' ? await assets.abort(userId, asset_id) : assets.status(userId, asset_id);
+    return { accountId: view.record.accountId, structuredContent: { operation: args.op, contract_version: SEND_CONTRACT, ...describeAsset(view), ...(args.op === 'upload_abort' ? { state: 'removed' } : {}) },
+      text: args.op === 'upload_abort' ? `Asset ${asset_id} was removed from the gateway staging. The source file and Telegram are untouched.` : assetLine(view) };
   }
 
   if (args.op === 'capabilities') {
@@ -98,11 +135,14 @@ export async function structuredSend(ctx: ToolContext, args: SendArgs): Promise<
     const { chat } = await ctx.openChat(args.chat, accountId, 'write');
     const identity = { account: accountId, telegram_user_id: (await ctx.services.runtime.tg.whoami(accountId)).tgUserId };
     const broadcast = chat.kind === 'channel' && chat.meta.broadcast === true;
+    const limits = kind === 'media' ? await write.mediaLimits(accountId, identity.telegram_user_id) : null;
     parts.push(destinationReference({
       destination: destinationLabel(chat), account: `account ${accountId}, Telegram ID ${identity.telegram_user_id}`,
       // Only a broadcast channel has a posting right the gateway can read in advance.
       canPost: broadcast ? await send.canPost(identity, chat) : null, canVerify: send.canVerify(userId, { account: accountId, chat: chat.peerKey }),
-      textLimit: await send.textLimit(identity), minLeadSeconds: send.minLeadSeconds, newDialogsLeft: write.newDialogsLeft(accountId, chat),
+      ...(limits ? { media: { caption: limits.caption, uploadBytes: limits.parts * PART_BYTES, premium: limits.premium,
+        stagingFileBytes: assets.policy.fileMaxBytes, stagingQuotaBytes: assets.policy.quotaBytes } } : { textLimit: await send.textLimit(identity) }),
+      minLeadSeconds: send.minLeadSeconds, newDialogsLeft: write.newDialogsLeft(accountId, chat),
     }));
     return { accountId, peerKey: chat.peerKey, text: parts.join('\n'), structuredContent: markers('capabilities') };
   }
@@ -124,8 +164,8 @@ export async function structuredSend(ctx: ToolContext, args: SendArgs): Promise<
   const lookup = parseLookupRequest(args.request_json);
   if (args.op === 'preview') return pageOutput('preview', sendPlans.preview(userId, lookup.intent_id, lookup.page, lookup.digest));
   if (lookup.page !== undefined) invalid('op=status takes no page.');
-  const { intent } = await sendPlans.status(userId, lookup.intent_id);
-  return intentOutput('status', intent, 'Status of', ctx.now());
+  const { intent, steps } = await sendPlans.status(userId, lookup.intent_id);
+  return intentOutput('status', intent, 'Status of', ctx.now(), [], steps);
 }
 
 /** What the step journal proves about one execution, whatever happened to the records around it. */
@@ -148,14 +188,27 @@ export async function sendApprovalResult(ctx: ToolContext, before: ApprovalRecor
   const now = ctx.now();
   if (args.text !== undefined) invalid('A structured send cannot be reworded at confirmation. Prepare the new content and show its preview.');
   const planned = sendPlans.journal(before.id, userId).intent;
+  if (args.action === 'reject' && before.state !== 'pending' && sendPlans.cancel(before.id, userId)) {
+    // The file is still being uploaded: the executor stops before the send request.
+    return intentOutput('status', planned, 'Stopping', now,
+      ['The upload is being stopped and no message is sent, unless the send request left at this very moment. Read the result with op=status.']);
+  }
   if (args.action === 'status' || before.state !== 'pending') {
-    const { intent } = await sendPlans.status(userId, planned.id);
-    return intentOutput('status', intent, args.action === 'status' ? 'Status of' : 'Nothing was done by this call. Recorded outcome of', now);
+    const { intent, steps } = await sendPlans.status(userId, planned.id);
+    return intentOutput('status', intent, args.action === 'status' ? 'Status of' : 'Nothing was done by this call. Recorded outcome of', now, [], steps);
   }
 
   let after: ApprovalRecord | undefined;
   let failure: unknown;
-  try { after = await approvals.confirm(before.id, userId); } catch (err) { failure = err; }
+  // A large file takes longer to upload than a tool call may last: the confirmed plan keeps running and this call reports progress.
+  const running = approvals.confirm(before.id, userId).then(record => { after = record; }, err => { failure = err; });
+  let timer: NodeJS.Timeout | undefined;
+  const finished = await Promise.race([running.then(() => true), new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), sendPlans.confirmWaitMs); })]);
+  clearTimeout(timer);
+  if (!finished) {
+    const current = sendPlans.journal(before.id, userId);
+    return intentOutput('status', current.intent, 'Confirmed and still running:', now, [], current.steps);
+  }
   // An outcome computed by this very call is the best evidence: it does not depend on what storage kept afterwards.
   const ran = sendPlans.takeOutcome(before.id);
   if (ran) {

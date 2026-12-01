@@ -16,8 +16,9 @@ import type { HistoryService } from './history.js';
 import { entityOf, parseSpans, type Span } from './postEntities.js';
 import type { SendOutcome, SendService } from './send.js';
 import { compileMarkup, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
+import { allowsCaption, describeMedia, mediaSpec, uploadMinutes } from './sendMedia.js';
 import { AUTO_DEDUPE_MS, autoKey, idempotencyLookups, MAX_TEXT_CONTENT, planDigest, requestFingerprint, resolveSchedule, retainedSince, SEND_CONTRACT,
-  SEND_INTENT, type PrepareRequest, type SendPlan, type TextPlan } from './sendPayload.js';
+  SEND_INTENT, type MediaPlan, type PrepareRequest, type SendPlan, type TextPlan } from './sendPayload.js';
 import { httpUrl, readCard, sameCardUrl, type Size } from './webPreview.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
@@ -60,6 +61,10 @@ export interface SendPlansDeps {
   accountLabel(accountId: string): string;
   /** Whether the profile still holds the account grant. */
   hasAccount(userId: string, accountId: string): boolean;
+  /** Bind staged assets to a new plan. Runs inside the transaction that creates it; false when a file is gone. */
+  holdAssets(intentId: string, assetIds: string[]): boolean;
+  /** The plan delivered its message: its staged files need not be kept for it any longer. */
+  assetsDelivered(intentId: string): void;
   transaction<T>(fn: () => T): T;
   now(): number;
   log: Logger;
@@ -142,6 +147,8 @@ interface Draft { text: string; spans: Span[]; notes: string[] }
 export class SendPlans {
   /** Outcomes computed in this process, by approval: the caller's reply does not depend on storage surviving. */
   private readonly outcomes = new Map<string, SendOutcome>();
+  /** How long a confirming call waits for its plan before it reports progress instead of the outcome. */
+  confirmWaitMs = 25_000;
 
   constructor(private readonly deps: SendPlansDeps) {}
 
@@ -150,7 +157,14 @@ export class SendPlans {
   /** Everything about the text that needs no network: compile, bound, and note what was adjusted. */
   private draft(input: PrepareInput): Draft {
     const { content, request } = input;
-    if (content === undefined || content === '') invalid('op=prepare with kind=text needs "content": the message text.');
+    if (content === undefined || content === '') {
+      // A media message may go without a caption; a text message is its text.
+      if (request.kind === 'media') {
+        if (request.entities?.length) invalid('request_json.entities needs a caption in "content".');
+        return { text: '', spans: [], notes: [] };
+      }
+      invalid('op=prepare with kind=text needs "content": the message text.');
+    }
     if (content.length > MAX_TEXT_CONTENT) invalid(`content is ${content.length} characters; a text message with its markup fits in ${MAX_TEXT_CONTENT}.`);
     if (/\p{Cs}/u.test(content)) invalid('content contains an unpaired UTF-16 surrogate.');
     const format = request.format ?? 'markdown';
@@ -168,13 +182,13 @@ export class SendPlans {
     }
     // A numeric character reference can smuggle in what the raw content may not contain.
     if (compiled.text.includes('\r')) invalid('The text contains carriage returns. Use \\n line breaks.');
-    if (compiled.text === '') invalid('The message text is empty.');
+    if (compiled.text === '' && request.kind !== 'media') invalid('The message text is empty.');
     const notes = [...(compiled.notes ?? [])];
     if (content.trim() !== content) notes.push('Whitespace at the start or end was dropped: Telegram does not keep it.');
     const hidden = describeHidden(compiled.text);
     if (hidden) notes.push(hidden);
     if (format === 'markdown' && /^(?:#{1,6} \S|\|.+\|[ \t]*$)/m.test(compiled.text)) {
-      notes.push('Heading and table syntax stays literal text in kind=text.');
+      notes.push(`Heading and table syntax stays literal text in kind=${request.kind ?? 'text'}.`);
     }
     for (const span of compiled.spans.filter(s => s.type === 'formatted_date').slice(0, 5)) {
       notes.push(`Date ${span.date} is ${utc(span.date ?? 0)} UTC; readers see it in their own format instead of the label.`);
@@ -207,23 +221,29 @@ export class SendPlans {
 
   private previewPages(plan: SendPlan, intentId: string, digest: string, input: PrepareInput, notes: string[]): string[] {
     const options = [
-      plan.link_preview ? `link preview ${plan.link_preview.url} (${plan.link_preview.position}${plan.link_preview.size === 'auto' ? '' : ', ' + plan.link_preview.size})` : 'link preview off',
+      ...(plan.kind === 'media' ? [plan.caption_above ? 'caption above the attachment' : 'caption below the attachment']
+        : [plan.link_preview ? `link preview ${plan.link_preview.url} (${plan.link_preview.position}${plan.link_preview.size === 'auto' ? '' : ', ' + plan.link_preview.size})` : 'link preview off']),
       ...(plan.reply_to !== null ? [`reply to message ${plan.reply_to}`] : []), ...(plan.topic !== null ? [`forum topic ${plan.topic}`] : []),
       ...(plan.silent ? ['silent'] : []), ...(plan.clear_draft ? ['clears the chat draft'] : []),
       ...(plan.verify === 'receipt_only' ? ['no read-back (receipt only)'] : []),
     ];
     const length = [...plan.text].length;
+    const upload = plan.kind === 'media' ? uploadMinutes(plan.media.bytes) : 0;
     // Markers the text cannot contain: they are chosen after the text was written.
     const mark = randomBytes(3).toString('hex');
     const header = [
       `Prepared, nothing sent yet: tg_send v${plan.contract} kind=${plan.kind}, intent ${intentId}, digest ${digest.slice(0, 12)}.`,
       `To: ${input.destination}. From: ${this.deps.accountLabel(plan.account)}, Telegram ID ${plan.telegram_user_id}.`,
-      plan.schedule_at === null ? 'When: immediately after confirmation. Result: 1 message.'
+      plan.schedule_at === null ? `When: ${upload > 1 ? `after confirmation and the upload of the file, about ${upload} minutes` : 'immediately after confirmation'}. Result: 1 message${plan.kind === 'media' ? ' with 1 attachment' : ''}.`
         : `When: scheduled for ${utc(plan.schedule_at)} UTC${hostTime(plan.schedule_at)}. Result: 1 entry in the Telegram schedule queue, published at that time.`,
+      ...(plan.kind === 'media' ? [`Attachment: ${describeMedia(plan.media)}. The file is uploaded to Telegram only after confirmation${
+        upload > 1 ? `; that takes about ${upload} minutes and can be stopped with tg_confirm action=reject until the message is sent` : ''}.`] : []),
       `Options: ${options.join('; ')}.`,
       ...notes.map(note => `Note: ${note}`),
-      `Text, ${length} characters, ${plan.entities.length ? `${plan.entities.length} formatted ranges shown as HTML tags` : 'no formatting'}. It is everything between the lines <<<${mark} and ${mark}>>>:`,
+      ...(plan.kind === 'media' && plan.text === '' ? ['No caption.'] : [
+        `${plan.kind === 'media' ? 'Caption' : 'Text'}, ${length} characters, ${plan.entities.length ? `${plan.entities.length} formatted ranges shown as HTML tags` : 'no formatting'}. It is everything between the lines <<<${mark} and ${mark}>>>:`]),
     ].join('\n');
+    if (plan.kind === 'media' && plan.text === '') return [header];
     const body = plan.entities.length ? renderHtml(plan.text, plan.entities) : plan.text;
     const pieces = paginate(body, Math.max(1024, PAGE_BYTES - bytes(header)), PAGE_BYTES);
     return pieces.map((piece, index) => {
@@ -273,29 +293,52 @@ export class SendPlans {
   async prepare(input: PrepareInput): Promise<PrepareResult> {
     const { store, send } = this.deps;
     const { request, chat } = input;
-    if ((request.kind ?? 'text') !== 'text') invalid(`Kind "${request.kind}" is not available in this gateway build.`);
     send.assertAccess(input.userId, { account: input.accountId, chat: chat.peerKey });
     const draft = this.draft(input);
+
     if (request.topic !== undefined && chat.meta.forum !== true) invalid('topic applies to forum chats only.');
     const telegramUserId = (await this.deps.tg.whoami(input.accountId)).tgUserId;
-    const fingerprint = requestFingerprint({ account: input.accountId, telegramUserId, chat: chat.peerKey, text: draft.text, entities: draft.spans, request });
+    // The staged file is identified by its content: staging the same bytes again is the same request.
+    const staged = request.kind === 'media' ? send.asset(input.userId, input.accountId, request.media!) : null;
+    const fingerprint = requestFingerprint({ account: input.accountId, telegramUserId, chat: chat.peerKey, text: draft.text, entities: draft.spans, request,
+      ...(staged ? { file: { sha256: staged.sha256, bytes: staged.bytes, filename: staged.filename } } : {}) });
 
     // A repeated request is answered from the record before any Telegram call and before checks
     // that only make sense for a new plan, such as a schedule time that has since passed.
     const earlier = this.deps.transaction(() => this.existing(input, chat.peerKey, fingerprint));
     if (earlier.found) return { fresh: false, intent: earlier.found, steps: store.steps(earlier.found.id) };
 
-    const plan: TextPlan = {
-      contract: SEND_CONTRACT, kind: 'text', account: input.accountId, telegram_user_id: telegramUserId, chat: chat.peerKey,
-      text: draft.text, entities: draft.spans, link_preview: null,
+    // Checked before anything is asked of Telegram: the file fits the presentation and every option applies to it.
+    const attachment = staged ? mediaSpec(staged, request, {
+      privateChat: chat.kind === 'user' && chat.meta.bot !== true && chat.peerKey !== telegramUserId, caption: draft.text !== '' }) : null;
+    const media = attachment?.spec ?? null;
+    if (media && draft.text !== '' && !allowsCaption(media.as)) invalid(`A ${media.as.replace('_', ' ')} takes no caption. Omit content.`);
+
+    const common = {
+      contract: SEND_CONTRACT, account: input.accountId, telegram_user_id: telegramUserId, chat: chat.peerKey,
+      text: draft.text, entities: draft.spans,
       reply_to: request.reply_to ?? null, topic: request.topic ?? null,
       silent: request.silent === true, clear_draft: request.clear_draft === true,
       schedule_at: request.schedule ? resolveSchedule(request.schedule, this.deps.now()) : null,
       verify: request.verify ?? 'required', max_stars: 0,
-    };
+    } as const;
+    const plan: SendPlan = media
+      ? { ...common, kind: 'media', media, caption_above: request.caption_above === true } satisfies MediaPlan
+      : { ...common, kind: 'text', link_preview: null } satisfies TextPlan;
     send.checkSchedule(plan, 'prepare');
-    const notes = [...draft.notes];
-    plan.link_preview = await this.linkPreview(plan, request);
+    if (plan.kind === 'media' && plan.schedule_at !== null) {
+      // The file is uploaded between confirmation and the send request: a date inside that time can only be missed.
+      const needed = uploadMinutes(plan.media.bytes) * 60 + send.minLeadSeconds;
+      if (plan.schedule_at - Math.floor(this.deps.now() / 1000) < needed) {
+        invalid(`The upload of this file takes about ${uploadMinutes(plan.media.bytes)} minutes after confirmation. Schedule the message at least ${Math.ceil(needed / 60) + 1} minutes ahead.`);
+      }
+    }
+    const notes = [...draft.notes, ...(attachment?.notes ?? [])];
+    if (media) {
+      const hidden = describeHidden([media.filename, media.title ?? '', media.performer ?? ''].join(''));
+      if (hidden) notes.push(`In the file name or audio tags: ${hidden}`);
+    }
+    if (plan.kind === 'text') plan.link_preview = await this.linkPreview(plan, request);
     if (plan.topic !== null) await send.assertTopic(plan, chat);
     if (plan.reply_to !== null) {
       if (send.canVerify(input.userId, plan)) {
@@ -320,13 +363,22 @@ export class SendPlans {
         throw new GatewayError('LIMIT_REACHED', `This profile holds ${INTENT_QUOTA} publishing records, the gateway limit. Records are removed about 30 to 60 days after they are created.`);
       }
       const id = `in_${randomBytes(6).toString('hex')}`;
-      return { fresh: true, intent: store.create({
+      // The plan holds its staged file from the moment it exists: the bytes cannot be removed beneath it.
+      const hold = () => {
+        if (plan.kind === 'media' && !this.deps.holdAssets(id, [plan.media.asset])) {
+          // Thrown inside the transaction: the plan that was just written is rolled back with it.
+          throw new GatewayError('NOT_FOUND', `Asset ${plan.media.asset} was removed while this request was prepared. Run tg-mcp upload for the file again.`);
+        }
+      };
+      const created = store.create({
         id, userId: input.userId, accountId: plan.account, telegramUserId, chatKey: plan.chat, kind: plan.kind, contract: plan.contract,
         digest, requestDigest: fingerprint, idemKey: again.key, idemAuto: again.auto, expiresAt: now + this.deps.approvals.ttl,
         plan: plan as unknown as Record<string, unknown>, preview: this.previewPages(plan, id, digest, input, notes),
         // Chosen once, before any network attempt, and reused by every later observation of this step.
         randomIds: [[randomBytes(8).readBigInt64BE().toString()]],
-      }) };
+      });
+      hold();
+      return { fresh: true, intent: created };
     });
     if (!fresh) return { fresh: false, intent, steps: store.steps(intent.id) };
     return { fresh: true, page: this.issue(intent, 0) };
@@ -395,6 +447,11 @@ export class SendPlans {
     if (outcome.state === 'scheduled_verified' && typeof outcome.result.schedule_date === 'number') {
       this.deps.store.keepUntil(intent.id, outcome.result.schedule_date * 1000);
     }
+    if (intent.kind === 'media' && ['verified', 'scheduled_verified', 'acknowledged_unverified'].includes(outcome.state)) {
+      try { this.deps.assetsDelivered(intent.id); } catch (err) {
+        this.deps.log.warn('could not shorten the staging of a delivered file', { intent: intent.id, error: (err as Error).message });
+      }
+    }
   }
 
   /** Executor of the approval: runs the plan exactly once. */
@@ -450,6 +507,17 @@ export class SendPlans {
     if (intent) this.deps.store.transition(intent.id, ['prepared'], 'rejected');
   }
 
+  /**
+   * The owner changed their mind while the file is still being uploaded. The executor stops before
+   * the send request; once that request has left, nothing can be taken back and this returns false.
+   */
+  cancel(approvalId: string, userId: string): boolean {
+    const { intent, steps } = this.journal(approvalId, userId);
+    if (intent.state !== 'executing' || steps[0]?.state !== 'planned') return false;
+    this.deps.send.cancel(intent.id);
+    return true;
+  }
+
   // ---------- status and recovery ----------
 
   /**
@@ -459,6 +527,15 @@ export class SendPlans {
   async status(userId: string, intentId: string): Promise<{ intent: IntentRecord; steps: StepRecord[] }> {
     const { store } = this.deps;
     let intent = this.expireIfDue(this.own(intentId, userId));
+    const finished = intent.state === 'executing' && intent.approvalId ? this.outcomes.get(intent.approvalId) : undefined;
+    if (finished) {
+      // The execution ended in this process, but its outcome could not be recorded then: record it now, and report it either way.
+      try { this.settle(intent, finished); } catch (err) {
+        this.deps.log.error('could not record the outcome of a send', { intent: intent.id, state: finished.state, error: (err as Error).message });
+      }
+      const recorded = store.get(intent.id)!;
+      intent = recorded.state === 'executing' ? { ...recorded, state: finished.state, result: finished.result } : recorded;
+    }
     const step = store.steps(intent.id)[0];
     if (intent.state === 'acknowledged_unverified' && intent.plan && step?.messageId != null && step.namespace) {
       const plan = intent.plan as unknown as SendPlan;
@@ -540,7 +617,11 @@ export function describeOutcome(state: IntentState, result: Record<string, unkno
     return `acknowledged_unverified. Telegram accepted ${r.namespace === 'scheduled' ? 'queue entry' : 'message'} ${id ?? '(no ID returned)'}${link}; ${why}. Do not send it again.`;
   }
   if (state === 'unknown') return `unknown. ${String(r.message ?? '')} Check the chat before preparing this content again; the gateway will not resend it.`;
-  if (state === 'not_sent') return `not_sent. ${String(r.message ?? 'The request was refused.')}`;
+  if (state === 'not_sent') {
+    // The same facts an attached confirmation gets as an error: the code and how long to wait.
+    const facts = [typeof r.code === 'string' ? r.code : '', typeof r.retry_after === 'number' ? `retry_after: ${r.retry_after}` : ''].filter(Boolean).join(', ');
+    return `not_sent. ${String(r.message ?? 'The request was refused.')}${facts ? ` (${facts})` : ''}`;
+  }
   return `${STATE_TEXT[state]}.`;
 }
 
