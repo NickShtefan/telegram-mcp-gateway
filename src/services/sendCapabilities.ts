@@ -5,6 +5,7 @@
 import { GatewayError } from '../core/errors.js';
 import { RELEASE_VERSION } from '../core/version.js';
 import { SEND_CONTRACT, sendKinds, type SendKind } from './sendPayload.js';
+import { span } from './sendSpecial.js';
 
 /** Pinned MTProto library and schema layer the request builders were written against. */
 export const SEND_SDK = 'teleproto 1.229.1, layer 229';
@@ -57,6 +58,36 @@ const KINDS: Record<SendKind, string> = {
     'The result lists message_ids and links in item order. State "partial": Telegram returned IDs for some items only (null for the rest). Check the chat; nothing is resent.',
     'Example: {"op":"prepare","chat":"@channel","content":"**Three charts**","request_json":"{\\"album\\":[\\"as_1a2b3c4d5e6f\\",\\"as_2b3c4d5e6f7a\\",{\\"media\\":\\"as_3c4d5e6f7a8b\\",\\"spoiler\\":true}]}"}',
   ].join('\n'),
+  poll: [
+    'kind=poll: one message with a poll or a quiz. content is the question, taken as written (1 to 255 characters, no formatting). request_json key "poll" is an object:',
+    'answers: 2 or more texts of 1 to 100 characters, one line each (the account limit is given with chat). They are numbered from 1 in the order written.',
+    'multiple: true lets a voter pick several answers. public_voters: true shows who voted; a poll in a channel is always anonymous.',
+    'correct: numbers of the right answers, for example [2]. It makes the poll a quiz; several need "multiple":true. solution: an explanation of up to 200 characters shown after an answer, in Markdown.',
+    'close_in: a delay such as "10m", "2h" or "3d" after which the poll closes, or close_at: a date-time. Without either it stays open.',
+    'open_answers: voters can add answers (needs public_voters; not for a quiz). revoting_disabled: a vote cannot be changed. shuffle: answers in a random order for each voter. hide_results: results hidden until it closes.',
+    'In a channel only: subscribers_only (voters subscribed for over 24 hours) and countries (voters from these two-letter codes, for example ["DE","AT"]).',
+    'reply_to, topic, silent, clear_draft, schedule, verify and idempotency_key work as in kind=text. A poll takes no format, entities, link_preview or file.',
+    'Example: {"op":"prepare","chat":"@channel","content":"Which day suits the release?","request_json":"{\\"poll\\":{\\"answers\\":[\\"Monday\\",\\"Wednesday\\",\\"Friday\\"],\\"close_in\\":\\"2d\\"}}"}',
+  ].join('\n'),
+  contact: [
+    'kind=contact: one message that shares a contact. No content. request_json key "contact" is an object:',
+    'phone: the number in international form with its plus sign, such as "+15550100". first_name (required), last_name and vcard (a vCard text, shown in full in the preview) are sent as written.',
+    'reply_to, topic, silent, clear_draft, schedule, verify and idempotency_key work as in kind=text.',
+    'Example: {"op":"prepare","chat":"@group","request_json":"{\\"contact\\":{\\"phone\\":\\"+15550100\\",\\"first_name\\":\\"Ann\\",\\"last_name\\":\\"Lee\\"}}"}',
+  ].join('\n'),
+  location: [
+    'kind=location: one message with a point on the map. No content. request_json key "location" is an object:',
+    'lat, lon: decimal degrees. accuracy: radius in meters, 1 to 1500.',
+    'title and address together make it a venue.',
+    'live_for: a delay such as "15m" or "8h" (1 minute to 1 day) shows the point as a live location for that long. The gateway never moves it. heading (1 to 360 degrees) and proximity_radius (meters) apply to a live location. A live location cannot be scheduled.',
+    'reply_to, topic, silent, clear_draft, schedule, verify and idempotency_key work as in kind=text.',
+    'Example: {"op":"prepare","chat":"@group","request_json":"{\\"location\\":{\\"lat\\":52.52,\\"lon\\":13.405,\\"title\\":\\"Office\\",\\"address\\":\\"1 Main Street\\"}}"}',
+  ].join('\n'),
+  dice: [
+    'kind=dice: one message with an animated emoji whose value Telegram rolls when it is sent. No content. request_json key "dice" is the emoji, for example "\u{1F3B2}"; the ones this account may roll are listed with chat.',
+    'The value is not known before sending and is reported in the result as dice_value (a scheduled dice has none yet). reply_to, topic, silent, clear_draft, schedule, verify and idempotency_key work as in kind=text.',
+    'Example: {"op":"prepare","chat":"@group","request_json":"{\\"dice\\":\\"\u{1F3B2}\\"}"}',
+  ].join('\n'),
 };
 
 export function capabilitiesIndex(): string {
@@ -79,6 +110,9 @@ export interface DestinationFacts {
   /** Text limit of a message, or the caption and upload limits when the reference is about media. */
   textLimit?: number;
   media?: { caption: number; uploadBytes: number; premium: boolean; stagingFileBytes: number; stagingQuotaBytes: number };
+  /** A limit is null when Telegram's configuration does not hold a number for it. `allowed` is null where no right can be read in advance. */
+  poll?: { answers: number | null; closeSeconds: number | null; countries: number | null; allowed: boolean | null };
+  dice?: string[];
   minLeadSeconds: number;
   newDialogsLeft: number | null;
 }
@@ -95,6 +129,12 @@ export function destinationReference(facts: DestinationFacts): string {
       `Caption limit: ${facts.media.caption} characters (Telegram configuration of this ${facts.media.premium ? 'Premium ' : ''}account).`,
       `Upload limit: ${facts.media.uploadBytes} bytes per file (Telegram), ${facts.media.stagingFileBytes} bytes per staged file and ${facts.media.stagingQuotaBytes} bytes staged per profile (gateway owner settings).`,
     ] : []),
+    ...(facts.poll ? [
+      ...(facts.poll.allowed === null ? [] : [`Polls: ${facts.poll.allowed ? 'allowed for this account' : 'refused, this group does not let the account send polls'} (Telegram group rights).`]),
+      `Poll limits: up to ${facts.poll.answers ?? 'an unknown number of'} answers, a closing timer of up to ${facts.poll.closeSeconds === null ? 'an unknown length' : span(facts.poll.closeSeconds)}, `
+        + `countries to limit voters to: up to ${facts.poll.countries ?? 'an unknown number'} (Telegram configuration of this account).`,
+    ] : []),
+    ...(facts.dice ? [`Dice this account may roll: ${facts.dice.join(' ')} (Telegram configuration of this account).`] : []),
     `Scheduling: from ${facts.minLeadSeconds} seconds ahead (gateway setting) up to 367 days ahead (Telegram).`,
     ...(facts.newDialogsLeft !== null ? [`New dialogs left today for this account: ${facts.newDialogsLeft} (gateway daily limit).`] : []),
     'Spending: 0 Stars. This build never spends Stars.',

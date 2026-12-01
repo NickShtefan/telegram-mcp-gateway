@@ -6,6 +6,7 @@
  */
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
+import { parsePeerKey } from '../core/chatId.js';
 import { peerKeyOfPeer, toInputChannel, toInputPeer, toInputUser } from '../core/entities.js';
 import { GatewayError, isGatewayError } from '../core/errors.js';
 import type { Logger } from '../core/log.js';
@@ -21,6 +22,7 @@ import type { AssetService } from './assets.js';
 import { checkSpans, coverageEntities, describeEntity, entityOf, isAutomatic, type Span } from './postEntities.js';
 import { allowsCaption, heldMedia, mediaDifferences, PART_BYTES, uploadedMedia, uploadParts } from './sendMedia.js';
 import { planMessages, SCHEDULE_HORIZON_SECONDS, type AlbumPlan, type MediaPlan, type MediaSpec, type SendPlan } from './sendPayload.js';
+import { checkSpecial, listedDice, specialDifferences, specialHint, specialMedia, type SpecialLimits } from './sendSpecial.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
 import type { WriteService } from './write.js';
 
@@ -121,6 +123,8 @@ export function planDifferences(plan: SinglePlan, message: Delivered, namespace:
   if (plan.kind === 'media') {
     diff.push(...mediaDifferences(plan.media, media));
     if ((message.invertMedia === true) !== plan.caption_above) diff.push('caption_position');
+  } else if (plan.kind !== 'text') {
+    diff.push(...specialDifferences(plan, media, plan.kind === 'poll' ? plan.poll.solution_entities.map(entityOf) : [], manualEntities));
   } else if (!plan.link_preview) {
     if (media && media.className !== 'MessageMediaEmpty') diff.push('link_preview');
   } else {
@@ -227,6 +231,45 @@ export class SendService {
     }
   }
 
+  /**
+   * Whether the account may send a poll to a group, or null where no such right exists: a private chat, and a
+   * channel, which the posting right covers. A group may forbid polls to its members. Its creator and admins send
+   * them anyway; for a member the default rights of the group and the member's own restrictions decide.
+   */
+  async pollRight(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord): Promise<boolean | null> {
+    if (chat.kind === 'user' || (chat.kind === 'channel' && chat.meta.broadcast === true)) return null;
+    const options = { expectedTelegramUserId: plan.telegram_user_id };
+    const id = parsePeerKey(chat.peerKey).id.toString();
+    const found = chat.kind === 'channel'
+      ? await this.deps.tg.invoke(plan.account, new Api.channels.GetChannels({ id: [toInputChannel(chat)] }), options)
+      : await this.deps.tg.invoke(plan.account, new Api.messages.GetChats({ id: [bigInt(id)] }), options);
+    // The reply may carry other chats, such as the supergroup a basic group became: only the one that was asked for counts.
+    const group = found.chats.find(item => item.id.toString() === id);
+    if (!group || (group.className !== 'Channel' && group.className !== 'Chat')) {
+      throw new GatewayError('WRITE_FORBIDDEN', 'Telegram does not show this group to the account, so a poll cannot be sent there.');
+    }
+    if (group.className === 'Chat' && (group.deactivated === true || group.left === true || group.migratedTo)) {
+      throw new GatewayError('WRITE_FORBIDDEN', group.migratedTo ? 'This group became a supergroup. Send the poll to the supergroup.' : 'The account is no longer in this group.');
+    }
+    if (group.creator === true || group.adminRights) return true;
+    const own = group.className === 'Channel' ? group.bannedRights : undefined;
+    return !(group.defaultBannedRights?.sendPolls === true || own?.sendPolls === true);
+  }
+
+  private async assertPollRight(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord): Promise<void> {
+    if (await this.pollRight(plan, chat) === false) {
+      throw new GatewayError('WRITE_FORBIDDEN', 'This group does not let the account send polls. An admin of the group can send one, or can allow polls to its members.');
+    }
+  }
+
+  /** The spelling of a dice emoji that Telegram lists for the account, which is the spelling that is sent, and the limits it was read from. */
+  async listedDice(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, dice: string): Promise<{ dice: string; limits: SpecialLimits }> {
+    const limits = await this.deps.write.specialLimits(plan.account, plan.telegram_user_id);
+    const listed = listedDice(dice, limits);
+    if (listed === null) throw new GatewayError('INVALID_ARGUMENT', `Telegram rolls these: ${limits.dice.join(' ')}. "dice" is one of them.`);
+    return { dice: listed, limits };
+  }
+
   /** A forum topic ID is the ID of the topic's root message; any other message ID would be an ordinary reply. */
   async assertTopic(plan: Pick<SendPlan, 'account' | 'telegram_user_id' | 'topic'>, chat: EntityRecord): Promise<void> {
     if (plan.topic === null) return;
@@ -245,8 +288,9 @@ export class SendService {
   /**
    * Everything that can refuse a plan without sending it: grants, scopes, daily caps, verification
    * policy, schedule window, channel rights, the account text limit and entity eligibility.
+   * `known` are limits of the account the caller has just read: they are not asked for again.
    */
-  async preflight(userId: string, plan: SendPlan, phase: 'prepare' | 'submit'): Promise<EntityRecord> {
+  async preflight(userId: string, plan: SendPlan, phase: 'prepare' | 'submit', known?: SpecialLimits): Promise<EntityRecord> {
     let chat = this.assertAccess(userId, plan);
     if (plan.verify === 'required' && !this.canVerify(userId, plan)) {
       throw new GatewayError('ACCESS_DENIED', 'This profile may send to this chat but not read it, so the delivered message cannot be read back. '
@@ -262,6 +306,16 @@ export class SendService {
       const length = [...plan.text].length;
       const limit = await this.textLimit(plan);
       if (length > limit) throw new GatewayError('INVALID_ARGUMENT', `The text is ${length} characters; this account's limit for one message is ${limit}.`);
+    } else if (plan.kind !== 'media' && plan.kind !== 'album') {
+      // A poll and a dice have limits in the configuration of the sending account; a contact and a location need none of it.
+      const limits = plan.kind === 'poll' || plan.kind === 'dice' ? known ?? await this.deps.write.specialLimits(plan.account, plan.telegram_user_id) : null;
+      checkSpecial(plan, limits, chat, Math.floor(this.deps.now() / 1000));
+      if (plan.kind === 'poll') await this.assertPollRight(plan, chat);
+      if (plan.kind === 'poll' && plan.poll.solution !== null) {
+        checkSpans(plan.poll.solution, plan.poll.solution_entities);
+        await this.deps.write.checkOutgoingEntities({ accountId: plan.account, telegramUserId: plan.telegram_user_id }, plan.poll.solution, plan.poll.solution_entities, undefined, 'message');
+        this.entities(plan.account, plan.poll.solution_entities);
+      }
     } else {
       // The staged bytes must still be the approved ones, and still held for this profile and account.
       const staged = this.deps.assets.resolve(userId, plan.account, messages.map(message => message.media!.asset));
@@ -308,6 +362,9 @@ export class SendService {
     if (plan.kind === 'media') {
       return new Api.messages.SendMedia({ ...common, media: uploadedMedia(plan.media, file!), invertMedia: plan.caption_above || undefined });
     }
+    if (plan.kind !== 'text') {
+      return new Api.messages.SendMedia({ ...common, media: specialMedia(plan, plan.kind === 'poll' ? this.entities(plan.account, plan.poll.solution_entities) : []) });
+    }
     if (!plan.link_preview) return new Api.messages.SendMessage({ ...common, noWebpage: true });
     return new Api.messages.SendMedia({ ...common, media: cardMedia(plan.link_preview.url, plan.link_preview.size),
       invertMedia: plan.link_preview.position === 'top' || undefined });
@@ -318,7 +375,7 @@ export class SendService {
    * of them are not messages: a failure here leaves nothing visible in the chat.
    */
   private async build(intent: IntentRecord, plan: SendPlan, chat: EntityRecord, steps: StepRecord[]): Promise<SendRequest> {
-    if (plan.kind === 'text') return this.request(plan, chat, steps[0]!.randomId);
+    if (plan.kind !== 'media' && plan.kind !== 'album') return this.request(plan, chat, steps[0]!.randomId);
     const total = planMessages(plan).reduce((parts, message) => parts + Math.ceil(message.media!.bytes / PART_BYTES), 0);
     let uploaded = 0;
     const onPart = (): void => {
@@ -418,7 +475,9 @@ export class SendService {
         if (delivered.some((id, index) => index > 0 && id <= delivered[index - 1]!)) differences.push('order');
       }
       if (differences.length) return unverified({ differences, ...linked });
-      return { state: settled(namespace === 'scheduled' ? 'scheduled_verified' : 'verified'), result: { ...base, differences: [], ...linked } };
+      // What Telegram decided at delivery is part of the result: the value a dice rolled.
+      const rolled = plan.kind === 'dice' && found[0]?.media?.className === 'MessageMediaDice' && namespace === 'published' ? { dice_value: found[0].media.value } : {};
+      return { state: settled(namespace === 'scheduled' ? 'scheduled_verified' : 'verified'), result: { ...base, differences: [], ...linked, ...rolled } };
     } catch (err) {
       return unverified({ read_error: isGatewayError(err) ? err.code : 'UNAVAILABLE', ...(isGatewayError(err) && err.retryAfter ? { retry_after: err.retryAfter } : {}) });
     }
@@ -439,7 +498,10 @@ export class SendService {
     const refused = (err: unknown): SendOutcome => {
       // An unexpected error may name files of the gateway: its text goes to the log, never to the client.
       if (!isGatewayError(err)) this.deps.log.error('a send failed before submission', { intent: intent.id, error: (err as Error)?.stack ?? String(err) });
-      const error = isGatewayError(err) ? err : new GatewayError('UNAVAILABLE', 'The gateway could not prepare the request (details are in its log). Nothing was sent.');
+      const raw = isGatewayError(err) ? err : new GatewayError('UNAVAILABLE', 'The gateway could not prepare the request (details are in its log). Nothing was sent.');
+      // A refusal of a poll, contact, location or dice whose Telegram code says little is answered with what it means for the request.
+      const hint = plan.kind === 'poll' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' ? specialHint(raw.telegramCode) : undefined;
+      const error = hint ? new GatewayError(raw.code, `${hint} (Telegram: ${raw.telegramCode})`, { telegramCode: raw.telegramCode, retryAfter: raw.retryAfter }) : raw;
       mark({ state: 'not_sent', evidence: { code: error.code, telegram_code: error.telegramCode ?? null } });
       return { state: 'not_sent', error, result: { code: error.code, message: error.message,
         ...(error.telegramCode ? { telegram_code: error.telegramCode } : {}), ...(error.retryAfter !== undefined ? { retry_after: error.retryAfter } : {}) } };
@@ -464,7 +526,7 @@ export class SendService {
       reply = await this.deps.tg.invoke(intent.accountId, request, {
         write: true, singleAttempt: true, expectedTelegramUserId: plan.telegram_user_id,
         // A finished transfer is not thrown away for a busy minute of the queue: the send may wait for the next one.
-        ...(plan.kind !== 'text' ? { waitBudgetMs: SEND_AFTER_UPLOAD_WAIT_MS } : {}),
+        ...(plan.kind === 'media' || plan.kind === 'album' ? { waitBudgetMs: SEND_AFTER_UPLOAD_WAIT_MS } : {}),
         beforeInvoke: () => { this.assertAccess(intent.userId, plan); this.checkSchedule(plan, 'submit'); },
       });
     } catch (err) {
@@ -493,6 +555,11 @@ export class SendService {
       throw new GatewayError('UNAVAILABLE', `Telegram accepted the message${ids.length ? ` as ID ${ids.join(', ')}` : ''}, but the gateway could not record it. Do not send it again; check the chat.`, { outcomeUnknown: true });
     }
     const outcome = await this.verify(intent.userId, plan, evidence);
+    // The value a dice rolled comes with Telegram's acknowledgement: it is reported also when the message is not read back.
+    if (plan.kind === 'dice' && outcome.result.dice_value === undefined && evidence[0]!.namespace === 'published') {
+      const carried = (reply as UpdatesLike | null)?.updates?.find(update => update?.message?.id === evidence[0]!.messageId)?.message as { media?: { className?: string; value?: unknown } } | undefined;
+      if (carried?.media?.className === 'MessageMediaDice' && typeof carried.media.value === 'number') outcome.result.dice_value = carried.media.value;
+    }
     if (outcome.state === 'verified' || outcome.state === 'scheduled_verified') {
       try {
         mark({ state: 'verified' });

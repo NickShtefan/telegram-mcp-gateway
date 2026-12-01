@@ -8,6 +8,7 @@
 // dropped afterwards so builds of the previous schema keep working on the same profile.
 // An optional second argument names the sections or single rows to publish, for example "media" or
 // "album" or "text,schedule" or "video_soundless"; without it everything runs, which is what a qualification records.
+// "limits" alone publishes nothing: it reads the reference, the limits and what the account is entitled to.
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -30,8 +31,9 @@ import { MIGRATIONS } from '../../dist/storage/migrations.js';
 import { openStorage } from '../../dist/storage/sqlite.js';
 
 const [sha, only = ''] = process.argv.slice(2);
-const SECTIONS = ['text', 'media', 'album', 'schedule'];
-const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audio_mp3', 'video_mp4', 'video_soundless', 'animation_mp4', 'voice_opus'];
+const SECTIONS = ['text', 'media', 'album', 'special', 'schedule'];
+const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audio_mp3', 'video_mp4', 'video_soundless', 'animation_mp4', 'voice_opus',
+  'poll_regular', 'poll_quiz', 'poll_options', 'poll_quiz_multiple', 'poll_hidden', 'contact', 'location_venue', 'location_point', 'dice'];
 const selected = only === '' ? SECTIONS : only.split(',');
 /** Whether a section runs, or one named row of it. */
 const section = (name, row) => selected.includes(name) || (row !== undefined && selected.includes(row));
@@ -40,9 +42,10 @@ const state = join(root, 'state');
 const channel = { handle: '@devwip', id: '-1002659288352' };
 const accountId = 'devwip_test';
 const userId = 'live_owner';
-const scenario = 'send-text-media-album-v5';
+const scenario = 'send-text-media-album-special-v7';
 const consent = { policy: 'devwip-channel-tests-v2', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
-const receiptPath = join(state, 'send-result.json');
+// A run that only reads the limits keeps the record of the last run that published.
+const receiptPath = join(state, only === 'limits' ? 'send-limits.json' : 'send-result.json');
 const journalPath = join(state, 'send-in-progress.json');
 /** Tables added by each schema version after 9, children first. */
 const ADDED_TABLES = { 10: ['send_steps', 'send_intents'], 11: ['send_asset_refs', 'send_assets'] };
@@ -144,8 +147,8 @@ function schemaVersion() {
 }
 
 process.umask(0o077);
-check(process.getuid && [3, 4].includes(process.argv.length) && /^[a-f0-9]{40}$/.test(sha ?? '') && selected.every(name => SECTIONS.includes(name) || MEDIA_ROWS.includes(name)),
-  'Usage: node scripts/checks/send-live.mjs FULL_COMMIT_SHA [' + [...SECTIONS, ...MEDIA_ROWS].join(',') + ']');
+check(process.getuid && [3, 4].includes(process.argv.length) && /^[a-f0-9]{40}$/.test(sha ?? '') && selected.every(name => SECTIONS.includes(name) || MEDIA_ROWS.includes(name) || name === 'limits'),
+  'Usage: node scripts/checks/send-live.mjs FULL_COMMIT_SHA [' + ['limits', ...SECTIONS, ...MEDIA_ROWS].join(',') + ']');
 for (const dir of [root, state]) privatePath(dir, true);
 for (const file of ['.env', 'session.key', 'gateway.sqlite', 'approval.json']) privatePath(join(state, file), false);
 check(!existsSync(journalPath), 'A previous run was interrupted. Inspect ' + journalPath + ' and the channel before sending anything new.');
@@ -180,7 +183,8 @@ try {
   const writes = new Set(['messages.SendMessage', 'messages.SendMedia', 'messages.SendMultiMedia', 'messages.DeleteScheduledMessages']);
   let permitted = null;
   const channelOf = peer => (peer?.className === 'InputPeerChannel' || peer?.className === 'InputChannel' ? String(BigInt(String(peer.channelId)) + 1000000000000n) : '');
-  tg.invoke = (id, request, options = {}) => {
+  /** The gateway reports a write the guard refused as an outcome it cannot know. The reason is kept and fails the run. */
+  const guard = (id, request) => {
     check(id === accountId, 'Account switch refused.');
     const method = request.className;
     check(reads.has(method) || writes.has(method) || (parts.has(method) && permitted?.upload === true && (method !== 'messages.UploadMedia' || permitted.method === 'messages.SendMultiMedia')),
@@ -191,6 +195,13 @@ try {
     if (writes.has(method)) {
       check(permitted && permitted.method === method && permitted.accept(request), 'The write does not match the approved scenario step.');
       permitted = null;
+    }
+  };
+  tg.invoke = (id, request, options = {}) => {
+    try { guard(id, request); } catch (error) {
+      receipt.refused_by_guard = { method: String(request?.className), reason: String(error?.message ?? error).slice(0, 300) };
+      console.error('The harness refused ' + receipt.refused_by_guard.method + ': ' + receipt.refused_by_guard.reason);
+      throw error;
     }
     return realInvoke(id, request, { ...options, expectedTelegramUserId: actor.tgUserId });
   };
@@ -234,19 +245,22 @@ try {
     receipt.stage = row;
     await room();
     const prepared = await ok('tg_send', send(content, request));
-    check(prepared.data.operation === 'prepare' && prepared.data.contract_version === 1 && prepared.data.kind === (request.album ? 'album' : request.media ? 'media' : 'text') && prepared.data.approval_id,
+    check(prepared.data.operation === 'prepare' && prepared.data.contract_version === 1 && prepared.data.kind === (request.album ? 'album' : request.media ? 'media' : ['poll', 'contact', 'location', 'dice'].find(kind => request[kind] !== undefined) ?? 'text') && prepared.data.approval_id,
       row + ': the preparation lacks the contract markers or its approval.');
     check(prepared.text.includes('To: ' + channel.handle + ' (channel, ID ' + channel.id + ')') && prepared.text.includes('Telegram ID ' + actor.tgUserId),
       row + ': the preview names another destination or sender.');
     console.log(JSON.stringify({ row, intent: prepared.data.intent_id, digest: prepared.data.digest, preview_bytes: Buffer.byteLength(prepared.text), authorization: consent.policy }));
     save(journalPath, { sha, marker, row, intent_id: prepared.data.intent_id });
     // An album request carries its texts in its items: the row checks them itself.
-    permit(method, r => (expectText === null || r.message === expectText) && r.silent === true && extra(r), upload);
+    // A message that is not scheduled carries no date: Telegram would queue it instead of publishing it.
+    permit(method, r => (expectText === null || r.message === expectText) && r.silent === true && (request.schedule ? Number.isInteger(r.scheduleDate) : r.scheduleDate === undefined) && extra(r), upload);
     const done = await call('tg_confirm', { approval_id: prepared.data.approval_id });
     unlinkSync(journalPath);
-    const result = { row, state: done.data.state ?? 'error', message_id: done.data.message_id ?? null, namespace: done.data.namespace ?? null,
+    // A refusal answers as an error without a state: the record says whether anything was sent.
+    const recorded = done.data.state ?? (await call('tg_send', { op: 'status', account: accountId, request_json: JSON.stringify({ intent_id: prepared.data.intent_id }) })).data.state;
+    const result = { row, state: recorded ?? 'error', message_id: done.data.message_id ?? null, namespace: done.data.namespace ?? null,
       link: done.data.link ?? null, differences: done.data.differences ?? null, ...(done.data.message_ids ? { message_ids: done.data.message_ids, links: done.data.links ?? null } : {}),
-      ...(done.error ? { error: done.text.split('\n')[0] } : {}) };
+      ...(done.data.dice_value !== undefined ? { dice_value: done.data.dice_value } : {}), ...(done.error ? { error: done.text.replace(/\s+/g, ' ').slice(0, 300) } : {}) };
     receipt.rows.push(result);
     save(receiptPath, receipt);
     return { prepared, done, result };
@@ -259,7 +273,13 @@ try {
   const limit = Number(/Text limit: (\d+) characters/.exec(reference.text)?.[1]);
   check((await call('tg_send', { op: 'prepare', account: accountId, chat: channel.handle, content: 'x', request_json: '{"replyTo":1}' })).text.includes('unknown key "replyTo"'), 'An unknown key was accepted.');
   check((await call('tg_send', { op: 'prepare', account: accountId, chat: channel.handle, content: 'x', text: 'x' })).error, 'Legacy text was accepted together with op.');
-  receipt.rows.push({ row: 'contract', text_limit: limit });
+  // What the account is entitled to decides which rows can be qualified at all: read it, never assume it.
+  const [self] = await tg.invoke(accountId, new Api.users.GetUsers({ id: [new Api.InputUserSelf()] }));
+  const settings = await tg.invoke(accountId, new Api.help.GetAppConfig({ hash: 0 }));
+  const entries = settings.className === 'help.AppConfig' && settings.config.className === 'JsonObject' ? settings.config.value : [];
+  const relevant = Object.fromEntries(entries.filter(entry => /rich|caption_length|message_length|upload_max|page_block|about_length|poll|todo|dice|quote/i.test(entry.key))
+    .map(entry => [entry.key, 'value' in entry.value && typeof entry.value.value !== 'object' ? entry.value.value : entry.value.className]));
+  receipt.rows.push({ row: 'contract', text_limit: limit, premium: self?.premium === true, app_config: relevant });
 
   if (section('text')) {
   // Row 1: styled text compiled from Markdown.
@@ -407,6 +427,59 @@ try {
 
   }
 
+  // Every poll row, published or queued, pins what may be sent: the texts, the numbers and the options of its request, also the options it does not use.
+  const pollShape = poll => JSON.stringify({ question: poll.question ?? null, answers: poll.answers ?? [], flags: [...(poll.flags ?? [])].sort(), countries: poll.countries ?? null, period: poll.period ?? null,
+    date: poll.date ?? null, correct: poll.correct ?? null, solution: poll.solution ?? null, ranges: poll.ranges ?? [], media: poll.media ?? false });
+  const POLL_FLAGS = ['closed', 'publicVoters', 'multipleChoice', 'quiz', 'openAnswers', 'revotingDisabled', 'shuffleAnswers', 'hideResultsUntilClose', 'subscribersOnly'];
+  const sentPoll = r => (r.media?.className !== 'InputMediaPoll' ? '' : pollShape({ question: r.media.poll.question?.text, answers: (r.media.poll.answers ?? []).map(answer => answer.text?.text),
+    flags: POLL_FLAGS.filter(name => r.media.poll[name] === true), countries: r.media.poll.countriesIso2, period: r.media.poll.closePeriod, date: r.media.poll.closeDate, correct: r.media.correctAnswers,
+    solution: r.media.solution, ranges: (r.media.solutionEntities ?? []).map(entity => entity.className + ':' + entity.offset + ':' + entity.length),
+    media: [r.media.attachedMedia, r.media.solutionMedia, ...(r.media.poll.answers ?? []).map(answer => answer.media)].some(Boolean) }));
+  const pollIs = poll => r => sentPoll(r) === pollShape(poll);
+
+  {
+  // Messages without text or file: a poll, a quiz, a contact, a venue, a point and a dice.
+  const special = async (row, content, request, accept) => {
+    if (!section('special', row)) return null;
+    const sent = await publish(row, content, { ...request, silent: true }, '', 'messages.SendMedia', accept);
+    check(sent.result.state === 'verified', row + ' was not verified: ' + JSON.stringify(sent.result));
+    return sent;
+  };
+  const poll = await special('poll_regular', tag + ' which day suits a release?', { poll: { answers: ['Monday', 'Wednesday', 'Friday'], multiple: true, close_in: '1d' } },
+    pollIs({ question: tag + ' which day suits a release?', answers: ['Monday', 'Wednesday', 'Friday'], flags: ['multipleChoice'], period: 86_400 }));
+  check(!poll || poll.prepared.text.includes('Answers, 3: 1. "Monday"  2. "Wednesday"  3. "Friday"'), 'The preview does not list the answers of the poll.');
+  await special('poll_quiz', tag + ' what is 2 + 2?', { poll: { answers: ['3', '4', '5'], correct: [2], solution: 'Two and two make **four**.', shuffle: true } },
+    pollIs({ question: tag + ' what is 2 + 2?', answers: ['3', '4', '5'], flags: ['quiz', 'shuffleAnswers'], correct: [1], solution: 'Two and two make four.', ranges: ['MessageEntityBold:17:4'] }));
+  // Options no earlier row carries. A channel poll is anonymous, so it cannot let voters add answers: Telegram answered that
+  // combination with ANONYMOUS_OPEN_INVALID, and the gateway refuses it before approval.
+  await special('poll_options', tag + ' options of a poll', { poll: { answers: ['First', 'Second'], hide_results: true, revoting_disabled: true, subscribers_only: true, countries: ['DE', 'AT'], close_in: '90m' } },
+    pollIs({ question: tag + ' options of a poll', answers: ['First', 'Second'], flags: ['hideResultsUntilClose', 'revotingDisabled', 'subscribersOnly'], countries: ['DE', 'AT'], period: 5400 }));
+  check(!section('special') || (await call('tg_send', send('Open?', { poll: { answers: ['Yes', 'No'], open_answers: true, public_voters: true } }))).text.includes('Voters cannot add answers to a poll in a channel'),
+    'A poll Telegram refuses was accepted for approval.');
+  // Two combinations Telegram's references do not settle: a quiz with several correct answers, and results hidden in a poll
+  // that never closes by itself. What Telegram answers is recorded; a refusal is an answer too.
+  for (const [row, content, request, shape] of [
+    ['poll_quiz_multiple', tag + ' which are prime?', { answers: ['2', '3', '4', '5'], correct: [1, 2, 4], multiple: true }, { answers: ['2', '3', '4', '5'], flags: ['multipleChoice', 'quiz'], correct: [0, 1, 3] }],
+    ['poll_hidden', tag + ' results hidden, no timer', { answers: ['First', 'Second'], hide_results: true }, { answers: ['First', 'Second'], flags: ['hideResultsUntilClose'] }],
+  ]) {
+    if (!section('special', row)) continue;
+    const sent = await publish(row, content, { poll: request, silent: true }, '', 'messages.SendMedia', pollIs({ question: content, ...shape }));
+    check(['verified', 'not_sent'].includes(sent.result.state), row + ' ended in doubt: ' + JSON.stringify(sent.result));
+  }
+  // The number is from the range reserved for fiction; nobody is reached by it. The vCard is shown in the preview and compared afterwards.
+  const vcard = 'BEGIN:VCARD\nVERSION:3.0\nFN:PR live ' + marker + '\nNOTE:synthetic\nEND:VCARD';
+  const person = await special('contact', '', { contact: { phone: '+15550100', first_name: 'PR live', last_name: marker, vcard } },
+    r => r.media?.className === 'InputMediaContact' && r.media.phoneNumber === '+15550100' && r.media.firstName === 'PR live' && r.media.lastName === marker && r.media.vcard === vcard);
+  check(!person || person.prepared.text.includes('NOTE:synthetic'), 'The preview does not show the vCard.');
+  const near = (value, expected) => Math.abs(value - expected) < 1e-9;
+  await special('location_venue', '', { location: { lat: 52.520008, lon: 13.404954, title: 'PR live ' + marker, address: 'Synthetic test venue' } },
+    r => r.media?.className === 'InputMediaVenue' && r.media.title === 'PR live ' + marker && r.media.address === 'Synthetic test venue' && near(r.media.geoPoint.lat, 52.520008) && near(r.media.geoPoint.long, 13.404954));
+  await special('location_point', '', { location: { lat: 48.85837, lon: 2.294481, accuracy: 25 }, idempotency_key: 'point-' + marker },
+    r => r.media?.className === 'InputMediaGeoPoint' && near(r.media.geoPoint.lat, 48.85837) && near(r.media.geoPoint.long, 2.294481) && r.media.geoPoint.accuracyRadius === 25);
+  const rolled = await special('dice', '', { dice: '🎲', idempotency_key: 'roll-' + marker }, r => r.media?.className === 'InputMediaDice' && r.media.emoticon.replace(/\uFE0F/g, '') === '🎲');
+  check(!rolled || (Number.isInteger(rolled.result.dice_value) && rolled.result.dice_value >= 1 && rolled.result.dice_value <= 6), 'The result does not carry the value the dice rolled: ' + JSON.stringify(rolled?.result));
+  }
+
   // Delivered files lapse on their own an hour later; this run removes its staging at once.
   for (const id of stagedAssets) await assets.abort(userId, id);
   receipt.rows.push({ row: 'staging_removed', assets: stagedAssets.length });
@@ -428,10 +501,63 @@ try {
   check('messages' in gone && !gone.messages.some(m => m.className === 'Message' && m.id === queued.result.message_id && peerKeyOfPeer(m.peerId) === channel.id), 'The queue entry is still present.');
   unlinkSync(journalPath);
   receipt.rows.push({ row: 'remove_queue_entry', removed: true });
+
+  // Two scheduled polls, removed from the queue again. What Telegram stores for their timers is recorded: it counts the
+  // longest timer from the request and shortens a later closing date without a refusal, so the gateway refuses that date itself.
+  const question = tag + ' scheduled poll, removed after the check';
+  const timer = async (row, poll, shape) => {
+    const sent = await publish(row, question, { poll: { answers: ['Yes', 'No'], ...poll }, silent: true, schedule: { at: date }, idempotency_key: row + '-' + marker }, '', 'messages.SendMedia',
+      r => r.scheduleDate === date && pollIs({ question, answers: ['Yes', 'No'], ...shape })(r));
+    // The entry is looked for in the queue by its question, which carries the marker of this run, and removed before the outcome
+    // is judged: neither a difference nor an outcome without an ID leaves it there.
+    save(journalPath, { sha, marker, row: 'remove_queue_entry', question });
+    const waiting = await tg.invoke(accountId, new Api.messages.GetScheduledHistory({ peer: peer(), hash: bigInt.zero }));
+    const mine = waiting.messages.filter(m => m.className === 'Message' && m.media?.className === 'MessageMediaPoll' && m.media.poll.question.text === question);
+    for (const entry of mine) {
+      receipt.rows.push({ row: row + '_stored', requested_at: Math.floor(Date.now() / 1000), schedule_date: entry.date, close_period: entry.media.poll.closePeriod ?? null, close_date: entry.media.poll.closeDate ?? null });
+      permit('messages.DeleteScheduledMessages', r => r.id.length === 1 && r.id[0] === entry.id);
+      await tg.invoke(accountId, new Api.messages.DeleteScheduledMessages({ peer: peer(), id: [entry.id] }), { write: true, singleAttempt: true });
+      receipt.rows.push({ row: 'remove_' + row, removed: true });
+    }
+    const left = await tg.invoke(accountId, new Api.messages.GetScheduledHistory({ peer: peer(), hash: bigInt.zero }));
+    check('messages' in left && !left.messages.some(m => m.className === 'Message' && m.media?.className === 'MessageMediaPoll' && m.media.poll.question.text === question), 'The scheduled poll is still in the queue.');
+    unlinkSync(journalPath);
+    save(receiptPath, receipt);
+    check(mine.length <= 1 && (sent.result.namespace !== 'scheduled' || (mine.length === 1 && mine[0].id === sent.result.message_id)), 'The schedule queue did not hold the poll the result names.');
+    return sent;
+  };
+  const closing = date + 86_400;
+  const dated = await timer('scheduled_poll_date', { close_at: closing }, { date: closing });
+  check(dated.result.state === 'scheduled_verified', 'scheduled_poll_date was not verified as a queue entry: ' + JSON.stringify(dated.result));
+  check((await call('tg_send', send('Too far?', { poll: { answers: ['Yes', 'No'], close_at: date + 30 * 86_400 }, schedule: { at: date } }))).text.includes('from now'), 'A closing date Telegram would shorten was accepted.');
+
+  // A poll scheduled a minute and a half ahead with a timer of ten minutes, which Telegram publishes itself. Telegram counts
+  // a delay from the request (a poll sent that way was open for 512 seconds after its publication), so the gateway sends the
+  // moment the timer ends. The published poll has to be open for ten minutes.
+  const soon = Math.floor(Date.now() / 1000) + 90;
+  const title = tag + ' poll scheduled a minute ahead';
+  const timed = await publish('scheduled_poll_period', title, { poll: { answers: ['Yes', 'No'], close_in: '10m' }, silent: true, schedule: { at: soon } }, '', 'messages.SendMedia',
+    r => r.scheduleDate === soon && pollIs({ question: title, answers: ['Yes', 'No'], date: soon + 600 })(r));
+  check(timed.result.state === 'scheduled_verified' && timed.result.namespace === 'scheduled', 'scheduled_poll_period was not verified as a queue entry: ' + JSON.stringify(timed.result));
+  const waiting = await tg.invoke(accountId, new Api.messages.GetScheduledMessages({ peer: peer(), id: [timed.result.message_id] }));
+  const inQueue = waiting.messages.find(m => m.className === 'Message' && m.id === timed.result.message_id)?.media?.poll;
+  receipt.rows.push({ row: 'scheduled_poll_period_stored', requested_at: Math.floor(Date.now() / 1000), schedule_date: soon, close_period: inQueue?.closePeriod ?? null, close_date: inQueue?.closeDate ?? null });
+  save(receiptPath, receipt);
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, soon - Date.now() / 1000 + 25) * 1000));
+  const recent = await tg.invoke(accountId, new Api.messages.GetHistory({ peer: peer(), offsetId: 0, offsetDate: 0, addOffset: 0, limit: 5, maxId: 0, minId: 0, hash: bigInt.zero }));
+  const published = recent.messages.find(m => m.className === 'Message' && m.media?.className === 'MessageMediaPoll' && m.media.poll.question.text === title);
+  check(published, 'The scheduled poll was not published within its time.');
+  const runs = published.media.poll.closeDate - published.date;
+  receipt.rows.push({ row: 'scheduled_poll_published', message_id: published.id, link: 'https://t.me/' + channel.handle.slice(1) + '/' + published.id, published_at: published.date,
+    close_period: published.media.poll.closePeriod ?? null, close_date: published.media.poll.closeDate ?? null, seconds_open_after_publication: runs });
+  save(receiptPath, receipt);
+  check(Math.abs(runs - 600) <= 10, 'The timer of a scheduled poll does not run from its publication: it is open for ' + runs + ' seconds after it.');
   }
 
   storage.users.update(userId, { managedWrites: hadWrites });
-  receipt.stage = 'verified';
+  check(!receipt.refused_by_guard, 'The harness refused a request: ' + JSON.stringify(receipt.refused_by_guard));
+  // A run that published nothing has verified nothing.
+  receipt.stage = only === 'limits' ? 'limits_read' : 'verified';
   save(receiptPath, receipt);
 } catch (error) {
   receipt.failed_at = receipt.stage;

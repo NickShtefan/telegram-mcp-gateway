@@ -17,8 +17,10 @@ import { entityOf, parseSpans, type Span } from './postEntities.js';
 import type { SendOutcome, SendService } from './send.js';
 import { compileMarkup, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
 import { allowsCaption, describeMedia, mediaSpec, named, uploadMinutes } from './sendMedia.js';
-import { albumPresentations, AUTO_DEDUPE_MS, autoKey, idempotencyLookups, MAX_TEXT_CONTENT, planDigest, planMessages, requestFingerprint, resolveSchedule, retainedSince,
-  SEND_CONTRACT, SEND_INTENT, type AlbumPlan, type MediaPlan, type MediaSpec, type PrepareRequest, type SendPlan, type TextPlan } from './sendPayload.js';
+import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, labelProblem, MAX_TEXT_CONTENT, planDigest, planMessages, requestFingerprint, resolveMoment,
+  resolveSchedule, retainedSince, SEND_CONTRACT, SEND_INTENT, specialKinds, type AlbumPlan, type ContactSpec, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
+  type PrepareRequest, type SendPlan, type SpecialPlan, type TextPlan } from './sendPayload.js';
+import { describeSpecial, span, specialTexts, timedFrom } from './sendSpecial.js';
 import { httpUrl, readCard, sameCardUrl, type Size } from './webPreview.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
@@ -201,6 +203,12 @@ export class SendPlans {
   /** The texts of the messages a request creates, in order: one, or the caption of each album item. */
   private drafts(input: PrepareInput): Draft[] {
     const { content, request } = input;
+    if ((specialKinds as readonly string[]).includes(request.kind!)) {
+      // The question of a poll is its text and is taken as written; the other kinds carry no text at all.
+      if (request.kind !== 'poll') { if (content !== undefined && content !== '') invalid(`A ${request.kind} carries no text. Omit content.`); }
+      else if (content === undefined || content.trim() === '') invalid('op=prepare with a poll needs "content": the question.');
+      return [{ text: '', spans: [], notes: [] }];
+    }
     if (request.kind !== 'album') return [this.compose(content, request, request.entities, 'request_json.entities', request.kind === 'media')];
     if (content !== undefined && content !== '' && request.album![0]!.caption !== undefined) {
       invalid('"content" is the caption of the first album item. Give that caption either in content or in the item, not in both.');
@@ -246,7 +254,7 @@ export class SendPlans {
     const messages = planMessages(plan);
     const options = [
       ...(plan.kind === 'text' ? [plan.link_preview ? `link preview ${plan.link_preview.url} (${plan.link_preview.position}${plan.link_preview.size === 'auto' ? '' : ', ' + plan.link_preview.size})` : 'link preview off']
-        : [plan.caption_above ? 'caption above the attachment' : 'caption below the attachment']),
+        : plan.kind === 'media' || plan.kind === 'album' ? [plan.caption_above ? 'caption above the attachment' : 'caption below the attachment'] : []),
       ...(plan.reply_to !== null ? [`reply to message ${plan.reply_to}`] : []), ...(plan.topic !== null ? [`forum topic ${plan.topic}`] : []),
       ...(plan.silent ? ['silent'] : []), ...(plan.clear_draft ? ['clears the chat draft'] : []),
       ...(plan.verify === 'receipt_only' ? ['no read-back (receipt only)'] : []),
@@ -255,7 +263,11 @@ export class SendPlans {
     const files = plan.kind === 'album' ? 'files' : 'file';
     // Markers the text cannot contain: they are chosen after the text was written.
     const mark = randomBytes(3).toString('hex');
-    const result = plan.kind === 'album' ? `1 album of ${messages.length} messages, each with its own ID` : `1 message${plan.kind === 'media' ? ' with 1 attachment' : ''}`;
+    const special = plan.kind === 'poll' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' ? plan : null;
+    // The vCard of a contact is free text that is sent as written: it is shown in full, like a caption.
+    const vcard = special?.kind === 'contact' && special.contact.vcard !== '' ? special.contact.vcard : null;
+    const result = plan.kind === 'album' ? `1 album of ${messages.length} messages, each with its own ID`
+      : `1 message${plan.kind === 'media' ? ' with 1 attachment' : special ? ` with a ${special.kind === 'poll' && special.poll.quiz ? 'quiz' : special.kind}` : ''}`;
     const queued = plan.kind === 'album' ? `${messages.length} entries in the Telegram schedule queue, published together as one album at that time`
       : '1 entry in the Telegram schedule queue, published at that time';
     const uploaded = `uploaded to Telegram only after confirmation${
@@ -273,16 +285,21 @@ export class SendPlans {
         : `When: scheduled for ${utc(plan.schedule_at)} UTC${hostTime(plan.schedule_at)}. Result: ${queued}.`,
       ...(plan.kind === 'media' ? [`Attachment: ${describeMedia(plan.media)}. The file is ${uploaded}`] : []),
       ...(plan.kind === 'album' ? [`Attachments: ${messages.length}, shown in this order. The files are ${uploaded}`, ...plan.items.map((item, index) => `${index + 1}. ${describeMedia(item.media)}`)] : []),
-      `Options: ${options.join('; ')}.`,
+      ...(special ? describeSpecial(special, utc, special.kind === 'poll' && special.poll.solution !== null
+        ? { shown: special.poll.solution_entities.length ? renderHtml(special.poll.solution, special.poll.solution_entities) : special.poll.solution, ranges: special.poll.solution_entities.length } : null) : []),
+      `Options: ${options.length ? options.join('; ') : 'none'}.`,
       ...notes.map(note => `Note: ${note}`),
-      ...(plan.kind === 'album'
+      ...(special ? (special.kind === 'poll' ? [`Question, ${[...special.poll.question].length} characters, as it is written. It is everything between the lines <<<${mark} and ${mark}>>>:`]
+        : vcard ? [`vCard of the contact, ${[...vcard].length} characters, as it is written. It is everything between the lines <<<${mark} and ${mark}>>>:`] : [])
+        : plan.kind === 'album'
         ? [captioned.length === 0 ? 'No captions.'
           : `Captions of ${captioned.length} of ${messages.length} items. They are everything between the lines <<<${mark} and ${mark}>>>; a line "--- ${mark} item N: ... ---" opens the caption of item N and says whether it is shown with HTML tags or as it is written:`]
         : plan.kind === 'media' && text.text === '' ? ['No caption.'] : [
           `${plan.kind === 'media' ? 'Caption' : 'Text'}, ${shown(text)}. It is everything between the lines <<<${mark} and ${mark}>>>:`]),
     ].join('\n');
-    if (captioned.length === 0) return [header];
-    const body = plan.kind === 'album' ? captioned.map(({ message, index }) => `--- ${mark} item ${index + 1}: ${shown(message)} ---\n${html(message)}`).join('\n') : html(text);
+    if (special && special.kind !== 'poll' && !vcard) return [header];
+    if (!special && captioned.length === 0) return [header];
+    const body = special?.kind === 'poll' ? special.poll.question : vcard ? vcard : plan.kind === 'album' ? captioned.map(({ message, index }) => `--- ${mark} item ${index + 1}: ${shown(message)} ---\n${html(message)}`).join('\n') : html(text);
     const pieces = paginate(body, Math.max(1024, PAGE_BYTES - bytes(header)), PAGE_BYTES);
     return pieces.map((piece, index) => {
       const head = index === 0 ? header : `Preview of intent ${intentId}, page ${index + 1} of ${pieces.length}. The text continues between <<<${mark} and ${mark}>>>:`;
@@ -328,6 +345,73 @@ export class SendPlans {
     return { found: null, key: create, auto: false };
   }
 
+  /**
+   * The approved form of a poll, contact, location or dice, with what was adjusted on the way. It needs
+   * no network, so a request is recognized as a repeat by this form and not by how it was spelled.
+   */
+  private specialSpec(input: PrepareInput): { spec: PollSpec | ContactSpec | LocationSpec | string; notes: string[] } {
+    const { request } = input;
+    const notes: string[] = [];
+    const trimmed = (value: string, what: string): string => {
+      if (value.trim() !== value) notes.push(`Whitespace at the start or end of ${what} was dropped.`);
+      return value.trim();
+    };
+    if (request.kind === 'poll') {
+      const poll = request.poll!;
+      const question = trimmed(input.content!, 'the question');
+      if (/\p{Cs}/u.test(question) || question.includes('\r')) invalid('The question contains a carriage return or an unpaired UTF-16 surrogate.');
+      // The question and the answers of a poll are sent as they are written: markup in them would stay visible as characters.
+      const marked = (text: string): boolean => { try { return compileMarkup(text, 'markdown').spans.length > 0; } catch { return false; } };
+      if (marked(question)) notes.push('Markup in the question is not applied: a poll question is sent as written.');
+      const answers = poll.answers.map((answer, index) => trimmed(answer, `answer ${index + 1}`));
+      const styled = answers.flatMap((answer, index) => (marked(answer) ? [index + 1] : []));
+      if (styled.length) notes.push(`Markup in answer ${styled.join(', ')} is not applied: an answer is sent as written.`);
+      // The explanation of a quiz takes the same Markdown as a message text. An error in it says where it is.
+      let solution: ReturnType<typeof compileMarkup> | null = null;
+      if (poll.solution !== undefined) {
+        try { solution = compileMarkup(trimmed(poll.solution, 'the explanation'), 'markdown'); } catch (err) {
+          if (err instanceof GatewayError && err.code === 'INVALID_ARGUMENT') throw new GatewayError('INVALID_ARGUMENT', `request_json.poll.solution: ${err.message}`);
+          throw err;
+        }
+      }
+      if (solution && solution.text === '') invalid('request_json.poll.solution is empty.');
+      for (const note of solution?.notes ?? []) notes.push(`Explanation: ${note}`);
+      return { notes, spec: {
+        question, answers, multiple: poll.multiple === true, public_voters: poll.public_voters === true,
+        quiz: poll.correct !== undefined, correct: (poll.correct ?? []).map(index => index - 1).sort((a, b) => a - b),
+        solution: solution?.text ?? null, solution_entities: solution?.spans ?? [],
+        open_answers: poll.open_answers === true, revoting_disabled: poll.revoting_disabled === true, shuffle: poll.shuffle === true, hide_results: poll.hide_results === true,
+        subscribers_only: poll.subscribers_only === true, countries: poll.countries ?? [],
+        close_period: poll.close_in === undefined ? null : delaySeconds(poll.close_in, 'request_json.poll.close_in'),
+        close_date: poll.close_at === undefined ? null : resolveMoment(poll.close_at, 'request_json.poll.close_at'),
+      } satisfies PollSpec };
+    }
+    if (request.kind === 'contact') {
+      const contact = request.contact!;
+      for (const key of ['first_name', 'last_name'] as const) {
+        const problem = contact[key] === undefined ? null : labelProblem(contact[key]);
+        if (problem) invalid(`request_json.contact.${key} is ${problem}.`);
+      }
+      const vcard = contact.vcard ?? '';
+      if (/\p{Cs}/u.test(vcard) || /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/.test(vcard)) invalid('request_json.contact.vcard is text with line breaks, without other control characters.');
+      return { notes, spec: { phone: contact.phone.replace(/[^+0-9]/g, ''), first_name: trimmed(contact.first_name, 'the first name'),
+        last_name: contact.last_name === undefined ? '' : trimmed(contact.last_name, 'the last name'), vcard: vcard.replace(/\r\n?/g, '\n') } satisfies ContactSpec };
+    }
+    if (request.kind === 'location') {
+      const location = request.location!;
+      for (const key of ['title', 'address'] as const) {
+        const problem = location[key] === undefined ? null : labelProblem(location[key]);
+        if (problem) invalid(`request_json.location.${key} is ${problem}.`);
+      }
+      return { notes, spec: { lat: location.lat, lon: location.lon, accuracy: location.accuracy ?? null,
+        title: location.title === undefined ? null : trimmed(location.title, 'the title'), address: location.address === undefined ? null : trimmed(location.address, 'the address'),
+        live_period: location.live_for === undefined ? null : delaySeconds(location.live_for, 'request_json.location.live_for'), heading: location.heading ?? null,
+        proximity_radius: location.proximity_radius ?? null } satisfies LocationSpec };
+    }
+    // Two spellings of one emoji, with or without its variation selector, are one dice.
+    return { notes, spec: request.dice!.trim().replace(/\uFE0F/g, '') };
+  }
+
   /** The attachments of an album form one group Telegram accepts, or the reason they do not. */
   private albumProblem(specs: MediaSpec[]): string | null {
     const rule = 'An album takes photos and videos together, or only documents, or only audio files.';
@@ -354,8 +438,9 @@ export class SendPlans {
     const staged = request.kind === 'album' ? request.album!.map(item => send.asset(input.userId, input.accountId, item.media))
       : request.kind === 'media' ? [send.asset(input.userId, input.accountId, request.media!)] : [];
     const fileOf = (index: number) => ({ sha256: staged[index]!.sha256, bytes: staged[index]!.bytes, filename: staged[index]!.filename });
+    const special = (specialKinds as readonly string[]).includes(request.kind!) ? this.specialSpec(input) : null;
     const fingerprint = requestFingerprint({ account: input.accountId, telegramUserId, chat: chat.peerKey, request,
-      text: request.kind === 'album' ? '' : drafts[0]!.text, entities: request.kind === 'album' ? [] : drafts[0]!.spans,
+      text: request.kind === 'album' ? '' : drafts[0]!.text, entities: request.kind === 'album' ? [] : drafts[0]!.spans, ...(special ? { special: special.spec } : {}),
       ...(request.kind === 'media' ? { file: fileOf(0) } : {}),
       ...(request.kind === 'album' ? { album: drafts.map((draft, index) => ({ file: fileOf(index), text: draft.text, entities: draft.spans })) } : {}) });
 
@@ -394,7 +479,15 @@ export class SendPlans {
       verify: request.verify ?? 'required', max_stars: 0,
     } as const;
     const single = { text: drafts[0]!.text, entities: drafts[0]!.spans };
-    const plan: SendPlan = request.kind === 'album'
+    const whole = { ...common, ...single };
+    // The dice goes out in the spelling Telegram lists for the account. The limits read for that serve the checks below.
+    const listed = request.kind === 'dice' ? await send.listedDice(whole, special!.spec as string) : null;
+    const plan: SendPlan = special
+      ? (request.kind === 'poll' ? { ...whole, kind: 'poll', poll: timedFrom(special.spec as PollSpec, common.schedule_at) }
+        : request.kind === 'contact' ? { ...whole, kind: 'contact', contact: special.spec as ContactSpec }
+          : request.kind === 'location' ? { ...whole, kind: 'location', location: special.spec as LocationSpec }
+            : { ...whole, kind: 'dice', dice: listed!.dice }) satisfies SpecialPlan
+      : request.kind === 'album'
       ? { ...common, kind: 'album', caption_above: request.caption_above === true,
         items: specs.map((spec, index) => ({ media: spec, text: drafts[index]!.text, entities: drafts[index]!.spans })) } satisfies AlbumPlan
       : request.kind === 'media' ? { ...common, ...single, kind: 'media', media: specs[0]!, caption_above: request.caption_above === true } satisfies MediaPlan
@@ -408,10 +501,18 @@ export class SendPlans {
         invalid(`The upload of ${specs.length > 1 ? 'these files' : 'this file'} takes about ${minutes} minutes after confirmation. Schedule the message at least ${Math.ceil(needed / 60) + 1} minutes ahead.`);
       }
     }
-    const notes = [...drafts.flatMap(draft => draft.notes), ...attachments.flatMap((attachment, index) => (specs.length > 1 ? attachment.notes.map(note => `Item ${index + 1}: ${note}`) : attachment.notes))];
+    const notes = [...drafts.flatMap(draft => draft.notes), ...(special?.notes ?? []), ...attachments.flatMap((attachment, index) => (specs.length > 1 ? attachment.notes.map(note => `Item ${index + 1}: ${note}`) : attachment.notes))];
     for (const [index, spec] of specs.entries()) {
       const hidden = describeHidden([spec.filename, spec.title ?? '', spec.performer ?? ''].join(''));
       if (hidden) notes.push(`${specs.length > 1 ? `Item ${index + 1}: in` : 'In'} the file name or audio tags: ${hidden}`);
+    }
+    if (plan.kind === 'poll' && plan.schedule_at !== null && (special!.spec as PollSpec).close_period !== null) {
+      notes.push(`close_in runs from the publication of a scheduled poll: it closes ${span((special!.spec as PollSpec).close_period!)} after ${utc(plan.schedule_at)} UTC.`);
+    }
+    if (plan.kind === 'poll' || plan.kind === 'contact' || plan.kind === 'location') {
+      // Invisible characters in a question, an answer, a name or an address are named, as they are for a text.
+      const hidden = describeHidden(specialTexts(plan).join(''));
+      if (hidden) notes.push(hidden);
     }
     if (plan.kind === 'album') {
       // Where a caption shows depends on how many items carry one: say so before the owner approves.
@@ -433,7 +534,7 @@ export class SendPlans {
         notes.push('The reply target was not checked: this profile cannot read the chat. Telegram refuses the send if it does not exist.');
       }
     }
-    await send.preflight(input.userId, plan, 'prepare');
+    await send.preflight(input.userId, plan, 'prepare', listed?.limits);
 
     const digest = planDigest(plan);
     const now = this.deps.now();
@@ -701,7 +802,7 @@ export function describeOutcome(state: IntentState, result: Record<string, unkno
       : r.reason === 'receipt_only' ? 'read-back was not requested (receipt only)' : typeof r.reason === 'string' ? r.reason.replace(/\.$/, '') : '';
   if (state === 'verified') {
     return ids ? `verified. Album of ${ids.length} messages ${ids.join(', ')}${link} was read back and matches the approved plan.`
-      : `verified. Message ${id}${link} was read back and matches the approved plan.`;
+      : `verified. Message ${id}${link} was read back and matches the approved plan.${typeof r.dice_value === 'number' ? ` The dice shows ${r.dice_value}.` : ''}`;
   }
   if (state === 'scheduled_verified') {
     const date = Number(r.schedule_date);
@@ -720,7 +821,8 @@ export function describeOutcome(state: IntentState, result: Record<string, unkno
   }
   if (state === 'acknowledged_unverified') {
     const what = ids ? `${r.namespace === 'scheduled' ? 'queue entries' : 'messages'} ${ids.join(', ')}` : `${r.namespace === 'scheduled' ? 'queue entry' : 'message'} ${id ?? '(no ID returned)'}`;
-    return `acknowledged_unverified. Telegram accepted ${what}${link}; ${why || 'no read-back yet'}. Do not send it again.`;
+    // The value a dice rolled is known from Telegram's acknowledgement also when the message was not read back.
+    return `acknowledged_unverified. Telegram accepted ${what}${link}; ${why || 'no read-back yet'}. Do not send it again.${typeof r.dice_value === 'number' ? ` The dice shows ${r.dice_value}.` : ''}`;
   }
   if (state === 'unknown') return `unknown. ${String(r.message ?? '')} Check the chat before preparing this content again; the gateway will not resend it.`;
   if (state === 'not_sent') {
