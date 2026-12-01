@@ -144,7 +144,8 @@ const NESTED_KEYS: Record<string, string[]> = {};
 function check<T extends z.ZodType>(schema: T, data: unknown, what: string): z.infer<T> {
   const result = schema.safeParse(data);
   if (result.success) return result.data;
-  const issue = result.error.issues[0]!;
+  // An unknown key is usually the cause of a missing one ("options" written for "answers"): it is named first.
+  const issue = result.error.issues.find(item => item.code === 'unrecognized_keys') ?? result.error.issues[0]!;
   const path = issue.path.length ? `${what}.${issue.path.join('.')}` : what;
   if (issue.code === 'unrecognized_keys') {
     // The keys that exist at the place of the unknown one: of the request, or of an album item.
@@ -312,9 +313,8 @@ function checkSpecial(request: PrepareRequest, kind: SpecialKind): PrepareReques
     } else if (poll.solution !== undefined) {
       invalid('request_json.poll.solution explains the correct answer of a quiz: add "correct", for example [1].');
     }
-    // Telegram lets voters add answers only where their names show, and never to a quiz (ANONYMOUS_OPEN_INVALID; Bot API, allow_adding_options).
+    // Voters add no answers to a quiz (Bot API, allow_adding_options). That they need public voters depends on the chat and is judged there.
     if (poll.open_answers === true && poll.correct) invalid('request_json.poll.open_answers does not apply to a quiz. Omit it, or omit "correct".');
-    if (poll.open_answers === true && poll.public_voters !== true) invalid('request_json.poll.open_answers needs "public_voters":true: voters cannot add answers to an anonymous poll.');
     if (poll.close_in !== undefined && poll.close_at !== undefined) invalid('request_json.poll takes one of "close_in" (a delay such as "1h") or "close_at" (a date-time), not both.');
     if (poll.countries && new Set(poll.countries).size !== poll.countries.length) invalid('request_json.poll.countries names a country twice.');
   }

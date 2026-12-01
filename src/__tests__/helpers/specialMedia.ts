@@ -19,7 +19,8 @@ export function storedSpecial(media: any, now: number, rolled = 4): Api.TypeMess
         answers: poll.answers.map((answer, index) => new Api.PollAnswer({ text: new Api.TextWithEntities({ text: answer.text.text, entities: [] }), option: Buffer.from(String(index)) })),
         publicVoters: flag(poll.publicVoters), multipleChoice: flag(poll.multipleChoice), quiz: flag(poll.quiz), openAnswers: flag(poll.openAnswers), revotingDisabled: flag(poll.revotingDisabled),
         shuffleAnswers: flag(poll.shuffleAnswers), hideResultsUntilClose: flag(poll.hideResultsUntilClose), subscribersOnly: flag(poll.subscribersOnly), countriesIso2: absent(poll.countriesIso2),
-        closePeriod: absent(poll.closePeriod), closeDate: absent(poll.closeDate ?? (poll.closePeriod ? now + poll.closePeriod : undefined)),
+        // Telegram answers a timer with both its length and its end, whichever of the two was sent.
+        closePeriod: absent(poll.closePeriod ?? (poll.closeDate ? poll.closeDate - now : undefined)), closeDate: absent(poll.closeDate ?? (poll.closePeriod ? now + poll.closePeriod : undefined)),
         creator: true, closed: false }),
       // The author of a quiz sees its key and explanation.
       results: new Api.PollResults({ solution: absent(media.solution), solutionEntities: absent(media.solutionEntities),

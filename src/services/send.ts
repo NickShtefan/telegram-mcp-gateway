@@ -124,7 +124,7 @@ export function planDifferences(plan: SinglePlan, message: Delivered, namespace:
     diff.push(...mediaDifferences(plan.media, media));
     if ((message.invertMedia === true) !== plan.caption_above) diff.push('caption_position');
   } else if (plan.kind !== 'text') {
-    diff.push(...specialDifferences(plan, media, plan.kind === 'poll' ? plan.poll.solution_entities.map(entityOf) : []));
+    diff.push(...specialDifferences(plan, media, plan.kind === 'poll' ? plan.poll.solution_entities.map(entityOf) : [], manualEntities));
   } else if (!plan.link_preview) {
     if (media && media.className !== 'MessageMediaEmpty') diff.push('link_preview');
   } else {
@@ -232,19 +232,32 @@ export class SendService {
   }
 
   /**
-   * A group may forbid polls to its members. Its creator and admins send them anyway; for a member the
-   * group's default rights and the member's own restrictions decide. A channel is covered by the posting right.
+   * Whether the account may send a poll to a group, or null where no such right exists: a private chat, and a
+   * channel, which the posting right covers. A group may forbid polls to its members. Its creator and admins send
+   * them anyway; for a member the default rights of the group and the member's own restrictions decide.
    */
-  private async assertPollRight(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord): Promise<void> {
-    if (chat.kind === 'user' || (chat.kind === 'channel' && chat.meta.broadcast === true)) return;
+  async pollRight(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord): Promise<boolean | null> {
+    if (chat.kind === 'user' || (chat.kind === 'channel' && chat.meta.broadcast === true)) return null;
     const options = { expectedTelegramUserId: plan.telegram_user_id };
+    const id = parsePeerKey(chat.peerKey).id.toString();
     const found = chat.kind === 'channel'
       ? await this.deps.tg.invoke(plan.account, new Api.channels.GetChannels({ id: [toInputChannel(chat)] }), options)
-      : await this.deps.tg.invoke(plan.account, new Api.messages.GetChats({ id: [bigInt(parsePeerKey(chat.peerKey).id.toString())] }), options);
-    const group = found.chats.find((item): item is Api.Channel | Api.Chat => item.className === 'Channel' || item.className === 'Chat');
-    if (!group || group.creator === true || group.adminRights) return;
+      : await this.deps.tg.invoke(plan.account, new Api.messages.GetChats({ id: [bigInt(id)] }), options);
+    // The reply may carry other chats, such as the supergroup a basic group became: only the one that was asked for counts.
+    const group = found.chats.find(item => item.id.toString() === id);
+    if (!group || (group.className !== 'Channel' && group.className !== 'Chat')) {
+      throw new GatewayError('WRITE_FORBIDDEN', 'Telegram does not show this group to the account, so a poll cannot be sent there.');
+    }
+    if (group.className === 'Chat' && (group.deactivated === true || group.left === true || group.migratedTo)) {
+      throw new GatewayError('WRITE_FORBIDDEN', group.migratedTo ? 'This group became a supergroup. Send the poll to the supergroup.' : 'The account is no longer in this group.');
+    }
+    if (group.creator === true || group.adminRights) return true;
     const own = group.className === 'Channel' ? group.bannedRights : undefined;
-    if (group.defaultBannedRights?.sendPolls === true || own?.sendPolls === true) {
+    return !(group.defaultBannedRights?.sendPolls === true || own?.sendPolls === true);
+  }
+
+  private async assertPollRight(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord): Promise<void> {
+    if (await this.pollRight(plan, chat) === false) {
       throw new GatewayError('WRITE_FORBIDDEN', 'This group does not let the account send polls. An admin of the group can send one, or can allow polls to its members.');
     }
   }

@@ -150,7 +150,8 @@ export async function structuredSend(ctx: ToolContext, args: SendArgs): Promise<
       ...(limits ? { media: { caption: limits.caption, uploadBytes: limits.parts * PART_BYTES, premium: limits.premium,
         stagingFileBytes: assets.policy.fileMaxBytes, stagingQuotaBytes: assets.policy.quotaBytes } }
         : kind === 'poll' || kind === 'contact' || kind === 'location' || kind === 'dice' ? {} : { textLimit: await send.textLimit(identity) }),
-      ...(special && kind === 'poll' ? { poll: { answers: special.pollAnswers, closeSeconds: special.pollClosePeriod, countries: special.pollCountries } } : {}),
+      ...(special && kind === 'poll' ? { poll: { answers: special.pollAnswers, closeSeconds: special.pollClosePeriod, countries: special.pollCountries,
+        allowed: await send.pollRight(identity, chat) } } : {}),
       ...(special && kind === 'dice' ? { dice: special.dice } : {}),
       minLeadSeconds: send.minLeadSeconds, newDialogsLeft: write.newDialogsLeft(accountId, chat),
     }));

@@ -85,7 +85,7 @@ const KINDS: Record<SendKind, string> = {
   ].join('\n'),
   dice: [
     'kind=dice: one message with an animated emoji whose value Telegram rolls when it is sent. No content. request_json key "dice" is the emoji, for example "\u{1F3B2}"; the ones this account may roll are listed with chat.',
-    'The value is not known before sending and is reported in the result as dice_value. reply_to, topic, silent, clear_draft, schedule, verify and idempotency_key work as in kind=text.',
+    'The value is not known before sending and is reported in the result as dice_value (a scheduled dice has none yet). reply_to, topic, silent, clear_draft, schedule, verify and idempotency_key work as in kind=text.',
     'Example: {"op":"prepare","chat":"@group","request_json":"{\\"dice\\":\\"\u{1F3B2}\\"}"}',
   ].join('\n'),
 };
@@ -110,7 +110,8 @@ export interface DestinationFacts {
   /** Text limit of a message, or the caption and upload limits when the reference is about media. */
   textLimit?: number;
   media?: { caption: number; uploadBytes: number; premium: boolean; stagingFileBytes: number; stagingQuotaBytes: number };
-  poll?: { answers: number; closeSeconds: number; countries: number };
+  /** A limit is null when Telegram's configuration does not hold a number for it. `allowed` is null where no right can be read in advance. */
+  poll?: { answers: number | null; closeSeconds: number | null; countries: number | null; allowed: boolean | null };
   dice?: string[];
   minLeadSeconds: number;
   newDialogsLeft: number | null;
@@ -128,7 +129,11 @@ export function destinationReference(facts: DestinationFacts): string {
       `Caption limit: ${facts.media.caption} characters (Telegram configuration of this ${facts.media.premium ? 'Premium ' : ''}account).`,
       `Upload limit: ${facts.media.uploadBytes} bytes per file (Telegram), ${facts.media.stagingFileBytes} bytes per staged file and ${facts.media.stagingQuotaBytes} bytes staged per profile (gateway owner settings).`,
     ] : []),
-    ...(facts.poll ? [`Poll limits: up to ${facts.poll.answers} answers, a closing timer of up to ${span(facts.poll.closeSeconds)}, countries to limit voters to: up to ${facts.poll.countries} (Telegram configuration of this account).`] : []),
+    ...(facts.poll ? [
+      ...(facts.poll.allowed === null ? [] : [`Polls: ${facts.poll.allowed ? 'allowed for this account' : 'refused, this group does not let the account send polls'} (Telegram group rights).`]),
+      `Poll limits: up to ${facts.poll.answers ?? 'an unknown number of'} answers, a closing timer of up to ${facts.poll.closeSeconds === null ? 'an unknown length' : span(facts.poll.closeSeconds)}, `
+        + `countries to limit voters to: up to ${facts.poll.countries ?? 'an unknown number'} (Telegram configuration of this account).`,
+    ] : []),
     ...(facts.dice ? [`Dice this account may roll: ${facts.dice.join(' ')} (Telegram configuration of this account).`] : []),
     `Scheduling: from ${facts.minLeadSeconds} seconds ahead (gateway setting) up to 367 days ahead (Telegram).`,
     ...(facts.newDialogsLeft !== null ? [`New dialogs left today for this account: ${facts.newDialogsLeft} (gateway daily limit).`] : []),

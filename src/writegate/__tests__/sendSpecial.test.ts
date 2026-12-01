@@ -9,6 +9,7 @@ import { writePrivateMode } from '../../policy/scopes.js';
 
 const CHANNEL = 500;
 const GROUP = 600;
+const BASIC = 700;
 const ALL = ['core', 'write'];
 const START = Date.UTC(2026, 10, 30, 12, 0, 0);
 const DIE = String.fromCodePoint(0x1f3b2);
@@ -46,7 +47,9 @@ function stored(media: { className: string }): Api.TypeMessageMedia {
 function deliver(req: any, change: (message: Api.Message) => void = () => undefined) {
   const id = nextId++;
   const scheduled = req.scheduleDate !== undefined;
-  const peer = req.peer.className === 'InputPeerUser' ? new Api.PeerUser({ userId: req.peer.userId }) : new Api.PeerChannel({ channelId: req.peer.channelId });
+  const peer = req.peer.className === 'InputPeerUser' ? new Api.PeerUser({ userId: req.peer.userId })
+    : req.peer.className === 'InputPeerSelf' ? new Api.PeerUser({ userId: bigInt(1001) })
+      : req.peer.className === 'InputPeerChat' ? new Api.PeerChat({ chatId: req.peer.chatId }) : new Api.PeerChannel({ channelId: req.peer.channelId });
   const broadcast = peer.className === 'PeerChannel' && peer.channelId.toString() === String(CHANNEL);
   const message = new Api.Message({ id, peerId: peer, date: scheduled ? req.scheduleDate : Math.floor(clock / 1000), message: req.message, out: true, post: broadcast, silent: req.silent,
     media: stored(req.media), ...(broadcast ? {} : { fromId: new Api.PeerUser({ userId: bigInt(1001) }) }) });
@@ -68,9 +71,11 @@ beforeEach(async () => {
   gw.config.toolsets = ALL;
   agent = await gw.client('user_a', ALL);
   const chats: Record<string, () => unknown> = {
-    fixture_channel: () => ({ peer: { className: 'PeerChannel', channelId: BigInt(CHANNEL) }, chats: [channel()], users: [] }),
+    // The reply also carries a basic group, which has no username: the gateway knows it from then on by its numeric ID.
+    fixture_channel: () => ({ peer: { className: 'PeerChannel', channelId: BigInt(CHANNEL) }, chats: [channel(), { className: 'Chat', id: BigInt(BASIC), title: 'Basic Group' }], users: [] }),
     fixture_group: () => ({ peer: { className: 'PeerChannel', channelId: BigInt(GROUP) }, chats: [group()], users: [] }),
     ann_user: () => ({ peer: { className: 'PeerUser', userId: 42n }, chats: [], users: [rawUser(42, { username: 'ann_user', firstName: 'Ann' })] }),
+    some_bot: () => ({ peer: { className: 'PeerUser', userId: 43n }, chats: [], users: [rawUser(43, { username: 'some_bot', firstName: 'Bot', bot: true })] }),
   };
   gw.tg.on('contacts.ResolveUsername', (req: { username: string }) => chats[req.username]!());
   gw.tg.on('help.GetConfig', () => ({ messageLengthMax: 4096, captionLengthMax: 1024 }));
@@ -78,6 +83,8 @@ beforeEach(async () => {
     ...config.map(e => ({ key: e.key, value: { className: 'JsonNumber', value: e.value } })),
     { key: 'emojies_send_dice', value: { className: 'JsonArray', value: dice.map(value => ({ className: 'JsonString', value })) } }] } }));
   gw.tg.on('channels.GetChannels', () => ({ chats: [{ ...group(), ...groupRights }], users: [] }));
+  gw.tg.on('messages.GetChats', () => ({ chats: [{ className: 'Chat', id: BigInt(BASIC), title: 'Basic Group', ...groupRights }], users: [] }));
+  gw.tg.on('messages.GetMessages', (req: { id: Array<{ id: number }> }) => ({ messages: req.id.flatMap(i => (posts.has(i.id) ? [posts.get(i.id)!] : [])), chats: [], users: [] }));
   gw.tg.on('users.GetUsers', () => [{ className: 'User', id: bigInt(1001), premium: false }]);
   gw.tg.on('channels.GetParticipant', () => ({ participant: { className: 'ChannelParticipantCreator' } }));
   gw.tg.on('messages.SendMedia', req => deliver(req));
@@ -210,8 +217,19 @@ describe('a poll', () => {
       [{ poll: { answers, correct: [1], solution: 'Because' + OVERRIDE + '.' } }, 'Q?', 'The explanation of a quiz takes no control characters or directional marks.'],
       [{ poll: { answers, public_voters: true } }, 'Q?', 'A poll in a channel is anonymous: Telegram shows no voters there. Omit public_voters.'],
       // Voters add answers only where their names show, so never in a channel and never to a quiz: no answer sends the model to a key the next one refuses.
-      [{ poll: { answers, open_answers: true } }, 'Q?', 'request_json.poll.open_answers needs "public_voters":true: voters cannot add answers to an anonymous poll.'],
+      [{ poll: { answers, open_answers: true } }, 'Q?', 'Voters cannot add answers to a poll in a channel: it is anonymous. Omit open_answers.'],
       [{ poll: { answers, open_answers: true, public_voters: true } }, 'Q?', 'Voters cannot add answers to a poll in a channel: it is anonymous. Omit open_answers and public_voters.'],
+      // A code that only looks like one of ISO 3166-1 is none, whatever name the runtime has for it.
+      [{ poll: { answers, countries: ['UK'] } }, 'Q?', 'request_json.poll.countries: "UK" is not a country code of ISO 3166-1, such as "DE" (the United Kingdom is "GB").'],
+      [{ poll: { answers, countries: ['EU'] } }, 'Q?', '"EU" is not a country code of ISO 3166-1'],
+      [{ poll: { answers, countries: ['SU'] } }, 'Q?', '"SU" is not a country code of ISO 3166-1'],
+      [{ poll: { answers, countries: ['XK'] } }, 'Q?', '"XK" is not a country code of ISO 3166-1'],
+      [{ poll: { answers: ['Yes', ZERO_WIDTH] } }, 'Q?', 'request_json.poll.answers.1 has no visible character.'],
+      [{ poll: { answers } }, String.fromCodePoint(0xe0041, 0xe0042), 'The question of a poll has no visible character.'],
+      // The spelling of another API: every unknown key is named at once, with the keys that exist.
+      [{ poll: { question: 'Q?', options: ['a', 'b'] } }, undefined, 'request_json.poll: unknown key "question", "options". Keys: answers, multiple, public_voters, correct, solution, open_answers, revoting_disabled, shuffle, hide_results, subscribers_only, countries, close_in, close_at. The question of a poll is the "content" of the request.'],
+      // An error in the Markdown of the explanation says that it is there, not in the question.
+      [{ poll: { answers, correct: [1], solution: '```js\nnever closed' } }, 'Q?', 'request_json.poll.solution: Markup error at line 1, column 1: This code fence is never closed'],
       [{ poll: { answers, open_answers: true, public_voters: true, correct: [1] } }, 'Q?', 'request_json.poll.open_answers does not apply to a quiz. Omit it, or omit "correct".'],
       [{ poll: { answers, votes: 1 } }, 'Q?', 'request_json.poll: unknown key "votes".'],
       [{ poll: { answers }, format: 'html' }, 'Q?', 'request_json.format does not apply to "kind":"poll".'],
@@ -226,6 +244,12 @@ describe('a poll', () => {
     expect(await refusal({ poll: { answers, subscribers_only: true }, verify: 'receipt_only' }, 'Q?', '@ann_user')).toContain('subscribers_only applies to a poll in a channel: there only those who have been subscribers for more than 24 hours vote.');
     expect(await refusal({ poll: { answers, subscribers_only: true } }, 'Q?', '@fixture_group')).toContain('subscribers_only applies to a poll in a channel');
     expect(await refusal({ poll: { answers, countries: ['DE'] } }, 'Q?', '@fixture_group')).toContain('countries applies to a poll in a channel.');
+    // In a group the names of voters can show, so the refusal asks for them.
+    expect(await refusal({ poll: { answers, open_answers: true } }, 'Q?', '@fixture_group')).toContain('request_json.poll.open_answers needs "public_voters":true: voters cannot add answers to an anonymous poll.');
+    // A byte-order mark is blank space and an invisible character at once: it is counted once.
+    expect((await prepare({ poll: { answers } }, 'a' + String.fromCharCode(0xfeff, 0xfeff) + 'b')).structured).toMatchObject({ state: 'prepared' });
+    // All 249 codes of ISO 3166-1 are countries.
+    expect((await prepare({ poll: { answers, countries: ['GB', 'AX', 'ZW', 'SS', 'BQ', 'TL'] } }, 'Countries?')).text).toContain('only voters from United Kingdom (GB), ');
     expect(callsOf('messages.Send')).toHaveLength(0);
   });
 
@@ -343,6 +367,65 @@ describe('a poll', () => {
     expect(callsOf('channels.GetChannels')).toHaveLength(before);
   });
 
+  it('reads the right to send polls for every kind of group, and says it before anything is prepared', async () => {
+    const answers = ['Yes', 'No'];
+    const ban = { className: 'ChatBannedRights', sendPolls: true };
+    const facts = async (chat: string) => (await agent.call('tg_send', { op: 'capabilities', chat, request_json: '{"kind":"poll"}' })).text;
+    groupRights = { defaultBannedRights: ban };
+    expect(await facts('@fixture_group')).toContain('Polls: refused, this group does not let the account send polls (Telegram group rights).');
+    groupRights = {};
+    expect(await facts('@fixture_group')).toContain('Polls: allowed for this account (Telegram group rights).');
+    // A channel is covered by its posting right.
+    expect(await facts('@fixture_channel')).not.toContain('Polls:');
+
+    // A basic group has no username; its rights are read with another call.
+    const basic = String(-BASIC);
+    groupRights = { defaultBannedRights: ban };
+    expect(await refusal({ poll: { answers } }, 'Basic?', basic)).toContain('This group does not let the account send polls.');
+    expect(callsOf('messages.GetChats')).toHaveLength(1);
+    groupRights = { defaultBannedRights: ban, creator: true };
+    const allowed = await prepare({ poll: { answers, public_voters: true, open_answers: true } }, 'Basic, as its creator?', basic);
+    expect(allowed.isError, allowed.text).toBe(false);
+    expect((await confirm(allowed)).structured).toMatchObject({ state: 'verified', differences: [] });
+    groupRights = { deactivated: true, migratedTo: { className: 'InputChannel', channelId: bigInt(900), accessHash: bigInt(1) } };
+    expect(await refusal({ poll: { answers } }, 'Upgraded?', basic)).toContain('This group became a supergroup. Send the poll to the supergroup.');
+    groupRights = { left: true };
+    expect(await refusal({ poll: { answers } }, 'Left?', basic)).toContain('The account is no longer in this group.');
+
+    // A reply that does not show the group, or shows another chat first, decides nothing in favour of the poll.
+    groupRights = {};
+    gw.tg.on('channels.GetChannels', () => ({ chats: [], users: [] }));
+    expect(await refusal({ poll: { answers } }, 'Not shown?', '@fixture_group')).toContain('Telegram does not show this group to the account, so a poll cannot be sent there.');
+    gw.tg.on('channels.GetChannels', () => ({ chats: [{ className: 'ChannelForbidden', id: BigInt(GROUP), accessHash: 1n, title: 'Hidden', megagroup: true }], users: [] }));
+    expect(await refusal({ poll: { answers } }, 'Forbidden?', '@fixture_group')).toContain('Telegram does not show this group to the account');
+    gw.tg.on('channels.GetChannels', () => ({ chats: [{ ...rawChannel(601, { megagroup: true, broadcast: false }), creator: true }, { ...group(), defaultBannedRights: ban }], users: [] }));
+    expect(await refusal({ poll: { answers } }, 'Another chat first?', '@fixture_group')).toContain('This group does not let the account send polls.');
+    // A lookup that fails keeps its code and its wait.
+    gw.tg.on('channels.GetChannels', () => { throw new GatewayError('FLOOD_WAIT', 'Telegram asks to wait 20 seconds.', { retryAfter: 20 }); });
+    const waiting = await prepare({ poll: { answers } }, 'Wait?', '@fixture_group');
+    expect(waiting.isError).toBe(true);
+    expect(waiting.text).toContain('FLOOD_WAIT');
+    expect(waiting.text).toContain('retry_after: 20');
+  });
+
+  it('leaves a poll in a private chat to Telegram and explains its refusal', async () => {
+    writePrivateMode(gw.storage, 'user_a', 'agent', 'open');
+    const answers = ['Yes', 'No'];
+    const lookups = () => callsOf('channels.GetChannels').length + callsOf('messages.GetChats').length;
+    for (const chat of ['@ann_user', '@some_bot']) {
+      const reply = await prepare({ poll: { answers }, verify: 'receipt_only' }, `A poll for ${chat}?`, chat);
+      expect(reply.isError, reply.text).toBe(false);
+      expect(reply.text).toContain('Result: 1 message with a poll.');
+    }
+    // No right exists to read for a person, and no fact about one is claimed.
+    expect(lookups()).toBe(0);
+    expect((await agent.call('tg_send', { op: 'capabilities', chat: '@ann_user', request_json: '{"kind":"poll"}' })).text).not.toContain('Polls:');
+    const reply = await prepare({ poll: { answers }, verify: 'receipt_only' }, 'Refused by Telegram?', '@ann_user');
+    gw.tg.on('messages.SendMedia', () => { throw new GatewayError('TELEGRAM_ERROR', 'Telegram refused: MEDIA_INVALID', { telegramCode: 'MEDIA_INVALID' }); });
+    expect((await confirm(reply)).text).toContain('Nothing was sent: Telegram does not accept this poll, contact, location or dice in this chat. (Telegram: MEDIA_INVALID)');
+    expect(sendStore().get(intentOf(reply))).toMatchObject({ state: 'not_sent' });
+  });
+
   it('compares what only the delivered poll can show', async () => {
     // Voters may add answers to a poll that lets them: the approved ones still come first.
     const added = (message: Api.Message) => {
@@ -369,6 +452,21 @@ describe('a poll', () => {
       results.solution = null; results.solutionEntities = null; results.results = null;
     }));
     expect((await confirm(await prepare({ poll: quiz }, 'Key not returned?'))).structured).toMatchObject({ state: 'verified', differences: [] });
+    // Results that mark no answer do not show the key: that is "not returned", not "wrong".
+    gw.tg.on('messages.SendMedia', req => deliver(req, message => {
+      for (const voters of (message.media as Api.MessageMediaPoll).results.results ?? []) voters.correct = false;
+    }));
+    expect((await confirm(await prepare({ poll: quiz }, 'Key not shown?'))).structured).toMatchObject({ state: 'verified', differences: [] });
+    // A link Telegram marks by itself in the explanation is not formatting of the author; a range of an unknown kind is a difference.
+    const linked = { answers: ['3', '4'], correct: [2], solution: 'See https://example.org/why' };
+    gw.tg.on('messages.SendMedia', req => deliver(req, message => {
+      (message.media as Api.MessageMediaPoll).results.solutionEntities = [new Api.MessageEntityUrl({ offset: 4, length: 23 })];
+    }));
+    expect((await confirm(await prepare({ poll: linked }, 'Automatic link?'))).structured).toMatchObject({ state: 'verified', differences: [] });
+    gw.tg.on('messages.SendMedia', req => deliver(req, message => {
+      (message.media as Api.MessageMediaPoll).results.solutionEntities = [new Api.MessageEntityBold({ offset: 0, length: 3 })];
+    }));
+    expect((await confirm(await prepare({ poll: linked }, 'Bold added?'))).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['solution_formatting'] });
   });
 });
 
@@ -377,13 +475,18 @@ describe('a contact, a location and a dice', () => {
     const reply = await prepare({ contact: { phone: '+1 (555) 010-0', first_name: ' Ann ', last_name: 'Lee' } }, undefined, '@fixture_group');
     expect(reply.isError, reply.text).toBe(false);
     expect(reply.text).toContain('Result: 1 message with a contact.');
-    expect(reply.text).toContain('Contact: "Ann Lee", phone +15550100. The message shares these details as written.');
+    expect(reply.text).toContain('Contact: first name "Ann", last name "Lee", phone +15550100. The message shares these details as written.');
+    expect(reply.text).toContain('Note: Whitespace at the start or end of the first name was dropped.');
     expect(reply.text).toContain('Options: none.');
     expect(reply.text).not.toContain('<<<');
     expect((await confirm(reply)).structured).toMatchObject({ state: 'verified', differences: [] });
     expect(sent().media).toMatchObject({ className: 'InputMediaContact', phoneNumber: '+15550100', firstName: 'Ann', lastName: 'Lee', vcard: '' });
     // The same contact spelled another way is the same request.
     expect((await prepare({ contact: { phone: '+15550100', first_name: 'Ann', last_name: ' Lee' } }, undefined, '@fixture_group')).text).toContain('Nothing new was prepared');
+    // Another contact does not look like this one: the two names are shown apart.
+    const joined = await prepare({ contact: { phone: '+15550100', first_name: 'Ann Lee' } }, undefined, '@fixture_group');
+    expect(joined.text).toContain('Contact: first name "Ann Lee", no last name, phone +15550100.');
+    expect(await refusal({ contact: { phone: '+15550100', first_name: ZERO_WIDTH } }, undefined, '@fixture_group')).toContain('request_json.contact.first_name has no visible character.');
     for (const [request, message] of [
       [{ contact: { phone: 'call me', first_name: 'Ann' } }, 'request_json.contact.phone: expected a phone number in international form with its plus sign, such as "+15550100".'],
       [{ contact: { phone: '15550100', first_name: 'Ann' } }, 'request_json.contact.phone: expected a phone number in international form with its plus sign'],
@@ -431,6 +534,8 @@ describe('a contact, a location and a dice', () => {
     expect((await confirm(await prepare({ location: { lat: 59.9343, lon: 30.3351 } }))).structured).toMatchObject({ state: 'verified', differences: [] });
     gw.tg.on('messages.SendMedia', req => deliver(req, moved(8)));
     expect((await confirm(await prepare({ location: { lat: 59.9343, lon: 30.3351, accuracy: 10 } }))).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['coordinates'] });
+    gw.tg.on('messages.SendMedia', req => deliver(req, message => { (message.media as Api.MessageMediaGeo).geo = new Api.GeoPointEmpty(); }));
+    expect((await confirm(await prepare({ location: { lat: 10, lon: 20 } }))).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['coordinates'] });
     // The accuracy radius is compared on its own.
     gw.tg.on('messages.SendMedia', req => deliver(req, message => { ((message.media as Api.MessageMediaGeo).geo as Api.GeoPoint).accuracyRadius = 1500; }));
     expect((await confirm(await prepare({ location: { lat: 35.6762, lon: 139.6503, accuracy: 10 } }))).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['accuracy'] });
@@ -461,7 +566,7 @@ describe('a contact, a location and a dice', () => {
     const card = lines.join('\n');
     const reply = await prepare({ contact: { phone: '+15550100', first_name: 'Ann', vcard: written } }, undefined, '@fixture_group');
     expect(reply.isError, reply.text).toBe(false);
-    expect(reply.text).toContain('Contact: "Ann", phone +15550100. The message shares these details as written, with the vCard shown below.');
+    expect(reply.text).toContain('Contact: first name "Ann", no last name, phone +15550100. The message shares these details as written, with the vCard shown below.');
     expect(reply.text).toContain(`vCard of the contact, ${card.length} characters, as it is written. It is everything between the lines <<<`);
     // Everything the message would carry stands in the preview, as it is written.
     expect(/<<<([0-9a-f]{6})\n([\s\S]*)\n\1>>>/.exec(reply.text)![2]).toBe(card);
@@ -489,10 +594,17 @@ describe('a contact, a location and a dice', () => {
     expect((await prepare({ location: { lat: 1, lon: 2, title: 'Office' + ZERO_WIDTH, address: ZERO_WIDTH + '1 Main Street' } })).text).toContain(note(2));
     expect((await prepare({ poll: { answers: ['Yes', 'No'] } }, 'Nothing hidden?')).text).not.toContain('Invisible characters');
     // What was changed before the preview is said: blank space dropped, and markup a question does not take.
-    const changed = await prepare({ poll: { answers: ['Yes ', 'No'] } }, ' Is it **bold**? ');
+    const changed = await prepare({ poll: { answers: ['Yes ', '**No**', '_Maybe_'], correct: [1], solution: ' Because. ' } }, ' Is it **bold**? ');
     expect(changed.text).toContain('Note: Whitespace at the start or end of the question was dropped.');
     expect(changed.text).toContain('Note: Whitespace at the start or end of answer 1 was dropped.');
+    expect(changed.text).toContain('Note: Whitespace at the start or end of the explanation was dropped.');
     expect(changed.text).toContain('Note: Markup in the question is not applied: a poll question is sent as written.');
+    expect(changed.text).toContain('Note: Markup in answer 2, 3 is not applied: an answer is sent as written.');
+    expect(changed.text).toContain('Answers, 3: 1. "Yes"  2. "**No**"  3. "_Maybe_"');
+    const venue = await prepare({ location: { lat: 3, lon: 4, title: ' Office ', address: '1 Main Street ' } });
+    expect(venue.text).toContain('Note: Whitespace at the start or end of the title was dropped.');
+    expect(venue.text).toContain('Note: Whitespace at the start or end of the address was dropped.');
+    expect(await refusal({ location: { lat: 3, lon: 4, title: ZERO_WIDTH, address: 'x' } })).toContain('request_json.location.title has no visible character.');
     expect(changed.text).toMatch(/<<<([0-9a-f]{6})\nIs it \*\*bold\*\*\?\n\1>>>/);
   });
 
@@ -528,6 +640,7 @@ describe('a contact, a location and a dice', () => {
     gw.tg.on('messages.SendMedia', req => deliver(req));
     const receipt = await confirm(await prepare({ dice: DIE, verify: 'receipt_only' }, undefined, '@fixture_group'));
     expect(receipt.structured).toMatchObject({ state: 'acknowledged_unverified', dice_value: 4 });
+    expect(receipt.text).toContain('read-back was not requested (receipt only). Do not send it again. The dice shows 4.');
     expect(callsOf('channels.GetMessages').filter(call => (call.request as { id: Array<{ id: number }> }).id.some(item => item.id === receipt.structured!.message_id))).toHaveLength(0);
     // A queued dice has not rolled yet.
     const queued = await confirm(await prepare({ dice: DIE, schedule: { in: '3h' } }, undefined, '@fixture_group'));
@@ -556,15 +669,17 @@ describe('a contact, a location and a dice', () => {
   });
 
   it('passes on a refusal of the configuration only to the kinds that need it, and explains what Telegram refuses', async () => {
-    const appConfig = gw.tg.calls.length;
     gw.tg.on('help.GetAppConfig', () => { throw new GatewayError('FLOOD_WAIT', 'Telegram asks to wait 30 seconds.', { retryAfter: 30 }); });
     const waiting = await prepare({ poll: { answers: ['Yes', 'No'] } }, 'Q?');
     expect(waiting.isError).toBe(true);
     expect(waiting.text).toContain('FLOOD_WAIT');
+    expect(waiting.text).toContain('retry_after: 30');
     expect((await prepare({ dice: DIE }, undefined, '@fixture_group')).text).toContain('FLOOD_WAIT');
+    expect(callsOf('help.GetAppConfig')).toHaveLength(2);
+    // A contact and a location never ask for the configuration.
     expect((await prepare({ location: { lat: 1, lon: 2 } })).structured).toMatchObject({ state: 'prepared' });
     expect((await prepare({ contact: { phone: '+15550100', first_name: 'Ann' } })).structured).toMatchObject({ state: 'prepared' });
-    expect(gw.tg.calls.length).toBeGreaterThan(appConfig);
+    expect(callsOf('help.GetAppConfig')).toHaveLength(2);
 
     const cases: Array<[Record<string, unknown>, string | undefined, string, string]> = [
       [{ poll: { answers: ['Yes', 'No'] } }, 'One?', 'CHAT_SEND_POLL_FORBIDDEN', 'This chat does not let the account send polls.'],
@@ -591,9 +706,20 @@ describe('a contact, a location and a dice', () => {
     // Without the keys in the configuration the documented defaults of Telegram apply: ten answers and a timer of ten minutes.
     expect(await refusal({ poll: { answers: Array.from({ length: 11 }, (_, i) => `a${i}`) } }, 'Defaults?')).toContain('This account may give a poll up to 10 answers; the request has 11.');
     expect(await refusal({ poll: { answers: ['Yes', 'No'], close_in: '11m' } }, 'Defaults?')).toContain('between 5 seconds and 10 min after it is sent; this one would close after 11 min.');
-    // A limit that is not a number refuses the poll it would bound, and nothing else.
-    gw.tg.on('help.GetAppConfig', () => ({ className: 'help.AppConfig', hash: 0, config: { className: 'JsonObject', value: [{ key: 'poll_close_period_max', value: { className: 'JsonNumber', value: 1.5 } }] } }));
-    expect(await refusal({ poll: { answers: ['Yes', 'No'] } }, 'Malformed?')).toContain('poll_close_period_max');
+    // A limit that is not a number refuses the request that depends on it, and nothing else.
+    const malformed = (key: string) => gw.tg.on('help.GetAppConfig', () => ({ className: 'help.AppConfig', hash: 0, config: { className: 'JsonObject', value: [{ key, value: { className: 'JsonNumber', value: 1.5 } }] } }));
+    malformed('poll_close_period_max');
+    expect(await refusal({ poll: { answers: ['Yes', 'No'], close_in: '5m' } }, 'With a timer?')).toContain('Invalid Telegram configuration for poll_close_period_max.');
+    expect((await prepare({ poll: { answers: ['Yes', 'No'] } }, 'Without a timer?')).structured).toMatchObject({ state: 'prepared' });
+    expect((await prepare({ dice: DIE }, undefined, '@fixture_group')).structured).toMatchObject({ state: 'prepared' });
+    expect((await agent.call('tg_send', { op: 'capabilities', chat: '@fixture_group', request_json: '{"kind":"dice"}' })).text).toContain('Dice this account may roll:');
+    expect((await agent.call('tg_send', { op: 'capabilities', chat: '@fixture_channel', request_json: '{"kind":"poll"}' })).text)
+      .toContain('Poll limits: up to 10 answers, a closing timer of up to an unknown length, countries to limit voters to: up to 12 (Telegram configuration of this account).');
+    malformed('poll_countries_max');
+    expect(await refusal({ poll: { answers: ['Yes', 'No'], countries: ['DE'] } }, 'With countries?')).toContain('Invalid Telegram configuration for poll_countries_max.');
+    expect((await prepare({ poll: { answers: ['Yes', 'No'], close_in: '5m' } }, 'No countries?')).structured).toMatchObject({ state: 'prepared' });
+    malformed('poll_answers_max');
+    expect(await refusal({ poll: { answers: ['Yes', 'No'] } }, 'Any poll?')).toContain('Invalid Telegram configuration for poll_answers_max.');
     expect((await prepare({ location: { lat: 7, lon: 8 } })).structured).toMatchObject({ state: 'prepared' });
   });
 

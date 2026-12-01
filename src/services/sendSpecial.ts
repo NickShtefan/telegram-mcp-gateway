@@ -16,11 +16,18 @@ function invalid(message: string): never { throw new GatewayError('INVALID_ARGUM
 
 /** Limits of polls and the dice the account may roll, from Telegram's configuration for it. */
 export interface SpecialLimits {
-  pollAnswers: number;
+  /** A limit is null when Telegram's configuration holds something else than a number for it. */
+  pollAnswers: number | null;
   /** Longest time, in seconds, a poll may stay open by a timer. */
-  pollClosePeriod: number;
-  pollCountries: number;
+  pollClosePeriod: number | null;
+  pollCountries: number | null;
   dice: string[];
+}
+
+/** A limit the request depends on. A malformed one refuses only the requests that need it. */
+function known(limit: number | null, key: string): number {
+  if (limit === null) throw new GatewayError('UNAVAILABLE', `Invalid Telegram configuration for ${key}.`);
+  return limit;
 }
 
 /** A user account writes a poll question of up to 255 characters and answers of up to 100 (TDLib `inputMessagePoll`). */
@@ -60,11 +67,29 @@ export function span(seconds: number): string {
   return parts.join(' ');
 }
 
-/** The English name of a country code, or null when the code names no country. Telegram reads "FT" as the anonymous numbers it sells. */
+/** The two-letter codes of ISO 3166-1. Codes that only look like one ("UK", "EU", "SU") are none. */
+const ISO_3166_1 = new Set(('AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ '
+  + 'CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR '
+  + 'GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP '
+  + 'KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ '
+  + 'NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW '
+  + 'SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ '
+  + 'UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW').split(' '));
+
+/**
+ * How a country code is shown, or null when it is no code of ISO 3166-1. Telegram reads "FT" as the
+ * anonymous numbers it sells. The English name is a courtesy of the runtime; without one the code stands alone.
+ */
 function country(code: string): string | null {
-  if (code === 'FT') return 'anonymous numbers';
+  if (code === 'FT') return 'anonymous numbers (FT)';
+  if (!ISO_3166_1.has(code)) return null;
   const name = new Intl.DisplayNames(['en'], { type: 'region', fallback: 'none' }).of(code);
-  return name && name !== 'Unknown Region' ? name : null;
+  return name ? `${name} (${code})` : code;
+}
+
+/** Whether a text shows nothing: only blank space and characters that are not displayed. */
+export function blank(text: string): boolean {
+  return [...text].every(character => /\s/u.test(character) || hidingCharacters(character).length > 0);
 }
 
 /** The spelling of a dice emoji Telegram lists for the account, or null when it rolls none like it. */
@@ -82,14 +107,25 @@ export function checkSpecial(plan: SpecialPlan, limits: SpecialLimits | null, ch
     const length = [...poll.question].length;
     if (length === 0 || length > POLL_QUESTION_MAX) invalid(`The question of a poll is 1 to ${POLL_QUESTION_MAX} characters; this one has ${length}.`);
     if (DISGUISING_TEXT.test(poll.question)) invalid('The question of a poll takes no control characters or directional marks.');
-    if (poll.question.replace(/\s/g, '').length === hidingCharacters(poll.question).length) invalid('The question of a poll has no visible character.');
-    if (limits && poll.answers.length > limits.pollAnswers) invalid(`This account may give a poll up to ${limits.pollAnswers} answers; the request has ${poll.answers.length}.`);
-    if (limits && poll.countries.length > limits.pollCountries) invalid(`A poll may be limited to at most ${limits.pollCountries} ${limits.pollCountries === 1 ? 'country' : 'countries'}; the request names ${poll.countries.length}.`);
+    if (blank(poll.question)) invalid('The question of a poll has no visible character.');
+    const empty = poll.answers.findIndex(blank);
+    if (empty >= 0) invalid(`request_json.poll.answers.${empty} has no visible character.`);
+    if (limits) {
+      const most = known(limits.pollAnswers, 'poll_answers_max');
+      if (poll.answers.length > most) invalid(`This account may give a poll up to ${most} answers; the request has ${poll.answers.length}.`);
+    }
+    if (limits && poll.countries.length) {
+      const most = known(limits.pollCountries, 'poll_countries_max');
+      if (poll.countries.length > most) invalid(`A poll may be limited to at most ${most} ${most === 1 ? 'country' : 'countries'}; the request names ${poll.countries.length}.`);
+    }
     const unknown = poll.countries.find(code => country(code) === null);
-    if (unknown) invalid(`request_json.poll.countries: "${unknown}" is not a country code of ISO 3166-1, such as "DE".`);
+    if (unknown) invalid(`request_json.poll.countries: "${unknown}" is not a country code of ISO 3166-1, such as "DE"${unknown === 'UK' ? ' (the United Kingdom is "GB")' : ''}.`);
     // A poll in a channel is anonymous, and only there can voting be limited to subscribers or to countries (Bot API: members_only, country_codes).
     const broadcast = chat.kind === 'channel' && chat.meta.broadcast === true;
+    // Telegram lets voters add answers only where their names show (ANONYMOUS_OPEN_INVALID), which a channel never does.
+    // One refusal says all of it, so following it does not lead to the next one.
     if (poll.open_answers && broadcast) invalid(`Voters cannot add answers to a poll in a channel: it is anonymous. Omit open_answers${poll.public_voters ? ' and public_voters' : ''}.`);
+    if (poll.open_answers && !poll.public_voters) invalid('request_json.poll.open_answers needs "public_voters":true: voters cannot add answers to an anonymous poll.');
     if (poll.public_voters && broadcast) invalid('A poll in a channel is anonymous: Telegram shows no voters there. Omit public_voters.');
     if (poll.subscribers_only && !broadcast) invalid('subscribers_only applies to a poll in a channel: there only those who have been subscribers for more than 24 hours vote.');
     if (poll.countries.length && !broadcast) invalid('countries applies to a poll in a channel.');
@@ -100,13 +136,15 @@ export function checkSpecial(plan: SpecialPlan, limits: SpecialLimits | null, ch
     // A poll has to be open for a moment after it is published: for a scheduled poll that is its schedule date.
     const start = plan.schedule_at ?? now;
     const open = poll.close_period ?? (poll.close_date !== null ? poll.close_date - start : null);
-    const longest = limits ? span(limits.pollClosePeriod) : 'the account limit';
-    if (open !== null && (open < POLL_CLOSE_MIN || (limits && open > limits.pollClosePeriod))) {
+    // The longest timer matters only to a poll that has one.
+    const limit = limits && open !== null ? known(limits.pollClosePeriod, 'poll_close_period_max') : null;
+    const longest = limit !== null ? span(limit) : 'the account limit';
+    if (open !== null && (open < POLL_CLOSE_MIN || (limit !== null && open > limit))) {
       invalid(`A poll closes by timer between ${POLL_CLOSE_MIN} seconds and ${longest} after it is ${plan.schedule_at === null ? 'sent' : 'published'}; `
         + `this one would close ${open < 0 ? `${span(-open)} before that` : `after ${span(open)}`}.`);
     }
     // Telegram counts the longest timer from the request, also for a scheduled poll, and shortens a later closing date without a refusal.
-    if (limits && poll.close_date !== null && poll.close_date - now > limits.pollClosePeriod) {
+    if (limit !== null && poll.close_date !== null && poll.close_date - now > limit) {
       invalid(`Telegram closes a poll at most ${longest} from now, also when it is scheduled, and would shorten this timer without saying so: this poll would close ${span(poll.close_date - now)} from now.`);
     }
     return;
@@ -115,7 +153,14 @@ export function checkSpecial(plan: SpecialPlan, limits: SpecialLimits | null, ch
     if (limits && listedDice(plan.dice, limits) === null) invalid(`Telegram rolls these: ${limits.dice.join(' ')}. "dice" is one of them.`);
     return;
   }
-  if (plan.kind === 'location' && plan.location.live_period !== null && (plan.location.live_period < LIVE_MIN || plan.location.live_period > LIVE_MAX)) {
+  if (plan.kind === 'contact') {
+    if (blank(plan.contact.first_name)) invalid('request_json.contact.first_name has no visible character.');
+    return;
+  }
+  for (const key of ['title', 'address'] as const) {
+    if (plan.location[key] !== null && blank(plan.location[key])) invalid(`request_json.location.${key} has no visible character.`);
+  }
+  if (plan.location.live_period !== null && (plan.location.live_period < LIVE_MIN || plan.location.live_period > LIVE_MAX)) {
     invalid(`A live location is shown for ${span(LIVE_MIN)} to ${span(LIVE_MAX)}; live_for asks for ${span(plan.location.live_period)}.`);
   }
 }
@@ -184,7 +229,7 @@ function pollOptions(poll: PollSpec, utc: (unix: number) => string): string {
     ...(poll.open_answers ? ['voters can add answers'] : []), ...(poll.revoting_disabled ? ['a vote cannot be changed'] : []),
     ...(poll.shuffle ? ['answers in a random order for each voter'] : []), ...(poll.hide_results ? ['results hidden until it closes'] : []),
     ...(poll.subscribers_only ? ['only subscribers of more than 24 hours vote'] : []),
-    ...(poll.countries.length ? [`only voters from ${poll.countries.map(code => `${country(code) ?? code} (${code})`).join(', ')}`] : []),
+    ...(poll.countries.length ? [`only voters from ${poll.countries.map(code => country(code) ?? code).join(', ')}`] : []),
     ...(poll.close_period !== null ? [`closes ${span(poll.close_period)} after it is sent`] : []), ...(poll.close_date !== null ? [`closes at ${utc(poll.close_date)} UTC`] : []),
     ...(poll.close_period === null && poll.close_date === null ? ['open until it is closed by hand'] : []),
   ].join(', ');
@@ -208,7 +253,8 @@ export function describeSpecial(plan: SpecialPlan, utc: (unix: number) => string
   }
   if (plan.kind === 'contact') {
     const { phone, first_name: first, last_name: last, vcard } = plan.contact;
-    return [`Contact: ${quoted([first, last].filter(Boolean).join(' '))}, phone ${phone}. The message shares these details as written${vcard ? ', with the vCard shown below' : ''}.`];
+    // The two names are shown apart: "Ann Lee" as a first name is another contact than "Ann" with the last name "Lee".
+    return [`Contact: first name ${quoted(first)}, ${last ? `last name ${quoted(last)}` : 'no last name'}, phone ${phone}. The message shares these details as written${vcard ? ', with the vCard shown below' : ''}.`];
   }
   if (plan.kind === 'dice') return [`Dice: ${plan.dice}. Telegram rolls the value when the message is sent; it is not known before.`];
   const location = plan.location;
@@ -225,10 +271,13 @@ const ranges = (entities: Api.TypeMessageEntity[] | undefined | null): string =>
 
 /**
  * Names of fields in which the delivered message differs from the approved poll, contact, location or
- * dice. `solution` are the approved ranges of a quiz explanation. A field Telegram left out arrives as
- * null or as undefined, and a flag that is not set as false: all of them mean "absent".
+ * dice. `solution` are the approved ranges of a quiz explanation; `manual` reduces delivered ranges to
+ * those an author can write, leaving out what Telegram detects itself, and answers null for ranges it
+ * does not know. A field Telegram left out arrives as null or as undefined, and a flag that is not set
+ * as false: all of them mean "absent".
  */
-export function specialDifferences(plan: SpecialPlan, media: Api.TypeMessageMedia | undefined, solution: Api.TypeMessageEntity[] = []): string[] {
+export function specialDifferences(plan: SpecialPlan, media: Api.TypeMessageMedia | undefined, solution: Api.TypeMessageEntity[] = [],
+  manual: (entities: Api.TypeMessageEntity[] | undefined) => Api.TypeMessageEntity[] | null = entities => entities ?? []): string[] {
   const diff: string[] = [];
   if (plan.kind === 'poll') {
     if (media?.className !== 'MessageMediaPoll') return ['poll'];
@@ -255,11 +304,14 @@ export function specialDifferences(plan: SpecialPlan, media: Api.TypeMessageMedi
     if (!timed && sent.closed === true) diff.push('closed');
     // The author of a quiz sees its key and explanation; they are compared when Telegram returns them.
     const results = media.results;
+    // Results without a marked answer do not show the key (Telegram may send them reduced): that is "not returned", not "wrong".
     const key = (results.results ?? []).flatMap((voters, index) => (voters.correct ? [index] : []));
-    if (poll.quiz && results.results?.length && key.join(',') !== poll.correct.join(',')) diff.push('correct');
+    if (poll.quiz && key.length && key.join(',') !== poll.correct.join(',')) diff.push('correct');
     if (poll.solution !== null && results.solution != null) {
+      // A link or a mention that Telegram marks by itself in the explanation is not formatting of the author.
+      const delivered = manual(results.solutionEntities ?? undefined);
       if (results.solution !== poll.solution) diff.push('solution');
-      else if (ranges(results.solutionEntities) !== ranges(solution)) diff.push('solution_formatting');
+      else if (delivered === null || ranges(delivered) !== ranges(solution)) diff.push('solution_formatting');
     }
     return diff;
   }

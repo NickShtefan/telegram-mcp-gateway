@@ -360,14 +360,24 @@ export class SendPlans {
       const poll = request.poll!;
       const question = trimmed(input.content!, 'the question');
       if (/\p{Cs}/u.test(question) || question.includes('\r')) invalid('The question contains a carriage return or an unpaired UTF-16 surrogate.');
-      // A poll question is sent as it is written: markup in it would stay visible as characters.
-      try { if (compileMarkup(question, 'markdown').spans.length) notes.push('Markup in the question is not applied: a poll question is sent as written.'); } catch { /* not markup */ }
-      // The explanation of a quiz takes the same Markdown as a message text.
-      const solution = poll.solution === undefined ? null : compileMarkup(poll.solution, 'markdown');
+      // The question and the answers of a poll are sent as they are written: markup in them would stay visible as characters.
+      const marked = (text: string): boolean => { try { return compileMarkup(text, 'markdown').spans.length > 0; } catch { return false; } };
+      if (marked(question)) notes.push('Markup in the question is not applied: a poll question is sent as written.');
+      const answers = poll.answers.map((answer, index) => trimmed(answer, `answer ${index + 1}`));
+      const styled = answers.flatMap((answer, index) => (marked(answer) ? [index + 1] : []));
+      if (styled.length) notes.push(`Markup in answer ${styled.join(', ')} is not applied: an answer is sent as written.`);
+      // The explanation of a quiz takes the same Markdown as a message text. An error in it says where it is.
+      let solution: ReturnType<typeof compileMarkup> | null = null;
+      if (poll.solution !== undefined) {
+        try { solution = compileMarkup(trimmed(poll.solution, 'the explanation'), 'markdown'); } catch (err) {
+          if (err instanceof GatewayError && err.code === 'INVALID_ARGUMENT') throw new GatewayError('INVALID_ARGUMENT', `request_json.poll.solution: ${err.message}`);
+          throw err;
+        }
+      }
       if (solution && solution.text === '') invalid('request_json.poll.solution is empty.');
       for (const note of solution?.notes ?? []) notes.push(`Explanation: ${note}`);
       return { notes, spec: {
-        question, answers: poll.answers.map((answer, index) => trimmed(answer, `answer ${index + 1}`)), multiple: poll.multiple === true, public_voters: poll.public_voters === true,
+        question, answers, multiple: poll.multiple === true, public_voters: poll.public_voters === true,
         quiz: poll.correct !== undefined, correct: (poll.correct ?? []).map(index => index - 1).sort((a, b) => a - b),
         solution: solution?.text ?? null, solution_entities: solution?.spans ?? [],
         open_answers: poll.open_answers === true, revoting_disabled: poll.revoting_disabled === true, shuffle: poll.shuffle === true, hide_results: poll.hide_results === true,
@@ -384,8 +394,8 @@ export class SendPlans {
       }
       const vcard = contact.vcard ?? '';
       if (/\p{Cs}/u.test(vcard) || /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/.test(vcard)) invalid('request_json.contact.vcard is text with line breaks, without other control characters.');
-      return { notes, spec: { phone: contact.phone.replace(/[^+0-9]/g, ''), first_name: contact.first_name.trim(), last_name: contact.last_name?.trim() ?? '',
-        vcard: vcard.replace(/\r\n?/g, '\n') } satisfies ContactSpec };
+      return { notes, spec: { phone: contact.phone.replace(/[^+0-9]/g, ''), first_name: trimmed(contact.first_name, 'the first name'),
+        last_name: contact.last_name === undefined ? '' : trimmed(contact.last_name, 'the last name'), vcard: vcard.replace(/\r\n?/g, '\n') } satisfies ContactSpec };
     }
     if (request.kind === 'location') {
       const location = request.location!;
@@ -393,7 +403,8 @@ export class SendPlans {
         const problem = location[key] === undefined ? null : labelProblem(location[key]);
         if (problem) invalid(`request_json.location.${key} is ${problem}.`);
       }
-      return { notes, spec: { lat: location.lat, lon: location.lon, accuracy: location.accuracy ?? null, title: location.title?.trim() ?? null, address: location.address?.trim() ?? null,
+      return { notes, spec: { lat: location.lat, lon: location.lon, accuracy: location.accuracy ?? null,
+        title: location.title === undefined ? null : trimmed(location.title, 'the title'), address: location.address === undefined ? null : trimmed(location.address, 'the address'),
         live_period: location.live_for === undefined ? null : delaySeconds(location.live_for, 'request_json.location.live_for'), heading: location.heading ?? null,
         proximity_radius: location.proximity_radius ?? null } satisfies LocationSpec };
     }
@@ -810,7 +821,8 @@ export function describeOutcome(state: IntentState, result: Record<string, unkno
   }
   if (state === 'acknowledged_unverified') {
     const what = ids ? `${r.namespace === 'scheduled' ? 'queue entries' : 'messages'} ${ids.join(', ')}` : `${r.namespace === 'scheduled' ? 'queue entry' : 'message'} ${id ?? '(no ID returned)'}`;
-    return `acknowledged_unverified. Telegram accepted ${what}${link}; ${why || 'no read-back yet'}. Do not send it again.`;
+    // The value a dice rolled is known from Telegram's acknowledgement also when the message was not read back.
+    return `acknowledged_unverified. Telegram accepted ${what}${link}; ${why || 'no read-back yet'}. Do not send it again.${typeof r.dice_value === 'number' ? ` The dice shows ${r.dice_value}.` : ''}`;
   }
   if (state === 'unknown') return `unknown. ${String(r.message ?? '')} Check the chat before preparing this content again; the gateway will not resend it.`;
   if (state === 'not_sent') {

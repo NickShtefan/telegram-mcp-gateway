@@ -66,7 +66,7 @@ describe('context cost of connecting to the gateway', () => {
     expect(index.text).not.toContain('kind=album: 2 to 10');
     expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"album"}' })).text)).toBeLessThanOrEqual(1_680);
     // A poll, a contact, a location and a dice add their names to the index and nothing to the catalog.
-    for (const [kind, ceiling] of [['poll', 1_500], ['contact', 560], ['location', 780], ['dice', 500]] as const) {
+    for (const [kind, ceiling] of [['poll', 1_500], ['contact', 560], ['location', 780], ['dice', 520]] as const) {
       expect(index.text, kind).not.toContain(`kind=${kind}:`);
       expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: JSON.stringify({ kind }) })).text), kind).toBeLessThanOrEqual(ceiling);
     }
