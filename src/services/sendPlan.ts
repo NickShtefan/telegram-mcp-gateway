@@ -1008,8 +1008,7 @@ export class SendPlans {
     if (input.content !== undefined && input.content !== '') invalid('A request of several parts carries its texts in the parts. Omit content and write each text as "text" of its part.');
     const shared = { ...(request.topic === undefined ? {} : { topic: request.topic }), ...(request.silent === undefined ? {} : { silent: request.silent }),
       ...(request.clear_draft === undefined ? {} : { clear_draft: request.clear_draft }), ...(request.verify === undefined ? {} : { verify: request.verify }),
-      ...(request.send_as === undefined ? {} : { send_as: request.send_as }), ...(request.comment_on === undefined ? {} : { comment_on: request.comment_on }),
-      ...(request.direct === undefined ? {} : { direct: request.direct }) };
+      ...(request.send_as === undefined ? {} : { send_as: request.send_as }), ...(request.comment_on === undefined ? {} : { comment_on: request.comment_on }) };
     return request.parts!.map((part, index) => ({ ...input, content: part.text, request: { ...part.request, ...shared }, part: index }));
   }
 
@@ -1198,8 +1197,7 @@ export class SendPlans {
       ...(next.direct.reader !== undefined ? { reader: send.writableChat(userId, next.account, next.direct.reader) } : {}) } : null;
     const directLabel = direct ? `${direct.reader ? `the thread of ${describe(direct.reader)} in ` : ''}the direct messages of ${describe(direct.channel)}` : null;
     const input: PrepareInput = { userId, accountId: root.accountId, chat, destination: directLabel ?? describe(chat), content: undefined, request: {},
-      ...(next.thread && channel ? { thread: { channel, post: next.thread.post, root: next.thread.root, label: describe(channel) } } : {}),
-      ...(direct ? { direct } : {}) };
+      ...(next.thread && channel ? { thread: { channel, post: next.thread.post, root: next.thread.root, label: describe(channel) } } : {}) };
     const result = this.deps.transaction((): PrepareResult | { intent: IntentRecord } => {
       // Nothing may have taken the rest, or changed what is known of the parts, while the chat was read.
       const current = store.get(intentId);

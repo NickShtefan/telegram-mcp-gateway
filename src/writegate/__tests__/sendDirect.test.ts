@@ -6,6 +6,8 @@ import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } fr
 import { rawChannel, rawUser } from '../../__tests__/helpers/fakeTg.js';
 import { forwardedMessage } from '../../__tests__/helpers/forwarded.js';
 import { png } from '../../__tests__/helpers/mediaFiles.js';
+import { GatewayError } from '../../core/errors.js';
+import { encodeCursor } from '../../mcp/cursor.js';
 import { writePrivateMode } from '../../policy/scopes.js';
 
 /** The channel, the supergroup of its direct messages, another such supergroup, a channel without them and a group to forward from. */
@@ -29,6 +31,10 @@ let open: boolean;
 let linked: number | null;
 let stars: number;
 let manages: boolean;
+/** The account created the channel, which manages its direct messages without an admin right. */
+let creator: boolean;
+/** Telegram shows the price on the channel; otherwise only its full record carries it. */
+let priceOnChannel: boolean;
 /** Readers who have a thread in the direct messages. */
 let threads: Set<number>;
 let chats: Map<number, Map<number, Api.Message>>;
@@ -39,8 +45,8 @@ let alter: (message: Api.Message) => void;
 let duringUpload: () => void;
 
 const channel = () => rawChannel(CHANNEL, { username: 'fixture_channel', title: 'Fixture Channel', broadcastMessagesAllowed: open,
-  ...(linked !== null ? { linkedMonoforumId: BigInt(linked) } : {}), ...(stars > 0 ? { sendPaidMessagesStars: BigInt(stars) } : {}),
-  ...(manages ? { adminRights: { className: 'ChatAdminRights', postMessages: true, manageDirectMessages: true } } : {}) });
+  ...(linked !== null ? { linkedMonoforumId: BigInt(linked) } : {}), ...(stars > 0 && priceOnChannel ? { sendPaidMessagesStars: BigInt(stars) } : {}),
+  ...(creator ? { creator: true } : {}), ...(manages ? { adminRights: { className: 'ChatAdminRights', postMessages: true, manageDirectMessages: true } } : {}) });
 const mono = (id = MONO) => rawChannel(id, { broadcast: false, megagroup: true, monoforum: true, linkedMonoforumId: BigInt(CHANNEL), title: 'Fixture Channel' });
 const plain = () => rawChannel(PLAIN, { username: 'plain_channel', title: 'Plain' });
 const source = () => rawChannel(SOURCE, { broadcast: false, megagroup: true, username: 'source_group', title: 'Source' });
@@ -95,6 +101,8 @@ beforeEach(async () => {
   linked = MONO;
   stars = 0;
   manages = true;
+  creator = false;
+  priceOnChannel = true;
   threads = new Set([ANN, BOB]);
   chats = new Map([[MONO, new Map()], [SOURCE, new Map()]]);
   nextId = 7000;
@@ -221,10 +229,17 @@ describe('a reader writes to the direct messages of a channel', () => {
     open = true;
     stars = 10;
     expect(await refusal({ direct: true })).toContain('costs 10 Stars, and this build sends no paid messages');
+    // The full record of the channel carries the price as well.
+    priceOnChannel = false;
+    expect(await refusal({ direct: true })).toContain('costs 10 Stars, and this build sends no paid messages');
     stars = 0;
     expect(await refusal({ direct: '@ann_user' })).toContain('This account does not manage the direct messages of @fixture_channel');
     manages = true;
     expect(await refusal({ direct: true })).toContain('Name the reader: {"direct":"@reader"} or the user ID. tg_read_history with "direct":"all" lists the threads of readers.');
+    // The creator of the channel manages them without the admin right.
+    manages = false;
+    creator = true;
+    expect(await refusal({ direct: true })).toContain('Name the reader: {"direct":"@reader"}');
     expect(await refusal({ direct: true }, '@source_group')).toContain('request_json.direct goes to the direct messages of a channel');
     expect(sends()).toHaveLength(0);
   });
@@ -284,17 +299,27 @@ describe('an account that manages the direct messages answers a reader', () => {
     expect(await refusal({ direct: '@bob_user' })).toContain(`@bob_user (user, ID ${BOB}) has no thread in the direct messages of @fixture_channel (channel, ID ${key(CHANNEL)}): the channel answers a reader who wrote to it.`);
     expect(await refusal({ direct: '@source_group' })).toContain('request_json.direct names a reader of the channel: a person');
     expect(await refusal({}, key(MONO))).toContain(`This chat holds the direct messages of a channel (the channel is id ${key(CHANNEL)}). Give the channel as "chat" and add "direct"`);
+    // Nor is it a chat to forward from or to answer a message of.
+    expect(await refusal({ forward: { from: key(MONO), ids: [100] } }, '@source_group', undefined)).toContain('This chat holds the direct messages of a channel');
+    expect(await refusal({ reply_to: { chat: key(MONO), id: 100 } }, '@source_group')).toContain('This chat holds the direct messages of a channel');
+    expect(gw.tg.callsOf('channels.GetMessages')).toHaveLength(0);
     expect(sends()).toHaveLength(0);
   });
 
   it('needs the right to write to the reader as to a private chat, and to read the reader to read the answer back', async () => {
     writePrivateMode(gw.storage, 'user_a', 'agent', 'closed');
     expect(await refusal({ direct: '@ann_user' })).toContain('Private chats are closed by default.');
+    // Refused before Telegram is asked about the thread.
+    expect(gw.tg.callsOf('messages.GetSavedDialogsByID')).toHaveLength(0);
     writePrivateMode(gw.storage, 'user_a', 'agent', 'send');
     expect(await refusal({ direct: '@ann_user' })).toContain('so the delivered message cannot be read back');
     const blind = await prepare('Sent without reading.', { direct: '@ann_user', verify: 'receipt_only' });
     expect(blind.isError, blind.text).toBe(false);
     expect((await confirm(blind)).structured).toMatchObject({ state: 'acknowledged_unverified' });
+    // Sending to a reader is no right to read the reader: the answered message is not read.
+    const answer = await prepare('Answered without reading.', { direct: '@ann_user', reply_to: 100, verify: 'receipt_only' });
+    expect(answer.isError, answer.text).toBe(false);
+    expect(gw.tg.callsOf('channels.GetMessages')).toHaveLength(0);
     // A deny on the channel closes its direct messages too.
     gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: 'fixture_channel', effect: 'deny' });
     expect(await refusal({ direct: '@ann_user', verify: 'receipt_only' })).toContain('This chat is on the deny list set by the owner.');
@@ -348,6 +373,27 @@ describe('an account that manages the direct messages answers a reader', () => {
     expect(first).toMatchObject({ className: 'InputReplyToMonoForum' });
     expect(second).toMatchObject({ className: 'InputReplyToMessage', replyToMsgId: 7000 });
     expect(String(second.monoforumPeerId.userId)).toBe(String(ANN));
+    // The thread is looked up again at confirmation for the parts too.
+    const late = await prepare(undefined, { direct: '@ann_user', parts: [{ text: 'Third.' }, { text: 'Fourth.' }] });
+    threads.delete(ANN);
+    expect((await confirm(late)).text).toContain('The thread of this reader is no longer in the direct messages of the channel.');
+    expect(gw.tg.callsOf('messages.SendMessage')).toHaveLength(2);
+  });
+
+  it('resumes the unsent rest of parts in the same thread', async () => {
+    gw.tg.on('messages.SendMessage', (req: any) => {
+      if (req.message === 'Second.') throw new GatewayError('FLOOD_WAIT', 'Too many requests.', { telegramCode: 'FLOOD_WAIT_45', retryAfter: 45 });
+      return deliver(req);
+    });
+    const reply = await prepare(undefined, { direct: '@ann_user', parts: [{ text: 'First.' }, { text: 'Second.' }] });
+    expect((await confirm(reply)).structured).toMatchObject({ state: 'partial' });
+    gw.tg.on('messages.SendMessage', (req: any) => deliver(req));
+    const rest = await agent.call('tg_send', { op: 'resume', request_json: json({ intent_id: reply.structured!.intent_id }) });
+    expect(rest.isError, rest.text).toBe(false);
+    expect(rest.text).toContain('To: the thread of @ann_user');
+    expect((await confirm(rest)).structured).toMatchObject({ state: 'verified' });
+    expect(sent().replyTo).toMatchObject({ className: 'InputReplyToMonoForum' });
+    expect(String(sent().replyTo.monoforumPeerId.userId)).toBe(String(ANN));
   });
 
   it('forwards into the thread', async () => {
@@ -415,6 +461,8 @@ describe('reading the direct messages of a channel', () => {
     expect(next.text).toContain('@ann_user');
     expect(next.text).not.toContain('@bob_user');
     expect((await read({ direct: 'all', cursor: 'c1.bad' })).isError).toBe(true);
+    const foreign = encodeCursor('direct', { c: key(PLAIN), d: 0, i: 0, p: String(ANN) });
+    expect((await read({ direct: 'all', cursor: foreign })).text).toContain('This cursor belongs to another channel.');
     expect((await read({ direct: 'all', since: '1d' })).text).toContain('The list of threads takes no time window.');
   });
 
@@ -459,6 +507,7 @@ describe('reading the direct messages of a channel', () => {
   it('refuses a topic, a chat that is no channel, a channel without direct messages and the supergroup named directly', async () => {
     expect((await read({ direct: 'all', topic: 3 })).text).toContain('Direct messages have no topics');
     expect((await read({ direct: 'all', chat: '@source_group' })).text).toContain('"direct" reads the direct messages of a channel');
+    expect((await read({ direct: '@source_group' })).text).toContain('"direct" names a reader of the channel: a person');
     linked = null;
     expect((await read({ direct: 'all' })).text).toContain('This channel has no direct messages');
     linked = MONO;
