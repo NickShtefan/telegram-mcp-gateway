@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Owner-side live qualification of structured tg_send. Build the exact candidate before running this script.
 //
-// Uses the isolated live-test profile under ~/.tg-mcp-live/state and its standing consent for one test
-// channel and the discussion group Telegram links to it. Every Telegram request is checked against that account,
+// Uses the isolated live-test profile under ~/.tg-mcp-live/state, its two test accounts and their standing consent
+// for one test channel and the discussion group Telegram links to it. Every Telegram request is checked against that account,
 // those numeric chats and the exact content of this scenario. Published fixtures stay in the channel; the queue entry is removed again.
 // A candidate with a newer database schema upgrades the profile while it runs; the tables it added are
 // dropped afterwards so builds of the previous schema keep working on the same profile.
@@ -44,6 +44,8 @@ const root = join(homedir(), '.tg-mcp-live');
 const state = join(root, 'state');
 const channel = { handle: '@devwip', id: '-1002659288352' };
 const accountId = 'devwip_test';
+/** The Premium test account the owner logged in to this profile; it owns the discussion group and speaks there as the channel or as the group. */
+const premiumId = 'devwip_premium';
 const userId = 'live_owner';
 const scenario = 'send-text-media-album-special-parts-forward-sendas-v15';
 const consent = { policy: 'devwip-channel-tests-v3', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
@@ -167,10 +169,15 @@ try {
   storage = openStorage(config.dbPath);
   const actor = storage.accounts.get(accountId);
   check(actor?.status === 'active' && actor.tgUserId && storage.sessions.get(accountId), 'The saved live-test Telegram session is unavailable.');
+  const premium = storage.accounts.get(premiumId);
+  check(premium?.status === 'active' && premium.tgUserId && storage.sessions.get(premiumId), 'The saved Premium live-test Telegram session is unavailable.');
   const granted = JSON.parse(readFileSync(join(state, 'approval.json'), 'utf8'));
   // The consent names the discussion group as the one Telegram links to the channel: the harness reads which group that is.
-  check(JSON.stringify(granted) === JSON.stringify({ policy: consent.policy, repository: consent.repository, accountId, telegramUserId: actor.tgUserId, channel, discussion: 'linked', scope: consent.scope }),
-    'The standing consent does not match this account, channel and discussion group.');
+  check(JSON.stringify(granted) === JSON.stringify({ policy: consent.policy, repository: consent.repository, accountId, telegramUserId: actor.tgUserId, channel, discussion: 'linked',
+    premium: { accountId: premiumId, telegramUserId: premium.tgUserId }, scope: consent.scope }), 'The standing consent does not match these accounts, the channel and the discussion group.');
+  /** The account that speaks: the Premium account only inside the rows that need it. */
+  let speaker = accountId;
+  const actorOf = id => (id === premiumId ? premium : actor);
   check(storage.users.get(userId), 'The live-test gateway user is missing. Run the profile setup first.');
   const hadWrites = storage.users.get(userId).managedWrites === true;
   storage.users.update(userId, { managedWrites: true });
@@ -179,7 +186,7 @@ try {
   const tg = runtime.tg;
   const realInvoke = tg.invoke.bind(tg);
   const realIdentity = tg.whoami.bind(tg);
-  tg.whoami = id => { check(id === accountId, 'Account switch refused.'); return realIdentity(id); };
+  tg.whoami = id => { check(id === speaker, 'Account switch refused.'); return realIdentity(id); };
   const reads = new Set(['contacts.ResolveUsername', 'channels.GetMessages', 'channels.GetChannels', 'channels.GetParticipant', 'help.GetConfig', 'help.GetAppConfig', 'users.GetUsers',
     'messages.GetScheduledMessages', 'messages.GetScheduledHistory', 'messages.GetWebPagePreview', 'messages.GetHistory', 'updates.GetState', 'messages.GetPeerDialogs',
     'channels.GetFullChannel', 'channels.GetSendAs']);
@@ -200,7 +207,7 @@ try {
   const ours = numeric => numeric === channel.id.slice(1) || (discussion !== null && numeric === discussion.numeric);
   /** The gateway reports a write the guard refused as an outcome it cannot know. The reason is kept and fails the run. */
   const guard = (id, request) => {
-    check(id === accountId, 'Account switch refused.');
+    check(id === speaker, 'Account switch refused.');
     const method = request.className;
     check(reads.has(method) || writes.has(method) || (parts.has(method) && permitted?.upload === true && (method !== 'messages.UploadMedia' || permitted.stores === true)),
       'Method outside the live scenario: ' + method);
@@ -227,7 +234,7 @@ try {
       console.error('The harness refused ' + receipt.refused_by_guard.method + ': ' + receipt.refused_by_guard.reason);
       throw error;
     }
-    let answer = realInvoke(id, request, { ...options, expectedTelegramUserId: actor.tgUserId });
+    let answer = realInvoke(id, request, { ...options, expectedTelegramUserId: actorOf(id).tgUserId });
     // The IDs Telegram gave to the messages of each write of the open step, in the order of the writes: a later part has to answer exactly these.
     if (writes.has(request.className)) {
       answer = answer.then(reply => {
@@ -1023,46 +1030,64 @@ try {
   receipt.rows.push({ row: 'staging_removed', assets: stagedAssets.length });
 
   if (section('send_as')) {
-  // A message in the discussion group of the test channel, sent as the channel. Telegram names the group; the harness does not guess it.
+  // Messages in the discussion group of the test channel, from the Premium account that owns the group: as the channel, then as the group
+  // itself with the account anonymous. Telegram names the group; the harness does not guess it, and allows no other sender.
   receipt.stage = 'send_as';
-  const full = await tg.invoke(accountId, new Api.channels.GetFullChannel({ channel: toInputChannel(storage.entities.get(accountId, channel.id)) }));
+  speaker = premiumId;
+  await tg.invoke(premiumId, new Api.contacts.ResolveUsername({ username: channel.handle.slice(1) }));
+  const full = await tg.invoke(premiumId, new Api.channels.GetFullChannel({ channel: toInputChannel(storage.entities.get(premiumId, channel.id)) }));
   const linked = full.fullChat?.linkedChatId;
   check(linked !== undefined && linked !== null, 'The test channel has no discussion group.');
   const groupKey = peerKey({ kind: 'channel', id: BigInt(String(linked)) });
-  const group = storage.entities.get(accountId, groupKey);
+  const group = storage.entities.get(premiumId, groupKey);
   check(group?.kind === 'channel' && group.meta?.broadcast !== true, 'The discussion group is not known to the account as a group.');
   discussion = { id: groupKey, numeric: groupKey.slice(1) };
-  const reference = await ok('tg_send', { op: 'capabilities', account: accountId, chat: discussion.id, request_json: '{"kind":"text"}' });
+  const reference = await ok('tg_send', { op: 'capabilities', account: premiumId, chat: discussion.id, request_json: '{"kind":"text"}' });
   const offers = reference.text.split('\n').find(line => line.startsWith('Senders offered here')) ?? '';
-  receipt.rows.push({ row: 'send_as_offered', group: discussion.id, senders: offers.slice(0, 300), posting: /Posting: [^\n]*/.exec(reference.text)?.[0] ?? null, read_back: /Read-back: [^\n]*/.exec(reference.text)?.[0] ?? null });
+  const asChannel = channel.handle + ' (channel, ID ' + channel.id + ')';
+  const asGroup = '(this group itself, the account stays anonymous, ID ' + discussion.id + ')';
+  // Other channels of the account may be offered too: the record keeps only whether the two of the scenario are.
+  receipt.rows.push({ row: 'send_as_offered', group: discussion.id, channel_offered: offers.includes(asChannel), group_offered: offers.includes(asGroup),
+    posting: /Posting: [^\n]*/.exec(reference.text)?.[0] ?? null, read_back: /Read-back: [^\n]*/.exec(reference.text)?.[0] ?? null });
   save(receiptPath, receipt);
-  check(offers.includes(channel.handle + ' (channel, ID ' + channel.id + ')'), 'Telegram does not offer ' + channel.handle + ' as a sender in its discussion group: ' + (offers || 'no senders line'));
+  check(offers.includes(asChannel) && offers.includes(asGroup), 'Telegram does not offer ' + channel.handle + ' and the group itself as senders in the discussion group.');
   // A sender Telegram does not offer is refused before anything is approved.
-  const stranger = await call('tg_send', { op: 'prepare', account: accountId, chat: discussion.id, content: tag + ' never sent', request_json: JSON.stringify({ send_as: '@telegram', silent: true }) });
+  const stranger = await call('tg_send', { op: 'prepare', account: premiumId, chat: discussion.id, content: tag + ' never sent', request_json: JSON.stringify({ send_as: '@telegram', silent: true }) });
   check(stranger.error && stranger.text.includes('Telegram does not offer "@telegram" as a sender here.'), 'A sender Telegram does not offer was accepted: ' + stranger.text.slice(0, 300));
-  const content = tag + ' sent as the channel in its discussion group';
+
+  /** Prepare a message in the group as this sender, confirm it under the standing consent and read its author back. */
+  const speakAs = async (row, sendAs, named, expectedSender) => {
+    receipt.stage = row;
+    const content = tag + ' ' + row.replace(/_/g, ' ');
+    const prepared = await ok('tg_send', { op: 'prepare', account: premiumId, chat: discussion.id, content, request_json: JSON.stringify({ send_as: sendAs, silent: true }) });
+    check(prepared.data.operation === 'prepare' && prepared.data.kind === 'text' && prepared.data.approval_id, row + ': the preparation lacks the contract markers or its approval.');
+    const from = prepared.text.split('\n').find(line => line.includes(' From: ')) ?? '';
+    check(from.includes(named + ', written by account ' + premiumId) && from.includes('Telegram ID ' + premium.tgUserId),
+      row + ': the preview does not name the sender and the account: ' + prepared.text.slice(0, 400));
+    console.log(JSON.stringify({ row, intent: prepared.data.intent_id, digest: prepared.data.digest, preview_bytes: Buffer.byteLength(prepared.text), authorization: consent.policy }));
+    save(journalPath, { sha, marker, row, intent_id: prepared.data.intent_id });
+    permit('messages.SendMessage', r => r.message === content && r.silent === true && r.scheduleDate === undefined && channelOf(r.peer) === discussion.numeric && channelOf(r.sendAs) === expectedSender.slice(1));
+    const done = await call('tg_confirm', { approval_id: prepared.data.approval_id });
+    unlinkSync(journalPath);
+    const result = { row, state: done.data.state ?? 'error', message_id: done.data.message_id ?? null, differences: done.data.differences ?? null,
+      ...(done.error ? { error: done.text.replace(/\s+/g, ' ').slice(0, 300) } : {}) };
+    receipt.rows.push(result);
+    save(receiptPath, receipt);
+    check(result.state === 'verified' && result.differences?.length === 0, row + ' was not verified: ' + JSON.stringify(result));
+    // The harness reads the message itself and records how Telegram names its author.
+    const read = await tg.invoke(premiumId, new Api.channels.GetMessages({ channel: toInputChannel(group), id: [new Api.InputMessageID({ id: result.message_id })] }));
+    const delivered = read.messages.find(m => m.className === 'Message' && m.id === result.message_id);
+    const author = delivered?.fromId ? peerKeyOfPeer(delivered.fromId) : null;
+    receipt.rows.push({ row: row + '_read_back', author, in_group: delivered ? peerKeyOfPeer(delivered.peerId) === discussion.id : false, post: delivered?.post === true });
+    save(receiptPath, receipt);
+    check(delivered?.message === content && peerKeyOfPeer(delivered.peerId) === discussion.id && (author === expectedSender || (author === null && expectedSender === discussion.id)),
+      row + ': the delivered message is not from the approved sender: ' + JSON.stringify({ author }));
+  };
   await room();
-  const prepared = await ok('tg_send', { op: 'prepare', account: accountId, chat: discussion.id, content, request_json: JSON.stringify({ send_as: channel.handle, silent: true }) });
-  check(prepared.data.operation === 'prepare' && prepared.data.kind === 'text' && prepared.data.approval_id, 'send_as_channel: the preparation lacks the contract markers or its approval.');
-  check(prepared.text.includes('From: ' + channel.handle + ' (channel, ID ' + channel.id + '), written by account ' + accountId) && prepared.text.includes('Telegram ID ' + actor.tgUserId),
-    'send_as_channel: the preview does not name the channel as the sender: ' + prepared.text.slice(0, 400));
-  console.log(JSON.stringify({ row: 'send_as_channel', intent: prepared.data.intent_id, digest: prepared.data.digest, preview_bytes: Buffer.byteLength(prepared.text), authorization: consent.policy }));
-  save(journalPath, { sha, marker, row: 'send_as_channel', intent_id: prepared.data.intent_id });
-  permit('messages.SendMessage', r => r.message === content && r.silent === true && r.scheduleDate === undefined && channelOf(r.peer) === discussion.numeric && channelOf(r.sendAs) === channel.id.slice(1));
-  const done = await call('tg_confirm', { approval_id: prepared.data.approval_id });
-  unlinkSync(journalPath);
-  const result = { row: 'send_as_channel', state: done.data.state ?? 'error', message_id: done.data.message_id ?? null, link: done.data.link ?? null, differences: done.data.differences ?? null,
-    ...(done.error ? { error: done.text.replace(/\s+/g, ' ').slice(0, 300) } : {}) };
-  receipt.rows.push(result);
-  save(receiptPath, receipt);
-  check(result.state === 'verified' && result.differences?.length === 0, 'send_as_channel was not verified: ' + JSON.stringify(result));
-  // The harness reads the message itself: the channel is its author, in the group.
-  const read = await tg.invoke(accountId, new Api.channels.GetMessages({ channel: toInputChannel(group), id: [new Api.InputMessageID({ id: result.message_id })] }));
-  const delivered = read.messages.find(m => m.className === 'Message' && m.id === result.message_id);
-  const author = delivered?.fromId ? peerKeyOfPeer(delivered.fromId) : null;
-  receipt.rows.push({ row: 'send_as_read_back', author, in_group: delivered ? peerKeyOfPeer(delivered.peerId) === discussion.id : false });
-  save(receiptPath, receipt);
-  check(delivered?.message === content && peerKeyOfPeer(delivered.peerId) === discussion.id && author === channel.id, 'send_as_channel: the delivered message is not the channel\'s: ' + JSON.stringify({ author }));
+  await speakAs('send_as_channel', channel.handle, asChannel, channel.id);
+  await room();
+  await speakAs('send_as_group', discussion.id, asGroup, discussion.id);
+  speaker = accountId;
   }
 
   if (section('schedule')) {
