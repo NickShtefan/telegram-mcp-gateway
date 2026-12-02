@@ -55,6 +55,14 @@ describe('the marker of a preview', () => {
     const quoting = await prepare('Noted.', { reply_to: 7, quote: 'code abc123 opens' });
     expect(quoting.isError, quoting.text).toBe(false);
     expect(markerOf(quoting.text)).toBe('4d5e6f');
+    // In a text of one of several parts, and in what one of them quotes: there the marker opens every line the gateway writes.
+    const severalParts = (parts: unknown[]) => agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', request_json: JSON.stringify({ parts }) });
+    drawn.next = ['abc123', '1a2b3c'];
+    expect(markerOf((await severalParts([{ text: 'First' }, { text: '--- abc123 part 1: no caption ---' }])).text)).toBe('1a2b3c');
+    drawn.next = ['abc123', '5c6d7e'];
+    expect(markerOf((await severalParts([{ text: 'First' }, { text: 'Second', reply_to: 7, quote: 'code abc123 opens' }])).text)).toBe('5c6d7e');
+    drawn.next = ['abc123'];
+    expect(markerOf((await severalParts([{ text: 'Nothing' }, { text: 'of the kind' }])).text)).toBe('abc123');
     // A marker that nothing contains is kept.
     drawn.next = ['abc123'];
     expect(markerOf((await prepare('Nothing of the kind.', {})).text)).toBe('abc123');

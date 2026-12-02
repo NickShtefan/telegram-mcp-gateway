@@ -53,7 +53,7 @@ describe('context cost of connecting to the gateway', () => {
     const kind = await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"text"}' });
     expect(index.text).toContain('kind=text: one message.');
     // Each ceiling sits a few percent above the measured size, so a reference that grows is noticed.
-    expect(bytes(index.text)).toBeLessThanOrEqual(3_200);
+    expect(bytes(index.text)).toBeLessThanOrEqual(3_290);
     expect(bytes(kind.text)).toBeLessThanOrEqual(2_100);
     // The media reference is fetched only by a session that sends a file.
     expect(index.text).not.toContain('kind=media: one message');
@@ -66,7 +66,7 @@ describe('context cost of connecting to the gateway', () => {
     expect(index.text).not.toContain('kind=album: 2 to 10');
     expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"album"}' })).text)).toBeLessThanOrEqual(1_680);
     // A poll, a contact, a location and a dice add their names to the index and nothing to the catalog.
-    for (const [kind, ceiling] of [['poll', 2_080], ['contact', 560], ['location', 780], ['dice', 520]] as const) {
+    for (const [kind, ceiling] of [['poll', 2_080], ['contact', 560], ['location', 780], ['dice', 520], ['parts', 1_620]] as const) {
       expect(index.text, kind).not.toContain(`kind=${kind}:`);
       expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: JSON.stringify({ kind }) })).text), kind).toBeLessThanOrEqual(ceiling);
     }

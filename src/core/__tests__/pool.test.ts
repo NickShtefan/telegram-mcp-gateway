@@ -377,6 +377,15 @@ describe('config', () => {
     }
   });
 
+  it('reads how many parts one approval may cover, with 0 for no limit, and rejects what cannot be meant', () => {
+    expect(loadConfig({ TG_MCP_HOME: home }).sendPartsMax).toBe(10);
+    expect(loadConfig({ TG_MCP_HOME: home, TG_MCP_LIMIT_PARTS: ' 25 ' }).sendPartsMax).toBe(25);
+    expect(loadConfig({ TG_MCP_HOME: home, TG_MCP_LIMIT_PARTS: '0' }).sendPartsMax).toBe(0);
+    for (const bad of ['1', 'ten', '-2', '2.5', '1000']) {
+      expect(() => loadConfig({ TG_MCP_HOME: home, TG_MCP_LIMIT_PARTS: bad })).toThrow(/TG_MCP_LIMIT_PARTS must be a whole number of parts, at least 2 \(0 turns the limit off\)/);
+    }
+  });
+
   it('explains where to put missing API credentials', () => {
     const config = loadConfig({ TG_MCP_HOME: home });
     expect(() => requireApiCredentials(config)).toThrow(/TG_API_ID/);

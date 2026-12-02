@@ -19,7 +19,7 @@ function json<T>(v: unknown, fallback: T): T {
  * prepared: previewed, nothing sent. executing: claimed by one confirmation.
  * not_sent: definite refusal with no delivery. acknowledged_unverified: Telegram accepted it, read-back
  * is missing or differs. verified / scheduled_verified: the exact message or queue entry was read back.
- * partial: some messages of an album exist and others came back without an ID.
+ * partial: some messages of an album exist and others came back without an ID, or some parts of a request are in the chat and others are not.
  * unknown: the request may or may not have reached Telegram.
  */
 export type IntentState = 'prepared' | 'executing' | 'not_sent' | 'acknowledged_unverified' | 'verified'
@@ -132,7 +132,7 @@ export class SendStore {
 
   /**
    * Newest gateway-keyed intent for the same request. A recent one matches inside the window; one whose
-   * outcome is still unknown, or an album with an item of unknown fate, matches for as long as it is kept,
+   * outcome is still unknown, or one that is partly in the chat (an album, a request of several parts), matches for as long as it is kept,
    * because it may already be in the chat.
    */
   latestAuto(userId: string, accountId: string, chatKey: string, requestDigest: string, sinceTs: number): IntentRecord | null {

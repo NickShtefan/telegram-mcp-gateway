@@ -4,7 +4,7 @@
  */
 import { GatewayError } from '../core/errors.js';
 import { RELEASE_VERSION } from '../core/version.js';
-import { SEND_CONTRACT, sendKinds, type SendKind } from './sendPayload.js';
+import { partsRange, SEND_CONTRACT, sendKinds, type SendKind } from './sendPayload.js';
 import { span } from './sendSpecial.js';
 
 /** Pinned MTProto library and schema layer the request builders were written against. */
@@ -12,7 +12,7 @@ export const SEND_SDK = 'teleproto 1.229.1, layer 229';
 
 const INDEX = [
   `tg_send contract v${SEND_CONTRACT} (gateway ${RELEASE_VERSION}; ${SEND_SDK}). Nothing reaches Telegram before tg_confirm.`,
-  `Kinds in this build: ${sendKinds.join(', ')}. op=capabilities with request_json {"kind":"..."} returns one kind; add chat for limits and rights there.`,
+  `Kinds in this build: ${sendKinds.join(', ')} (parts: several messages under one approval). op=capabilities with request_json {"kind":"..."} returns one kind; add chat for limits and rights there.`,
   'op=prepare: chat, content (the text) and optional request_json (a JSON object written as a string; unknown keys are refused). Returns the preview.',
   'A long preview continues with op=preview and request_json {"intent_id":"in_...","page":1}. The approval_id arrives with the last page; then tg_confirm.',
   'op=status with request_json {"intent_id":"in_..."} reads the state and re-checks a delivered message. It never sends.',
@@ -81,6 +81,15 @@ const KINDS: Record<SendKind, string> = {
     'topic, silent, schedule, verify and idempotency_key work as in kind=text. A forward takes no reply_to, format, entities or file.',
     'Example: {"op":"prepare","chat":"@channel","request_json":"{\\"forward\\":{\\"from\\":\\"@source\\",\\"ids\\":[120,121]}}"}',
   ].join('\n'),
+  parts: [
+    'kind=parts: RANGE messages or albums (gateway setting), sent one after another to one chat under one approval. No content. request_json keys:',
+    'parts: the parts in the order they are sent (required; it also selects this kind). A part is what request_json is for a text, a media message or an album, with "text" in place of content: {"text":"..."}, {"media":"as_...","text":"its caption"}, {"album":[...],"text":"caption of the first item"}. A poll, contact, location, dice or forward is sent with a request of its own.',
+    'In a part, reply_to is a message ID of this chat, or {"part":1} to answer the first message of an earlier part. format, entities, link_preview, quote and the keys of a file stand in the part they apply to.',
+    'Next to parts, for all of them: topic, silent, clear_draft, verify and idempotency_key. There is no schedule.',
+    'After tg_confirm everything is checked and uploaded first, then the parts go out in order. A part that fails stops the ones after it, and so does one that is to be answered and does not read back as approved. tg_confirm action=reject stops the parts not sent yet.',
+    'The result lists "parts" with their states and IDs; "namespace":"scheduled" marks a queue entry, not a post. For state "partial" its text says what is in the chat, why the rest is not ("stopped") and what to do. Nothing is sent again or taken back.',
+    'Example: {"op":"prepare","chat":"@channel","request_json":"{\\"parts\\":[{\\"text\\":\\"**Release 1.2** is out\\"},{\\"media\\":\\"as_1a2b3c4d5e6f\\",\\"text\\":\\"The chart\\",\\"reply_to\\":{\\"part\\":1}}]}"}',
+  ].join('\n'),
   contact: [
     'kind=contact: one message that shares a contact. No content. request_json key "contact" is an object:',
     'phone: the number in international form with its plus sign, such as "+15550100". first_name (required), last_name and vcard (a vCard text, shown in full in the preview) are sent as written.',
@@ -106,11 +115,12 @@ export function capabilitiesIndex(): string {
   return INDEX;
 }
 
-export function kindReference(kind: string): string {
+/** The reference of one kind. `partsMax` is the owner setting that bounds a request of several parts. */
+export function kindReference(kind: string, partsMax: number): string {
   if (!Object.hasOwn(KINDS, kind)) {
     throw new GatewayError('INVALID_ARGUMENT', `Kind "${kind}" is not available in this gateway build. Kinds: ${sendKinds.join(', ')}.`);
   }
-  return KINDS[kind as SendKind];
+  return KINDS[kind as SendKind].replace('RANGE', partsRange(partsMax));
 }
 
 export interface DestinationFacts {
@@ -119,13 +129,14 @@ export interface DestinationFacts {
   /** null: this chat type has no posting right the gateway can read in advance. */
   canPost: boolean | null;
   canVerify: boolean;
-  /** Text limit of a message, or the caption and upload limits when the reference is about media or about a poll, which takes a description and files. */
+  /** Text limit of a message, the caption and upload limits for media or a poll (which takes a description and files), or both for a request of several parts. */
   textLimit?: number;
   media?: { caption: number; uploadBytes: number; premium: boolean; stagingFileBytes: number; stagingQuotaBytes: number };
   /** A limit is null when Telegram's configuration does not hold a number for it. `allowed` is null where no right can be read in advance. */
   poll?: { answers: number | null; closeSeconds: number | null; countries: number | null; allowed: boolean | null; forbiddenFiles: string[] };
   dice?: string[];
-  minLeadSeconds: number;
+  /** null: this kind takes no schedule. */
+  minLeadSeconds: number | null;
   newDialogsLeft: number | null;
 }
 
@@ -150,7 +161,7 @@ export function destinationReference(facts: DestinationFacts): string {
         + `countries to limit voters to: up to ${facts.poll.countries ?? 'an unknown number'} (Telegram configuration of this account).`,
     ] : []),
     ...(facts.dice ? [`Dice this account may roll: ${facts.dice.join(' ')} (Telegram configuration of this account).`] : []),
-    `Scheduling: from ${facts.minLeadSeconds} seconds ahead (gateway setting) up to 367 days ahead (Telegram).`,
+    ...(facts.minLeadSeconds !== null ? [`Scheduling: from ${facts.minLeadSeconds} seconds ahead (gateway setting) up to 367 days ahead (Telegram).`] : []),
     ...(facts.newDialogsLeft !== null ? [`New dialogs left today for this account: ${facts.newDialogsLeft} (gateway daily limit).`] : []),
     'Spending: 0 Stars. This build never spends Stars.',
   ].join('\n');
