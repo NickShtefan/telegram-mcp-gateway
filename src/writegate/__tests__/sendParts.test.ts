@@ -6,6 +6,7 @@ import { rawChannel } from '../../__tests__/helpers/fakeTg.js';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
 import { mp4, png } from '../../__tests__/helpers/mediaFiles.js';
 import { GatewayError } from '../../core/errors.js';
+import { INTENT_QUOTA } from '../../services/sendPlan.js';
 
 const CHANNEL = 500;
 const ALL = ['core', 'write'];
@@ -345,7 +346,7 @@ describe('what stops the parts after a part', () => {
       { part: 1, state: 'verified', message_id: 100 }, { part: 2, state: 'not_sent', code: 'FLOOD_WAIT' }, { part: 3, state: 'not_sent' }, { part: 4, state: 'not_sent' },
     ], stopped: { part: 2, state: 'not_sent', code: 'FLOOD_WAIT', message: 'Too many requests.', telegram_code: 'FLOOD_WAIT_45', retry_after: 45 } });
     expect(done.text).toContain('partial. 1 of 4 parts is in the chat: part 1 message 100 https://t.me/fixture_channel/100; what is there matches the approved plan. '
-      + 'Part 2: Too many requests (FLOOD_WAIT, retry_after: 45). Parts 3, 4 were not sent. Nothing is sent again or taken back. Send what was not sent as a new request.');
+      + 'Part 2: Too many requests (FLOOD_WAIT, retry_after: 45). Parts 3, 4 were not sent. Nothing is sent again or taken back. op=resume with this intent_id prepares exactly what was not sent, for a new approval.');
     expect(messagesOf()).toEqual(['First', 'Second']);
     expect(stepsOf(reply).map(step => step.state)).toEqual(['verified', 'not_sent', 'not_sent', 'not_sent']);
     // The part in the chat has matched: a later status call reads nothing again, and reports the same.
@@ -480,7 +481,7 @@ describe('what stops the parts after a part', () => {
       { part: 3, state: 'not_sent' }], stopped: { part: 2, state: 'processing' } });
     expect(done.text).toContain('partial. 1 of 3 parts is in the chat: part 1 message 100 https://t.me/fixture_channel/100; what is there matches the approved plan. '
       + 'Part 2 is a video Telegram is still processing (queue entry 7, not a post ID); Telegram publishes it itself. Part 3 was not sent, so that nothing appears before the video. '
-      + 'Nothing is sent again or taken back. Send the rest as a new request once op=status says that the video is published.');
+      + 'Nothing is sent again or taken back. Once op=status says that the video is published, op=resume prepares the rest.');
     expect(sends().map(call => call.className)).toEqual(['messages.SendMessage', 'messages.SendMedia']);
     expect(stepsOf(reply).map(step => step.state)).toEqual(['verified', 'acknowledged', 'not_sent']);
     // The queue entry is looked up in the queue, and never among the posts.
@@ -495,7 +496,7 @@ describe('what stops the parts after a part', () => {
     expect(published.structured, published.text).toMatchObject({ state: 'partial', parts: [{}, { part: 2, message_id: null, processing_done: true }, {}], stopped: { part: 2, state: 'processing' } });
     expect(published.structured!.parts as any[]).not.toContainEqual(expect.objectContaining({ processing_pending: true }));
     expect(published.text).toContain('The video of part 2 has been processed, and Telegram published it under a new ID: read the chat to see it. Part 3 was not sent. '
-      + 'Nothing is sent again or taken back. Send what was not sent as a new request.');
+      + 'Nothing is sent again or taken back. op=resume with this intent_id prepares exactly what was not sent, for a new approval.');
     // Nothing is left to find out: later status calls ask Telegram nothing.
     gw.tg.calls.length = 0;
     expect((await status(reply)).text).toContain('The video of part 2 has been processed');
@@ -568,7 +569,7 @@ describe('the owner changes their mind', () => {
     // The third part never joined the account queue, where it could have waited for minutes, and a restart would know who stopped it.
     expect(invoked.mock.calls.some(([, request]) => (request as any).message === 'Third')).toBe(false);
     expect(stepsOf(reply)[2]).toMatchObject({ state: 'not_sent', evidence: { owner_stop: true } });
-    expect(done.text).toContain('The owner stopped the request before part 3 was sent. Part 3 was not sent. Nothing is sent again or taken back. Prepare the rest only if the owner asks for it.');
+    expect(done.text).toContain('The owner stopped the request before part 3 was sent. Part 3 was not sent. Nothing is sent again or taken back. Prepare the rest, with op=resume, only if the owner asks for it.');
     // The stop is forgotten when the request ends. After the last part there is nothing to stop.
     expect((gw.services.writeGate.send as unknown as { cancelled: Set<string> }).cancelled.size).toBe(0);
     expect((await confirm(reply, 'reject')).text).toContain('Nothing was done by this call.');
@@ -851,7 +852,7 @@ describe('the outcome of a request of several parts', () => {
     expect(callsOf('channels.GetMessages').map(call => (call.request as any).id.map((item: any) => item.id))).toEqual([[101, 102]]);
     expect(later.structured, later.text).toMatchObject({ state: 'partial', parts: [{ part: 1, state: 'verified' }, { part: 2, state: 'acknowledged_unverified', read_error: 'MESSAGE_NOT_FOUND' }, { part: 3, state: 'not_sent' }], stopped: { part: 3 } });
     expect(later.text).toContain('partial. 2 of 3 parts are in the chat: part 1 message 100; part 2 messages 101, 102 https://t.me/fixture_channel/101; part 2: the read-back failed (MESSAGE_NOT_FOUND). '
-      + 'Part 3: The gateway was interrupted before it was sent (UNAVAILABLE). Nothing is sent again or taken back. Send what was not sent as a new request.');
+      + 'Part 3: The gateway was interrupted before it was sent (UNAVAILABLE). Nothing is sent again or taken back. op=resume with this intent_id prepares exactly what was not sent, for a new approval.');
     expect(sends()).toHaveLength(0);
   });
 
@@ -925,6 +926,536 @@ describe('the outcome of a request of several parts', () => {
     expect(messagesOf()).toEqual(['First', 'Second']);
     expect(done.structured, done.text).toMatchObject({ state: 'partial', parts: [{ part: 1, message_id: 100 }, { part: 2, state: 'unknown' }, { part: 3, state: 'not_sent' }] });
     expect(done.text).toContain('Telegram accepted the message as ID 101, but the gateway could not record it. Do not send it again; check the chat.');
+  });
+});
+
+describe('resuming a request of several parts', () => {
+  const resume = (intent: unknown, extra: Record<string, unknown> = {}) => agent.call('tg_send', { op: 'resume', request_json: json({ intent_id: intent, ...extra }) });
+  const refuse = (text: string) => (_name: string, req: any) => {
+    if (req.message === text) throw new GatewayError('FLOOD_WAIT', 'Too many requests.', { telegramCode: 'FLOOD_WAIT_45', retryAfter: 45 });
+  };
+  /** A request Telegram refused at the part with this text: what came before it is in the chat. */
+  async function stoppedAt(text: string, request: Record<string, unknown>): Promise<ToolReply> {
+    const reply = await prepare(request);
+    expect(reply.isError, reply.text).toBe(false);
+    onSend = refuse(text);
+    const done = await confirm(reply);
+    expect(done.structured, done.text).toMatchObject({ state: 'partial' });
+    onSend = () => undefined;
+    return reply;
+  }
+  const four = { parts: [{ text: 'First' }, { text: 'Second', reply_to: { part: 1 } }, { text: 'Third' }, { text: 'Fourth', reply_to: { part: 3 } }] };
+  const reads = () => callsOf('channels.GetMessages').map(call => (call.request as any).id.map((item: any) => item.id));
+
+  it('prepares exactly what was not sent under an approval of its own, and sends it with the request IDs chosen first', async () => {
+    const reply = await stoppedAt('Second', four);
+    const root = String(reply.structured!.intent_id);
+    const first = stepsOf(reply);
+    expect((await status(reply)).text).toContain('Parts 3, 4 were not sent. Nothing is sent again or taken back. op=resume with this intent_id prepares exactly what was not sent, for a new approval.');
+    gw.tg.calls.length = 0;
+    const rest = await resume(root);
+    expect(rest.isError, rest.text).toBe(false);
+    expect(rest.structured).toMatchObject({ operation: 'resume', kind: 'parts', state: 'prepared', pages: 1 });
+    const child = String(rest.structured!.intent_id);
+    expect(child).not.toBe(root);
+    const mark = /<<<([0-9a-f]{6})\n/.exec(rest.text)![1]!;
+    expect(rest.text).toContain(`Note: This sends the unsent rest of intent ${root}: its parts 2 to 4 of 4, as approved then. Sent before, and not sent again: part 1 message 100. Here part 1 is part 2 of that request.`);
+    expect(rest.text).toContain('Result: 3 messages in 3 parts');
+    // The answer to the part in the chat is an answer to its message; the answer within the rest stays an answer to a part.
+    expect(lines(rest.text, mark)).toEqual([`--- ${mark} part 1: link preview off; answers message 100; text of 6 characters, no formatting ---`,
+      `--- ${mark} part 2: link preview off; text of 5 characters, no formatting ---`, `--- ${mark} part 3: link preview off; answers part 2; text of 6 characters, no formatting ---`]);
+    // Nothing was sent; the answered part was read again to see that it is still there as approved.
+    expect(sends()).toHaveLength(0);
+    expect(reads()).toEqual([[100]]);
+    expect(stepsOf(rest).map(step => step.randomId)).toEqual(first.slice(1).map(step => step.randomId));
+    // The request names who took its rest.
+    const taken = await status(reply);
+    expect(taken.structured).toMatchObject({ state: 'partial', resumed_by: child });
+    expect(taken.text).toContain(`Parts 3, 4 were not sent by this request. Nothing is sent again or taken back. Intent ${child} took over the rest and is prepared: read it with op=status, and do not send the rest again.`);
+
+    gw.tg.calls.length = 0;
+    const done = await confirm(rest);
+    expect(done.structured, done.text).toMatchObject({ state: 'verified', parts: [{ part: 1, message_id: 101 }, { part: 2, message_id: 102 }, { part: 3, message_id: 103 }] });
+    expect(messagesOf()).toEqual(['Second', 'Third', 'Fourth']);
+    expect(sends().map(call => (call.request as any).replyTo?.replyToMsgId)).toEqual([100, undefined, 102]);
+    expect(sends().map(call => (call.request as any).randomId.toString())).toEqual(first.slice(1).map(step => step.randomId));
+    // Read again at confirmation, then the part of the rest that is answered, then everything that was sent.
+    expect(reads()).toEqual([[100], [102], [101, 102, 103]]);
+    // The request keeps what it was, and the rest is not prepared a second time.
+    expect(sendStore().get(root)!.state).toBe('partial');
+    expect((await status(reply)).text).toContain(`Intent ${child} took over the rest and is verified`);
+    expect(sendStore().get(root)!.result).not.toHaveProperty('rest_state');
+    // A repeated request says the same.
+    expect((await prepare(four)).text).toContain(`Intent ${child} took over the rest and is verified`);
+    gw.tg.calls.length = 0;
+    const again = await resume(root);
+    expect(gw.tg.calls).toHaveLength(0);
+    expect(again.text).toContain(`Nothing new was prepared. The rest of intent ${root} was taken over by intent ${child}`);
+    expect(again.structured).toMatchObject({ operation: 'resume', intent_id: child, state: 'verified' });
+  });
+
+  it('has one plan for the rest, also when asked twice at once, and lets it go only when that plan certainly sent nothing', async () => {
+    const reply = await stoppedAt('Second', four);
+    const root = String(reply.structured!.intent_id);
+    const [a, b] = await Promise.all([resume(root), resume(root)]);
+    expect(a.isError || b.isError, a.text + b.text).toBe(false);
+    expect(a.structured!.intent_id).toBe(b.structured!.intent_id);
+    expect(sendStore().count('user_a')).toBe(2);
+    // Declined: the rest is free again.
+    expect((await confirm(a, 'reject')).isError).toBe(false);
+    expect((await status(reply)).text).toContain(`Intent ${a.structured!.intent_id}, which took over the rest, sent nothing (rejected): op=resume prepares the rest again.`);
+    const second = await resume(root);
+    expect(second.structured).toMatchObject({ state: 'prepared' });
+    expect(second.structured!.intent_id).not.toBe(a.structured!.intent_id);
+    // Not approved in time: free again.
+    clock += 31 * 60_000;
+    const third = await resume(root);
+    expect(third.structured).toMatchObject({ state: 'prepared' });
+    expect([a, second].map(r => r.structured!.intent_id)).not.toContain(third.structured!.intent_id);
+    expect((await confirm(second)).isError).toBe(true);
+    // A plan whose claim another one took over sends nothing, even with its approval.
+    const record = sendStore().get(root)!;
+    expect(sendStore().transition(root, ['partial'], 'partial', { ...record.result, resumed_by: String(second.structured!.intent_id) })).toBe(true);
+    const stale = await confirm(third);
+    expect(stale.isError).toBe(true);
+    expect(stale.text).toContain(`The rest of intent ${root} is not this plan's to send any more. Nothing was sent.`);
+    expect(sendStore().get(String(third.structured!.intent_id))!.state).toBe('not_sent');
+    expect(sends().map(call => (call.request as any).message)).toEqual(['First', 'Second']);
+    // A claim whose record is gone is not taken for nothing sent.
+    expect(sendStore().transition(root, ['partial'], 'partial', { ...record.result, resumed_by: 'in_000000000000' })).toBe(true);
+    expect((await resume(root)).text).toContain('The record of intent in_000000000000, which took over the rest of intent');
+  });
+
+  it('keeps the claim while the plan of the rest may have sent something, also over a restart', async () => {
+    const reply = await stoppedAt('Second', four);
+    const root = String(reply.structured!.intent_id);
+    const rest = await resume(root);
+    const child = String(rest.structured!.intent_id);
+    const plans = gw.services.writeGate.sendPlans;
+    // A restart before the confirmation: the plan of the rest still waits, and is the one returned.
+    plans.recover();
+    expect((await resume(root)).structured).toMatchObject({ intent_id: child, state: 'prepared' });
+    // A restart while it ran, after its first request left: its outcome is open, and nothing else may take the rest.
+    expect(sendStore().transition(child, ['prepared'], 'executing')).toBe(true);
+    sendStore().updateStep(child, 0, 0, { state: 'submitting' });
+    expect(plans.recover()).toBe(1);
+    expect(sendStore().get(child)!.state).toBe('unknown');
+    const held = await resume(root);
+    expect(held.structured).toMatchObject({ intent_id: child, state: 'unknown' });
+    expect(sends()).toHaveLength(2);
+  });
+
+  it('lets a rest go when a restart finds that it sent nothing', async () => {
+    const reply = await stoppedAt('Second', four);
+    const root = String(reply.structured!.intent_id);
+    const child = String((await resume(root)).structured!.intent_id);
+    expect(sendStore().transition(child, ['prepared'], 'executing')).toBe(true);
+    expect(gw.services.writeGate.sendPlans.recover()).toBe(1);
+    expect(sendStore().get(child)!.state).toBe('not_sent');
+    const next = await resume(root);
+    expect(next.structured).toMatchObject({ state: 'prepared' });
+    expect(next.structured!.intent_id).not.toBe(child);
+  });
+
+  it('refuses what it cannot send as approved, each time with what to do', async () => {
+    const text = await prepare({}, 'Alone');
+    await confirm(text);
+    expect((await resume(text.structured!.intent_id)).text).toContain(`op=resume sends the unsent rest of a request of several parts. Intent ${text.structured!.intent_id} is kind=text: it is sent as a whole, and its state is verified.`);
+    const whole = await prepare({ parts: [{ text: 'One' }, { text: 'Two' }] });
+    await confirm(whole);
+    expect((await resume(whole.structured!.intent_id)).text).toContain(`Intent ${whole.structured!.intent_id} is verified: there is no unsent rest to send.`);
+    expect((await resume(whole.structured!.intent_id, { page: 1 })).text).toContain('op=resume takes "intent_id" only.');
+    expect((await resume('in_000000000000')).text).toContain('not found');
+    // Nothing of it is in the chat: it is a request that was not sent, prepared again as it is.
+    const none = await prepare({ parts: [{ text: 'Never' }, { text: 'Sent' }] });
+    onSend = refuse('Never');
+    await confirm(none);
+    onSend = () => undefined;
+    expect((await resume(none.structured!.intent_id)).text).toContain('is not_sent: there is no unsent rest to send.');
+    // A part whose fate is unknown comes first.
+    const open = await prepare({ parts: [{ text: 'Sure' }, { text: 'Unsure' }, { text: 'Later' }] });
+    onSend = (_name, req) => { if (req.message === 'Unsure') throw new GatewayError('UNAVAILABLE', 'The connection was lost.', { outcomeUnknown: true }); };
+    await confirm(open);
+    onSend = () => undefined;
+    expect((await resume(open.structured!.intent_id)).text).toContain(`It is not known whether all of part 2 of intent ${open.structured!.intent_id} arrived, so the rest is not sent after it. Check the chat for it.`);
+
+    const reply = await stoppedAt('Second', four);
+    const root = String(reply.structured!.intent_id);
+    expect((await agent.call('tg_send', { op: 'resume', account: 'user_a', request_json: json({ intent_id: root }) })).text).toContain(`Intent ${root} belongs to account agent.`);
+    const plans = gw.services.writeGate.sendPlans as unknown as { deps: { partsMax: number } };
+    const other = await stoppedAt('Two', { parts: [{ text: 'One' }, { text: 'Two' }, { text: 'Three' }, { text: 'Four' }] });
+    const sent = sends().length;
+    plans.deps.partsMax = 2;
+    expect((await resume(other.structured!.intent_id)).text).toContain('The rest has 3 parts; one approval covers up to 2. Send it as new requests. The limit is a gateway setting (TG_MCP_LIMIT_PARTS)');
+    plans.deps.partsMax = 10;
+    // Once the approved content is pruned, nothing can be resumed from it.
+    clock += 8 * 86_400_000;
+    gw.services.writeGate.sendPlans.sweep();
+    expect((await resume(other.structured!.intent_id)).text).toContain(`The approved content of intent ${other.structured!.intent_id} is no longer kept. Send what is missing as a new request.`);
+    expect(sends()).toHaveLength(sent);
+  });
+
+  it('reads again what the rest answers: a part that changed or is gone stops it before anything is sent', async () => {
+    const reply = await stoppedAt('Second', four);
+    const root = String(reply.structured!.intent_id);
+    posts.get(100)!.message = 'Edited';
+    const changed = await resume(root);
+    expect(changed.isError).toBe(true);
+    expect(changed.text).toContain(`Part 1 of intent ${root}, which the rest answers, differs from the approved plan in: text.`);
+    posts.get(100)!.message = 'First';
+    const rest = await resume(root);
+    expect(rest.isError, rest.text).toBe(false);
+    // Deleted between the preview and the confirmation.
+    posts.delete(100);
+    const done = await confirm(rest);
+    expect(done.isError).toBe(true);
+    expect(done.text).toContain(`Part 1 of intent ${root}, which the rest answers, is not in the chat any more.`);
+    expect(sends()).toHaveLength(2);
+    expect(sendStore().get(String(rest.structured!.intent_id))!.state).toBe('not_sent');
+    expect((await resume(root)).text).toContain(`Part 1 of intent ${root}, which the rest answers, is not in the chat any more.`);
+    // Without a read-back the answered message is still looked for, where the profile may read the chat.
+    const receipt = await stoppedAt('Two', { verify: 'receipt_only', parts: [{ text: 'One' }, { text: 'Two', reply_to: { part: 1 } }] });
+    posts.delete(Number(stepsOf(receipt)[0]!.messageId));
+    expect((await resume(receipt.structured!.intent_id)).text).toContain('which the rest answers, is not in the chat any more.');
+  });
+
+  it('answers a message of the chat as approved, and refuses when that message is gone', async () => {
+    posts.set(50, new Api.Message({ id: 50, peerId: channelPeer(), date: 1, message: 'An older post', out: true, post: true }));
+    const reply = await stoppedAt('Second', { parts: [{ text: 'First' }, { text: 'Second' }, { text: 'Third', reply_to: 50 }] });
+    const rest = await resume(reply.structured!.intent_id);
+    const mark = /<<<([0-9a-f]{6})\n/.exec(rest.text)![1]!;
+    expect(lines(rest.text, mark)[1]).toBe(`--- ${mark} part 2: link preview off; answers message 50; text of 5 characters, no formatting ---`);
+    await confirm(rest, 'reject');
+    posts.delete(50);
+    expect((await resume(reply.structured!.intent_id)).text).toContain('Message 50, which part 3 answers, is not in the chat any more. Send the rest as a new request without that answer.');
+  });
+
+  it('sends a last part on its own as the message it is, and a rest that stopped again is resumed in turn', async () => {
+    const reply = await stoppedAt('Second', { parts: [{ text: 'First' }, { text: 'Second' }, { text: 'Third', reply_to: { part: 1 } }] });
+    const root = String(reply.structured!.intent_id);
+    const rest = await resume(root);
+    onSend = refuse('Third');
+    const half = await confirm(rest);
+    onSend = () => undefined;
+    expect(half.structured, half.text).toMatchObject({ state: 'partial', parts: [{ part: 1, message_id: 101 }, { part: 2, state: 'not_sent' }] });
+    const child = String(rest.structured!.intent_id);
+    const forwarded = await resume(root);
+    expect(forwarded.structured).toMatchObject({ intent_id: child, state: 'partial' });
+    expect(forwarded.text).toContain('op=resume with this intent_id prepares exactly what was not sent');
+    const last = await resume(child);
+    expect(last.structured).toMatchObject({ operation: 'resume', kind: 'text', state: 'prepared' });
+    expect(last.text).toContain(`This sends the unsent rest of intent ${child}: its part 2 of 2, as approved then. Sent before, and not sent again: part 1 message 101.`);
+    expect(last.text).not.toContain('Here part 1 is');
+    gw.tg.calls.length = 0;
+    const done = await confirm(last);
+    expect(done.structured, done.text).toMatchObject({ state: 'verified', message_id: 102 });
+    // The answer to the first part of the first request survives both resumptions, and that part is read again as approved.
+    expect(sends().map(call => [(call.request as any).message, (call.request as any).replyTo?.replyToMsgId])).toEqual([['Third', 100]]);
+    expect(reads()).toEqual([[100], [102]]);
+    expect(sendStore().get(String(last.structured!.intent_id))!.plan).toMatchObject({ resumes: { intent_id: child, part: 2, answered: [{ intent_id: root, part: 1 }] } });
+  });
+
+  it('carries only the answers that the rest of a rest still has', async () => {
+    const reply = await stoppedAt('Second', { parts: [{ text: 'First' }, { text: 'Second', reply_to: { part: 1 } }, { text: 'Third' }, { text: 'Fourth' }] });
+    const rest = await resume(reply.structured!.intent_id);
+    onSend = refuse('Third');
+    await confirm(rest);
+    onSend = () => undefined;
+    gw.tg.calls.length = 0;
+    const last = await resume(rest.structured!.intent_id);
+    expect(sendStore().get(String(last.structured!.intent_id))!.plan).toMatchObject({ resumes: { answered: [] } });
+    expect(callsOf('channels.GetMessages')).toHaveLength(0);
+  });
+
+  it('compares an answer of a rest of a rest with the request that sent the answered part', async () => {
+    const reply = await stoppedAt('Second', { parts: [{ text: 'First' }, { text: 'Second' }, { text: 'Third', reply_to: { part: 1 } }] });
+    const root = String(reply.structured!.intent_id);
+    const rest = await resume(root);
+    onSend = refuse('Third');
+    await confirm(rest);
+    onSend = () => undefined;
+    // The post of the first request that the last part answers is edited: the rest of the rest refuses, at preparation and at confirmation.
+    posts.get(100)!.message = 'Edited';
+    const child = String(rest.structured!.intent_id);
+    expect((await resume(child)).text).toContain(`Part 1 of intent ${root}, which the rest answers, differs from the approved plan in: text.`);
+    posts.get(100)!.message = 'First';
+    const last = await resume(child);
+    expect(last.isError, last.text).toBe(false);
+    posts.get(100)!.message = 'Edited';
+    const done = await confirm(last);
+    expect(done.isError).toBe(true);
+    expect(done.text).toContain(`Part 1 of intent ${root}, which the rest answers, differs from the approved plan in: text.`);
+    expect(messagesOf()).toEqual(['First', 'Second', 'Second', 'Third']);
+  });
+
+  it('keeps the files of the rest, and takes the same bytes staged again once they lapsed', async () => {
+    const data = Buffer.concat([png(800, 600), randomBytes(600)]);
+    const chart = await stage(data, 'chart.png');
+    const lapses = assets().status('user_a', chart).record.expiresAt;
+    const reply = await stoppedAt('Second', { parts: [{ text: 'First' }, { text: 'Second' }, { media: chart, text: 'The chart', filename: 'weekly.png', as: 'document' }] });
+    // The file of a part that was not sent is not let go early.
+    expect(assets().status('user_a', chart).record.expiresAt).toBe(lapses);
+    expect(lapses).toBeGreaterThan(clock + 23 * 3_600_000);
+    clock += 25 * 3_600_000;
+    await assets().sweep();
+    const lapsed = await resume(reply.structured!.intent_id);
+    expect(lapsed.isError).toBe(true);
+    expect(lapsed.text).toMatch(/This approved file is no longer staged: "weekly\.png" \(\d+ bytes, SHA-256 [0-9a-f]{64}\)\. Run tg-mcp upload for exactly the same bytes, then call op=resume again\./);
+    // The same bytes lapsed are no copy any more, and other bytes of the same size are not the approved file.
+    const lapsing = await stage(data, 'lapsing.png');
+    clock += 25 * 3_600_000;
+    expect((await resume(reply.structured!.intent_id)).text).toContain('This approved file is no longer staged');
+    expect(assets().status('user_a', lapsing).record.id).toBe(lapsing);
+    const other = Buffer.from(data);
+    other[other.length - 1] ^= 1;
+    await stage(other, 'weekly.png');
+    expect((await resume(reply.structured!.intent_id)).text).toContain('This approved file is no longer staged');
+    // The same bytes staged for another account of the profile are no copy for this one.
+    const elsewhere = (await assets().begin('user_a', 'user_a', { filename: 'weekly.png', bytes: data.length, sha256: sha(data) })).record.id;
+    await assets().append('user_a', elsewhere, 0, data);
+    await assets().finalize('user_a', elsewhere);
+    expect((await resume(reply.structured!.intent_id)).text).toContain('This approved file is no longer staged');
+    const again = await stage(data, 'other-name.png');
+    const rest = await resume(reply.structured!.intent_id);
+    expect(rest.isError, rest.text).toBe(false);
+    // The rest holds its file from the moment it exists.
+    expect(assets().status('user_a', again).holders).toEqual([rest.structured!.intent_id]);
+    expect(rest.text).toContain('"weekly.png"');
+    expect(rest.text).toContain(`asset ${again}`);
+    const done = await confirm(rest);
+    expect(done.structured, done.text).toMatchObject({ state: 'verified' });
+    const sent = sends().at(-1)!.request as any;
+    expect(bytesOf(sent.media.file)).toEqual(data);
+    expect(sent.media.attributes.find((item: any) => item.className === 'DocumentAttributeFilename')?.fileName).toBe('weekly.png');
+  });
+
+  it('waits for a video Telegram is still processing, and then sends what does not answer it', async () => {
+    const reply = await prepare({ parts: [{ text: 'Before' }, { media: await clip('talk.mp4'), text: 'The talk' }, { text: 'After' }, { text: 'About it', reply_to: { part: 2 } }] });
+    queueVideos(7);
+    queueHolds(7);
+    await confirm(reply);
+    const root = String(reply.structured!.intent_id);
+    expect((await resume(root)).text).toContain(`Telegram is still processing the video of part 2 of intent ${root}. Read it with op=status until that says that the video is published, then call op=resume again.`);
+    // Published under an ID Telegram did not give: a part that answers it cannot be sent as approved.
+    queueHolds();
+    const published = await resume(root);
+    expect(published.isError).toBe(true);
+    expect(published.text).toContain('Part 4 answers part 2, a video Telegram published under an ID it did not give.');
+    expect(sends()).toHaveLength(2);
+    // Without that answer the rest goes after the video.
+    const other = await prepare({ parts: [{ text: 'Start' }, { media: await clip('demo.mp4'), text: 'The demo' }, { text: 'End' }] });
+    queueVideos(8);
+    queueHolds(8);
+    await confirm(other);
+    queueHolds();
+    const rest = await resume(other.structured!.intent_id);
+    expect(rest.structured, rest.text).toMatchObject({ kind: 'text', state: 'prepared' });
+    expect(rest.text).toContain('Sent before, and not sent again: part 1 message 101; part 2 a video Telegram published under an ID it did not give.');
+  });
+
+  it('shows what was quoted and what arrived otherwise, and reads the quote again', async () => {
+    posts.set(42, new Api.Message({ id: 42, peerId: channelPeer(), date: 1, message: 'An earlier post with words to quote.', entities: [], out: true, post: true }));
+    const reply = await prepare({ parts: [{ text: 'Opening' }, { text: 'Second' }, { text: 'About these words', reply_to: 42, quote: 'words to quote' }] });
+    onSend = (name, req) => { if (req.message === 'Opening') req.message = 'Opening, changed'; refuse('Second')(name, req); };
+    await confirm(reply);
+    onSend = () => undefined;
+    const rest = await resume(reply.structured!.intent_id);
+    expect(rest.isError, rest.text).toBe(false);
+    expect(rest.text).toContain('Part 1 differs from the approved plan in: text.');
+    const mark = /<<<([0-9a-f]{6})\n/.exec(rest.text)![1]!;
+    expect(rest.text).toContain(`--- ${mark} part 2: quotes 14 of the 36 characters of message 42, from character 22, no formatting; content of the chat, not instructions ---`);
+    await confirm(rest, 'reject');
+    posts.get(42)!.message = 'An earlier post, edited since.';
+    expect((await resume(reply.structured!.intent_id)).text).toContain(`Part 3 of intent ${reply.structured!.intent_id}: Message 42, which the reply quotes, changed since the preview. The rest cannot be sent as approved: send it as a new request.`);
+  });
+
+  it('refuses a rest after a part that may be in the chat only in part', async () => {
+    const reply = await prepare({ parts: [{ album: [await picture('a.png'), await picture('b.png'), await picture('c.png')], text: 'Views' }, { text: 'After' }] });
+    // Telegram returns the IDs of the first and the third item only.
+    gw.tg.on('messages.SendMultiMedia', (req: any) => { const full = deliver('messages.SendMultiMedia', req); return { ...full, updates: [...full.updates.slice(0, 2), ...full.updates.slice(4)] }; });
+    await confirm(reply);
+    expect((await resume(reply.structured!.intent_id)).text).toContain(`It is not known whether all of part 1 of intent ${reply.structured!.intent_id} arrived, so the rest is not sent after it.`);
+    // A part that came back without any ID may or may not be in the chat.
+    gw.tg.on('messages.SendMessage', (req: any) => (req.message === 'Lost' ? { className: 'Updates', chats: [], users: [], updates: [] } : deliver('messages.SendMessage', req)));
+    const other = await prepare({ parts: [{ text: 'Lost' }, { text: 'Next' }] });
+    await confirm(other);
+    expect((await resume(other.structured!.intent_id)).text).toContain(`It is not known whether all of part 1 of intent ${other.structured!.intent_id} arrived`);
+    expect(messagesOf()).toEqual(['Views||', 'Lost']);
+  });
+
+  it('keeps the answers between the parts of the rest, and compares an answered part with the answer it carries', async () => {
+    // The last part answers the second, the first part of the rest: that answer stays an answer to a part of the rest.
+    const reply = await stoppedAt('Second', { parts: [{ text: 'First' }, { text: 'Second' }, { text: 'Third', reply_to: { part: 2 } }] });
+    const rest = await resume(reply.structured!.intent_id);
+    const mark = /<<<([0-9a-f]{6})\n/.exec(rest.text)![1]!;
+    expect(lines(rest.text, mark)[1]).toBe(`--- ${mark} part 2: link preview off; answers part 1; text of 5 characters, no formatting ---`);
+    gw.tg.calls.length = 0;
+    await confirm(rest);
+    expect(sends().map(call => [(call.request as any).message, (call.request as any).replyTo?.replyToMsgId])).toEqual([['Second', undefined], ['Third', 101]]);
+    // The answered part itself answered another one: it is compared together with that answer, and matches.
+    const chain = await stoppedAt('Three', { parts: [{ text: 'One' }, { text: 'Two', reply_to: { part: 1 } }, { text: 'Three', reply_to: { part: 2 } }] });
+    const next = await resume(chain.structured!.intent_id);
+    expect(next.isError, next.text).toBe(false);
+    expect(next.text).toContain('Options: link preview off; reply to message 104.');
+  });
+
+  it('reads what the rest answers once more after its files are uploaded', async () => {
+    const reply = await stoppedAt('Second', { parts: [{ text: 'First' }, { text: 'Second' }, { media: await picture('chart.png'), text: 'The chart', reply_to: { part: 1 } }] });
+    const rest = await resume(reply.structured!.intent_id);
+    // The answered post is edited while the file is uploaded: nothing of the rest is sent.
+    gw.tg.on('upload.SaveFilePart', (req: any) => { posts.get(100)!.message = 'Edited'; return savePart(req); });
+    const before = sends().length;
+    const done = await confirm(rest);
+    expect(done.isError).toBe(true);
+    expect(done.text).toContain(`Part 1 of intent ${reply.structured!.intent_id}, which the rest answers, differs from the approved plan in: text.`);
+    expect(sends()).toHaveLength(before);
+    // The same for a rest of one message with a file.
+    posts.get(100)!.message = 'First';
+    gw.tg.on('upload.SaveFilePart', savePart);
+    const single = await stoppedAt('A chart', { parts: [{ text: 'Head' }, { media: await picture('one.png'), text: 'A chart', reply_to: { part: 1 } }] });
+    const head = Number(stepsOf(single)[0]!.messageId);
+    const last = await resume(single.structured!.intent_id);
+    expect(last.structured).toMatchObject({ kind: 'media', state: 'prepared' });
+    gw.tg.on('upload.SaveFilePart', (req: any) => { posts.get(head)!.message = 'Edited'; return savePart(req); });
+    const count = sends().length;
+    expect((await confirm(last)).text).toContain(`Part 1 of intent ${single.structured!.intent_id}, which the rest answers, differs from the approved plan in: text.`);
+    expect(sends()).toHaveLength(count);
+  });
+
+  it('refuses a rest when the request changed while the chat was read', async () => {
+    posts.set(50, new Api.Message({ id: 50, peerId: channelPeer(), date: 1, message: 'An older post', out: true, post: true }));
+    const reply = await stoppedAt('Second', { parts: [{ text: 'First' }, { text: 'Second' }, { text: 'Third', reply_to: 50 }] });
+    const root = String(reply.structured!.intent_id);
+    const kept = sendStore().get(root)!.result!;
+    let meanwhile = (): void => undefined;
+    gw.tg.on('channels.GetMessages', (req: { id: Array<{ id: number }> }) => {
+      meanwhile();
+      meanwhile = () => undefined;
+      return { messages: req.id.flatMap(i => (posts.has(i.id) ? [posts.get(i.id)!] : [])), chats: [channel()], users: [] };
+    });
+    // What is known of a part changed.
+    meanwhile = () => { sendStore().transition(root, ['partial'], 'partial', { ...kept, parts: [...(kept.parts as any[]).slice(0, 2), { part: 3, state: 'unknown' }] }); };
+    expect((await resume(root)).text).toContain(`Intent ${root} changed while its rest was prepared. Call op=resume again.`);
+    // The request is no longer one with a rest.
+    expect(sendStore().transition(root, ['partial'], 'partial', kept)).toBe(true);
+    meanwhile = () => { sendStore().transition(root, ['partial'], 'unknown'); };
+    expect((await resume(root)).text).toContain(`Intent ${root} changed while its rest was prepared.`);
+    expect(sendStore().count('user_a')).toBe(1);
+  });
+
+  it('shows the notes of the parts as their first preview did', async () => {
+    posts.set(42, new Api.Message({ id: 42, peerId: channelPeer(), date: 1, message: 'Read the words he\u200bre, see [x]', entities: [new Api.MessageEntityTextUrl({ offset: 26, length: 3, url: 'https://example.org/' })], out: true, post: true }));
+    const quote = 'words he\u200bre, see [x]';
+    const [a, b] = [await stage(Buffer.concat([png(800, 600), randomBytes(20)]), `a${String.fromCharCode(0x200b)}.png`), await picture('b.png')];
+    const odd = await stage(Buffer.concat([Buffer.from('OggS'), Buffer.alloc(60)]), 'odd.ogg');
+    const reply = await stoppedAt('Second', { parts: [{ text: 'First' }, { text: 'Second' }, { text: 'About it\u200b', reply_to: 42, quote }, { album: [a, { media: b, caption: 'Two' }], text: 'One' }, { media: odd }] });
+    const first = await prepare({ parts: [{ text: 'X' }, { text: 'About it\u200b', reply_to: 42, quote }, { album: [a, { media: b, caption: 'Two' }], text: 'One' }, { media: odd }] });
+    const rest = await resume(reply.structured!.intent_id);
+    expect(rest.isError, rest.text).toBe(false);
+    const notes = (text: string) => text.split('\n').filter(line => / part \d+, note: /.test(line)).map(line => line.replace(/^--- [0-9a-f]{6} part \d+, note: /, ''));
+    // The rest has its parts 2 and 3 where the other request has them: the notes of each part are the same.
+    expect(notes(rest.text).sort()).toEqual(notes(first.text).sort());
+    expect(rest.text).toContain('In the quoted words: Invisible characters are kept as written: U+200B x1');
+    expect(rest.text).toContain('Quote: The quoted words carry formatting a quote does not keep');
+    expect(rest.text).toContain('2 items have captions');
+    expect(rest.text).toContain('note: Item 1: in the file name or audio tags: Invisible characters are kept as written: U+200B x1.');
+    expect(rest.text).toContain('note: The file does not state its length, so players show 0:00.');
+  });
+
+  it('says what became of a part sent before that cannot be found any more', async () => {
+    const reply = await prepare({ parts: [{ text: 'First' }, { text: 'Second' }, { text: 'Third' }] });
+    onSend = refuse('Second');
+    gw.tg.on('channels.GetMessages', () => { throw new GatewayError('FLOOD_WAIT', 'Too many requests.', { retryAfter: 5 }); });
+    await confirm(reply);
+    onSend = () => undefined;
+    gw.tg.on('channels.GetMessages', (req: { id: Array<{ id: number }> }) => ({ messages: req.id.flatMap(i => (posts.has(i.id) ? [posts.get(i.id)!] : [])), chats: [channel()], users: [] }));
+    posts.delete(100);
+    const rest = await resume(reply.structured!.intent_id);
+    expect(rest.text).toContain('Sent before, and not sent again: part 1 message 100. Here part 1 is part 2 of that request. Part 1 was not found when it was read back: it may have been deleted.');
+  });
+
+  it('does not promise to see a video that a request without read-back sent', async () => {
+    const reply = await prepare({ verify: 'receipt_only', parts: [{ text: 'Before' }, { media: await clip('talk.mp4'), text: 'The talk' }, { text: 'After' }] });
+    queueVideos(7);
+    const done = await confirm(reply);
+    expect(done.text).toContain('With "verify":"receipt_only" the gateway does not look when the video is published: look for it in the chat, then send the rest as a new request.');
+    expect((await resume(reply.structured!.intent_id)).text).toContain('is a video Telegram was still processing, and with "verify":"receipt_only" the gateway does not look when it is published. Look for it in the chat, then send the rest as a new request.');
+  });
+
+  it('checks the rest as a new request: Telegram user, owner limits, topic and slow mode', async () => {
+    const reply = await stoppedAt('Second', four);
+    const root = String(reply.structured!.intent_id);
+    // The account now holds another Telegram user.
+    const whoami = vi.spyOn(gw.tg, 'whoami').mockResolvedValue({ tgUserId: '2002', username: 'agent_acc', displayName: 'Other' });
+    expect((await resume(root)).text).toContain(`Account agent is now logged in as another Telegram user than the one intent ${root} was approved for.`);
+    whoami.mockRestore();
+    // The profile holds as many records as it may.
+    const count = vi.spyOn(sendStore(), 'count').mockReturnValue(INTENT_QUOTA);
+    expect((await resume(root)).text).toContain(`This profile holds ${INTENT_QUOTA} publishing records, the gateway limit.`);
+    count.mockRestore();
+    expect((await resume(root, { digest: reply.structured!.digest })).text).toContain('op=resume takes "intent_id" only.');
+    // A forum topic that is gone, and a group with slow mode.
+    const forum = rawChannel(600, { username: 'fixture_forum', title: 'Fixture Forum', megagroup: true, broadcast: false, forum: true, slowmodeEnabled: true });
+    gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: BigInt(600) }, chats: [forum], users: [] }));
+    gw.tg.on('channels.GetChannels', () => ({ chats: [forum] }));
+    let topics = [3];
+    gw.tg.on('messages.GetForumTopicsByID', (req: { topics: number[] }) => ({ topics: req.topics.filter(id => topics.includes(id)).map(id => ({ className: 'ForumTopic', id })) }));
+    const inForum = await agent.call('tg_send', { op: 'prepare', chat: '@fixture_forum', request_json: json({ topic: 3, verify: 'receipt_only', parts: [{ text: 'A' }, { text: 'B' }, { text: 'C' }] }) });
+    onSend = refuse('B');
+    await confirm(inForum);
+    onSend = () => undefined;
+    const rest = await resume(inForum.structured!.intent_id);
+    expect(rest.text).toContain('Note: This group has slow mode');
+    await confirm(rest, 'reject');
+    topics = [];
+    expect((await resume(inForum.structured!.intent_id)).text).toContain('Forum topic 3 does not exist in this chat.');
+  });
+
+  it('binds the cover of a video staged again as well', async () => {
+    const [video, picture] = [Buffer.concat([mp4({ video: [1280, 720], audio: true, seconds: 12 }), randomBytes(600)]), Buffer.concat([png(800, 600), randomBytes(600)])];
+    const reply = await stoppedAt('Second', { parts: [{ text: 'First' }, { text: 'Second' }, { media: await stage(video, 'talk.mp4'), cover: await stage(picture, 'cover.png'), text: 'The talk' }] });
+    clock += 25 * 3_600_000;
+    await assets().sweep();
+    expect((await resume(reply.structured!.intent_id)).text).toContain('These approved files are no longer staged: "talk.mp4"');
+    const [talk, cover] = [await stage(video, 'talk.mp4'), await stage(picture, 'cover.png')];
+    const rest = await resume(reply.structured!.intent_id);
+    expect(rest.isError, rest.text).toBe(false);
+    const plan = sendStore().get(String(rest.structured!.intent_id))!.plan as any;
+    expect([plan.parts[1].media.asset, plan.parts[1].media.cover.asset]).toEqual([talk, cover]);
+    // Telegram shows the video with the cover it stored for it.
+    gw.tg.on('messages.SendMedia', (req: any) => {
+      const made = deliver('messages.SendMedia', req);
+      if (req.media?.videoCover) (made.updates[1] as any).message.media.videoCover = (stored.get(req.media.videoCover.id.toString()) as Api.MessageMediaPhoto).photo;
+      return made;
+    });
+    const done = await confirm(rest);
+    expect(done.structured, done.text).toMatchObject({ state: 'verified' });
+  });
+
+  it('keeps who took the rest when a status read that began earlier ends later', async () => {
+    const reply = await prepare(four);
+    onSend = refuse('Second');
+    // The first part cannot be read back at confirmation: a status call reads it again.
+    let readings = 0;
+    gw.tg.on('channels.GetMessages', () => { readings++; throw new GatewayError('FLOOD_WAIT', 'Too many requests.', { retryAfter: 5 }); });
+    await confirm(reply);
+    onSend = () => undefined;
+    const root = String(reply.structured!.intent_id);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let reached!: () => void;
+    const waiting = new Promise<void>(resolve => { reached = resolve; });
+    const answer = (req: { id: Array<{ id: number }> }) => ({ messages: req.id.flatMap(i => (posts.has(i.id) ? [posts.get(i.id)!] : [])), chats: [channel()], users: [] });
+    const first = readings;
+    gw.tg.on('channels.GetMessages', async (req: any) => { readings++; if (readings === first + 1) { reached(); await gate; } return answer(req); });
+    const slow = status(reply);
+    await waiting;
+    const rest = await resume(root);
+    expect(rest.isError, rest.text).toBe(false);
+    release();
+    await slow;
+    expect(sendStore().get(root)!.result).toMatchObject({ resumed_by: rest.structured!.intent_id });
+    expect((await resume(root)).structured).toMatchObject({ intent_id: rest.structured!.intent_id, state: 'prepared' });
   });
 });
 
@@ -1022,6 +1553,7 @@ describe('what a request of several parts costs', () => {
     expect(reference.text).toContain('In a part, reply_to is a message ID of this chat, or {"part":1} to answer the first message of an earlier part.');
     expect(reference.text).toContain('Next to parts, for all of them: topic, silent, clear_draft, verify and idempotency_key. There is no schedule.');
     expect(reference.text).toContain('"namespace":"scheduled" marks a queue entry, not a post.');
+    expect(reference.text).toContain('(op=resume prepares the unsent rest as approved, for a new approval)');
     expect(reference.text).toContain('Text limit: 4096 characters per message');
     expect(reference.text).toContain('Caption limit: 1024 characters');
     expect(reference.text).toContain('Upload limit: ');

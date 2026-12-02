@@ -84,7 +84,13 @@ function replyHeader(replyTo: { replyToMsgId: number; quoteText?: string; quoteO
   if (answered.slice(at, at + replyTo.quoteText.length) !== replyTo.quoteText) throw new GatewayError('TELEGRAM_ERROR', 'Telegram answered QUOTE_TEXT_INVALID.', { telegramCode: 'QUOTE_TEXT_INVALID' });
   return { replyTo: { className: 'MessageReplyHeader', replyToMsgId: replyTo.replyToMsgId, quote: true, quoteText: replyTo.quoteText, quoteOffset: replyTo.quoteOffset, quoteEntities: replyTo.quoteEntities } };
 }
+/** The scenario of a rest sent after a stop: Telegram refuses this text once, as after too many requests, and takes it afterwards. */
+let limited = false;
 gw.tg.on('messages.SendMessage', req => {
+  if (req.message === 'Changelog follows' && !limited) {
+    limited = true;
+    throw new GatewayError('FLOOD_WAIT', 'Too many requests.', { telegramCode: 'FLOOD_WAIT_5', retryAfter: 5 });
+  }
   const id = 42 + posts.size + scheduled.size;
   const stored = rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities, silent: req.silent,
     ...replyHeader(req.replyTo),
