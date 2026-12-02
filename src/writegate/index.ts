@@ -9,6 +9,7 @@ import { GatewayError } from '../core/errors.js';
 import { ScopePolicy, type ScopeAction } from '../policy/scopes.js';
 import type { Runtime } from '../runtime.js';
 import type { CommentsService } from '../services/comments.js';
+import type { DirectService } from '../services/direct.js';
 import type { HistoryService } from '../services/history.js';
 import { PostMediaService, type MediaPlan } from '../services/postMedia.js';
 import { MEDIA_EDIT } from '../services/mediaPayload.js';
@@ -49,6 +50,7 @@ export interface WriteGateDeps {
   ownerToolsets?: boolean;
   runtime: Runtime;
   comments: CommentsService;
+  direct: DirectService;
   history: HistoryService;
   now?: () => number;
 }
@@ -175,7 +177,7 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     return `account ${accountId}${account?.username ? ` (@${account.username})` : ''}`;
   };
   const sendStore = new SendStore(storage, now);
-  const send = new SendService({ tg: runtime.tg, store: sendStore, journal: store, write, history: deps.history, profileCanWrite, now, assets,
+  const send = new SendService({ tg: runtime.tg, store: sendStore, journal: store, write, history: deps.history, direct: deps.direct, profileCanWrite, now, assets,
     chat: (userId, accountId, chatKey, action) => chatOf({ userId }, accountId, chatKey, action),
     mentionUser: (accountId, id) => storage.entities.get(accountId, id),
     minLeadSeconds: runtime.config.scheduleMinLeadSeconds ?? DEFAULT_SCHEDULE_LEAD_SECONDS, log: log.child('send') });

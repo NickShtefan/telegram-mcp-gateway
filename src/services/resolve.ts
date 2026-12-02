@@ -85,7 +85,23 @@ export class Resolver {
     const chat = refreshUsername && parsed.chat.type === 'username'
       ? await this.lookupUsername(accountId, parsed.chat.username, callOptions)
       : await this.chat(accountId, parsed.chat, callOptions);
-    return { parsed, chat };
+    return { parsed, chat: await this.current(accountId, chat, callOptions) };
+  }
+
+  /**
+   * A supergroup cached by a build that did not know the direct messages of channels, read again once: it may hold them, and the
+   * tools reach those only through their channel. A reading that fails leaves the record as it was.
+   */
+  async current(accountId: string, chat: EntityRecord, options?: TgCallOptions): Promise<EntityRecord> {
+    if (chat.kind !== 'channel' || chat.meta.megagroup !== true || 'monoforum' in chat.meta || chat.accessHash === null) return chat;
+    try {
+      await this.tg.invoke(accountId, new Api.channels.GetChannels({ id: [toInputChannel(chat)] }), options);
+    } catch (err) {
+      // A wait is the account's: the request it serves would wait as well.
+      if (isGatewayError(err) && err.code === 'FLOOD_WAIT') throw err;
+      return chat;
+    }
+    return this.entities.get(accountId, chat.peerKey) ?? chat;
   }
 
   async chat(accountId: string, target: ChatTarget, options?: TgCallOptions): Promise<EntityRecord> {

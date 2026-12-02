@@ -33,6 +33,8 @@ interface ApiEntityLike {
   noforwards?: boolean;
   megagroup?: boolean;
   forum?: boolean;
+  monoforum?: boolean;
+  linkedMonoforumId?: unknown;
   left?: boolean;
   scam?: boolean;
   fake?: boolean;
@@ -67,6 +69,9 @@ export function entityFromApi(obj: unknown): EntityInfo | null {
   if (id === null || id <= 0n) return null;
   // min-object accessHash is not valid for every request: do not cache it.
   const hash = e.min ? null : e.accessHash !== undefined && e.accessHash !== null ? String(e.accessHash) : null;
+
+  // A supergroup of direct messages points back to its channel.
+  const parent = e.monoforum === true ? idToBigInt(e.linkedMonoforumId) : null;
 
   switch (e.className) {
     case 'User': {
@@ -104,6 +109,10 @@ export function entityFromApi(obj: unknown): EntityInfo | null {
               noforwards: e.noforwards === true,
               megagroup: e.megagroup === true,
               forum: e.forum === true,
+              // The supergroup that holds the direct messages of a channel, with the channel. Every full record says whether it is one:
+              // a record cached by a build that did not know them lacks the key and is read again before use.
+              monoforum: e.monoforum === true,
+              ...(e.monoforum === true && parent !== null && parent > 0n ? { channel: peerKey({ kind: 'channel', id: parent }) } : {}),
               member: e.left !== true,
               scam: e.scam === true || e.fake === true,
               verified: e.verified === true,

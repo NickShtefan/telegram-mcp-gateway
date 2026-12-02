@@ -3,6 +3,7 @@
  * the thread of a channel post. Pure readings of messages as Telegram returns them.
  */
 import { createHash } from 'node:crypto';
+import { peerKeyOfPeer } from '../core/entities.js';
 import { GatewayError } from '../core/errors.js';
 import { safeLabel } from '../policy/envelope.js';
 import type { ChecklistItemTarget, PollOptionTarget } from './sendPayload.js';
@@ -22,6 +23,8 @@ export interface RouteSource {
     todo?: { list?: Array<{ id?: number; title?: { text?: string } | string }> };
   } | null;
   replyTo?: { className?: string; replyToMsgId?: number; replyToTopId?: number } | null;
+  /** The thread of the direct messages of a channel a message stands in: the reader it belongs to. */
+  savedPeerId?: unknown;
 }
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
@@ -67,6 +70,11 @@ export function samePollOption(message: RouteSource, target: PollOptionTarget): 
 export function sameChecklistItem(message: RouteSource, target: ChecklistItemTarget): boolean {
   const items = message.media?.className === 'MessageMediaToDo' ? message.media.todo?.list ?? [] : [];
   return items.some(item => item.id === target.id && plain(item.title) === target.title);
+}
+
+/** The reader whose thread of the direct messages of a channel a message stands in, by key, or null. */
+export function savedPeerOf(message: RouteSource): string | null {
+  return message.savedPeerId ? peerKeyOfPeer(message.savedPeerId) : null;
 }
 
 /** The thread a message of a discussion group belongs to: the copy of the channel post its comments answer, or null. */

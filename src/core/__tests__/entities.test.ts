@@ -23,6 +23,14 @@ describe('entityFromApi', () => {
     });
   });
 
+  it('says of every supergroup whether it holds the direct messages of a channel, and names that channel', () => {
+    // A record without the mark was cached by a build that did not know them, and is read again before use.
+    expect(entityFromApi({ className: 'Channel', id: 700n, accessHash: 1n, megagroup: true })?.meta).toMatchObject({ megagroup: true, monoforum: false });
+    expect(entityFromApi({ className: 'Channel', id: 710n, accessHash: 1n, megagroup: true, monoforum: true, linkedMonoforumId: 500n })?.meta)
+      .toMatchObject({ monoforum: true, channel: '-1000000000500' });
+    expect(entityFromApi({ className: 'Channel', id: 710n, accessHash: 1n, min: true, megagroup: true, monoforum: true })?.meta).toEqual({});
+  });
+
   it('does not cache accessHash from min objects', () => {
     expect(entityFromApi({ className: 'User', id: 7, accessHash: 99n, min: true, firstName: 'A' })).toMatchObject({
       accessHash: null,

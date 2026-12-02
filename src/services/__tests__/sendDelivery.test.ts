@@ -57,7 +57,7 @@ beforeEach(() => {
   const limiter = new AccountLimiter({ onFatal, log: silent, minIntervalMs: 0, defaultDeadlineMs: 80 });
   const tg = new TgGateway({ pool, limiter, entities: storage.entities, log: silent });
   send = new SendService({
-    tg, store, journal, now: () => Date.now(), minLeadSeconds: 30, log: silent, profileCanWrite: () => true, mentionUser: () => null, assets: undefined as never,
+    tg, store, journal, now: () => Date.now(), minLeadSeconds: 30, log: silent, profileCanWrite: () => true, mentionUser: () => null, assets: undefined as never, direct: undefined as never,
     chat: (_user, account, key) => storage.entities.get(account, key)!,
     write: { assertCanMessage: () => undefined, contentLimits: async () => ({ length: 4096 }), checkOutgoingEntities: async () => undefined } as unknown as WriteService,
     history: { byIds: async () => ({ messages: [], raw: delivered ? [delivered] : [], total: 0, nextOffsetId: null }) } as unknown as HistoryService,

@@ -32,7 +32,7 @@ import { MIGRATIONS } from '../../dist/storage/migrations.js';
 import { openStorage } from '../../dist/storage/sqlite.js';
 
 const [sha, only = ''] = process.argv.slice(2);
-const SECTIONS = ['text', 'media', 'album', 'special', 'parts', 'draft', 'forward', 'send_as', 'routes', 'schedule'];
+const SECTIONS = ['text', 'media', 'album', 'special', 'parts', 'draft', 'forward', 'send_as', 'routes', 'direct', 'schedule'];
 const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audio_mp3', 'video_mp4', 'video_cover', 'live_photo', 'video_soundless', 'animation_mp4', 'voice_opus',
   'poll_regular', 'poll_quiz', 'poll_options', 'poll_quiz_multiple', 'poll_hidden', 'poll_described', 'poll_files', 'poll_other_files', 'quiz_file', 'quiz_file_only', 'contact', 'location_venue', 'location_point', 'dice'];
 /** Rows of a section that can also run on their own. */
@@ -47,7 +47,7 @@ const accountId = 'devwip_test';
 /** The Premium test account the owner logged in to this profile; it owns the discussion group and speaks there as the channel or as the group. */
 const premiumId = 'devwip_premium';
 const userId = 'live_owner';
-const scenario = 'send-text-media-album-special-parts-forward-sendas-routes-v16';
+const scenario = 'send-text-media-album-special-parts-forward-sendas-routes-direct-v17';
 const consent = { policy: 'devwip-channel-tests-v3', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 // A run that only reads the limits keeps the record of the last run that published.
 const receiptPath = join(state, only === 'limits' ? 'send-limits.json' : 'send-result.json');
@@ -159,6 +159,8 @@ for (const file of ['.env', 'session.key', 'gateway.sqlite', 'approval.json']) p
 check(!existsSync(journalPath), 'A previous run was interrupted. Inspect ' + journalPath + ' and the channel before sending anything new.');
 
 let runtime, storage, lock, services, server, sdk;
+/** The owner's rule this run adds for the thread of the test account in the direct messages, removed again whatever happens. */
+let addedRule = null;
 const receipt = { sha, scenario, sections: selected, channel, stage: 'starting', rows: [] };
 const versionBefore = schemaVersion();
 try {
@@ -189,7 +191,7 @@ try {
   tg.whoami = id => { check(id === speaker, 'Account switch refused.'); return realIdentity(id); };
   const reads = new Set(['contacts.ResolveUsername', 'channels.GetMessages', 'channels.GetChannels', 'channels.GetParticipant', 'help.GetConfig', 'help.GetAppConfig', 'users.GetUsers',
     'messages.GetScheduledMessages', 'messages.GetScheduledHistory', 'messages.GetWebPagePreview', 'messages.GetHistory', 'updates.GetState', 'messages.GetPeerDialogs',
-    'channels.GetFullChannel', 'channels.GetSendAs', 'messages.GetDiscussionMessage', 'messages.GetReplies']);
+    'channels.GetFullChannel', 'channels.GetSendAs', 'messages.GetDiscussionMessage', 'messages.GetReplies', 'messages.GetSavedDialogs', 'messages.GetSavedDialogsByID', 'messages.GetSavedHistory']);
   /** File parts of a media row and the storing of an album file. They are no message; they are allowed only while that row's send is the open step. */
   const parts = new Set(['upload.SaveFilePart', 'upload.SaveBigFilePart', 'messages.UploadMedia']);
   const writes = new Set(['messages.SendMessage', 'messages.SendMedia', 'messages.SendMultiMedia', 'messages.ForwardMessages', 'messages.DeleteScheduledMessages', 'messages.SaveDraft']);
@@ -204,7 +206,12 @@ try {
   const channelOf = peer => (peer?.className === 'InputPeerChannel' || peer?.className === 'InputChannel' ? String(BigInt(String(peer.channelId)) + 1000000000000n) : '');
   /** The discussion group of the test channel once Telegram named it: the one other chat of the scenario, written to only in its own section. */
   let discussion = null;
-  const ours = numeric => numeric === channel.id.slice(1) || (discussion !== null && numeric === discussion.numeric);
+  /** The supergroup of the direct messages of the test channel once Telegram named it, written to only in its own section. */
+  let directs = null;
+  const ours = numeric => numeric === channel.id.slice(1) || (discussion !== null && numeric === discussion.numeric) || (directs !== null && numeric === directs.numeric);
+  /** In the direct messages the test account is the one reader: the Premium account, which owns the channel, answers no one else. */
+  const reader = peer => peer?.className === 'InputPeerUser' && String(peer.userId) === String(actor.tgUserId);
+  const inDirects = peer => directs !== null && channelOf(peer) === directs.numeric;
   /** The gateway reports a write the guard refused as an outcome it cannot know. The reason is kept and fails the run. */
   const guard = (id, request) => {
     check(id === speaker, 'Account switch refused.');
@@ -212,7 +219,13 @@ try {
     check(reads.has(method) || writes.has(method) || (parts.has(method) && permitted?.upload === true && (method !== 'messages.UploadMedia' || permitted.stores === true)),
       'Method outside the live scenario: ' + method);
     if (method === 'contacts.ResolveUsername') check(request.username?.toLowerCase() === channel.handle.slice(1), 'Only ' + channel.handle + ' may be resolved.');
-    if (request.peer || request.channel) check(ours(channelOf(request.peer ?? request.channel)), 'Request to another numeric chat refused.');
+    // The thread of a reader names the reader as its peer, inside the direct messages of the test channel.
+    if (method === 'messages.GetSavedHistory') check(inDirects(request.parentPeer) && reader(request.peer), 'Thread of another chat or reader refused.');
+    else if (request.peer || request.channel) check(ours(channelOf(request.peer ?? request.channel)), 'Request to another numeric chat refused.');
+    if (method === 'messages.GetSavedDialogs') check(inDirects(request.parentPeer), 'Threads of another chat refused.');
+    if (method === 'messages.GetSavedDialogsByID') check(inDirects(request.parentPeer) && request.ids?.length === 1 && reader(request.ids[0]), 'Threads of another chat or reader refused.');
+    // An answer in the direct messages goes to the thread of the test account only.
+    if (request.replyTo?.monoforumPeerId) check(inDirects(request.peer ?? request.toPeer) && reader(request.replyTo.monoforumPeerId), 'Answer to another reader refused.');
     // The group is named by Telegram, from the full record of the test channel; its senders are read only for the group.
     if (method === 'channels.GetFullChannel') check(channelOf(request.channel) === channel.id.slice(1), 'Full record of another chat refused.');
     if (method === 'channels.GetSendAs') check(discussion !== null && channelOf(request.peer) === discussion.numeric, 'Senders of another chat refused.');
@@ -398,7 +411,9 @@ try {
   // Row 0: reference and refusals that must not reach Telegram writes.
   receipt.stage = 'contract';
   const reference = await ok('tg_send', { op: 'capabilities', account: accountId, chat: channel.handle, request_json: '{"kind":"text"}' });
-  check(reference.text.includes('Posting: allowed for this account') && reference.text.includes('Read-back: available'), 'The account cannot post to or read the test channel.');
+  // The direct messages of the channel need no right to post: the account writes there as a reader.
+  const posts = selected.some(name => name !== 'direct');
+  check((!posts || reference.text.includes('Posting: allowed for this account')) && reference.text.includes('Read-back: available'), 'The account cannot post to or read the test channel.');
   const limit = Number(/Text limit: (\d+) characters/.exec(reference.text)?.[1]);
   // Without the request for fields the reply is its text alone, with the markers in its first line.
   const plain = await sdk.callTool({ name: 'tg_send', arguments: { op: 'capabilities' } });
@@ -1216,6 +1231,97 @@ try {
   speaker = accountId;
   }
 
+  if (section('direct')) {
+  // The direct messages of the test channel: the test account writes there as a reader, and the Premium account, which owns the channel
+  // and so manages them, answers that reader as the channel. The supergroup that holds them is the one Telegram links to the channel.
+  receipt.stage = 'direct';
+  speaker = accountId;
+  const readerKey = String(actor.tgUserId);
+  await tg.invoke(accountId, new Api.contacts.ResolveUsername({ username: channel.handle.slice(1) }));
+  const full = await tg.invoke(accountId, new Api.channels.GetFullChannel({ channel: toInputChannel(storage.entities.get(accountId, channel.id)) }));
+  const own = full.chats.find(c => c.className === 'Channel' && peerKey({ kind: 'channel', id: BigInt(String(c.id)) }) === channel.id);
+  check(own?.broadcastMessagesAllowed === true && own.linkedMonoforumId !== undefined && own.linkedMonoforumId !== null, 'The test channel takes no direct messages.');
+  check(!own.sendPaidMessagesStars || String(own.sendPaidMessagesStars) === '0', 'The direct messages of the test channel cost Stars: this run spends none.');
+  check(own.creator !== true && own.adminRights?.manageDirectMessages !== true, 'The test account manages the direct messages: it would answer them, not write as a reader.');
+  const directKey = peerKey({ kind: 'channel', id: BigInt(String(own.linkedMonoforumId)) });
+  directs = { id: directKey, numeric: directKey.slice(1) };
+  const where = 'the direct messages of ' + channel.handle + ' (channel, ID ' + channel.id + ')';
+
+  /** Prepare a message for the direct messages as `id`, check its preview, confirm it under the standing consent and read it back there. */
+  const direct = async (row, id, content, request, shows, accept) => {
+    receipt.stage = row;
+    speaker = id;
+    await room(id);
+    const prepared = await ok('tg_send', { op: 'prepare', account: id, chat: channel.handle, content, request_json: JSON.stringify({ ...request, silent: true }) });
+    check(prepared.data.operation === 'prepare' && prepared.data.kind === 'text' && prepared.data.approval_id, row + ': the preparation lacks the contract markers or its approval.');
+    check(prepared.text.includes('Telegram ID ' + actorOf(id).tgUserId) && shows.every(text => prepared.text.includes(text)), row + ': the preview does not show where the message goes: ' + prepared.text.slice(0, 700));
+    console.log(JSON.stringify({ row, intent: prepared.data.intent_id, digest: prepared.data.digest, preview_bytes: Buffer.byteLength(prepared.text), authorization: consent.policy }));
+    save(journalPath, { sha, marker, row, intent_id: prepared.data.intent_id });
+    permit('messages.SendMessage', r => r.message === content && r.silent === true && r.scheduleDate === undefined && inDirects(r.peer) && r.sendAs === undefined && accept(r.replyTo));
+    const done = await call('tg_confirm', { approval_id: prepared.data.approval_id });
+    unlinkSync(journalPath);
+    const result = { row, state: done.data.state ?? 'error', message_id: done.data.message_id ?? null, link: done.data.link ?? null, differences: done.data.differences ?? null,
+      ...(done.error ? { error: done.text.replace(/\s+/g, ' ').slice(0, 300) } : {}) };
+    receipt.rows.push(result);
+    save(receiptPath, receipt);
+    check(result.state === 'verified' && result.differences?.length === 0 && result.link === null, row + ' was not verified: ' + JSON.stringify(result));
+    // How Telegram stores the message: the thread it stands in, its author and what it answers.
+    const read = await tg.invoke(id, new Api.channels.GetMessages({ channel: toInputChannel(storage.entities.get(id, directs.id)), id: [new Api.InputMessageID({ id: result.message_id })] }));
+    const delivered = read.messages.find(m => m.className === 'Message' && m.id === result.message_id && peerKeyOfPeer(m.peerId) === directs.id);
+    check(delivered?.message === content, row + ': the delivered message is not in the direct messages.');
+    const header = delivered.replyTo?.className === 'MessageReplyHeader' ? delivered.replyTo : null;
+    receipt.rows.push({ row: row + '_read_back', thread: delivered.savedPeerId ? peerKeyOfPeer(delivered.savedPeerId) : null, author: delivered.fromId ? peerKeyOfPeer(delivered.fromId) : null,
+      reply_to: header?.replyToMsgId ?? null, post: delivered.post === true });
+    save(receiptPath, receipt);
+    return { result, delivered, header };
+  };
+
+  const question = tag + ' a question to the channel, from a reader';
+  const asked = await direct('direct_reader', accountId, question, { direct: true }, ['To: ' + where], reply => reply === undefined);
+  check(asked.delivered.fromId && peerKeyOfPeer(asked.delivered.fromId) === readerKey, 'direct_reader: Telegram does not show the test account as the author of its question.');
+  const ownView = await ok('tg_read_history', { account: accountId, chat: channel.handle, direct: 'all' });
+  check(ownView.text.includes('your conversation with the channel') && ownView.text.includes(question), 'direct_reader_history: the reader does not see its question: ' + ownView.text.slice(0, 400));
+  receipt.rows.push({ row: 'direct_reader_history', state: 'verified' });
+
+  // The Premium account answers. The owner's rule of this run lets the profile read and answer the thread of the test account, as a private chat with it.
+  speaker = premiumId;
+  if (!storage.scopes.list(userId, premiumId).some(rule => rule.target === readerKey)) {
+    storage.scopes.put({ userId, accountId: premiumId, target: readerKey, effect: 'allow' });
+    addedRule = readerKey;
+  }
+  const threads = await ok('tg_read_history', { account: premiumId, chat: channel.handle, direct: 'all' });
+  // The profile may read no other person: the list shows the test account alone and counts any other reader as hidden. Nothing of it is printed.
+  const lines = threads.text.split('\n');
+  const listed = lines.slice(1, lines.indexOf('')).filter(line => line !== 'No threads.' && !/^\d+ threads hidden/.test(line));
+  check(listed.length === 1 && listed[0].includes('id ' + readerKey) && listed[0].includes(tag),
+    'direct_threads: the list shows another reader, or not the thread of the test account with its question.');
+  receipt.rows.push({ row: 'direct_threads', state: 'verified' });
+  const thread = 'ID ' + readerKey + ') in ' + where;
+  const signed = 'Telegram signs answers in direct messages with the channel';
+  const fromChannel = m => m.savedPeerId && peerKeyOfPeer(m.savedPeerId) === readerKey && m.fromId && peerKeyOfPeer(m.fromId) === channel.id;
+  const answerText = tag + ' an answer from the channel';
+  const answer = await direct('direct_answer', premiumId, answerText, { direct: readerKey }, ['To: the thread of ', thread, signed],
+    reply => reply?.className === 'InputReplyToMonoForum' && reader(reply.monoforumPeerId));
+  check(fromChannel(answer.delivered), 'direct_answer: Telegram did not put the answer in the thread of the test account, signed with the channel.');
+  const replyText = tag + ' an answer to the question';
+  const replied = await direct('direct_answer_reply', premiumId, replyText, { direct: readerKey, reply_to: asked.result.message_id }, ['To: the thread of ', thread, signed, 'reply to message ' + asked.result.message_id],
+    reply => reply?.className === 'InputReplyToMessage' && reply.replyToMsgId === asked.result.message_id && reader(reply.monoforumPeerId)
+      && [reply.topMsgId, reply.replyToPeerId, reply.quoteText, reply.pollOption, reply.todoItemId].every(value => value === undefined));
+  check(fromChannel(replied.delivered) && replied.header?.replyToMsgId === asked.result.message_id, 'direct_answer_reply: Telegram does not show the answer to the question in its thread.');
+  const history = await ok('tg_read_history', { account: premiumId, chat: channel.handle, direct: readerKey });
+  check([question, answerText, replyText].every(text => history.text.includes(text)), 'direct_thread: the thread does not hold the question and both answers: ' + history.text.slice(0, 600));
+  receipt.rows.push({ row: 'direct_thread', state: 'verified' });
+  if (addedRule !== null) storage.scopes.remove(userId, premiumId, addedRule);
+  addedRule = null;
+
+  // The reader sees both answers in its conversation with the channel.
+  speaker = accountId;
+  const seen = await ok('tg_read_history', { account: accountId, chat: channel.handle, direct: 'all' });
+  check([answerText, replyText].every(text => seen.text.includes(text)), 'direct_reader_sees: the reader does not see the answers: ' + seen.text.slice(0, 600));
+  receipt.rows.push({ row: 'direct_reader_sees', state: 'verified' });
+  save(receiptPath, receipt);
+  }
+
   if (section('schedule')) {
   // Row 6: a queue entry a week ahead, read back in the queue and then removed.
   const date = clock.date + 7 * 86_400;
@@ -1298,6 +1404,8 @@ try {
   if (server) await server.close().catch(() => {});
   services?.jobs.stop();
   if (runtime) await runtime.close().catch(() => {});
+  // The owner's rule this run added does not outlive it.
+  if (addedRule !== null) try { storage?.scopes.remove(userId, premiumId, addedRule); } catch { /* reported by the next run's scope listing */ }
   storage?.close();
   try {
     // Leave the shared profile on the schema it had, so builds without these migrations still open it.

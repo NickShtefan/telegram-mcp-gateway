@@ -5,6 +5,7 @@
  * Private chats require individual owner `allow` rules or a global
  * private-chat mode (`send`: send-only; `open`: read/write).
  * Telegram service chats always remain closed because they contain login codes.
+ * The direct messages of a channel live in a supergroup of their own: a deny on the channel closes it too.
  */
 import type { PeerKind } from '../core/chatId.js';
 import { GatewayError } from '../core/errors.js';
@@ -18,6 +19,8 @@ export interface ScopeTarget {
   peerKey: string;
   kind: PeerKind;
   username?: string | null;
+  /** What the cache knows of the chat: the supergroup of the direct messages of a channel names that channel. */
+  meta?: Record<string, unknown>;
 }
 
 /** Denial reason: service chat, owner denial, or default-closed private chat. */
@@ -82,6 +85,14 @@ export class ScopePolicy {
     const rules = all.filter(r => r.target === target.peerKey || (username !== null && r.target === username));
     if (rules.some(r => r.effect === 'deny')) {
       return { allowed: false, code: 'deny', reason: 'This chat is on the deny list set by the owner.' };
+    }
+    // The direct messages of a channel are closed with their channel, named by its key or by its handle.
+    const channel = target.meta?.monoforum === true && typeof target.meta.channel === 'string' ? target.meta.channel : null;
+    if (channel !== null) {
+      const handle = this.storage.entities.get(accountId, channel)?.username?.toLowerCase() ?? null;
+      if (all.some(r => r.effect === 'deny' && (r.target === channel || (handle !== null && r.target === handle)))) {
+        return { allowed: false, code: 'deny', reason: 'These are the direct messages of a channel on the deny list set by the owner.' };
+      }
     }
     if (rules.some(r => r.effect === 'allow')) return { allowed: true };
 

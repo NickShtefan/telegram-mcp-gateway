@@ -178,6 +178,8 @@ function check<T extends z.ZodType>(schema: T, data: unknown, what: string, keys
 // ---------- requests ----------
 
 const messageId = z.number().int().positive().max(2_147_483_647);
+/** What request_json.direct takes, said for every value it does not. */
+const DIRECT_SHAPES = 'true to write to the direct messages of the channel as a reader, or the reader whose thread the channel answers: "@reader" or a user ID';
 /** Longest `quote` a request may write. The limit of the account, far below it, is read from Telegram's configuration. */
 const MAX_QUOTE_CONTENT = 8192;
 const dateFlag = z.enum(['relative', 'shortTime', 'longTime', 'shortDate', 'longDate', 'dayOfWeek']);
@@ -298,6 +300,9 @@ const prepareSchema = z.strictObject({
   topic: messageId.optional(),
   // A post of the channel in "chat": the message goes to the comments of that post, in the discussion group of the channel.
   comment_on: messageId.optional(),
+  // The direct messages of the channel in "chat": true writes there as a reader; a reader answers the thread of that reader as the channel.
+  direct: z.union([z.literal(true), z.string().trim().min(1, { error: DIRECT_SHAPES }).max(256, { error: DIRECT_SHAPES }), z.number().int().positive({ error: DIRECT_SHAPES })],
+    { error: DIRECT_SHAPES }).optional(),
   silent: z.boolean().optional(),
   clear_draft: z.boolean().optional(),
   // kind=draft: the text goes into the input field of the chat instead of being sent.
@@ -459,6 +464,7 @@ function checkForward(request: PrepareRequest): PrepareRequest {
     'comment_on' as const, 'clear_draft' as const].find(key => request[key] !== undefined && !(key === 'link_preview' && request.link_preview === 'off'));
   // A forward goes to the chat, or to a topic of a forum: it answers nothing and goes to no comments.
   if (stray) invalid(`request_json.${writtenKey(stray)} does not apply to "kind":"forward".${stray === 'comment_on' ? ' A forward goes to the chat itself, or to a forum topic with "topic".' : ''}`);
+  checkDirect(request);
   const twice = forward.ids.find((id, index) => forward.ids.indexOf(id) !== index);
   if (twice !== undefined) invalid(`request_json.forward.ids names message ${twice} twice.`);
   if (forward.drop_captions === true && forward.as !== 'copy') invalid('request_json.forward.drop_captions applies to a copy: add "as":"copy", or omit it.');
@@ -467,7 +473,7 @@ function checkForward(request: PrepareRequest): PrepareRequest {
 }
 
 /** Keys that hold for every part of a request of several parts: they stand next to "parts", not inside a part. */
-const SHARED_KEYS = ['silent', 'topic', 'comment_on', 'clear_draft', 'verify', 'idempotency_key', 'send_as'] as const;
+const SHARED_KEYS = ['silent', 'topic', 'comment_on', 'direct', 'clear_draft', 'verify', 'idempotency_key', 'send_as'] as const;
 /** Keys of one part, for the message about an unknown one. */
 const PART_KEYS = ['text', 'kind', 'format', 'entities', 'link_preview', 'preview_size', 'preview_position', 'reply_to', 'quote', 'quote_occurrence', ...MEDIA_KEYS, 'album'];
 
@@ -574,6 +580,17 @@ function checkRoute(request: PrepareRequest): void {
     if (request.topic !== undefined) invalid('request_json.comment_on sends the message to the comments of a post, and "topic" names a topic of a forum. Omit one of them.');
     if (request.reply_chat !== undefined) invalid('In the comments of a post, "reply_to" is the ID of a comment there; without it the message answers the post.');
   }
+  checkDirect(request);
+}
+
+/** The direct messages of a channel: one conversation, where Telegram picks the sender and this build sends at once. Also for a forward. */
+function checkDirect(request: PrepareRequest): void {
+  if (request.direct === undefined) return;
+  const other = (['comment_on', 'topic'] as const).find(key => request[key] !== undefined);
+  if (other) invalid(`request_json.direct sends the message to the direct messages of the channel, and "${other}" ${other === 'topic' ? 'names a topic of a forum' : 'to the comments of a post'}. Omit one of them.`);
+  if (request.reply_chat !== undefined || request.reply_story !== undefined) invalid('In the direct messages of a channel, "reply_to" is the ID of a message of that conversation.');
+  if (request.send_as !== undefined) invalid('In the direct messages of a channel Telegram picks the sender: the channel for an account that manages them, the account itself for a reader. Omit "send_as".');
+  if (request.schedule !== undefined) invalid('This build sends to the direct messages of a channel at once: it schedules none there. Omit "schedule".');
 }
 
 export function parsePrepareRequest(json: string | undefined): PrepareRequest {
@@ -759,6 +776,11 @@ export interface TextPlan {
    * post there, which the comments answer. Present only for a comment.
    */
   thread?: CommentThread;
+  /**
+   * The direct messages of a channel the message goes to: the chat is the supergroup that holds them. `reader` is the person whose thread
+   * an account that manages them answers, as the channel; without it the account writes there as a reader. Present only for such a message.
+   */
+  direct?: DirectRoute;
   topic: number | null;
   silent: boolean;
   clear_draft: boolean;
@@ -778,6 +800,7 @@ export interface TextPlan {
 export interface PollOptionTarget { position: number; option: string; text: string }
 export interface ChecklistItemTarget { position: number; id: number; title: string }
 export interface CommentThread { channel: string; post: number; root: number }
+export interface DirectRoute { channel: string; reader?: string }
 /** A quote as approved: the words, where they stand in the answered message in UTF-16 units, their formatting, and the message they were taken from. */
 export interface QuoteSpec {
   text: string;
@@ -1030,7 +1053,9 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
   /** The chat of the answered message by its canonical key, when it is another chat than the destination. */
   replyChat?: string;
   /** The channel and the post whose comments the message goes to; `chat` is then the discussion group. */
-  commentOn?: { channel: string; post: number } }): string {
+  commentOn?: { channel: string; post: number };
+  /** The channel whose direct messages the message goes to, and the reader whose thread it answers; `chat` is then the supergroup that holds them. */
+  direct?: { channel: string; reader: string | null } }): string {
   const r = input.request;
   return sha256Hex(canonicalJson({
     contract: SEND_CONTRACT, kind: r.kind ?? specialKinds.find(key => r[key] !== undefined) ?? (r.forward !== undefined ? 'forward' : r.album !== undefined ? 'album' : r.media !== undefined ? 'media' : 'text'), account: input.account, telegram_user_id: input.telegramUserId, chat: input.chat,
@@ -1039,7 +1064,7 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
     // Present only for a request that quotes, so the fingerprint of every other request is what it was.
     quote: r.quote === undefined ? undefined : { text: r.quote.trim(), occurrence: r.quote_occurrence ?? null },
     // Each route is present only when the request takes it, for the same reason.
-    reply_chat: input.replyChat, reply_story: r.reply_story, poll_option: r.poll_option, checklist_item: r.checklist_item, comment_on: input.commentOn,
+    reply_chat: input.replyChat, reply_story: r.reply_story, poll_option: r.poll_option, checklist_item: r.checklist_item, comment_on: input.commentOn, direct: input.direct,
     clear_draft: r.clear_draft === true, verify: r.verify ?? 'required',
     // Present only for a request that names a sender, so the fingerprint of every other request is what it was. The spelling is
     // read the way the sender is looked up: without "@", in any case, and a bare channel ID as its canonical key.

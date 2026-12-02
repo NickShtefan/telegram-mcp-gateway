@@ -26,7 +26,7 @@ import { bytes, paginate } from './previewPages.js';
 import { breakingCharacters, describeForward, type SourceMessage, type SourceView } from './sendForward.js';
 import { blank, describeSpecial, pollFileAdvice, span, specialTexts, timedFrom } from './sendSpecial.js';
 import { locateQuote, nested, quoteTooLong, type QuoteSource } from './sendQuote.js';
-import { answeredDigest, checklistItemOf, pollOptionOf, protectedAnswer, shownWords, threadOf, type RouteSource } from './sendRoute.js';
+import { answeredDigest, checklistItemOf, pollOptionOf, protectedAnswer, savedPeerOf, shownWords, threadOf, type RouteSource } from './sendRoute.js';
 import { httpUrl, readCard, sameCardUrl, type Size } from './webPreview.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
@@ -61,6 +61,11 @@ export interface PrepareInput {
    * the post there. The channel is opened under the read rights of the profile.
    */
   thread?: { channel: EntityRecord; post: number; root: number; label: string };
+  /**
+   * The direct messages of a channel the message goes to: `chat` is then the supergroup that holds them. `reader` is the person whose
+   * thread an account that manages them answers, as the channel; without it the account writes there as a reader.
+   */
+  direct?: { channel: EntityRecord; reader?: EntityRecord };
 }
 
 /** A finalized staged file as the plan reads it. */
@@ -573,6 +578,9 @@ export class SendPlans {
   /** Who a message comes from: the account, or the sender it speaks as and the account that writes it. */
   private fromLine(plan: SendPlan, destination: string): string {
     const account = `${this.deps.accountLabel(plan.account)}, Telegram ID ${plan.telegram_user_id}`;
+    // In the thread of a reader, Telegram signs the answer with the channel whatever the request says.
+    const direct = plan.direct?.reader !== undefined ? plan.direct.channel : undefined;
+    if (direct !== undefined) return `To: ${destination}. From: ${this.deps.send.senderLabel(plan.account, direct, plan.chat)}, written by ${account}: Telegram signs answers in direct messages with the channel, so the reader sees the channel, not the account.`;
     return plan.send_as === undefined ? `To: ${destination}. From: ${account}.`
       : `To: ${destination}. From: ${this.deps.send.senderLabel(plan.account, plan.send_as, plan.chat)}, written by ${account}: the chat shows this sender, not the account.`;
   }
@@ -786,6 +794,7 @@ export class SendPlans {
         copy: request.forward!.as === 'copy', drop_captions: request.forward!.drop_captions === true } } : {}),
       ...(input.replyChat ? { replyChat: input.replyChat.chat.peerKey } : {}),
       ...(input.thread ? { commentOn: { channel: input.thread.channel.peerKey, post: input.thread.post } } : {}),
+      ...(input.direct ? { direct: { channel: input.direct.channel.peerKey, reader: input.direct.reader?.peerKey ?? null } } : {}),
       ...(request.kind === 'album' ? { album: drafts.map((draft, index) => ({ file: fileOf(index), text: draft.text, entities: draft.spans })) } : {}) });
   }
 
@@ -843,6 +852,7 @@ export class SendPlans {
       ...(input.replyChat ? { reply_chat: input.replyChat.chat.peerKey } : {}),
       ...(request.reply_story !== undefined ? { reply_story: request.reply_story } : {}),
       ...(input.thread ? { thread: { channel: input.thread.channel.peerKey, post: input.thread.post, root: input.thread.root } } : {}),
+      ...(input.direct ? { direct: { channel: input.direct.channel.peerKey, ...(input.direct.reader ? { reader: input.direct.reader.peerKey } : {}) } } : {}),
       silent: request.silent === true, clear_draft: request.clear_draft === true,
       schedule_at: request.schedule ? resolveSchedule(request.schedule, this.deps.now()) : null,
       verify: request.verify ?? 'required', max_stars: 0,
@@ -923,7 +933,8 @@ export class SendPlans {
     if (plan.reply_to !== null) {
       // The answered message is read where it is: in this chat, or in the chat the reply names.
       const where = input.replyChat?.chat ?? chat;
-      const readable = () => send.canVerify(input.userId, { account: plan.account, chat: where.peerKey });
+      // In the thread of a reader, reading is reading a conversation with that person.
+      const readable = () => send.canVerify(input.userId, { account: plan.account, chat: where.peerKey, ...(input.replyChat || !plan.direct ? {} : { direct: plan.direct }) });
       const about = request.poll_option !== undefined ? 'poll_option' : request.checklist_item !== undefined ? 'checklist_item' : undefined;
       // The post a comment answers was found a moment ago: it is read again only for what the reply takes from it.
       const known = plan.thread !== undefined && plan.reply_to === plan.thread.root && request.quote === undefined && about === undefined;
@@ -932,7 +943,7 @@ export class SendPlans {
         // The messages the parts of one request answer are read together.
         const found = facts?.found ?? await send.messagesById(plan.account, where, facts?.targets ?? [plan.reply_to], { expectedTelegramUserId: telegramUserId });
         if (facts) facts.found = found;
-        const elsewhere = input.replyChat ? ` in ${input.replyChat.label}` : plan.thread ? ` in the discussion group ${input.destination}` : ' in this chat';
+        const elsewhere = input.replyChat ? ` in ${input.replyChat.label}` : plan.thread ? ` in the discussion group ${input.destination}` : plan.direct ? ` in ${input.destination}` : ' in this chat';
         if (!found.messages.some(message => message.id === plan.reply_to)) throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${plan.reply_to} was not found${elsewhere}: it was deleted or the ID is wrong.`);
         const source = (found.raw as Array<QuoteSource & RouteSource>).find(message => message.id === plan.reply_to) ?? {};
         // The right to read may have been taken back while the message was read: nothing of it is used afterwards.
@@ -948,6 +959,10 @@ export class SendPlans {
         }
         if (plan.thread && plan.reply_to !== plan.thread.root && threadOf(source) !== plan.thread.root) {
           invalid(`Message ${plan.reply_to} is not a comment of post ${plan.thread.post}. Omit "reply_to" to answer the post, or give the ID of one of its comments.`);
+        }
+        // The direct messages of a channel hold one thread per reader: the answered message stands in the thread of this one.
+        if (plan.direct?.reader !== undefined && savedPeerOf(source) !== plan.direct.reader) {
+          invalid(`Message ${plan.reply_to} is not in the thread of this reader. Give the ID of a message of that thread, or omit "reply_to".`);
         }
         if (request.poll_option !== undefined) plan.poll_option = pollOptionOf(source, request.poll_option);
         if (request.checklist_item !== undefined) plan.checklist_item = checklistItemOf(source, request.checklist_item);
@@ -976,6 +991,10 @@ export class SendPlans {
         if (input.replyChat) throw new GatewayError('ACCESS_DENIED', 'This profile cannot read the chat of the answered message, so it cannot answer a message there.');
         if (request.quote !== undefined) invalid('A quote is taken from the answered message itself, and this profile cannot read this chat. Omit "quote".');
         if (about) invalid(`${about} is read from the answered message itself, and this profile cannot read this chat. Omit "${about}".`);
+        // Telegram shows the answered message above the answer: one of another reader's thread would show it to this reader.
+        if (plan.direct?.reader !== undefined) {
+          throw new GatewayError('ACCESS_DENIED', 'This profile may write to this reader but not read the thread, so it cannot check that the answered message stands there. Omit "reply_to".');
+        }
         notes.push(UNCHECKED_TARGET);
       }
       // Telegram shows a message of another chat above the reply to everyone in this one.
@@ -1040,6 +1059,8 @@ export class SendPlans {
       ...(planned[0]!.plan.send_as !== undefined ? { send_as: planned[0]!.plan.send_as } : {}),
       // Every part goes to the same comments.
       ...(planned[0]!.plan.thread !== undefined ? { thread: planned[0]!.plan.thread } : {}),
+      // And to the same direct messages.
+      ...(planned[0]!.plan.direct !== undefined ? { direct: planned[0]!.plan.direct } : {}),
       parts: planned.map(part => part.plan as PartPlan), answers: request.parts!.map(part => part.reply_part ?? null),
     } satisfies PartsPlan;
     const files = planAttachments(plan);
@@ -1175,7 +1196,11 @@ export class SendPlans {
     const digest = planDigest(next);
     const now = this.deps.now();
     const channel = next.thread ? send.readableChat(userId, next.account, next.thread.channel) : null;
-    const input: PrepareInput = { userId, accountId: root.accountId, chat, destination: describe(chat), content: undefined, request: {},
+    // The rest goes to the same direct messages, under the rights the profile has now.
+    const direct = next.direct ? { channel: send.readableChat(userId, next.account, next.direct.channel),
+      ...(next.direct.reader !== undefined ? { reader: send.writableChat(userId, next.account, next.direct.reader) } : {}) } : null;
+    const directLabel = direct ? `${direct.reader ? `the thread of ${describe(direct.reader)} in ` : ''}the direct messages of ${describe(direct.channel)}` : null;
+    const input: PrepareInput = { userId, accountId: root.accountId, chat, destination: directLabel ?? describe(chat), content: undefined, request: {},
       ...(next.thread && channel ? { thread: { channel, post: next.thread.post, root: next.thread.root, label: describe(channel) } } : {}) };
     const result = this.deps.transaction((): PrepareResult | { intent: IntentRecord } => {
       // Nothing may have taken the rest, or changed what is known of the parts, while the chat was read.

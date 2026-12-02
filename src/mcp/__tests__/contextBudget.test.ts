@@ -7,9 +7,9 @@ import { makeTestGateway, type TestGateway } from '../../__tests__/helpers/gatew
  * Sizes are UTF-8 bytes of the serialized `tools/list` result, not model tokens.
  */
 const PROFILES: Array<{ name: string; toolsets: string[]; tools: number; catalogBytes: number; instructionBytes: number }> = [
-  { name: 'core', toolsets: ['core'], tools: 11, catalogBytes: 14_600, instructionBytes: 260 },
-  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 25_710, instructionBytes: 500 },
-  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 32_610, instructionBytes: 500 },
+  { name: 'core', toolsets: ['core'], tools: 11, catalogBytes: 14_700, instructionBytes: 260 },
+  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 25_930, instructionBytes: 500 },
+  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 32_830, instructionBytes: 500 },
 ];
 
 let gw: TestGateway;
@@ -77,7 +77,7 @@ describe('context cost of connecting to the gateway', () => {
     expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"forward"}' })).text)).toBeLessThanOrEqual(1_220);
     // Reply targets beyond a message of the chat have a reference of their own, fetched only by a session that needs one.
     expect(index.text).not.toContain('comment_on: a post ID');
-    expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"routes"}' })).text)).toBeLessThanOrEqual(1_850);
+    expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"routes"}' })).text)).toBeLessThanOrEqual(2_200);
     expect(gw.tg.calls).toHaveLength(0);
     await writer.close();
   });

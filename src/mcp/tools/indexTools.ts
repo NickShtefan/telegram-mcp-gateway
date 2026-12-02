@@ -12,7 +12,7 @@ import type { EntityRecord, JobRecord } from '../../storage/port.js';
 import { clampLimit, describeWindow, parseWindow } from '../args.js';
 import { decodeCursor, encodeCursor } from '../cursor.js';
 import { compactNumber, formatDate, formatMessageList } from '../format.js';
-import { defineTool, type ToolContext, type ToolDef } from '../tool.js';
+import { defineTool, isDirectChat, type ToolContext, type ToolDef } from '../tool.js';
 import { accountArg, chatLabel, cursorArg, sinceArg, untilArg } from './shared.js';
 
 /** Time to wait for indexing before returning job_id. */
@@ -59,12 +59,14 @@ function indexedLine(ctx: ToolContext, item: IndexedChat): string {
 }
 
 /** Chat indexes currently accessible to this user. */
-function visibleIndexes(ctx: ToolContext, accountIds: string[]): Array<{ item: IndexedChat; chat: EntityRecord }> {
+async function visibleIndexes(ctx: ToolContext, accountIds: string[]): Promise<Array<{ item: IndexedChat; chat: EntityRecord }>> {
   const out: Array<{ item: IndexedChat; chat: EntityRecord }> = [];
   for (const item of ctx.services.indexStore.list(accountIds)) {
-    const chat = chatOf(ctx, item.accountId, item.chatKey);
+    const cached = chatOf(ctx, item.accountId, item.chatKey);
+    // A supergroup cached by an earlier build is read again: one that holds the direct messages of a channel is searched by no one.
+    const chat = cached ? await ctx.services.resolver.current(item.accountId, cached) : null;
     // Access may have been revoked since indexing; hide the index from listing and search.
-    if (chat && ctx.services.scopes.isAllowed(ctx.principal.userId, item.accountId, chat)) out.push({ item, chat });
+    if (chat && !isDirectChat(chat) && ctx.services.scopes.isAllowed(ctx.principal.userId, item.accountId, chat)) out.push({ item, chat });
   }
   return out;
 }
@@ -93,7 +95,7 @@ const tgIndex = defineTool({
 
     if (action === 'list') {
       const accounts = args.account ? [ctx.account(args.account)] : principal.accounts;
-      const items = visibleIndexes(ctx, accounts);
+      const items = await visibleIndexes(ctx, accounts);
       const lines = [`Indexed chats: ${items.length}`];
       for (const { item } of items) lines.push(indexedLine(ctx, item));
       if (items.length === 0) lines.push('Nothing is indexed yet. Index a chat with tg_index chat=<chat>.');
@@ -162,7 +164,7 @@ const tgLocalSearch = defineTool({
     const window = parseWindow(args.since, args.until, ctx.now());
     const query = args.query.trim();
 
-    let targets = visibleIndexes(ctx, args.account ? [ctx.account(args.account)] : principal.accounts);
+    let targets = await visibleIndexes(ctx, args.account ? [ctx.account(args.account)] : principal.accounts);
     if (args.chat) {
       const accountId = ctx.account(args.account);
       const { chat } = await ctx.openChat(args.chat, accountId);
