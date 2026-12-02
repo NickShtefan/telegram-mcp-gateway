@@ -8,8 +8,8 @@ import { makeTestGateway, type TestGateway } from '../../__tests__/helpers/gatew
  */
 const PROFILES: Array<{ name: string; toolsets: string[]; tools: number; catalogBytes: number; instructionBytes: number }> = [
   { name: 'core', toolsets: ['core'], tools: 11, catalogBytes: 14_600, instructionBytes: 260 },
-  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 25_550, instructionBytes: 500 },
-  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 32_450, instructionBytes: 500 },
+  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 25_670, instructionBytes: 500 },
+  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 32_570, instructionBytes: 500 },
 ];
 
 let gw: TestGateway;
@@ -37,7 +37,9 @@ describe('context cost of connecting to the gateway', () => {
     const tools = await writer.tools();
     const send = tools.find(tool => tool.name === 'tg_send')!;
     // The reference of each message kind is served by op=capabilities, not carried in the catalog.
-    expect(bytes(send)).toBeLessThanOrEqual(1_830);
+    expect(bytes(send)).toBeLessThanOrEqual(1_950);
+    // The argument for programs says so: a model that took it would lose the preview in some clients.
+    expect((send.inputSchema as { properties: Record<string, { description?: string }> }).properties.response_format?.description).toBe('Programs only: adds structuredContent.');
     expect(JSON.stringify(send)).not.toMatch(/tg-spoiler|formatted_date|idempotency/);
     // File bytes never travel through MCP: the catalog offers no operation that hands out an upload route.
     expect(JSON.stringify(send)).not.toMatch(/upload_prepare|\/upload/);

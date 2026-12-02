@@ -156,6 +156,7 @@ const tgSend = defineTool({
     op: z.enum(sendOps).optional().describe('Structured operation. Omit "text" with op.'),
     content: z.string().optional().describe('op=prepare: the message text, Markdown by default.'),
     request_json: z.string().optional().describe('Settings for op: a JSON object written as a string. See op=capabilities.'),
+    response_format: z.enum(['structured']).optional().describe('Programs only: adds structuredContent.'),
     reply_to: z.number().int().positive().max(2_147_483_647).optional().describe('Without op: id of a message in this chat to reply to.'),
     link_preview: linkPreviewArg,
     account: accountArg,
@@ -163,6 +164,7 @@ const tgSend = defineTool({
   readOnly: false,
   handler: async (args, ctx) => {
     if (args.op !== undefined) return structuredSend(ctx, { ...args, op: args.op });
+    if (args.response_format !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Structured output requires op.');
     if (args.content !== undefined || args.request_json !== undefined) {
       throw new GatewayError('INVALID_ARGUMENT', 'content and request_json need op. For plain text pass "text".');
     }

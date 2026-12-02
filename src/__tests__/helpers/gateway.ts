@@ -25,7 +25,8 @@ export interface TestGateway {
   services: GatewayServices;
   tokens: { user_a: string; user_b: string };
   /** MCP client connected to the user's in-memory server. */
-  client(userId: 'user_a' | 'user_b', toolsets?: string[]): Promise<TestClient>;
+  /** `structuredSends`: every tg_send call with op asks for structuredContent, so a test can read the fields of the reply. */
+  client(userId: 'user_a' | 'user_b', toolsets?: string[], options?: { structuredSends?: boolean }): Promise<TestClient>;
   cleanup(): void;
 }
 
@@ -79,7 +80,7 @@ export function makeTestGateway(options: { now?: () => number; writeLimits?: Gat
     tg,
     services,
     tokens: { user_a: user_a.token, user_b: user_b.token },
-    client: async (userId, toolsets = ['core']) => {
+    client: async (userId, toolsets = ['core'], clientOptions = {}) => {
       const { server } = createMcpServer({ services, principal: services.access.principalOf(userId), toolsets, version: 'test', log, now: options.now });
       const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
       const client = new Client({ name: 'test-agent', version: '1.0.0' });
@@ -87,7 +88,8 @@ export function makeTestGateway(options: { now?: () => number; writeLimits?: Gat
       await client.connect(clientSide);
       return {
         call: async (name, args = {}) => {
-          const result = (await client.callTool({ name, arguments: args })) as {
+          const asked = clientOptions.structuredSends && name === 'tg_send' && args.op !== undefined && args.response_format === undefined ? { ...args, response_format: 'structured' } : args;
+          const result = (await client.callTool({ name, arguments: asked })) as {
             content?: Array<{ type: string; text?: string }>;
             isError?: boolean;
             structuredContent?: Record<string, unknown>;

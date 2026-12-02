@@ -60,7 +60,7 @@ beforeEach(async () => {
   nextId = 100;
   gw = makeTestGateway({ now: () => clock });
   gw.config.toolsets = ALL;
-  agent = await gw.client('user_a', ALL);
+  agent = await gw.client('user_a', ALL, { structuredSends: true });
   gw.tg.on('contacts.ResolveUsername', (req: { username: string }) => req.username === 'ann_user'
     ? { peer: { className: 'PeerUser', userId: 42n }, chats: [], users: [rawUser(42, { username: 'ann_user', firstName: 'Ann' })] }
     : { peer: { className: 'PeerChannel', channelId: BigInt(CHANNEL) }, chats: [channel()], users: [] });
@@ -110,6 +110,72 @@ describe('contract and compatibility with the plain tg_send', () => {
     expect(sends()).toHaveLength(1);
   });
 
+  it('answers with its text alone unless structured replies are asked for, and confirms as the preparation asked', async () => {
+    // Some clients give the model only structuredContent when a result carries it: by default there is none, and every model reads the text.
+    const plain = await gw.client('user_a', ALL);
+    const send = (args: Record<string, unknown>) => plain.call('tg_send', args);
+    const prepared = await send({ op: 'prepare', chat: '@fixture_channel', content: 'Hello **world**' });
+    expect(prepared.structured).toBeUndefined();
+    expect(prepared.text).toMatch(/^Prepared, nothing sent yet: tg_send v1 kind=text, intent in_[0-9a-f]{12}, digest [0-9a-f]{12}\./);
+    expect(prepared.text).toContain('<b>world</b>');
+    const intent = /intent (in_[0-9a-f]{12})/.exec(prepared.text)![1]!;
+    const approval = /approval_id (ap_[0-9a-f]+)/.exec(prepared.text)![1]!;
+    expect(gw.services.writeGate.approvals.status(approval, 'user_a').payload).not.toHaveProperty('structured');
+    const done = await plain.call('tg_confirm', { approval_id: approval });
+    expect(done.structured).toBeUndefined();
+    expect(done.text).toContain(`intent ${intent}`);
+    expect(done.text).toContain('verified');
+    // The audit log names the account and the chat as before.
+    expect(gw.storage.audit.recent()[0]).toMatchObject({ userId: 'user_a', accountId: 'agent', peerKey: CHANNEL_KEY, tool: 'tg_confirm' });
+    for (const args of [{ op: 'status', request_json: json({ intent_id: intent }) }, { op: 'preview', request_json: json({ intent_id: intent }) }, { op: 'capabilities' }, { op: 'upload_status' }]) {
+      const reply = await send(args);
+      expect(reply.isError, json(args)).toBe(false);
+      expect(reply.structured, json(args)).toBeUndefined();
+    }
+    // The status read, four calls back, names its account and chat.
+    expect(gw.storage.audit.recent()[3]).toMatchObject({ accountId: 'agent', peerKey: CHANNEL_KEY, tool: 'tg_send' });
+    expect((await plain.call('tg_confirm', { approval_id: approval, action: 'status' })).structured).toBeUndefined();
+    // Once it ran, the form of an approval stays: a later call that asks for fields changes nothing for it.
+    await send({ op: 'status', request_json: json({ intent_id: intent }), response_format: 'structured' });
+    expect((await plain.call('tg_confirm', { approval_id: approval })).structured).toBeUndefined();
+    // Nor can another profile change it.
+    const other = await send({ op: 'prepare', chat: '@fixture_channel', content: 'Mine', response_format: 'structured' });
+    gw.services.writeGate.approvals.answerIn(String(other.structured!.approval_id), 'user_b', false);
+    expect(gw.services.writeGate.approvals.status(String(other.structured!.approval_id), 'user_a').payload).toMatchObject({ structured: true });
+    await plain.call('tg_confirm', { approval_id: other.structured!.approval_id, action: 'reject' });
+    // Asked for, the fields come as structuredContent as well, and the confirmation of that plan answers so too.
+    const asked = await send({ op: 'prepare', chat: '@fixture_channel', content: 'Hello again', response_format: 'structured' });
+    expect(asked.text).toContain('Hello again');
+    expect(asked.structured).toMatchObject({ operation: 'prepare', contract_version: 1, kind: 'text', state: 'prepared' });
+    expect(gw.services.writeGate.approvals.status(String(asked.structured!.approval_id), 'user_a').payload).toMatchObject({ structured: true });
+    expect((await plain.call('tg_confirm', { approval_id: asked.structured!.approval_id })).structured).toMatchObject({ state: 'verified' });
+    // Without op there are no fields to give.
+    expect((await plain.call('tg_send', { chat: '@fixture_channel', text: 'x', response_format: 'structured' })).text).toContain('Structured output requires op.');
+    // The approval answers in the form of the last call that showed it: a repeated preparation, a status read, the last page again.
+    const shown = await send({ op: 'prepare', chat: '@fixture_channel', content: 'Asked twice', response_format: 'structured' });
+    const id = String(shown.structured!.approval_id);
+    expect((await send({ op: 'prepare', chat: '@fixture_channel', content: 'Asked twice' })).text).toContain(`approval_id ${id}`);
+    expect(gw.services.writeGate.approvals.status(id, 'user_a').payload).not.toHaveProperty('structured');
+    await send({ op: 'status', request_json: json({ intent_id: shown.structured!.intent_id }), response_format: 'structured' });
+    expect(gw.services.writeGate.approvals.status(id, 'user_a').payload).toMatchObject({ structured: true });
+    await send({ op: 'preview', request_json: json({ intent_id: shown.structured!.intent_id, page: 0 }) });
+    expect(gw.services.writeGate.approvals.status(id, 'user_a').payload).not.toHaveProperty('structured');
+    expect((await plain.call('tg_confirm', { approval_id: id })).structured).toBeUndefined();
+    // A long preview: every page is text alone, and the approval comes with the last.
+    const long = await send({ op: 'prepare', chat: '@fixture_channel', request_json: json({ parts: Array.from({ length: 5 }, (_, index) => ({ text: `${index} ${'x'.repeat(4000)}` })) }) });
+    expect(long.structured).toBeUndefined();
+    expect(long.text).toContain('The approval_id is issued with the last page.');
+    const next = await send({ op: 'preview', request_json: json({ intent_id: /intent (in_[0-9a-f]{12})/.exec(long.text)![1]! , page: 1 }) });
+    expect(next.structured).toBeUndefined();
+    // Removing a staged file answers with its text too.
+    const staged = (await gw.services.writeGate.assets.begin('user_a', 'agent', { filename: 'a.txt', bytes: 1, sha256: 'ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb' })).record.id;
+    const removed = await send({ op: 'upload_abort', request_json: json({ asset_id: staged }) });
+    expect(removed.isError, removed.text).toBe(false);
+    expect(removed.structured).toBeUndefined();
+    expect(removed.text).toContain(`Asset ${staged} was removed`);
+    await plain.close();
+  });
+
   it('a gateway from before this contract rejects a structured call instead of sending plain text', async () => {
     // Input schema of tg_send in release 0.3.0: chat and text were required.
     const released = z.object({ chat: z.string(), text: z.string(), reply_to: z.number().optional(), link_preview: z.boolean().optional(), account: z.string().optional() });
@@ -117,7 +183,7 @@ describe('contract and compatibility with the plain tg_send', () => {
     expect(released.safeParse({ op: 'status', request_json: '{"intent_id":"in_0123456789ab"}' }).success).toBe(false);
     const schema = (await agent.tools()).find(tool => tool.name === 'tg_send')!.inputSchema as { required?: string[]; properties: Record<string, unknown> };
     expect(schema.required ?? []).toEqual([]);
-    expect(Object.keys(schema.properties)).toEqual(['chat', 'text', 'op', 'content', 'request_json', 'reply_to', 'link_preview', 'account']);
+    expect(Object.keys(schema.properties)).toEqual(['chat', 'text', 'op', 'content', 'request_json', 'response_format', 'reply_to', 'link_preview', 'account']);
   });
 
   it('marks every structured response with the operation, contract version, kind and intent', async () => {
@@ -199,7 +265,7 @@ describe('prepare, preview and confirm', () => {
 
   it('hides an intent from another profile', async () => {
     const reply = await prepare('Private plan');
-    const other = await gw.client('user_b', ALL);
+    const other = await gw.client('user_b', ALL, { structuredSends: true });
     for (const call of [
       other.call('tg_send', { op: 'status', request_json: json({ intent_id: intentOf(reply) }) }),
       other.call('tg_send', { op: 'preview', request_json: json({ intent_id: intentOf(reply), page: 0 }) }),

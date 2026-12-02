@@ -99,7 +99,7 @@ beforeEach(async () => {
   appConfig = [];
   gw = makeTestGateway({ now: () => clock });
   gw.config.toolsets = ALL;
-  agent = await gw.client('user_a', ALL);
+  agent = await gw.client('user_a', ALL, { structuredSends: true });
   const people: Record<string, Record<string, unknown>> = { ann_user: rawUser(42, { username: 'ann_user', firstName: 'Ann' }),
     helper_bot: rawUser(43, { username: 'helper_bot', firstName: 'Helper', bot: true }), own_account: rawUser(1001, { username: 'own_account', firstName: 'Me' }) };
   gw.tg.on('contacts.ResolveUsername', (req: { username: string }) => people[req.username]
@@ -523,7 +523,7 @@ describe('staging through MCP', () => {
     }
     // Declaring a file is the helper's job: MCP offers no operation that hands out a raw upload route.
     expect((await agent.call('tg_send', { op: 'upload_prepare', request_json: '{}' })).isError).toBe(true);
-    const other = await gw.client('user_b', ALL);
+    const other = await gw.client('user_b', ALL, { structuredSends: true });
     expect((await other.call('tg_send', { op: 'upload_status' })).structured).toMatchObject({ assets: [] });
     expect((await other.call('tg_send', { op: 'upload_status', request_json: json({ asset_id: done }) })).text).toContain('Error: NOT_FOUND');
     expect((await other.call('tg_send', { op: 'upload_abort', request_json: json({ asset_id: done }) })).text).toContain('Error: NOT_FOUND');

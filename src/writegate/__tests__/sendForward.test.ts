@@ -82,7 +82,7 @@ beforeEach(async () => {
   privateMessages = new Map();
   gw = makeTestGateway({ now: () => clock });
   gw.config.toolsets = ALL;
-  agent = await gw.client('user_a', ALL);
+  agent = await gw.client('user_a', ALL, { structuredSends: true });
   const known: Record<string, () => unknown> = {
     fixture_channel: () => ({ peer: { className: 'PeerChannel', channelId: BigInt(CHANNEL) }, chats: [channel()], users: [] }),
     source: () => ({ peer: { className: 'PeerChannel', channelId: BigInt(SOURCE) }, chats: [source()], users: [] }),
