@@ -11,6 +11,7 @@ import { peerKeyOfPeer, toInputChannel, toInputPeer, toInputUser } from '../core
 import { sha256Hex } from '../core/crypto.js';
 import { GatewayError, isGatewayError } from '../core/errors.js';
 import type { Logger } from '../core/log.js';
+import { safeLabel } from '../policy/envelope.js';
 import type { Tg, TgCallOptions } from '../core/tg.js';
 import type { ScopeAction } from '../policy/scopes.js';
 import type { EntityRecord } from '../storage/port.js';
@@ -118,6 +119,8 @@ interface QuotedSources { ids: number[]; read?: Delivered[] }
 
 /** What one pass over the parts of a request has read of the account and the chat: read for the first part that needs it, used for every other. */
 export interface AccountFacts {
+  /** The senders Telegram offers in this chat, read once for all parts. */
+  sendAs?: SendAsOption[];
   posts?: boolean;
   text?: number;
   media?: { caption: number; parts: number; premium: boolean; app: Api.help.TypeAppConfig };
@@ -266,6 +269,13 @@ export function draftDifferences(plan: DraftPlan, read: DraftView | null): strin
   ];
 }
 
+/** A sender Telegram offers in a group: the account itself or a channel it may speak as. */
+export interface SendAsOption {
+  peerKey: string;
+  /** Telegram offers it only to a Premium account. */
+  premium: boolean;
+}
+
 /** A part about which nothing is left to find out: it was read back and matches, or Telegram published its video under an ID nobody can look up. */
 export function partSettled(report: PartReport | undefined): boolean {
   return report?.state === 'verified' || report?.processing_done === true;
@@ -320,7 +330,7 @@ export function planDifferences(plan: SinglePlan, message: Delivered, namespace:
 }
 
 /** Where and how a message arrived: its reply target, topic, sender, notification and date. The same for a message the gateway wrote and for a forward. */
-function deliveryDifferences(plan: Pick<SendPlan, 'reply_to' | 'quote' | 'topic' | 'telegram_user_id' | 'silent' | 'schedule_at'>, message: Delivered, namespace: 'published' | 'scheduled'): string[] {
+function deliveryDifferences(plan: Pick<SendPlan, 'chat' | 'reply_to' | 'quote' | 'topic' | 'telegram_user_id' | 'silent' | 'schedule_at' | 'send_as'>, message: Delivered, namespace: 'published' | 'scheduled'): string[] {
   const diff: string[] = [];
   const reply = message.replyTo?.className === 'MessageReplyHeader' ? message.replyTo : undefined;
   if (plan.reply_to !== null && reply?.replyToMsgId !== plan.reply_to) diff.push('reply_to');
@@ -329,8 +339,10 @@ function deliveryDifferences(plan: Pick<SendPlan, 'reply_to' | 'quote' | 'topic'
   // A message is in a topic only when Telegram marks the reply header as a forum topic.
   if (plan.topic !== null && (reply?.forumTopic !== true || (reply.replyToTopId ?? reply.replyToMsgId) !== plan.topic)) diff.push('topic');
   if (plan.reply_to === null && plan.topic === null && reply?.replyToMsgId !== undefined) diff.push('reply_to');
-  // A channel post carries no author. Elsewhere the author must be the previewed account, not a channel it sends as.
-  if (message.post !== true && message.fromId && peerKeyOfPeer(message.fromId) !== plan.telegram_user_id) diff.push('sender');
+  // A channel post carries no author. Elsewhere the author is the previewed account, or the channel the plan sends as. A message of a
+  // group without an author is the group's own: right only for a plan that speaks as the group itself.
+  const author = message.fromId ? peerKeyOfPeer(message.fromId) : null;
+  if (message.post !== true && (author !== null ? author !== (plan.send_as ?? plan.telegram_user_id) : plan.send_as !== undefined && plan.send_as !== plan.chat)) diff.push('sender');
   if ((message.silent === true) !== plan.silent) diff.push('silent');
   if (namespace === 'scheduled' && message.date !== plan.schedule_at) diff.push('schedule');
   if (namespace === 'published' && plan.schedule_at !== null) diff.push('schedule');
@@ -745,6 +757,7 @@ export class SendService {
       }
     }
     if (phase === 'submit') await this.assertAnswered(userId, plan);
+    await this.assertSendAs(userId, plan, chat, facts);
     // The network checks above take time: grants may have changed meanwhile.
     chat = access();
     return chat;
@@ -841,6 +854,13 @@ export class SendService {
    * of them are not messages: a failure here leaves nothing visible in the chat.
    */
   private async build(intent: IntentRecord, plan: RequestPlan, chat: EntityRecord, steps: StepRecord[], shared?: UploadMeter): Promise<SendRequest> {
+    const request = await this.buildRequest(intent, plan, chat, steps, shared);
+    // Every request of the four kinds takes the sender the plan names.
+    if (plan.send_as !== undefined) (request as { sendAs?: Api.TypeInputPeer }).sendAs = toInputPeer(this.assertWriteAs(intent.userId, plan.account, plan.send_as));
+    return request;
+  }
+
+  private async buildRequest(intent: IntentRecord, plan: RequestPlan, chat: EntityRecord, steps: StepRecord[], shared?: UploadMeter): Promise<SendRequest> {
     if (plan.kind === 'forward') {
       // One request ID per source message, in the same order: Telegram answers each with the ID of the message it made.
       const source = this.sourceOf(intent.userId, plan);
@@ -1142,6 +1162,7 @@ export class SendService {
         beforeInvoke: () => {
           before?.();
           this.assertAccess(intent.userId, plan);
+          if (plan.send_as !== undefined) this.assertWriteAs(intent.userId, plan.account, plan.send_as);
           // A forward reads its source to the last moment under the rights of the profile, and so does a reply that quotes.
           if (plan.kind === 'forward') this.sourceOf(intent.userId, plan);
           if (plan.quote) this.deps.chat(intent.userId, plan.account, plan.chat, 'read');
@@ -1225,6 +1246,67 @@ export class SendService {
     }
     if (outcome.state === 'verified' || outcome.state === 'scheduled_verified') this.noteVerified(intent, steps);
     return outcome;
+  }
+
+  /** The record of a chat or user this account knows, by its canonical key. */
+  known(accountId: string, key: string): EntityRecord | null {
+    return this.deps.mentionUser(accountId, key);
+  }
+
+  /** The profile may write as this sender: speaking as a channel publishes under its name, so the profile needs the right to write to it. */
+  assertWriteAs(userId: string, account: string, key: string): EntityRecord {
+    return this.deps.chat(userId, account, key, 'write');
+  }
+
+  /** Whether the account has Telegram Premium now, as Telegram says. */
+  async accountPremium(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>): Promise<boolean> {
+    return (await this.deps.write.postEditAccount(plan.account, plan.telegram_user_id)).premium === true;
+  }
+
+  /** The senders offered besides the account that this profile may write as: the ones a model can choose from. */
+  openSenders(userId: string, plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, options: SendAsOption[]): SendAsOption[] {
+    return options.filter(option => {
+      if (option.peerKey === plan.telegram_user_id) return false;
+      try { this.assertWriteAs(userId, plan.account, option.peerKey); return true; } catch (err) {
+        if (isGatewayError(err)) return false;
+        throw err;
+      }
+    });
+  }
+
+  /**
+   * A sender as previews and references name it: its handle or title, quoted so that it cannot imitate a line of the gateway, what it
+   * is and its ID. A group offered as a sender in itself is the group speaking: the account stays anonymous.
+   */
+  senderLabel(accountId: string, peerKey: string, chatKey: string, premium = false): string {
+    const record = this.known(accountId, peerKey);
+    const name = record?.username ? `@${safeLabel(record.username, 40)}` : `"${safeLabel(record?.title, 60).replace(/"/g, "'") || 'untitled'}"`;
+    return `${name} (${peerKey === chatKey ? 'this group itself, the account stays anonymous' : 'channel'}, ID ${peerKey}${premium ? ', Premium accounts only' : ''})`;
+  }
+
+  /** The senders Telegram offers the account in this chat. Only a group has any besides the account; elsewhere the list is empty. */
+  async sendAsOptions(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord): Promise<SendAsOption[]> {
+    if (chat.kind !== 'channel' || chat.meta.broadcast === true) return [];
+    const read = await this.deps.tg.invoke(plan.account, new Api.channels.GetSendAs({ peer: toInputPeer(chat) }), { expectedTelegramUserId: plan.telegram_user_id }) as
+      { peers?: Array<{ peer?: Api.TypePeer; premiumRequired?: boolean | null }> };
+    return (read.peers ?? []).flatMap(item => {
+      const peerKey = item.peer ? peerKeyOfPeer(item.peer) : null;
+      return peerKey ? [{ peerKey, premium: item.premiumRequired === true }] : [];
+    });
+  }
+
+  /**
+   * The channel a plan is sent as is one Telegram offers the account in this chat now, and one the profile may write as: speaking as a
+   * channel publishes under its name. Read again at confirmation, when rights may have changed.
+   */
+  private async assertSendAs(userId: string, plan: SendPlan, chat: EntityRecord, facts?: AccountFacts): Promise<void> {
+    if (plan.send_as === undefined) return;
+    const options = facts?.sendAs ?? await this.sendAsOptions(plan, chat);
+    if (facts) facts.sendAs = options;
+    if (!options.some(option => option.peerKey === plan.send_as)) {
+      throw new GatewayError('WRITE_FORBIDDEN', `Telegram does not offer ${plan.send_as} as a sender to this account in this chat. op=capabilities with this chat lists the senders it offers.`);
+    }
+    this.assertWriteAs(userId, plan.account, plan.send_as);
   }
 
   /** The draft of a chat as Telegram holds it for the account. Read from the dialog: no message of the chat is read. */

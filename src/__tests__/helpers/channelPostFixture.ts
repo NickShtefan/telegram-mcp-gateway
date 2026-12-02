@@ -14,6 +14,9 @@ import { cardUrls, httpUrl } from '../../services/webPreview.js';
 
 const gw = makeTestGateway();
 const channel = rawChannel(500, { username: 'fixture_channel' });
+/** A group where Telegram offers the account the fixture channel as a sender, and the messages written there. */
+const group = rawChannel(700, { username: 'fixture_group', title: 'Fixture Group', megagroup: true, broadcast: false });
+const groupPosts = new Map<number, Record<string, unknown>>();
 const posts = new Map([[42, rawMessage(500, 42, { post: true, message: 'Original fixture post' })],
   [41, rawMessage(500, 41, { post: true, message: '  Read our channel 👩‍💻  ', entities: [
     new Api.MessageEntityTextUrl({ offset: 11, length: 7, url: 'https://t.me/fixture_old' }),
@@ -57,14 +60,17 @@ function fixtureCard(url: string, manual = false, forceSmallMedia = false, force
   })});
 }
 gw.tg.on('contacts.ResolveUsername', req => {
+  if (req.username === 'fixture_group') return { peer: { channelId: 700n }, chats: [group] };
   if (req.username !== 'fixture_channel') throw new Error('Unknown fixture channel');
   return { peer: { channelId: 500n }, chats: [channel] };
 });
-gw.tg.on('channels.GetMessages', req => ({
-  chats: [channel],
-  messages: req.id.filter((item: { id: number }) => posts.has(item.id))
-    .map((item: { id: number }) => posts.get(item.id)),
-}));
+gw.tg.on('channels.GetMessages', req => {
+  const held: Map<number, unknown> = String(req.channel?.channelId) === '700' ? groupPosts : posts;
+  return { chats: [String(req.channel?.channelId) === '700' ? group : channel],
+    messages: req.id.filter((item: { id: number }) => held.has(item.id)).map((item: { id: number }) => held.get(item.id)) };
+});
+gw.tg.on('channels.GetSendAs', () => ({ className: 'channels.SendAsPeers', chats: [channel], users: [],
+  peers: [new Api.SendAsPeer({ peer: new Api.PeerUser({ userId: bigInt(1001) }) }), new Api.SendAsPeer({ peer: new Api.PeerChannel({ channelId: bigInt(500) }) })] }));
 gw.tg.on('channels.GetParticipant', () => ({ participant: { className: 'ChannelParticipantCreator' } }));
 gw.tg.on('help.GetConfig', () => ({ messageLengthMax: 4096, captionLengthMax: 1024 }));
 function automaticFixtureCard(message: string, entities: Api.TypeMessageEntity[] = []) {
@@ -99,6 +105,14 @@ gw.tg.on('messages.SendMessage', req => {
   if (req.message === 'Changelog follows' && !limited) {
     limited = true;
     throw new GatewayError('FLOOD_WAIT', 'Too many requests.', { telegramCode: 'FLOOD_WAIT_5', retryAfter: 5 });
+  }
+  // In the group the author is the account, or the channel the request names.
+  if (String(req.peer?.channelId) === '700') {
+    const id = 600 + groupPosts.size;
+    const stored = rawMessage(700, id, { out: true, message: req.message, entities: req.entities, silent: req.silent, ...replyHeader(req.replyTo),
+      fromId: req.sendAs ? new Api.PeerChannel({ channelId: bigInt(req.sendAs.channelId) }) : new Api.PeerUser({ userId: bigInt(1001) }) });
+    groupPosts.set(id, stored);
+    return { className: 'Updates', updates: [{ className: 'UpdateMessageID', id, randomId: req.randomId }, { className: 'UpdateNewChannelMessage', message: stored }] };
   }
   const id = 42 + posts.size + scheduled.size;
   const stored = rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities, silent: req.silent,
@@ -171,7 +185,7 @@ gw.tg.on('messages.SendMedia', req => {
   return { className: 'UpdateShortSentMessage', id };
 });
 // A forward within the fixture channel: each source post becomes a new post that names its origin, unless it is a copy.
-gw.tg.on('channels.GetChannels', () => ({ chats: [channel], users: [] }));
+gw.tg.on('channels.GetChannels', req => ({ chats: [String(req.id?.[0]?.channelId) === '700' ? group : channel], users: [] }));
 gw.tg.on('messages.ForwardMessages', req => {
   const updates: unknown[] = [];
   // The posts of one album of the source form one new album.

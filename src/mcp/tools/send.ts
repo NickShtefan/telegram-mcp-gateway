@@ -208,6 +208,11 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
         allowed: rights?.allowed ?? null, forbiddenFiles: rights?.forbidden ?? [] } } : {}),
       ...(special && kind === 'dice' ? { dice: special.dice } : {}),
       minLeadSeconds: kind === 'parts' || kind === 'draft' ? null : send.minLeadSeconds, newDialogsLeft: write.newDialogsLeft(accountId, chat),
+      // A draft has no sender of its own: it waits in the input field of the account.
+      // The senders are a hint: a group that does not answer for them leaves the line out, not the reference.
+      // Only senders this profile may write as are offered.
+      ...(kind === 'draft' ? {} : { sendAs: send.openSenders(userId, identity, await send.sendAsOptions(identity, chat).catch(() => []))
+        .map(option => send.senderLabel(accountId, option.peerKey, chat.peerKey, option.premium)) }),
     }));
     return { accountId, peerKey: chat.peerKey, text: parts.join('\n'), structuredContent: markers('capabilities') };
   }
