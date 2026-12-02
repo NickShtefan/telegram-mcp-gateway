@@ -228,6 +228,18 @@ describe('content edits through MCP', () => {
     expect((await draft('replace_range', { ...options, selector: choices[0].selector })).isError).toBe(true);
   });
 
+  it('takes a selector read before Telegram opened the comments of the post, and a confirmation after it', async () => {
+    setPost('OLD and OLD');
+    const options = { find: 'OLD', replacement: 'NEW' };
+    const choices = (await draft('replace_range', options)).structured!.candidates as { selector: string }[];
+    // A few seconds after a post of a channel with a discussion group is published, Telegram opens its comments in an edit it hides.
+    Object.assign(post, { editDate: 9, editHide: true, replies: new Api.MessageReplies({ comments: true, replies: 0, repliesPts: 1, channelId: bigInt(600) }) });
+    const preview = await draft('replace_range', { ...options, selector: choices[1]!.selector });
+    expect(preview.structured?.occurrences, preview.text).toHaveLength(1);
+    expect((await approve(preview.structured!.approval_id)).structured?.outcome).toBe('verified');
+    expect(post.message).toBe('OLD and NEW');
+  });
+
   it('rejects ambiguous crossings, broken graphemes and unsupported entity types', async () => {
     setPost('ABCD👩‍💻', [new Api.MessageEntityBold({ offset: 0, length: 2 })]);
     expect((await draft('replace_range', { find: 'BCD', replacement: 'Z' })).isError).toBe(true);

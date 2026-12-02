@@ -233,7 +233,8 @@ export class SpecialPostService {
         telegramTime={server:clock.date,elapsed:start};
       }
       state=await this.state(user,plan,scheduled,plan.actor);
-      if (plan.revision!==revision(state)) stale('The post or queue entry changed after preview.');
+      // A preview read before Telegram opened the comments of the post matches the post as it was then.
+      if (plan.revision!==revision(state) && !(state.unopened && plan.revision===revision({...state,...state.unopened}))) stale('The post or queue entry changed after preview.');
       if (plan.op === 'edit_keyboard' && !botAuthored(state.post, plan.actor)) stale('Telegram no longer identifies this post as outgoing from the approved bot.');
       const access=()=>{
         if (plan.op==='edit_scheduled' && telegramTime) {

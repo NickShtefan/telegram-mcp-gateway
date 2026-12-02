@@ -75,6 +75,23 @@ describe('conditional channel media edits',()=>{
     expect((await confirm(id)).structured?.outcome).toBe('conflict');
     expect(gw.tg.callsOf('messages.EditMessage')).toHaveLength(0);
   });
+  it('replaces an album item when Telegram opened the comments of the album after the preview, before or after the edit',async()=>{
+    // A few seconds after a post of a channel with a discussion group is published, Telegram opens its comments in an edit it hides.
+    const opening=()=>({editDate:9,editHide:true,replies:new Api.MessageReplies({comments:true,replies:0,repliesPts:1,channelId:bigInt(600)})});
+    posts[42].groupedId=posts[43].groupedId=bigInt(13);
+    const before=await preview({media_source:source});
+    Object.assign(posts[42],opening());
+    expect((await confirm(before)).structured).toMatchObject({outcome:'verified',differences:[],items:[{id:42,differences:[]},{id:43,differences:[]}]});
+    const after=await preview({media_source:'https://t.me/fixture_channel/44',media_options_json:'{"spoiler":true}'});
+    gw.tg.on('messages.EditMessage',req=>{apply(req);Object.assign(posts[43],opening());return {};});
+    expect((await confirm(after)).structured).toMatchObject({outcome:'verified',differences:[],items:[{id:42,differences:[]},{id:43,differences:[]}]});
+    // Or between the read of the post and the read of its album.
+    for (const id of [42,43]) Object.assign(posts[id],{editDate:undefined,editHide:false,replies:undefined});
+    const between=await preview({media_source:source,media_options_json:'{"spoiler":false}'});
+    gw.tg.on('messages.EditMessage',apply);
+    gw.tg.on('messages.GetHistory',()=>{Object.assign(posts[42],opening());return {messages:Object.values(posts),chats:[channel]};});
+    expect((await confirm(between)).structured).toMatchObject({outcome:'verified',differences:[]});
+  });
   it('reports a collateral caption change on a sibling',async()=>{
     posts[42].groupedId=posts[43].groupedId=bigInt(12);
     const id=await preview({media_source:source});

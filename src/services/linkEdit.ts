@@ -113,11 +113,26 @@ function postRevision(target: PostTarget, user: string, post: PublishedPost, fie
   return digest([2, target.accountId, user, target.chatKey, target.postId, shownEditDate(post), fields]);
 }
 
+/**
+ * Telegram opens the comments of a fresh post of a channel with a discussion group a few seconds after it is published,
+ * in an edit it hides: from then on the post names the group. That is no change of the post, so a state read before it
+ * still matches. Any other change of these two fields counts.
+ */
+function commentsOpened(before: Pick<Fields, 'discussion' | 'comments'>, after: Pick<Fields, 'discussion' | 'comments'>): boolean {
+  return before.discussion === null && !before.comments && after.discussion !== null && after.comments;
+}
+
 export function postEditState(target: PostTarget, post: PublishedPost, telegramUserId: string) {
   const fields = semanticFields(post);
   const card = readCard(post.media,post.invertMedia);
-  const key = fields.preview_url && cardUrlKey(fields.preview_url);
-  const revision = postRevision(target, telegramUserId, post, key ? { ...fields, preview_url: key } : fields);
+  const revisionOf = (from: Fields) => {
+    const key = from.preview_url && cardUrlKey(from.preview_url);
+    return postRevision(target, telegramUserId, post, key ? { ...from, preview_url: key } : from);
+  };
+  const revision = revisionOf(fields);
+  const closed: Fields = { ...fields, discussion: null, comments: false };
+  /** The post as it was before Telegram opened its comments, when they are open: a preview read then matches it. */
+  const unopened = commentsOpened(closed, fields) ? { fields: closed, revision: revisionOf(closed) } : null;
   const links = (post.entities ?? []).flatMap((e, index) => {
     if (e.className !== 'MessageEntityTextUrl') return [];
     const end = e.offset + e.length;
@@ -127,14 +142,19 @@ export function postEditState(target: PostTarget, post: PublishedPost, telegramU
       context: { before: post.message.slice(Math.max(0, e.offset - 28), e.offset), after: post.message.slice(end, end + 28) },
     }];
   });
-  return { target, telegramUserId, post, fields, revision, links, card, unsupported: unsupported(post, false, card),
+  return { target, telegramUserId, post, fields, revision, unopened, links, card, unsupported: unsupported(post, false, card),
     contentUnsupported: unsupported(post, true, card, fields.attachment) };
 }
 export type PostEditState = ReturnType<typeof postEditState>;
 
+/** A revision read earlier is this state's, or the one it had before Telegram opened the comments of the post. */
+export function sameRevision(earlier: string, state: Pick<PostEditState, 'revision' | 'unopened'>): boolean {
+  return earlier === state.revision || earlier === state.unopened?.revision;
+}
+
 /** Earlier approvals hashed the displayed spelling of the page URL. All other fields must still match. */
 export function matchesPostRevision(state: PostEditState, revision: string, approvedUrl?: string): boolean {
-  if (revision === state.revision) return true;
+  if (sameRevision(revision, state)) return true;
   const raw = state.fields.preview_url;
   if (!raw) return false;
   const legacy = (url: string) => postRevision(state.target, state.telegramUserId, state.post, { ...state.fields, preview_url: url });
@@ -171,7 +191,9 @@ export function requireBoundLinkPlan(plan: LinkPlan): void {
 
 export function differences(expected: Fields, actual: Fields, ignoreEntityOrder = false): string[] {
   const changed: string[] = [];
+  const opened = commentsOpened(expected, actual);
   for (const key of Object.keys(expected) as (keyof Fields)[]) {
+    if (opened && (key === 'discussion' || key === 'comments')) continue;
     if (key === 'entities') {
       if (ignoreEntityOrder && expected.entities.length === actual.entities.length) {
         const observed = [...actual.entities].sort();

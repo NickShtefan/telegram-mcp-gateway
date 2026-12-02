@@ -5,7 +5,7 @@ import type { Tg } from '../core/tg.js';
 import type { EntityRecord } from '../storage/port.js';
 import type { WriteStore } from '../writegate/store.js';
 import type { HistoryService } from './history.js';
-import { differences, postEditState, type PostEditState, type PostTarget, type PublishedPost } from './linkEdit.js';
+import { differences, postEditState, sameRevision, type PostEditState, type PostTarget, type PublishedPost } from './linkEdit.js';
 import { assetOf, conflict, eligible, inputMedia, invalid, MEDIA_EDIT, settings, type Asset, type MediaOptions } from './mediaPayload.js';
 import { openUpload, uploadAsset, type UploadHandle } from './mediaUpload.js';
 import type { WriteService } from './write.js';
@@ -54,7 +54,7 @@ export class PostMediaService {
       return postEditState({...target,postId:post.id},post,actor);
     });
     if ((!observing && items.length < 2) || items.length > 10 || new Set(items.map(i => i.target.postId)).size !== items.length ||
-        !items.some(i => i.target.postId === target.postId && i.revision === state.revision)) conflict('The complete album is unavailable or changed.');
+        !items.some(i => i.target.postId === target.postId && sameRevision(state.revision, i))) conflict('The complete album is unavailable or changed.');
     return items;
   }
 
@@ -118,7 +118,9 @@ export class PostMediaService {
   private async checkTarget(user: string, plan: MediaPlan) {
     const state = await this.deps.write.readPostEditState(user,plan,plan.actor);
     const group = await this.members(user,state);
-    if (state.revision !== plan.revision || !same(plan.items,group.map(i=>({id:i.target.postId,revision:i.revision})))) conflict('The post or another album item changed since preview.');
+    if (!sameRevision(plan.revision,state) || plan.items.length !== group.length || plan.items.some((item,n)=>item.id!==group[n]!.target.postId || !sameRevision(item.revision,group[n]!))) {
+      conflict('The post or another album item changed since preview.');
+    }
     const denial = await this.deps.write.postEditCapability(user,state,true,'media');
     if (denial) throw new GatewayError(denial.code,denial.reason);
     return state;
@@ -206,7 +208,7 @@ export class PostMediaService {
       const items = group.map(item => {
         const id=item.target.postId;
         const old=plan.items.find(i=>i.id===id);
-        const diff=id===plan.postId ? differences(expected,item.fields) : old?.revision===item.revision ? [] : [old?'revision':'added'];
+        const diff=id===plan.postId ? differences(expected,item.fields) : old && sameRevision(old.revision,item) ? [] : [old?'revision':'added'];
         return {id,differences:diff};
       });
       for (const old of plan.items) if (!items.some(i=>i.id===old.id)) items.push({id:old.id,differences:['missing']});

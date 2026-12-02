@@ -165,12 +165,14 @@ export function prepareContent(state: PostEditState, a: ContentArgs, limit: numb
     checkReplacementBoundaries(before, original, value, spans);
   } else {
     const hits = occurrences(before, spans, a);
+    const selectorOf = (revision: string, r: { start: number; end: number }) => sha256Hex(JSON.stringify([revision, a.op, a.find ?? a.old_url, r.start, r.end])).slice(0, 24);
     const candidates = hits.map(r => ({
-      ...r, selector: sha256Hex(JSON.stringify([state.revision, a.op, a.find ?? a.old_url, r.start, r.end])).slice(0, 24),
+      ...r, selector: selectorOf(state.revision, r),
       before: before.slice(Math.max(0, r.start - 24), r.start), after: before.slice(r.end, r.end + 24)
     }));
     if (a.selector !== undefined) {
-      const found = candidates.find(c => c.selector === a.selector);
+      // A selector read before Telegram opened the comments of the post still names its occurrence.
+      const found = candidates.find(c => c.selector === a.selector || (state.unopened !== null && selectorOf(state.unopened.revision, c) === a.selector));
       if (!found) throw new GatewayError('EDIT_CONFLICT', 'The occurrence selector is stale or belongs to a different operation.');
       ranges = [found];
     } else if (a.occurrence !== undefined) {

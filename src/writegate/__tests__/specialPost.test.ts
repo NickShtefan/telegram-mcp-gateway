@@ -182,6 +182,18 @@ describe('keyboards and special messages',()=>{
     expect(p.structured,p.text).toMatchObject({status:'preview',after:rows});
     expect((await confirm(p.structured?.approval_id)).structured).toMatchObject({outcome:'verified',differences:[]});
   });
+  it('sets a keyboard on a post whose comments Telegram opened after the preview, and stops when they move',async()=>{
+    bot=true;
+    // A few seconds after a post of a channel with a discussion group is published, Telegram opens its comments in an edit it hides.
+    const thread=(group:number)=>({editDate:initial+3,editHide:true,replies:new Api.MessageReplies({comments:true,replies:0,repliesPts:1,channelId:bigInt(group)})});
+    const p=await draft('edit_keyboard',options({rows}));
+    Object.assign(published,thread(600));
+    expect((await confirm(p.structured?.approval_id)).structured).toMatchObject({outcome:'verified',differences:[]});
+    const moved=await draft('edit_keyboard',options({rows:[[{text:'More',url:'https://example.org/more'}]]}));
+    Object.assign(published,thread(601));
+    expect((await confirm(moved.structured?.approval_id)).structured).toMatchObject({outcome:'conflict'});
+    expect(gateway.tg.callsOf('messages.EditMessage')).toHaveLength(1);
+  });
   it('rechecks outgoing ownership on the last keyboard read before writing',async()=>{
     bot=true;
     published.fromId=null;
