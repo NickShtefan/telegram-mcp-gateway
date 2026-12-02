@@ -50,7 +50,7 @@ beforeEach(async () => {
   nextEntry = 30;
   gw = makeTestGateway({ now: () => clock });
   gw.config.toolsets = ALL;
-  agent = await gw.client('user_a', ALL);
+  agent = await gw.client('user_a', ALL, { structuredSends: true });
   gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: BigInt(CHANNEL) }, chats: [channel()], users: [] }));
   gw.tg.on('channels.GetChannels', () => ({ chats: [channel()] }));
   gw.tg.on('help.GetConfig', () => ({ messageLengthMax: 4096, captionLengthMax: 1024 }));
@@ -142,7 +142,7 @@ describe('cancelling what waits in the schedule queue', () => {
     gw.tg.calls.length = 0;
     const done = await confirm(asked);
     expect(done.isError, done.text).toBe(false);
-    expect(done.text).toContain('Done: Queue entry 30: cancelled. Telegram removed it and will not publish it.');
+    expect(done.text).toContain(`Done: cancellation ${asked.structured!.approval_id} of intent ${intent} (tg_send v1, cancelled): Queue entry 30: cancelled. Telegram removed it and will not publish it.`);
     // The outcome comes as structured content with the markers of this contract.
     expect(done.structured).toMatchObject({ operation: 'cancel_scheduled', contract_version: 1, intent_id: intent, state: 'cancelled', cancellation: { cancelled: [30], published: [], unclear: [], untouched: [], missing_items: [] } });
     // The queue is read again right before, and the removal is sent once, for exactly this entry.
@@ -160,7 +160,7 @@ describe('cancelling what waits in the schedule queue', () => {
     const again = await confirm(asked);
     expect(again.text).toContain(`Nothing was done by this call. Recorded outcome of cancellation ${asked.structured!.approval_id}`);
     expect(again.structured).toMatchObject({ operation: 'cancel_scheduled', approval_state: 'executed', cancellation: { cancelled: [30] } });
-    expect((await confirm(asked, 'status')).text).toContain('(executed): Queue entry 30: cancelled.');
+    expect((await confirm(asked, 'status')).text).toContain('(tg_send v1, approval executed): Queue entry 30: cancelled.');
     expect((await cancel(intent)).text).toContain('Nothing is left to cancel. Queue entry 30: cancelled.');
     expect(gw.tg.calls).toHaveLength(0);
   });
@@ -170,7 +170,7 @@ describe('cancelling what waits in the schedule queue', () => {
     const asked = await cancel(intent);
     expect((await agent.call('tg_confirm', { approval_id: asked.structured!.approval_id, text: 'Other words' })).text).toContain('A cancellation has no text to replace.');
     expect((await confirm(asked, 'reject')).text).toContain('Nothing was done in Telegram.');
-    expect((await confirm(asked)).text).toContain('(rejected): Nothing was cancelled.');
+    expect((await confirm(asked)).text).toContain('(tg_send v1, approval rejected): Nothing was cancelled.');
     expect(removals()).toHaveLength(0);
     expect((await status(intent)).structured).toMatchObject({ state: 'scheduled_verified', message_id: 30, namespace: 'scheduled' });
     // Asked again after that, it is a request of its own.
@@ -215,11 +215,11 @@ describe('cancelling what waits in the schedule queue', () => {
     expect(series.text).toContain('entry 30: 2026-12-02 14:00 UTC, repeats every 1 d (86400 seconds), so cancelling it ends the whole series, text,');
     // The approval for a single message is declined the moment another one is shown.
     expect(series.structured!.approval_id).not.toBe(single.structured!.approval_id);
-    expect((await confirm(single)).text).toContain('(rejected)');
+    expect((await confirm(single)).text).toContain('(tg_send v1, approval rejected)');
     expect(removals()).toHaveLength(0);
     // The record of the request is kept for as long as the series can run.
     expect(store().get(intent)!.keepUntil).toBeGreaterThan(START + 1000 * 86_400_000);
-    expect((await confirm(series)).text).toContain('Done: Queue entry 30: cancelled.');
+    expect((await confirm(series)).text).toContain('(tg_send v1, cancelled): Queue entry 30: cancelled.');
   });
 
   it('runs under the lock that edits of the queue take, from the second reading to the record', async () => {
@@ -249,12 +249,43 @@ describe('cancelling what waits in the schedule queue', () => {
   });
 });
 
+describe('the form of the replies', () => {
+  it('answers a cancellation with its text alone unless structured replies are asked for, and confirms as it was asked', async () => {
+    const plain = await gw.client('user_a', ALL);
+    const intent = await schedule('Text only');
+    const shown = await plain.call('tg_send', { op: 'cancel_scheduled', request_json: json({ intent_id: intent }) });
+    expect(shown.structured).toBeUndefined();
+    expect(shown.text).toContain('Text only');
+    const approval = /approval_id (ap_[0-9a-f]+)/.exec(shown.text)![1]!;
+    const done = await plain.call('tg_confirm', { approval_id: approval });
+    expect(done.structured).toBeUndefined();
+    expect(done.text).toContain('cancelled');
+    // Asked for, the record of the cancellation comes as structuredContent at the confirmation too.
+    const other = await schedule('With fields');
+    const asked = await plain.call('tg_send', { op: 'cancel_scheduled', request_json: json({ intent_id: other }), response_format: 'structured' });
+    expect(asked.structured).toMatchObject({ operation: 'cancel_scheduled', intent_id: other });
+    expect((await plain.call('tg_confirm', { approval_id: asked.structured!.approval_id })).structured).toMatchObject({ state: 'cancelled' });
+    // The same approval shown again: the form of the last call that showed it is the form of its confirmation.
+    const third = await schedule('Shown twice');
+    const first = await plain.call('tg_send', { op: 'cancel_scheduled', request_json: json({ intent_id: third }), response_format: 'structured' });
+    const again = await plain.call('tg_send', { op: 'cancel_scheduled', request_json: json({ intent_id: third }) });
+    expect(again.text).toContain(`approval_id ${first.structured!.approval_id}`);
+    const confirmed = await plain.call('tg_confirm', { approval_id: first.structured!.approval_id });
+    expect(confirmed.structured).toBeUndefined();
+    expect(confirmed.text).toContain(`Done: cancellation ${first.structured!.approval_id} of intent ${third} (tg_send v1, cancelled)`);
+    // Asked once more after the confirmation, the record answers in the form the approval had.
+    expect((await plain.call('tg_confirm', { approval_id: first.structured!.approval_id })).structured).toBeUndefined();
+    await plain.close();
+  });
+});
+
 describe('what becomes of each entry', () => {
   it('reports an entry Telegram published first as published, with the post it became, and nothing as verified', async () => {
     const intent = await schedule('Tonight');
     answers(ids => { queue.delete(30); return reply(update(ids, [812])); });
     const done = await confirm(await cancel(intent));
-    expect(done.text).toContain('Confirmed, with another outcome: Queue entry 30: not cancelled. Telegram had published it as message 812, which stays in the chat and was not read back.');
+    expect(done.text).toMatch(/^Confirmed, with another outcome: cancellation ap_[0-9a-f]+ of intent in_[0-9a-f]{12} \(tg_send v1, acknowledged_unverified\): /);
+    expect(done.text).toContain('Queue entry 30: not cancelled. Telegram had published it as message 812, which stays in the chat and was not read back.');
     expect(done.structured).toMatchObject({ state: 'acknowledged_unverified', cancellation: { cancelled: [], published: [{ entry: 30, message_id: 812 }], unclear: [] } });
     // Nothing is left to find out: neither status nor another cancellation asks Telegram anything.
     gw.tg.calls.length = 0;
@@ -462,7 +493,7 @@ describe('a cancellation that does not go smoothly', () => {
     expect(limited.text).toContain('retry_after: 45');
     expect(store().get(intent)).toMatchObject({ state: 'scheduled_verified' });
     expect(recordOf(intent)).toBeUndefined();
-    expect((await confirm(asked, 'status')).text).toContain('(failed): It cancelled nothing: Nothing was cancelled: Too many requests.');
+    expect((await confirm(asked, 'status')).text).toContain('(tg_send v1, approval failed): It cancelled nothing: Nothing was cancelled: Too many requests.');
     answers(() => { throw new GatewayError('MESSAGE_NOT_FOUND', 'The message was not found: it was deleted, or comments are disabled for this post.', { telegramCode: 'MESSAGE_ID_INVALID' }); });
     const invalid = await confirm(await cancel(intent));
     expect(invalid.text).toContain('Telegram does not find queue entry 30 any more. This call cancelled nothing. Call op=cancel_scheduled again to see what is left.');
@@ -492,7 +523,7 @@ describe('a cancellation that does not go smoothly', () => {
     // The attempt is recorded; its outcome is not.
     const spy = vi.spyOn(store(), 'transition').mockImplementation((...args) => { if (++writes === 2) throw new Error('disk full'); return transition.apply(store(), args); });
     const done = await confirm(asked);
-    expect(done.text).toContain('Done: Queue entry 30: cancelled.');
+    expect(done.text).toContain('(tg_send v1, cancelled): Queue entry 30: cancelled.');
     // The record still says that it is not known; the answer says what this call learned, state included.
     expect(done.structured).toMatchObject({ state: 'cancelled', cancellation: { cancelled: [30] } });
     spy.mockRestore();
@@ -506,7 +537,7 @@ describe('a cancellation that does not go smoothly', () => {
     const rows = gw.services.writeGate.store;
     const { updateApproval } = rows;
     const row = vi.spyOn(rows, 'updateApproval').mockImplementation((id, patch) => { if (patch.state === 'executed') throw new Error('disk full'); return updateApproval.call(rows, id, patch); });
-    expect((await confirm(await cancel(third))).text).toContain('Done: Queue entry 31: cancelled.');
+    expect((await confirm(await cancel(third))).text).toContain('(tg_send v1, cancelled): Queue entry 31: cancelled.');
     both.mockRestore();
     row.mockRestore();
     expect((await status(third)).structured).toMatchObject({ state: 'cancelled', cancellation: { cancelled: [31] } });
@@ -531,7 +562,7 @@ describe('a cancellation that does not go smoothly', () => {
     vi.spyOn(approvals, 'updateApproval').mockImplementation((id, patch) => { if (patch.state === 'executed') throw new Error('database is locked'); return updateApproval.call(approvals, id, patch); });
     const done = await confirm(asked);
     expect(done.isError, done.text).toBe(false);
-    expect(done.text).toContain('Done: Queue entry 30: cancelled.');
+    expect(done.text).toContain('(tg_send v1, cancelled): Queue entry 30: cancelled.');
     expect((await confirm(asked, 'status')).text).toContain('Queue entry 30: cancelled.');
   });
 
@@ -549,7 +580,7 @@ describe('a cancellation that does not go smoothly', () => {
     const read = reads().length;
     expect((await cancel(intent)).text).toContain(`A cancellation of intent ${intent} is being executed under approval ${approval}.`);
     expect(reads()).toHaveLength(read);
-    expect((await confirm(asked)).text).toContain('(executing)');
+    expect((await confirm(asked)).text).toContain('(tg_send v1, approval executing)');
     // It holds nothing else back: another request can be shown and cancelled meanwhile.
     const elsewhere = await schedule('Elsewhere');
     expect((await cancel(elsewhere)).structured).toMatchObject({ entries: [31] });
@@ -558,7 +589,7 @@ describe('a cancellation that does not go smoothly', () => {
     gw.services.writeGate.approvals.recover();
     gw.services.writeGate.sendPlans.recover();
     const after = await confirm(asked, 'status');
-    expect(after.text).toContain('(failed): Queue entry 30: not known. A removal was attempted');
+    expect(after.text).toContain('(tg_send v1, approval failed): Queue entry 30: not known. A removal was attempted');
     expect(after.text).toContain('Call op=cancel_scheduled again');
     release();
     await running;
@@ -657,7 +688,7 @@ describe('the approval of a cancellation', () => {
     const two = await cancel(second);
     // Showing one request leaves the approval of another alone.
     expect(two.structured!.approval_id).not.toBe(one.structured!.approval_id);
-    expect((await confirm(one, 'status')).text).toContain('(pending)');
+    expect((await confirm(one, 'status')).text).toContain('(tg_send v1, approval pending)');
     expect((await confirm(one)).structured).toMatchObject({ intent_id: first, state: 'cancelled' });
     // One that lapsed is not handed out again.
     clock += gw.services.writeGate.approvals.ttl + 1;
@@ -804,7 +835,7 @@ describe('who may cancel, and what', () => {
     store().transition(intent, ['scheduled_verified'], 'acknowledged_unverified', { message_id: 30, namespace: 'scheduled' });
     expect((await cancel(intent)).text).toContain('A video Telegram is still processing is not there by a schedule.');
     // Another profile is told nothing about it, and cannot take over its pages.
-    const other = await gw.client('user_b', ALL);
+    const other = await gw.client('user_b', ALL, { structuredSends: true });
     expect((await other.call('tg_send', { op: 'cancel_scheduled', request_json: json({ intent_id: intent }) })).text).toContain(`Intent "${intent}" not found.`);
     await other.close();
     expect(removals()).toHaveLength(0);
@@ -903,7 +934,7 @@ describe('what a cancelled request leaves behind', () => {
     const repeated = await prepare('Keyed', { idempotency_key: 'tonight' });
     expect(repeated.text).toContain('Prepared, nothing sent yet');
     // The old record is replaced. Its approval still says what it did.
-    expect((await confirm(key, 'status')).text).toContain('(executed): Queue entry 31: cancelled.');
+    expect((await confirm(key, 'status')).text).toContain('(tg_send v1, approval executed): Queue entry 31: cancelled.');
     expect((await cancel(keyed)).text).toContain(`Intent "${keyed}" not found.`);
   });
 

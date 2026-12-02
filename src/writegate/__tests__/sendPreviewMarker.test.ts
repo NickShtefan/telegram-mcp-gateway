@@ -17,7 +17,7 @@ let agent: TestClient;
 beforeEach(async () => {
   gw = makeTestGateway({ now: () => Date.UTC(2026, 10, 30, 12, 0, 0) });
   gw.config.toolsets = ['core', 'write'];
-  agent = await gw.client('user_a', ['core', 'write']);
+  agent = await gw.client('user_a', ['core', 'write'], { structuredSends: true });
   gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: BigInt(500) }, chats: [rawChannel(500, { username: 'fixture_channel', title: 'Fixture Channel' })], users: [] }));
   gw.tg.on('help.GetConfig', () => ({ messageLengthMax: 4096, captionLengthMax: 1024 }));
   gw.tg.on('help.GetAppConfig', () => ({ className: 'help.AppConfig', hash: 0, config: { className: 'JsonObject', value: [] } }));

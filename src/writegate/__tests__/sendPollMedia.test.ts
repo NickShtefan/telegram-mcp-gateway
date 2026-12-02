@@ -109,7 +109,7 @@ beforeEach(async () => {
   groupRights = {};
   gw = makeTestGateway({ now: () => clock });
   gw.config.toolsets = ALL;
-  agent = await gw.client('user_a', ALL);
+  agent = await gw.client('user_a', ALL, { structuredSends: true });
   gw.tg.on('contacts.ResolveUsername', (req: { username: string }) => (req.username === 'fixture_group'
     ? { peer: { className: 'PeerChannel', channelId: BigInt(GROUP) }, chats: [group()], users: [] }
     : { peer: { className: 'PeerChannel', channelId: BigInt(CHANNEL) }, chats: [channel()], users: [] }));

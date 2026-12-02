@@ -254,8 +254,9 @@ try {
   sdk = new Client({ name: 'send-live', version: '1' });
   await server.connect(daemon);
   await sdk.connect(agent);
+  // The harness reads the fields of each result, as a program does: it asks for them. A model reads the text, which is the default.
   const call = async (name, args) => {
-    const r = await sdk.callTool({ name, arguments: args });
+    const r = await sdk.callTool({ name, arguments: name === 'tg_send' && args.op !== undefined ? { response_format: 'structured', ...args } : args });
     return { error: r.isError === true, text: r.content.filter(c => c.type === 'text').map(c => c.text).join('\n'), data: r.structuredContent ?? {} };
   };
   /** A call that sends nothing. When the gateway's own queue is busy it is repeated after the stated wait, as a client would. */
@@ -364,6 +365,9 @@ try {
   const reference = await ok('tg_send', { op: 'capabilities', account: accountId, chat: channel.handle, request_json: '{"kind":"text"}' });
   check(reference.text.includes('Posting: allowed for this account') && reference.text.includes('Read-back: available'), 'The account cannot post to or read the test channel.');
   const limit = Number(/Text limit: (\d+) characters/.exec(reference.text)?.[1]);
+  // Without the request for fields the reply is its text alone, with the markers in its first line.
+  const plain = await sdk.callTool({ name: 'tg_send', arguments: { op: 'capabilities' } });
+  check(plain.structuredContent === undefined && plain.content[0]?.text?.startsWith('tg_send contract v1'), 'A reply without response_format carried structuredContent, or its text no markers.');
   check((await call('tg_send', { op: 'prepare', account: accountId, chat: channel.handle, content: 'x', request_json: '{"replyTo":1}' })).text.includes('unknown key "replyTo"'), 'An unknown key was accepted.');
   check((await call('tg_send', { op: 'prepare', account: accountId, chat: channel.handle, content: 'x', text: 'x' })).error, 'Legacy text was accepted together with op.');
   // What the account is entitled to decides which rows can be qualified at all: read it, never assume it.

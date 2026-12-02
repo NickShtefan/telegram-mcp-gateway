@@ -28,6 +28,8 @@ export interface SendArgs {
   text?: string;
   reply_to?: number;
   link_preview?: boolean;
+  /** Also return the fields of the reply as structuredContent, for programs. */
+  response_format?: 'structured';
 }
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
@@ -48,7 +50,7 @@ async function openSource(ctx: ToolContext, ref: string, accountId: string): Pro
   return found.chat;
 }
 
-/** Positive markers of this contract, also for clients that only show structured results. */
+/** Positive markers of this contract, in structuredContent for a caller that asks for it. The first line of every text names them too. */
 function markers(operation: SendOp, intent?: IntentRecord, extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     operation, contract_version: SEND_CONTRACT,
@@ -134,7 +136,25 @@ function assetLine(view: AssetView): string {
     + `kept until ${new Date(record.expiresAt).toISOString().slice(0, 16).replace('T', ' ')} UTC${view.holders.length ? ' or as long as a plan holds it' : ''}.`;
 }
 
+/**
+ * A reply as its text alone. Some clients give the model only structuredContent when a result carries it, others the text and
+ * structuredContent both: without it, every model reads the preview, once.
+ */
+function textOnly(output: ToolOutput): ToolOutput {
+  const { structuredContent: _fields, ...text } = output;
+  return text;
+}
+
 export async function structuredSend(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> {
+  const output = await sendReply(ctx, args);
+  const structured = args.response_format === 'structured';
+  // tg_confirm answers an approval in the form of the last call that showed it: its caller is the one about to confirm.
+  const approval = output.structuredContent?.approval_id;
+  if (typeof approval === 'string') ctx.services.writeGate.approvals.answerIn(approval, ctx.principal.userId, structured);
+  return structured ? output : textOnly(output);
+}
+
+async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> {
   const { sendPlans, send, write, assets } = ctx.services.writeGate;
   const userId = ctx.principal.userId;
   if (args.text !== undefined || args.reply_to !== undefined || args.link_preview !== undefined) {
@@ -243,7 +263,13 @@ function journalError(steps: StepRecord[], cause: string): GatewayError | undefi
 }
 
 /** `tg_confirm` for the approval of a structured send. The approved plan can be run or declined, never reworded. */
+/** tg_confirm of a send answers as the call that issued its approval asked to be answered. */
 export async function sendApprovalResult(ctx: ToolContext, before: ApprovalRecord, args: { action?: string; text?: string }): Promise<ToolOutput> {
+  const output = await sendApprovalReply(ctx, before, args);
+  return before.payload.structured === true ? output : textOnly(output);
+}
+
+async function sendApprovalReply(ctx: ToolContext, before: ApprovalRecord, args: { action?: string; text?: string }): Promise<ToolOutput> {
   const { approvals, sendPlans } = ctx.services.writeGate;
   const userId = ctx.principal.userId;
   const now = ctx.now();
@@ -301,7 +327,13 @@ export async function sendApprovalResult(ctx: ToolContext, before: ApprovalRecor
 }
 
 /** `tg_confirm` for the approval of a cancellation: approve it, or read what became of it. */
+/** tg_confirm of a cancellation answers as the call that issued its approval asked to be answered. */
 export async function cancelApprovalResult(ctx: ToolContext, before: ApprovalRecord, args: { action?: string; text?: string }): Promise<ToolOutput> {
+  const output = await cancelApprovalReply(ctx, before, args);
+  return before.payload.structured === true ? output : textOnly(output);
+}
+
+async function cancelApprovalReply(ctx: ToolContext, before: ApprovalRecord, args: { action?: string; text?: string }): Promise<ToolOutput> {
   const { approvals, sendCancel, sendPlans } = ctx.services.writeGate;
   const userId = ctx.principal.userId;
   if (args.text !== undefined) invalid('A cancellation has no text to replace. Confirm it as it was shown, or reject it.');
@@ -317,7 +349,7 @@ export async function cancelApprovalResult(ctx: ToolContext, before: ApprovalRec
       : approval.state === 'executing' ? 'It is being executed. Read it again in a moment; do not confirm it again.'
         : approval.state === 'pending' ? 'It waits for the decision of the owner.'
           : approval.state === 'failed' ? `It cancelled nothing: ${String(approval.result?.message ?? approval.result?.error ?? 'it failed')}` : 'Nothing was cancelled.';
-    return { accountId: before.accountId, peerKey: plan.chatKey, text: `${lead} cancellation ${approval.id} of intent ${plan.intentId} (${approval.state}): ${what}`,
+    return { accountId: before.accountId, peerKey: plan.chatKey, text: `${lead} cancellation ${approval.id} of intent ${plan.intentId} (tg_send v${SEND_CONTRACT}, approval ${approval.state}): ${what}`,
       structuredContent: markers('cancel_scheduled', intent, { intent_id: plan.intentId, approval_id: approval.id, approval_state: approval.state,
         ...(record ?? said ? { cancellation: cancellationView(record ?? cancellationOf(plan, said!)) } : {}) }) };
   };
@@ -332,7 +364,8 @@ export async function cancelApprovalResult(ctx: ToolContext, before: ApprovalRec
     try { intent = sendPlans.own(plan.intentId, userId); } catch { /* Told from what is known here. */ }
     // The record of the request also covers its other entries. Should it lack what this call learned, that is added here.
     const of = cancellationOf(plan, outcomes, intent?.result?.cancellation as Cancellation | undefined);
-    return { accountId: before.accountId, peerKey: plan.chatKey, text: `${all ? 'Done' : 'Confirmed, with another outcome'}: ${describeCancellation(of)}`,
+    return { accountId: before.accountId, peerKey: plan.chatKey,
+      text: `${all ? 'Done' : 'Confirmed, with another outcome'}: cancellation ${before.id} of intent ${plan.intentId} (tg_send v${SEND_CONTRACT}, ${cancellationState(of)}): ${describeCancellation(of)}`,
       structuredContent: markers('cancel_scheduled', intent, { intent_id: plan.intentId, approval_id: before.id, state: cancellationState(of), cancellation: cancellationView(of) }) };
   }
   if (after.state === 'failed') {

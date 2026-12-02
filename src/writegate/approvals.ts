@@ -136,6 +136,17 @@ export class Approvals {
   }
 
   /** Resolve a pending expiry without executing a decision. */
+  /**
+   * Remember whether tg_confirm answers a pending approval with structured fields as well: the form of the last call that showed the
+   * approval to its caller. Execution never reads it.
+   */
+  answerIn(id: string, userId: string, structured: boolean): void {
+    const current = this.store.getApproval(id);
+    if (!current || current.userId !== userId || current.state !== 'pending' || (current.payload.structured === true) === structured) return;
+    const { structured: _form, ...payload } = current.payload;
+    this.store.updateApproval(id, { payload: structured ? { ...payload, structured: true } : payload });
+  }
+
   readStatus(id: string, userId: string): ApprovalRecord {
     const approval = this.status(id, userId);
     if (approval.state === 'pending' && approval.expiresAt <= this.now()) {

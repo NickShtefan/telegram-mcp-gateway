@@ -69,7 +69,7 @@ beforeEach(async () => {
   groupRights = {};
   gw = makeTestGateway({ now: () => clock });
   gw.config.toolsets = ALL;
-  agent = await gw.client('user_a', ALL);
+  agent = await gw.client('user_a', ALL, { structuredSends: true });
   const chats: Record<string, () => unknown> = {
     // The reply also carries a basic group, which has no username: the gateway knows it from then on by its numeric ID.
     fixture_channel: () => ({ peer: { className: 'PeerChannel', channelId: BigInt(CHANNEL) }, chats: [channel(), { className: 'Chat', id: BigInt(BASIC), title: 'Basic Group' }], users: [] }),
