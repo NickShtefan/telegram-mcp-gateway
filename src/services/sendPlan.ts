@@ -26,7 +26,7 @@ import { bytes, paginate } from './previewPages.js';
 import { breakingCharacters, describeForward, type SourceMessage, type SourceView } from './sendForward.js';
 import { blank, describeSpecial, pollFileAdvice, span, specialTexts, timedFrom } from './sendSpecial.js';
 import { locateQuote, nested, quoteTooLong, type QuoteSource } from './sendQuote.js';
-import { checklistItemOf, pollOptionOf, shownWords, threadOf, type RouteSource } from './sendRoute.js';
+import { answeredDigest, checklistItemOf, pollOptionOf, protectedAnswer, shownWords, threadOf, type RouteSource } from './sendRoute.js';
 import { httpUrl, readCard, sameCardUrl, type Size } from './webPreview.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
@@ -199,9 +199,9 @@ function routeOptions(plan: Partial<Pick<TextPlan, 'reply_to' | 'quote' | 'reply
   const { thread } = plan;
   if (thread) lines.push(`comment on post ${thread.post} of ${input.thread?.label ?? `channel ${thread.channel}`}`);
   if (plan.reply_story !== undefined) lines.push(`reply to story ${plan.reply_story} of this person`);
-  // A comment answers the post anyway: that is said only when the reply takes something from it.
+  // A comment answers the post anyway: that is said only when the reply takes something from it, words or an answer or an item.
   const reply = plan.reply_to ?? null;
-  if (reply !== null && !(thread && reply === thread.root && !plan.quote)) {
+  if (reply !== null && !(thread && reply === thread.root && !plan.quote && !plan.poll_option && !plan.checklist_item)) {
     const of = plan.reply_chat ? ` of ${input.replyChat?.label ?? `chat ${plan.reply_chat}`}` : '';
     const about = plan.poll_option ? `, about answer ${plan.poll_option.position} of its poll, ${shownWords(plan.poll_option.text)}`
       : plan.checklist_item ? `, about item ${plan.checklist_item.position} of its checklist, ${shownWords(plan.checklist_item.title)}` : '';
@@ -932,13 +932,19 @@ export class SendPlans {
         // The messages the parts of one request answer are read together.
         const found = facts?.found ?? await send.messagesById(plan.account, where, facts?.targets ?? [plan.reply_to], { expectedTelegramUserId: telegramUserId });
         if (facts) facts.found = found;
-        const elsewhere = input.replyChat ? ` in ${input.replyChat.label}` : ' in this chat';
+        const elsewhere = input.replyChat ? ` in ${input.replyChat.label}` : plan.thread ? ` in the discussion group ${input.destination}` : ' in this chat';
         if (!found.messages.some(message => message.id === plan.reply_to)) throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${plan.reply_to} was not found${elsewhere}: it was deleted or the ID is wrong.`);
         const source = (found.raw as Array<QuoteSource & RouteSource>).find(message => message.id === plan.reply_to) ?? {};
         // The right to read may have been taken back while the message was read: nothing of it is used afterwards.
         if (!readable()) {
           throw new GatewayError('ACCESS_DENIED', !input.replyChat && request.quote !== undefined ? 'This profile can no longer read this chat, so it cannot quote from it.'
             : 'This profile can no longer read the chat of the answered message.');
+        }
+        if (input.replyChat) {
+          const refused = protectedAnswer(source, input.replyChat.chat.meta.noforwards, plan.reply_to, input.replyChat.label);
+          if (refused) throw new GatewayError('WRITE_FORBIDDEN', refused);
+          // What Telegram shows of that message above the reply is bound: a change of it before the send stops the request.
+          plan.reply_source = answeredDigest(source);
         }
         if (plan.thread && plan.reply_to !== plan.thread.root && threadOf(source) !== plan.thread.root) {
           invalid(`Message ${plan.reply_to} is not a comment of post ${plan.thread.post}. Omit "reply_to" to answer the post, or give the ID of one of its comments.`);

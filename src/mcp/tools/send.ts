@@ -41,10 +41,13 @@ function destinationLabel(chat: EntityRecord): string {
   return `${name} (${chatTypeOf(chat)}, ID ${chat.peerKey})`;
 }
 
-/** A chat the request reads besides its destination: resolved afresh and readable by the profile. `refusal` is said of a link to one message. */
-async function openReadable(ctx: ToolContext, ref: string, accountId: string, refusal: (messageId: number) => string): Promise<EntityRecord> {
+/**
+ * A chat the request reads besides its destination: resolved afresh and readable by the profile. `refusal` is said of a link to one
+ * message. The destination itself, named again, needs no right to read: it is opened for writing already.
+ */
+async function openReadable(ctx: ToolContext, ref: string, accountId: string, refusal: (messageId: number) => string, destination?: EntityRecord): Promise<EntityRecord> {
   const found = await ctx.services.resolver.resolve(accountId, ref, { refreshUsername: true });
-  ctx.services.scopes.assertAllowed(ctx.principal.userId, accountId, found.chat, 'read');
+  if (found.chat.peerKey !== destination?.peerKey) ctx.services.scopes.assertAllowed(ctx.principal.userId, accountId, found.chat, 'read');
   // A link to one message would be read as its chat, and the message it names silently dropped.
   if (found.parsed.messageId !== undefined) invalid(refusal(found.parsed.messageId));
   return found.chat;
@@ -60,7 +63,8 @@ function openSource(ctx: ToolContext, ref: string, accountId: string): Promise<E
  * the copy of the post in the discussion group. The group is checked like any destination when the request is prepared.
  */
 async function openThread(ctx: ToolContext, ref: string, accountId: string, post: number): Promise<{ group: EntityRecord; channel: EntityRecord; root: number }> {
-  const { chat: channel } = await ctx.openChat(ref, accountId, 'read');
+  // The group a comment is written to follows from the channel: its handle is looked up afresh, as a destination's is.
+  const channel = await openReadable(ctx, ref, accountId, id => `"chat" is the channel whose post is commented, not a link to post ${id}. Give the channel as "chat" and the post as "comment_on".`);
   if (channel.kind !== 'channel' || channel.meta.broadcast !== true) invalid('request_json.comment_on is a post of a channel: "chat" names the channel whose post is commented.');
   const { discussion, rootId } = await ctx.services.comments.root(accountId, channel, post);
   return { group: discussion, channel, root: rootId };
@@ -214,7 +218,7 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
     parts.push(destinationReference({
       destination: destinationLabel(chat), account: `account ${accountId}, Telegram ID ${identity.telegram_user_id}`,
       // Only a broadcast channel has a posting right the gateway can read in advance.
-      canPost: broadcast ? await send.canPost(identity, chat) : null, canVerify: send.canVerify(userId, { account: accountId, chat: chat.peerKey }),
+      canPost: broadcast ? await send.canPost(identity, chat) : null, broadcast, canVerify: send.canVerify(userId, { account: accountId, chat: chat.peerKey }),
       ...(limits ? { media: { caption: limits.caption, uploadBytes: limits.parts * PART_BYTES, premium: limits.premium,
         stagingFileBytes: assets.policy.fileMaxBytes, stagingQuotaBytes: assets.policy.quotaBytes },
       // A part can be a text as well as a file with a caption.
@@ -246,7 +250,7 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
     const source = request.kind === 'forward' ? await openSource(ctx, String(request.forward!.from), accountId) : undefined;
     // So is the chat of a message elsewhere that the reply answers. Named as the destination itself, it is an ordinary reply.
     const other = request.reply_chat === undefined ? undefined
-      : await openReadable(ctx, String(request.reply_chat), accountId, id => `request_json.reply_to.chat is the chat of the answered message, not a link to it. Give the chat there and ${id} as "id".`);
+      : await openReadable(ctx, String(request.reply_chat), accountId, id => `request_json.reply_to.chat is the chat of the answered message, not a link to it. Give the chat there and ${id} as "id".`, chat);
     const replyChat = other && other.peerKey !== chat.peerKey ? other : undefined;
     const prepared = await sendPlans.prepare({ userId, accountId, chat, destination: destinationLabel(chat), content: args.content, request,
       ...(source ? { source: { chat: source, describe: destinationLabel } } : {}),

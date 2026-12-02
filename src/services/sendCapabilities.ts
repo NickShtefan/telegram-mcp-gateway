@@ -120,12 +120,12 @@ const KINDS: Record<SendKind, string> = {
 /** What a message answers and where it goes besides its chat: served on its own, for a model that needs more than reply_to. */
 const ROUTES = [
   'Reply targets and routes: request_json keys of kind=text, media, album, poll, contact, location and dice.',
-  'reply_to: a message ID of this chat. {"chat":"@other","id":120} answers a message of another chat this profile may read; Telegram shows its author, and its attachment or the quoted words, to the readers of this chat. {"story":7} answers a story of the person of a private chat.',
+  'reply_to: a message ID of this chat. {"chat":"@other","id":120} answers a message of another chat this profile may read, unless its content is protected; Telegram shows its author, and its attachment or the quoted words, to the readers of this chat. {"story":7} answers a story of the person of a private chat.',
   'quote: exact words of the answered message, shown above the reply. quote_occurrence: which of several equal places, from 1.',
   'poll_option: N is about answer N of the poll that reply_to names; checklist_item: N about item N of the checklist there. Both count from 1, take no quote, and the preview shows the words.',
-  'comment_on: a post ID of the channel in chat. The message goes to the comments of that post, in the discussion group of the channel; reply_to is then a comment there, and without it the message answers the post. This profile needs to read the channel and to write to the group. With "parts" it stands next to them.',
+  'comment_on: a post ID of the channel in chat. The message goes to the comments of that post, in the discussion group of the channel; reply_to is then a comment there, and without it the message answers the post (poll_option and checklist_item then pick from the post). This profile needs to read the channel and to write to the group; comments count toward the daily limit of replies. With "parts" it stands next to them.',
   'topic: a forum topic ID from tg_list_topics, not with comment_on. A story takes none of quote, poll_option, checklist_item, topic or comment_on.',
-  'At confirmation the gateway reads again a message of another chat, a quote, an answer, an item, a story and the comments of a post: one that is gone or changed, or a lost right to read, stops the request.',
+  'At confirmation, and after the upload of files, the gateway reads again a message of another chat, a quote, an answer, an item, a story and the comments of a post: one that is gone or changed, or a lost right to read, stops the request.',
   'A forward takes topic only. A draft takes reply_to as a message ID of its chat. A part takes reply_to as a message ID (a comment, with comment_on) or {"part":N}.',
   'Example: {"op":"prepare","chat":"@channel","content":"Thanks!","request_json":"{\\"comment_on\\":120}"}',
 ].join('\n');
@@ -148,6 +148,8 @@ export interface DestinationFacts {
   account: string;
   /** null: this chat type has no posting right the gateway can read in advance. */
   canPost: boolean | null;
+  /** A broadcast channel: an account that cannot post there may still comment under its posts. */
+  broadcast?: boolean;
   canVerify: boolean;
   /** Text limit of a message, the caption and upload limits for media or a poll (which takes a description and files), or both for a request of several parts. */
   textLimit?: number;
@@ -167,7 +169,8 @@ export function destinationReference(facts: DestinationFacts): string {
   return [
     `Destination: ${facts.destination}. Sender: ${facts.account}.`,
     facts.canPost === null ? 'Posting: decided by Telegram when the message is sent; this chat type has no right to read in advance.'
-      : `Posting: ${facts.canPost ? 'allowed for this account' : 'refused, the account lacks the right to post here'} (Telegram participant rights).`,
+      : `Posting: ${facts.canPost ? 'allowed for this account' : 'refused, the account lacks the right to post here'} (Telegram participant rights).`
+        + (facts.canPost === false && facts.broadcast ? ' Comments under its posts go to its discussion group with "comment_on", checked when prepared.' : ''),
     `Read-back: ${facts.canVerify ? 'available' : 'unavailable, this profile cannot read the chat; use "verify":"receipt_only"'} (gateway scopes).`,
     ...(facts.textLimit !== undefined ? [`Text limit: ${facts.textLimit} characters per message (Telegram configuration of this account).`] : []),
     ...(facts.media ? [

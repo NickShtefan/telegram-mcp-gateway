@@ -26,7 +26,7 @@ import { allowsCaption, heldMedia, mediaDifferences, named, PART_BYTES, uploaded
 import { forwardDifferences, forwardHint, sourceMessage, type ForwardedMessage, type SourceMessage } from './sendForward.js';
 import { quoteDifferences, quoteHint, sourceDigest } from './sendQuote.js';
 import { discussionRoot } from './comments.js';
-import { sameChecklistItem, samePollOption } from './sendRoute.js';
+import { answeredDigest, protectedAnswer, sameChecklistItem, samePollOption } from './sendRoute.js';
 import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
 import { assertOpens, checkSpecial, listedDice, pollFilePlaces, pollFileProblem, specialDifferences, specialHint, specialMedia, storedId, uploadTimeProblem, type PollFileIds, type PollFiles, type SpecialLimits } from './sendSpecial.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
@@ -111,7 +111,7 @@ function manualEntities(entities: Api.TypeMessageEntity[] | undefined): Api.Type
 
 type Delivered = Api.Message & { invertMedia?: boolean; silent?: boolean };
 /** Where a plan leads besides its chat. A plan of several parts carries only the comments its parts go to. */
-type RouteFields = Partial<Pick<TextPlan, 'reply_chat' | 'reply_story' | 'poll_option' | 'checklist_item' | 'thread'>>;
+type RouteFields = Partial<Pick<TextPlan, 'reply_chat' | 'reply_source' | 'reply_story' | 'poll_option' | 'checklist_item' | 'thread'>>;
 /** The route fields of any plan. */
 function routeOf(plan: SendPlan): RouteFields {
   return plan;
@@ -362,7 +362,9 @@ function deliveryDifferences(plan: Pick<SendPlan, 'chat' | 'reply_to' | 'quote' 
   }
   // A message is in a topic only when Telegram marks the reply header as a forum topic.
   if (plan.topic !== null && (reply?.forumTopic !== true || (reply.replyToTopId ?? reply.replyToMsgId) !== plan.topic)) diff.push('topic');
-  if (plan.reply_to === null && plan.topic === null && reply?.replyToMsgId !== undefined) diff.push('reply_to');
+  // A message approved as no reply answers nothing: neither a message nor a story.
+  if (plan.reply_to === null && plan.reply_story === undefined && plan.topic === null
+    && (reply?.replyToMsgId !== undefined || (message.replyTo as Api.TypeMessageReplyHeader | undefined)?.className === 'MessageReplyStoryHeader')) diff.push('reply_to');
   // A channel post carries no author. Elsewhere the author is the previewed account, or the channel the plan sends as. A message of a
   // group without an author is the group's own: right only for a plan that speaks as the group itself.
   const author = message.fromId ? peerKeyOfPeer(message.fromId) : null;
@@ -451,6 +453,19 @@ export class SendService {
     } catch {
       return false;
     }
+  }
+
+  /** A story expires: it is looked up again at confirmation and after the upload of files, where the profile may read this chat. */
+  private async assertStory(userId: string, plan: SendPlan, chat: EntityRecord): Promise<void> {
+    const story = routeOf(plan).reply_story;
+    if (story !== undefined && this.canVerify(userId, plan) && !await this.storyExists(plan, chat, story)) {
+      throw new GatewayError('MESSAGE_NOT_FOUND', `Story ${story}, which the reply answers, is no longer there: it expired or was deleted. Nothing was sent.`);
+    }
+  }
+
+  /** A comment under a channel post counts toward the owner's daily limit of replies, as one written with tg_reply does. */
+  private assertCommentCap(plan: SendPlan): void {
+    if (routeOf(plan).thread) this.deps.write.assertCanReply(plan.account);
   }
 
   /** A chat this profile may read, from the cache of the account. */
@@ -725,6 +740,7 @@ export class SendService {
     const access = (): EntityRecord => {
       const own = plan.kind === 'draft' ? this.assertDraftAccess(userId, plan) : this.assertAccess(userId, plan);
       this.routeChats(userId, plan);
+      this.assertCommentCap(plan);
       return own;
     };
     let chat = access();
@@ -750,11 +766,7 @@ export class SendService {
     this.checkSchedule(plan, phase);
     // At preparation the quote was taken from the message a moment ago; at confirmation the message is read again.
     if (phase === 'submit') await this.assertQuote(userId, plan, facts?.quoted);
-    // A story expires: it is looked up again at confirmation, where the profile may read this chat.
-    const story = routeOf(plan).reply_story;
-    if (phase === 'submit' && story !== undefined && this.canVerify(userId, plan) && !await this.storyExists(plan, chat, story)) {
-      throw new GatewayError('MESSAGE_NOT_FOUND', `Story ${story}, which the reply answers, is no longer there: it expired or was deleted. Nothing was sent.`);
-    }
+    if (phase === 'submit') await this.assertStory(userId, plan, chat);
     const messages = planMessages(plan);
     for (const message of messages) checkSpans(message.text, message.entities);
     await this.assertPosts(plan, chat, facts);
@@ -915,10 +927,18 @@ export class SendService {
     const read = shared?.read ?? (await this.messagesById(plan.account, chat, shared?.ids ?? [plan.reply_to], { expectedTelegramUserId: plan.telegram_user_id })).raw as Delivered[];
     if (shared) shared.read = read;
     // Access may have been revoked while the read was in flight: nothing of the message is used afterwards.
-    this.deps.chat(userId, plan.account, key, 'read');
+    // The chat as that read showed it: a protection switched on meanwhile counts.
+    const now = this.deps.chat(userId, plan.account, key, 'read');
     const source = read.find(message => message.className === 'Message' && message.id === plan.reply_to);
     const takes = plan.quote ? 'quotes' : route.poll_option ? 'is about an answer of' : route.checklist_item ? 'is about an item of' : 'answers';
     if (!source) throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${plan.reply_to}, which the reply ${takes}, no longer exists. Prepare the request again, or answer another message.`);
+    if (route.reply_chat !== undefined) {
+      const refused = protectedAnswer(source, now.meta.noforwards, plan.reply_to, `chat ${route.reply_chat}`);
+      if (refused) throw new GatewayError('WRITE_FORBIDDEN', refused);
+      if (route.reply_source !== undefined && answeredDigest(source) !== route.reply_source) {
+        throw new GatewayError('EDIT_CONFLICT', `Message ${plan.reply_to} of chat ${route.reply_chat}, which the reply answers, changed since the preview: Telegram would show it changed above the reply. Prepare the request again.`);
+      }
+    }
     if (plan.quote && sourceDigest(source) !== plan.quote.source_sha256) {
       throw new GatewayError('EDIT_CONFLICT', `Message ${plan.reply_to}, which the reply quotes, changed since the preview. Prepare the request again.`);
     }
@@ -1264,6 +1284,7 @@ export class SendService {
           if (plan.quote) this.deps.chat(intent.userId, plan.account, plan.reply_chat ?? plan.chat, 'read');
           // So do the chat of a message elsewhere that the reply answers and the channel whose post the comments belong to.
           this.routeChats(intent.userId, plan);
+          this.assertCommentCap(plan);
           this.checkSchedule(plan, 'submit');
           // The upload of its files took time: a poll whose closing date came too near meanwhile is not sent.
           if (plan.kind === 'poll') assertOpens(plan, Math.floor(this.deps.now() / 1000));
@@ -1326,6 +1347,11 @@ export class SendService {
       // answer or an item that changed meanwhile is not answered. assertQuote reads only for a reply that takes something from it.
       if (planAttachments(plan).length) await this.assertQuote(intent.userId, plan);
       if (planAttachments(plan).length) await this.assertAnswered(intent.userId, plan);
+      // So are the comments of the post and the story the message goes to.
+      if (planAttachments(plan).length) {
+        await this.assertThread(intent.userId, { ...plan, ...routeOf(plan) });
+        await this.assertStory(intent.userId, plan, chat);
+      }
       // Last moment to stop: the next line opens the submission.
       this.assertNotCancelled(intent.id);
     } catch (err) {
@@ -1536,6 +1562,8 @@ export class SendService {
       const quoted = quotedBy(plan);
       if (files.length) for (const [index, part] of plan.parts.entries()) await inPart(index, () => this.assertQuote(intent.userId, part, quoted));
       if (files.length) await this.assertAnswered(intent.userId, plan);
+      // So are the comments of the post the parts go to.
+      if (files.length) await this.assertThread(intent.userId, { ...plan, ...routeOf(plan) });
       // Last moment to stop with nothing sent: the next lines open the submission of the first part.
       this.assertNotCancelled(intent.id);
     } catch (err) {
@@ -1628,7 +1656,10 @@ export class SendService {
   /** Daily-limit journal. A storage failure here must not turn a delivered message into an error. */
   private journalWrite(intent: IntentRecord, plan: RequestPlan, messageId: number | null): void {
     try {
-      this.deps.journal.recordWrite({ ts: this.deps.now(), userId: intent.userId, accountId: intent.accountId, kind: 'send', chatKey: plan.chat, postId: null, sentMessageId: messageId });
+      // A comment is journaled as a reply to its post, as tg_reply journals one: both count toward the daily limit of replies.
+      const thread = (plan as RouteFields).thread;
+      this.deps.journal.recordWrite({ ts: this.deps.now(), userId: intent.userId, accountId: intent.accountId, kind: thread ? 'reply' : 'send',
+        chatKey: thread ? thread.channel : plan.chat, postId: thread ? thread.post : null, sentMessageId: messageId });
     } catch (err) {
       this.deps.log.error('could not record a write', { intent: intent.id, error: (err as Error).message });
     }

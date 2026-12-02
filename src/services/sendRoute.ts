@@ -2,6 +2,7 @@
  * Where a reply leads inside the message it answers, and where a comment stands: one answer of a poll, one item of a checklist,
  * the thread of a channel post. Pure readings of messages as Telegram returns them.
  */
+import { createHash } from 'node:crypto';
 import { GatewayError } from '../core/errors.js';
 import { safeLabel } from '../policy/envelope.js';
 import type { ChecklistItemTarget, PollOptionTarget } from './sendPayload.js';
@@ -10,8 +11,13 @@ import type { ChecklistItemTarget, PollOptionTarget } from './sendPayload.js';
 export interface RouteSource {
   className?: string;
   id?: number;
+  message?: string;
+  entities?: Array<{ className?: string; offset?: number; length?: number }>;
+  noforwards?: boolean;
   media?: {
     className?: string;
+    photo?: unknown;
+    document?: unknown;
     poll?: { answers?: Array<{ text?: { text?: string } | string; option?: Uint8Array }> };
     todo?: { list?: Array<{ id?: number; title?: { text?: string } | string }> };
   } | null;
@@ -69,7 +75,30 @@ export function threadOf(message: RouteSource): number | null {
   return reply ? reply.replyToTopId ?? reply.replyToMsgId ?? null : null;
 }
 
-/** Words written by others, shown in a line of the preview: one line, at most `max` characters, without quotes of their own. */
-export function shownWords(text: string, max = 80): string {
-  return `"${safeLabel(text, max).replace(/"/g, "'")}"`;
+/**
+ * What Telegram shows of a message of another chat above a reply to it: its words and their ranges, and its attachment (its author never changes).
+ * Telegram's own edits (the comments it opens, the date of a hidden edit) are not part of it, so they do not count as a change.
+ */
+export function answeredDigest(message: RouteSource): string {
+  const media = message.media;
+  const file = (media?.photo as { id?: unknown } | null | undefined)?.id ?? (media?.document as { id?: unknown } | null | undefined)?.id;
+  return createHash('sha256').update(JSON.stringify({
+    text: message.message ?? '',
+    entities: (message.entities ?? []).map(entity => `${entity.className}:${entity.offset}:${entity.length}`).sort(),
+    media: media ? `${media.className ?? ''}:${file === undefined || file === null ? '' : String(file)}` : null,
+  })).digest('hex');
+}
+
+/** Why a message of another chat cannot be answered from this one, or null: Telegram keeps protected content inside its chat. */
+export function protectedAnswer(message: RouteSource, chatProtects: unknown, id: number, label: string): string | null {
+  return message.noforwards === true || chatProtects === true
+    ? `Message ${id} of ${label} has protected content: Telegram does not let it be shown in another chat. Answer it in its own chat.` : null;
+}
+
+/**
+ * Words written by others, shown in a line of the preview: one line, at most `max` characters (an answer of a poll has up to 100),
+ * with every kind of double quote turned into a single one, so that they cannot close the quotes the gateway puts around them.
+ */
+export function shownWords(text: string, max = 100): string {
+  return `"${safeLabel(text, max).replace(/["\u201C\u201D\u201E\u201F\u00AB\u00BB\u2033\uFF02]/g, "'")}"`;
 }

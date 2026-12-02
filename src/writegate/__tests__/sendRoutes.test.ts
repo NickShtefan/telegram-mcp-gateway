@@ -11,6 +11,8 @@ import { png } from '../../__tests__/helpers/mediaFiles.js';
 const CHANNEL = 500;
 const GROUP = 600;
 const OTHER = 700;
+/** A channel the handle @fixture_channel may move to; its comments live in OTHER. */
+const MOVED = 800;
 const ANN = 42;
 const key = (id: number) => `-100${String(id).padStart(10, '0')}`;
 const ALL = ['core', 'write'];
@@ -30,9 +32,13 @@ let discussion: Map<number, { group: number; root: number }>;
 let stories: Set<number>;
 /** Changes what Telegram stores for the next accepted request. */
 let alter: (message: Api.Message) => void;
+/** The channel the handle @fixture_channel points to now. */
+let handleOwner: number;
+/** Whether the group OTHER protects its content, as its owner can switch on at any moment. */
+let otherProtected = false;
 
-const channel = () => rawChannel(CHANNEL, { username: 'fixture_channel', title: 'Fixture Channel' });
-const group = (id = GROUP) => rawChannel(id, { broadcast: false, megagroup: true, title: id === GROUP ? 'Fixture Channel chat' : 'Other group', ...(id === OTHER ? { username: 'other_group' } : { username: 'fixture_group' }) });
+const channel = (id = CHANNEL) => rawChannel(id, { username: 'fixture_channel', title: id === CHANNEL ? 'Fixture Channel' : 'New owner of the handle' });
+const group = (id = GROUP) => rawChannel(id, { broadcast: false, megagroup: true, title: id === GROUP ? 'Fixture Channel chat' : 'Other group', ...(id === OTHER ? { username: 'other_group', noforwards: otherProtected } : { username: 'fixture_group' }) });
 const ann = () => rawUser(ANN, { username: 'ann_user', firstName: 'Ann' });
 const json = (value: unknown) => JSON.stringify(value);
 const sends = () => ['messages.SendMessage', 'messages.SendMedia', 'messages.SendMultiMedia'].flatMap(name => gw.tg.callsOf(name));
@@ -62,11 +68,12 @@ function header(reply: any): Api.TypeMessageReplyHeader | undefined {
 }
 
 /** Telegram's answer about the comments of a post: the copy of the post in its discussion group. */
-function thread(req: { msgId: number }) {
-  const found = discussion.get(req.msgId);
+function thread(req: { peer?: { channelId?: unknown }; msgId: number }) {
+  const asked = Number(String(req.peer?.channelId ?? CHANNEL));
+  const found = asked === MOVED ? { group: OTHER, root: 81 } : discussion.get(req.msgId);
   if (!found) throw new GatewayError('MESSAGE_NOT_FOUND', 'Telegram answered MSG_ID_INVALID.', { telegramCode: 'MSG_ID_INVALID' });
   return { messages: [{ className: 'Message', id: found.root, peerId: { className: 'PeerChannel', channelId: BigInt(found.group) }, date: 1, message: 'post', fwdFrom: { savedFromMsgId: req.msgId } }],
-    chats: [group(found.group), channel()], users: [] };
+    chats: [group(found.group), channel(asked)], users: [] };
 }
 
 /** Takes the right to read this chat back from the profile, as the owner can at any moment. */
@@ -91,6 +98,8 @@ beforeEach(async () => {
   discussion = new Map([[POST, { group: GROUP, root: ROOT }]]);
   stories = new Set([7]);
   alter = () => undefined;
+  handleOwner = CHANNEL;
+  otherProtected = false;
   gw = makeTestGateway({ now: () => clock });
   gw.config.toolsets = ALL;
   agent = await gw.client('user_a', ALL, { structuredSends: true });
@@ -99,13 +108,14 @@ beforeEach(async () => {
     ? { peer: { className: 'PeerUser', userId: BigInt(ANN) }, chats: [], users: [ann()] }
     : req.username === 'other_group' ? { peer: { className: 'PeerChannel', channelId: BigInt(OTHER) }, chats: [group(OTHER)], users: [] }
       : req.username === 'fixture_group' ? { peer: { className: 'PeerChannel', channelId: BigInt(GROUP) }, chats: [group()], users: [] }
-        : { peer: { className: 'PeerChannel', channelId: BigInt(CHANNEL) }, chats: [channel()], users: [] }));
+        : { peer: { className: 'PeerChannel', channelId: BigInt(handleOwner) }, chats: [channel(handleOwner)], users: [] }));
   gw.tg.on('help.GetConfig', () => ({ messageLengthMax: 4096, captionLengthMax: 1024 }));
   gw.tg.on('help.GetAppConfig', () => ({ className: 'help.AppConfig', hash: 0, config: { className: 'JsonObject', value: [] } }));
   gw.tg.on('users.GetUsers', () => [{ className: 'User', id: bigInt(1001), premium: false }]);
   gw.tg.on('channels.GetChannels', () => ({ chats: [group()] }));
   gw.tg.on('channels.GetParticipant', () => ({ participant: { className: 'ChannelParticipantCreator' } }));
   gw.tg.on('messages.SendMessage', req => deliver(req));
+  gw.tg.on('messages.SendMedia', req => deliver(req));
   gw.tg.on('messages.GetDiscussionMessage', thread);
   gw.tg.on('channels.GetMessages', (req: { channel: { channelId: unknown }; id: Array<{ id: number }> }) => {
     const own = chats.get(Number(String(req.channel.channelId))) ?? new Map();
@@ -140,6 +150,15 @@ const refusal = async (request: Record<string, unknown>, chat = '@fixture_channe
   expect(reply.isError, json(request) + ' ' + reply.text).toBe(true);
   return reply.text;
 };
+/** A PNG staged as the upload helper would: declared, sent and finalized. */
+async function stagedPng(): Promise<string> {
+  const data = png(64, 48);
+  const assets = gw.services.writeGate.assets;
+  const asset = (await assets.begin('user_a', 'agent', { filename: 'chart.png', bytes: data.length, sha256: createHash('sha256').update(data).digest('hex') })).record.id;
+  await assets.append('user_a', asset, 0, data);
+  await assets.finalize('user_a', asset);
+  return asset;
+}
 const sent = (method = 'messages.SendMessage') => gw.tg.last(method).request as { peer: { className: string; channelId?: unknown; userId?: unknown }; replyTo: any };
 
 describe('request keys of the routes', () => {
@@ -155,7 +174,9 @@ describe('request keys of the routes', () => {
     expect(await refusal({ forward: { from: '@other_group', ids: [80] }, comment_on: POST }, '@fixture_channel', undefined)).toContain('request_json.comment_on does not apply to "kind":"forward". A forward goes to the chat itself, or to a forum topic with "topic".');
     expect(await refusal({ forward: { from: '@other_group', ids: [80] }, reply_to: { chat: '@other_group', id: 80 } }, '@fixture_channel', undefined)).toContain('request_json.reply_to does not apply to "kind":"forward"');
     expect(await refusal({ draft: true, reply_to: { story: 7 } })).toContain('A draft answers a message of its own chat');
-    expect(await refusal({ reply_to: { chat: '@other_group' } })).toContain('request_json.reply_to');
+    for (const written of [{ chat: '@other_group' }, { story: '7' }, '5']) {
+      expect(await refusal({ reply_to: written })).toContain('request_json.reply_to: a message ID of this chat, {"chat":"@other","id":N} for a message of another chat, or {"story":N} for a story.');
+    }
     expect(await refusal({ parts: [{ text: 'a' }, { text: 'b', reply_to: 90, poll_option: 1 }] }, '@fixture_group', undefined)).toContain('request_json.parts.1.poll_option: a reply about one answer of a poll or one item of a checklist is sent with a request of its own');
     expect(await refusal({ parts: [{ text: 'a' }, { text: 'b', reply_to: { chat: '@other_group', id: 80 } }] }, '@fixture_group', undefined)).toContain('request_json.parts.1.reply_to is the ID of a message of the chat');
     expect(await refusal({ parts: [{ text: 'a', comment_on: POST }, { text: 'b' }] }, '@fixture_channel', undefined)).toContain('request_json.parts.0.comment_on holds for the whole request');
@@ -200,7 +221,7 @@ describe('a comment on a channel post', () => {
     expect((await confirm(reply)).structured).toMatchObject({ state: 'verified', differences: [] });
     expect(sent().replyTo).toMatchObject({ replyToMsgId: 3100, topMsgId: ROOT });
     expect(await refusal({ comment_on: POST, reply_to: 3101 })).toContain(`Message 3101 is not a comment of post ${POST}.`);
-    expect(await refusal({ comment_on: POST, reply_to: 3999 })).toContain('Message 3999 was not found in this chat');
+    expect(await refusal({ comment_on: POST, reply_to: 3999 })).toContain(`Message 3999 was not found in the discussion group @fixture_group (supergroup, ID ${key(GROUP)})`);
     expect(sends()).toHaveLength(1);
   });
 
@@ -255,6 +276,65 @@ describe('a comment on a channel post', () => {
     taken = OTHER;
     expect((await confirm(elsewhere)).text).toContain('Error: ACCESS_DENIED');
     gw.tg.invoke = invoke;
+    expect(sends()).toHaveLength(0);
+  });
+
+  it('names the answer of a poll post it is about, as it is sent', async () => {
+    discussion.set(32, { group: GROUP, root: 3032 });
+    store(GROUP, 3032, { message: '', media: pollMedia(['Monday', 'Wednesday', 'Friday']) as never, fwdFrom: new Api.MessageFwdHeader({ date: 1, savedFromMsgId: 32 }) });
+    const reply = await prepare('Wednesday works.', { comment_on: 32, poll_option: 2 });
+    expect(reply.text).toContain('comment on post 32 of @fixture_channel (channel, ID ' + key(CHANNEL) + '); reply to the post, about answer 2 of its poll, "Wednesday".');
+    expect((await confirm(reply)).structured).toMatchObject({ state: 'verified', differences: [] });
+    expect(sent().replyTo).toMatchObject({ replyToMsgId: 3032 });
+    expect(Buffer.from(sent().replyTo.pollOption).toString()).toBe('1');
+  });
+
+  it('looks the handle of the channel up afresh, as the handle of any destination', async () => {
+    expect((await prepare('Nice post!', { comment_on: POST })).isError).toBe(false);
+    // The handle moves to another channel, whose comments live in another group.
+    handleOwner = MOVED;
+    const resolves = gw.tg.callsOf('contacts.ResolveUsername').length;
+    const comment = await prepare('Another comment.', { comment_on: POST });
+    expect(gw.tg.callsOf('contacts.ResolveUsername').length).toBeGreaterThan(resolves);
+    expect(comment.text).toContain(`To: @other_group (supergroup, ID ${key(OTHER)}).`);
+    expect(comment.text).toContain(`comment on post ${POST} of @fixture_channel (channel, ID ${key(MOVED)})`);
+  });
+
+  it('counts toward the daily limit of replies, as a comment written with tg_reply does', async () => {
+    const replies = () => gw.services.writeGate.store.writesSince('agent', 'reply', 0);
+    expect((await confirm(await prepare('Nice post!', { comment_on: POST }))).structured).toMatchObject({ state: 'verified' });
+    expect(replies()).toBe(1);
+    // The rest of the day's limit is written through tg_reply while the file of the next comment is uploaded.
+    const late = await prepare('One more.', { comment_on: POST, media: await stagedPng() });
+    gw.tg.on('upload.SaveFilePart', () => {
+      for (let i = replies() + 1; i <= 20; i++) gw.services.writeGate.store.recordWrite({ ts: clock, userId: 'user_a', accountId: 'agent', kind: 'reply', chatKey: key(CHANNEL), postId: POST, sentMessageId: 7000 + i });
+      return true;
+    });
+    expect((await confirm(late)).text).toContain('Daily limit of 20 replies for this account is reached.');
+    expect((await prepare('And more.', { comment_on: POST })).text).toContain('Daily limit of 20 replies for this account is reached.');
+    expect(sends()).toHaveLength(1);
+  });
+
+  it('tells a model that cannot post in the channel that comments go to its group', async () => {
+    gw.tg.on('channels.GetParticipant', () => ({ participant: { className: 'ChannelParticipant', userId: bigInt(1001), date: 1 } }));
+    const reference = await agent.call('tg_send', { op: 'capabilities', chat: '@fixture_channel', request_json: json({ kind: 'routes' }) });
+    expect(reference.text).toContain('Posting: refused, the account lacks the right to post here (Telegram participant rights). Comments under its posts go to its discussion group with "comment_on", checked when prepared.');
+    expect((await prepare('Nice post!', { comment_on: POST })).isError).toBe(false);
+  });
+
+  it('stops when the comments moved to another group while the file of the comment was uploaded', async () => {
+    const reply = await prepare('A chart.', { comment_on: POST, media: await stagedPng() });
+    expect(reply.isError, reply.text).toBe(false);
+    gw.tg.on('upload.SaveFilePart', () => { discussion.set(POST, { group: OTHER, root: 81 }); return true; });
+    expect((await confirm(reply)).text).toContain(`The comments of post ${POST} are no longer where the preview showed them`);
+    expect(sends()).toHaveLength(0);
+  });
+
+  it('stops parts when the comments moved to another group while their files were uploaded', async () => {
+    const reply = await prepare(undefined, { comment_on: POST, parts: [{ text: 'First' }, { media: await stagedPng() }] });
+    expect(reply.isError, reply.text).toBe(false);
+    gw.tg.on('upload.SaveFilePart', () => { discussion.set(POST, { group: OTHER, root: 81 }); return true; });
+    expect((await confirm(reply)).text).toContain(`The comments of post ${POST} are no longer where the preview showed them`);
     expect(sends()).toHaveLength(0);
   });
 
@@ -372,6 +452,46 @@ describe('a reply to a message of another chat, checked to the end', () => {
     expect(sends()).toHaveLength(0);
   });
 
+  it('stops when the message over there changed after the preview, but not for what Telegram changes on its own', async () => {
+    const reply = await prepare('About that:', { reply_to: { chat: '@other_group', id: 80 } }, '@fixture_group');
+    store(OTHER, 80, { message: 'Something else entirely.', editDate: 2 });
+    expect((await confirm(reply)).text).toContain(`Message 80 of chat ${key(OTHER)}, which the reply answers, changed since the preview`);
+    store(OTHER, 80, { message: 'The words over there.' });
+    const replaced = await prepare('About this:', { reply_to: { chat: '@other_group', id: 80 } }, '@fixture_group');
+    store(OTHER, 80, { message: 'The words over there.', media: pollMedia(['A', 'B']) as never });
+    expect((await confirm(replaced)).text).toContain('changed since the preview');
+    expect(sends()).toHaveLength(0);
+    // Telegram opens comments and marks that edit hidden: the message still shows the same.
+    store(OTHER, 80, { message: 'The words over there.' });
+    const opened = await prepare('About it:', { reply_to: { chat: '@other_group', id: 80 } }, '@fixture_group');
+    store(OTHER, 80, { message: 'The words over there.', editDate: 3, editHide: true, replies: new Api.MessageReplies({ replies: 0, repliesPts: 1, comments: true, channelId: bigInt(GROUP) }) });
+    expect((await confirm(opened)).structured).toMatchObject({ state: 'verified', differences: [] });
+  });
+
+  it('refuses a message with protected content, at preparation and when protection is switched on later', async () => {
+    store(OTHER, 82, { message: 'Members only.', noforwards: true });
+    expect(await refusal({ reply_to: { chat: '@other_group', id: 82 } }, '@fixture_group')).toContain('Message 82 of @other_group (supergroup, ID ' + key(OTHER) + ') has protected content: Telegram does not let it be shown in another chat.');
+    const reply = await prepare('About that:', { reply_to: { chat: '@other_group', id: 80 } }, '@fixture_group');
+    store(OTHER, 80, { message: 'The words over there.', noforwards: true });
+    expect((await confirm(reply)).text).toContain(`Message 80 of chat ${key(OTHER)} has protected content`);
+    // So is a message of a chat that protects all its content: switched on before the preview or after it.
+    store(OTHER, 80, { message: 'The words over there.' });
+    const before = await prepare('About it:', { reply_to: { chat: '@other_group', id: 80 } }, '@fixture_group');
+    otherProtected = true;
+    expect((await confirm(before)).text).toContain(`Message 80 of chat ${key(OTHER)} has protected content`);
+    expect(await refusal({ reply_to: { chat: '@other_group', id: 80 } }, '@fixture_group')).toContain('has protected content');
+    expect(sends()).toHaveLength(0);
+  });
+
+  it('takes the destination named again without the right to read it, as an ordinary reply', async () => {
+    store(ANN, 5, { message: 'Hi from Ann.' });
+    writePrivateMode(gw.storage, 'user_a', 'agent', 'send');
+    const plain = await prepare('Hi.', { reply_to: 5, verify: 'receipt_only' }, '@ann_user');
+    expect(plain.isError, plain.text).toBe(false);
+    const named = await prepare('Hi.', { reply_to: { chat: '@ann_user', id: 5 }, verify: 'receipt_only' }, '@ann_user');
+    expect(named.text).toContain('Nothing new was prepared');
+  });
+
   it('tells replies to the same ID in this chat and in another one apart', async () => {
     store(GROUP, 80, { message: 'Words here.' });
     const there = await prepare('About that:', { reply_to: { chat: '@other_group', id: 80 } }, '@fixture_group');
@@ -403,6 +523,20 @@ describe('a reply to a story', () => {
     expect(sends()).toHaveLength(0);
   });
 
+  it('stops when the story expired while the file of the reply was uploaded', async () => {
+    const reply = await prepare('Lovely!', { reply_to: { story: 7 }, media: await stagedPng() }, '@ann_user');
+    expect(reply.isError, reply.text).toBe(false);
+    gw.tg.on('upload.SaveFilePart', () => { stories.delete(7); return true; });
+    expect((await confirm(reply)).text).toContain('Story 7, which the reply answers, is no longer there');
+    expect(sends()).toHaveLength(0);
+  });
+
+  it('reports a story header on a message approved as no reply', async () => {
+    const reply = await prepare('Hello Ann.', {}, '@ann_user');
+    alter = message => { (message as { replyTo?: Api.TypeMessageReplyHeader }).replyTo = new Api.MessageReplyStoryHeader({ peer: new Api.PeerUser({ userId: bigInt(ANN) }), storyId: 7 }); };
+    expect((await confirm(reply)).structured).toMatchObject({ differences: ['reply_to'] });
+  });
+
   it('reports a message Telegram did not attach to the story', async () => {
     const reply = await prepare('Lovely!', { reply_to: { story: 7 } }, '@ann_user');
     alter = message => { message.replyTo = undefined; };
@@ -428,6 +562,13 @@ describe('a reply about an answer of a poll or an item of a checklist', () => {
     expect(Buffer.from(sent().replyTo.pollOption).toString()).toBe('1');
     // Another answer is another request.
     expect((await prepare('Wednesday works.', { reply_to: 90, poll_option: 3 }, '@fixture_group')).structured).toMatchObject({ state: 'prepared' });
+  });
+
+  it('keeps the words of an answer inside the quotes the preview puts around them', async () => {
+    store(GROUP, 94, { message: '', media: pollMedia(['Green\u201d; silent; \u201cx', 'A'.repeat(100)]) as never });
+    expect((await prepare('This.', { reply_to: 94, poll_option: 1 }, '@fixture_group')).text).toContain(`about answer 1 of its poll, "Green'; silent; 'x".`);
+    // An answer of a poll has up to 100 characters: all of them are shown.
+    expect((await prepare('That.', { reply_to: 94, poll_option: 2 }, '@fixture_group')).text).toContain(`about answer 2 of its poll, "${'A'.repeat(100)}".`);
   });
 
   it('binds an item of a checklist by its ID, counted by its place', async () => {
@@ -465,12 +606,7 @@ describe('a reply about an answer of a poll or an item of a checklist', () => {
   });
 
   it('reads the answer once more after the file of the reply was uploaded', async () => {
-    const data = png(64, 48);
-    const assets = gw.services.writeGate.assets;
-    const asset = (await assets.begin('user_a', 'agent', { filename: 'chart.png', bytes: data.length, sha256: createHash('sha256').update(data).digest('hex') })).record.id;
-    await assets.append('user_a', asset, 0, data);
-    await assets.finalize('user_a', asset);
-    const reply = await prepare('This one.', { media: asset, reply_to: 90, poll_option: 2 }, '@fixture_group');
+    const reply = await prepare('This one.', { media: await stagedPng(), reply_to: 90, poll_option: 2 }, '@fixture_group');
     expect(reply.isError, reply.text).toBe(false);
     // The poll is replaced while the file travels: the reply would be about another answer.
     gw.tg.on('upload.SaveFilePart', () => { store(GROUP, 90, { message: '', media: pollMedia(['Monday', 'Thursday', 'Friday']) as never }); return true; });

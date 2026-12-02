@@ -288,7 +288,8 @@ const prepareSchema = z.strictObject({
   preview_size: z.enum(['small', 'large']).optional(),
   preview_position: z.enum(cardPositions).optional(),
   // A message of this chat by its ID, a message of another chat the profile reads, or a story of the person of a private chat.
-  reply_to: z.union([messageId, z.strictObject({ chat: z.union([z.string().min(1).max(256), z.number().int()]), id: messageId }), z.strictObject({ story: messageId })]).optional(),
+  reply_to: z.union([messageId, z.strictObject({ chat: z.union([z.string().min(1).max(256), z.number().int()]), id: messageId }), z.strictObject({ story: messageId })],
+    { error: 'a message ID of this chat, {"chat":"@other","id":N} for a message of another chat, or {"story":N} for a story' }).optional(),
   quote: z.string().min(1).max(MAX_QUOTE_CONTENT).optional(),
   quote_occurrence: z.number().int().min(1).max(10_000).optional(),
   // One answer of the poll, or one item of the checklist, that the reply is about: its place in the message, counted from 1.
@@ -745,6 +746,8 @@ export interface TextPlan {
   quote?: QuoteSpec;
   /** The canonical key of the chat of the answered message, when that is another chat than this one. Present only for such a reply. */
   reply_chat?: string;
+  /** What Telegram shows of that message of another chat above the reply (sendRoute.answeredDigest). Present with reply_chat. */
+  reply_source?: string;
   /** The story of the person of this private chat that the message answers; reply_to is null then. Present only for such a reply. */
   reply_story?: number;
   /** The answer of the poll the reply is about: its place from 1, its option bytes in base64 and its text. Present only for such a reply. */
@@ -907,7 +910,7 @@ export type PartPlan = TextPlan | MediaPlan | AlbumPlan;
  * Several messages and albums sent one after another to one chat, each with its own request. A part is sent only after the
  * part before it was accepted, and a part that is refused stops the parts after it.
  */
-export interface PartsPlan extends Omit<TextPlan, 'kind' | 'link_preview' | 'text' | 'entities' | 'reply_to' | 'quote' | 'reply_chat' | 'reply_story' | 'poll_option' | 'checklist_item'> {
+export interface PartsPlan extends Omit<TextPlan, 'kind' | 'link_preview' | 'text' | 'entities' | 'reply_to' | 'quote' | 'reply_chat' | 'reply_source' | 'reply_story' | 'poll_option' | 'checklist_item'> {
   kind: 'parts';
   /** The plan itself answers nothing: each part names what it answers. */
   reply_to: null;
