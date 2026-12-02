@@ -411,7 +411,9 @@ try {
   // Row 0: reference and refusals that must not reach Telegram writes.
   receipt.stage = 'contract';
   const reference = await ok('tg_send', { op: 'capabilities', account: accountId, chat: channel.handle, request_json: '{"kind":"text"}' });
-  check(reference.text.includes('Posting: allowed for this account') && reference.text.includes('Read-back: available'), 'The account cannot post to or read the test channel.');
+  // The direct messages of the channel need no right to post: the account writes there as a reader.
+  const posts = selected.some(name => name !== 'direct');
+  check((!posts || reference.text.includes('Posting: allowed for this account')) && reference.text.includes('Read-back: available'), 'The account cannot post to or read the test channel.');
   const limit = Number(/Text limit: (\d+) characters/.exec(reference.text)?.[1]);
   // Without the request for fields the reply is its text alone, with the markers in its first line.
   const plain = await sdk.callTool({ name: 'tg_send', arguments: { op: 'capabilities' } });
