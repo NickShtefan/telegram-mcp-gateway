@@ -12,7 +12,7 @@ export const SEND_SDK = 'teleproto 1.229.1, layer 229';
 
 const INDEX = [
   `tg_send contract v${SEND_CONTRACT} (gateway ${RELEASE_VERSION}; ${SEND_SDK}). Nothing reaches Telegram before tg_confirm.`,
-  `Kinds in this build: ${sendKinds.join(', ')} (parts: several messages under one approval). op=capabilities with request_json {"kind":"..."} returns one kind; add chat for limits and rights there.`,
+  `Kinds in this build: ${sendKinds.join(', ')} (parts: several messages under one approval; draft: into the input field, not sent). op=capabilities with request_json {"kind":"..."} returns one kind; add chat for limits and rights there.`,
   'op=prepare: chat, content (the text) and optional request_json (a JSON object written as a string; unknown keys are refused). Returns the preview.',
   'A long preview continues with op=preview and request_json {"intent_id":"in_...","page":1}. The approval_id arrives with the last page; then tg_confirm.',
   'op=status with request_json {"intent_id":"in_..."} reads the state and re-checks a delivered message. It never sends. op=cancel_scheduled with the same prepares, for an approval of its own, to take it out of the schedule queue.',
@@ -89,6 +89,12 @@ const KINDS: Record<SendKind, string> = {
     'After tg_confirm everything is checked and uploaded first, then the parts go out in order. A part that fails stops the ones after it, and so does one that is to be answered and does not read back as approved. tg_confirm action=reject stops the parts not sent yet.',
     'The result lists "parts" with their states and IDs; "namespace":"scheduled" marks a queue entry, not a post. For state "partial" its text says what is in the chat, why the rest is not ("stopped") and what to do (op=resume prepares the unsent rest as approved, for a new approval). Nothing is sent again or taken back.',
     'Example: {"op":"prepare","chat":"@channel","request_json":"{\\"parts\\":[{\\"text\\":\\"**Release 1.2** is out\\"},{\\"media\\":\\"as_1a2b3c4d5e6f\\",\\"text\\":\\"The chart\\",\\"reply_to\\":{\\"part\\":1}}]}"}',
+  ].join('\n'),
+  draft: [
+    'kind=draft: content becomes the draft of the chat: it waits in the input field of this chat on every device of the account, for the owner to send, change or delete. Nothing reaches the chat. "draft":true selects this kind.',
+    'Keys: format and entities as in kind=text, reply_to (a message ID of this chat), link_preview "off" (default) or "auto" (Telegram picks the card when the draft is sent), idempotency_key.',
+    'The preview shows the draft there now, which this one replaces. Empty content removes it. A draft that changed between the preview and tg_confirm is left as it is.',
+    'Example: {"op":"prepare","chat":"@group","content":"**Plan** for tomorrow","request_json":"{\\"draft\\":true}"}',
   ].join('\n'),
   contact: [
     'kind=contact: one message that shares a contact. No content. request_json key "contact" is an object:',

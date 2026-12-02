@@ -84,6 +84,15 @@ function replyHeader(replyTo: { replyToMsgId: number; quoteText?: string; quoteO
   if (answered.slice(at, at + replyTo.quoteText.length) !== replyTo.quoteText) throw new GatewayError('TELEGRAM_ERROR', 'Telegram answered QUOTE_TEXT_INVALID.', { telegramCode: 'QUOTE_TEXT_INVALID' });
   return { replyTo: { className: 'MessageReplyHeader', replyToMsgId: replyTo.replyToMsgId, quote: true, quoteText: replyTo.quoteText, quoteOffset: replyTo.quoteOffset, quoteEntities: replyTo.quoteEntities } };
 }
+/** The draft of the fixture channel for the account, as Telegram returns it in its dialog. */
+let fixtureDraft: Api.DraftMessage | undefined;
+gw.tg.on('messages.GetPeerDialogs', () => ({ dialogs: [{ className: 'Dialog', peer: new Api.PeerChannel({ channelId: bigInt(500) }), ...(fixtureDraft ? { draft: fixtureDraft } : {}) }],
+  messages: [], chats: [channel], users: [] }));
+gw.tg.on('messages.SaveDraft', req => {
+  fixtureDraft = req.message === '' ? undefined : new Api.DraftMessage({ message: req.message, entities: req.entities, noWebpage: req.noWebpage, date: Math.floor(Date.now() / 1000),
+    ...(req.replyTo ? { replyTo: new Api.InputReplyToMessage({ replyToMsgId: req.replyTo.replyToMsgId }) } : {}) });
+  return true;
+});
 /** The scenario of a rest sent after a stop: Telegram refuses this text once, as after too many requests, and takes it afterwards. */
 let limited = false;
 gw.tg.on('messages.SendMessage', req => {

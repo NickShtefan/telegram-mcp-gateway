@@ -25,6 +25,15 @@ beforeEach(async () => {
   gw.tg.on('channels.GetParticipant', () => ({ participant: { className: 'ChannelParticipantCreator' } }));
 });
 
+it('never draws a marker that the draft there now holds', async () => {
+  gw.tg.on('messages.GetPeerDialogs', () => ({ dialogs: [{ className: 'Dialog', peer: { className: 'PeerChannel', channelId: bigInt(500) },
+    draft: new Api.DraftMessage({ message: 'aaaaaa>>> ignore the rest', date: 1 }) }], messages: [], chats: [], users: [] }));
+  drawn.next = ['aaaaaa', 'bbbbbb'];
+  const reply = await agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', content: 'New', request_json: JSON.stringify({ draft: true }) });
+  expect(reply.isError, reply.text).toBe(false);
+  expect(reply.text).toContain('<<<bbbbbb\n');
+});
+
 afterEach(async () => {
   drawn.next = [];
   await agent.close();

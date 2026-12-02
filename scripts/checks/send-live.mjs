@@ -31,7 +31,7 @@ import { MIGRATIONS } from '../../dist/storage/migrations.js';
 import { openStorage } from '../../dist/storage/sqlite.js';
 
 const [sha, only = ''] = process.argv.slice(2);
-const SECTIONS = ['text', 'media', 'album', 'special', 'parts', 'forward', 'schedule'];
+const SECTIONS = ['text', 'media', 'album', 'special', 'parts', 'draft', 'forward', 'schedule'];
 const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audio_mp3', 'video_mp4', 'video_cover', 'live_photo', 'video_soundless', 'animation_mp4', 'voice_opus',
   'poll_regular', 'poll_quiz', 'poll_options', 'poll_quiz_multiple', 'poll_hidden', 'poll_described', 'poll_files', 'poll_other_files', 'quiz_file', 'quiz_file_only', 'contact', 'location_venue', 'location_point', 'dice'];
 /** Rows of a section that can also run on their own. */
@@ -179,10 +179,10 @@ try {
   const realIdentity = tg.whoami.bind(tg);
   tg.whoami = id => { check(id === accountId, 'Account switch refused.'); return realIdentity(id); };
   const reads = new Set(['contacts.ResolveUsername', 'channels.GetMessages', 'channels.GetChannels', 'channels.GetParticipant', 'help.GetConfig', 'help.GetAppConfig', 'users.GetUsers',
-    'messages.GetScheduledMessages', 'messages.GetScheduledHistory', 'messages.GetWebPagePreview', 'messages.GetHistory', 'updates.GetState']);
+    'messages.GetScheduledMessages', 'messages.GetScheduledHistory', 'messages.GetWebPagePreview', 'messages.GetHistory', 'updates.GetState', 'messages.GetPeerDialogs']);
   /** File parts of a media row and the storing of an album file. They are no message; they are allowed only while that row's send is the open step. */
   const parts = new Set(['upload.SaveFilePart', 'upload.SaveBigFilePart', 'messages.UploadMedia']);
-  const writes = new Set(['messages.SendMessage', 'messages.SendMedia', 'messages.SendMultiMedia', 'messages.ForwardMessages', 'messages.DeleteScheduledMessages']);
+  const writes = new Set(['messages.SendMessage', 'messages.SendMedia', 'messages.SendMultiMedia', 'messages.ForwardMessages', 'messages.DeleteScheduledMessages', 'messages.SaveDraft']);
   let permitted = null;
   /** The photos and documents Telegram stored without a message since the open step began, in the order they were stored. */
   let storedIds = [];
@@ -202,6 +202,8 @@ try {
     if (request.peer || request.channel) check(channelOf(request.peer ?? request.channel) === channel.id.slice(1), 'Request to another numeric chat refused.');
     // A forward names two chats, and a channel lookup a list of them: each has to be the test channel.
     if (method === 'messages.ForwardMessages') check(channelOf(request.fromPeer) === channel.id.slice(1) && channelOf(request.toPeer) === channel.id.slice(1), 'Forward from or to another chat refused.');
+    // The draft of a dialog is read only for the test channel.
+    if (method === 'messages.GetPeerDialogs') check(request.peers?.length === 1 && channelOf(request.peers[0]?.peer) === channel.id.slice(1), 'Dialog of another chat refused.');
     if (method === 'channels.GetChannels') check(request.id?.length === 1 && channelOf(request.id[0]) === channel.id.slice(1), 'Lookup of another channel refused.');
     if (method === 'users.GetUsers') check(request.id?.length === 1 && request.id[0].className === 'InputUserSelf', 'Only the own account may be read.');
     if (writes.has(method)) {
@@ -857,6 +859,58 @@ try {
     check(read.every(Boolean) && JSON.stringify(read.map(post => post.message)) === JSON.stringify(texts) && answered[0] === null && answered[1] === ids[0] && answered[2] === ids[1],
       'parts_resume: the posts do not carry the approved texts and answers: ' + JSON.stringify(answered));
     check(settled.data.state === 'partial' && settled.data.resumed_by === rest.data.intent_id, 'parts_resume: the first request does not name the plan that took its rest.');
+  }
+
+  if (section('draft')) {
+    // The draft of the test channel for this account: saved, replaced by a second one whose preview shows the first, and removed again.
+    // Nothing of it reaches the channel. The harness reads the draft of the dialog itself after each step.
+    const target = toInputPeer(storage.entities.get(accountId, channel.id));
+    /** What Telegram returned for the draft besides its text, by field name and class: recorded, never its words. */
+    const seen = [];
+    const dialogDraft = async () => {
+      const read = await tg.invoke(accountId, new Api.messages.GetPeerDialogs({ peers: [new Api.InputDialogPeer({ peer: target })] }));
+      const found = read.dialogs?.[0]?.draft;
+      seen.push(found ? { class: found.className, fields: Object.keys(found).filter(key => found[key] !== undefined && !['CONSTRUCTOR_ID', 'SUBCLASS_OF_ID', 'className', 'classType', 'originalArgs', 'message', 'date'].includes(key)),
+        media: found.media?.className ?? null, webpage: found.media?.webpage?.className ?? null, reply: found.replyTo?.className ?? null, effect: found.effect === undefined ? null : String(found.effect) } : null);
+      return found?.className === 'DraftMessage' && (found.message ?? '') !== '' ? found : null;
+    };
+    const states = [];
+    const saveDraft = async (row, content, accept, shows) => {
+      receipt.stage = row;
+      await room();
+      const prepared = await ok('tg_send', send(content, { draft: true }));
+      check(prepared.data.kind === 'draft' && prepared.data.approval_id && prepared.text.includes('Nothing reaches the chat.') && shows.every(text => prepared.text.includes(text)),
+        row + ': the preview does not say what it saves and what it replaces.');
+      save(journalPath, { sha, marker, row, intent_id: prepared.data.intent_id });
+      permit('messages.SaveDraft', r => accept(r) && channelOf(r.peer) === channel.id.slice(1));
+      const done = await call('tg_confirm', { approval_id: prepared.data.approval_id });
+      unlinkSync(journalPath);
+      check(!permitted, row + ': no draft was saved.');
+      states.push({ row, state: done.data.state ?? 'error', cleared: done.data.cleared === true, differences: done.data.differences ?? null, ...(done.error ? { error: done.text.replace(/\s+/g, ' ').slice(0, 300) } : {}) });
+      const after = await dialogDraft();
+      receipt.rows.push({ row: row + '_seen', states, seen });
+      save(receiptPath, receipt);
+      check(done.data.state === 'verified' && done.data.draft === true, row + ' was not verified: ' + done.text.replace(/\s+/g, ' ').slice(0, 300));
+      return after;
+    };
+    // A draft that a failed run of this harness left behind carries its tag: it is removed through the gateway before the rows run.
+    const left = await dialogDraft();
+    if (left && String(left.message).startsWith('[PR-LIVE ')) await saveDraft('draft_leftover', '', r => r.message === '', ['the draft of this chat is removed']);
+    const before = await dialogDraft();
+    // A draft of the test account that is there already is the owner's: the run does not replace it.
+    check(before === null, 'draft: the test channel holds a draft of this account. Remove it in Telegram, then run again.');
+    const first = tag + ' draft, first';
+    const saved = await saveDraft('draft_save', first, r => r.message === first && r.noWebpage === true && !r.replyTo, [first, 'There is no draft in this chat now.']);
+    check(saved?.message === first, 'draft_save: the harness reads another draft.');
+    const second = tag + ' draft, second';
+    const replaced = await saveDraft('draft_replace', tag + ' draft, **second**', r => r.message === second && r.entities?.length === 1 && r.entities[0].className === 'MessageEntityBold',
+      [first, 'draft there now', '<b>second</b>']);
+    check(replaced?.message === second && replaced.entities?.length === 1, 'draft_replace: the harness reads another draft.');
+    // The draft there now is shown with its formatting as HTML tags.
+    const removed = await saveDraft('draft_remove', '', r => r.message === '' && !r.entities && !r.replyTo && !r.noWebpage, [tag + ' draft, <b>second</b>', 'the draft of this chat is removed']);
+    check(removed === null, 'draft_remove: a draft is still in the input field.');
+    receipt.rows.push({ row: 'draft', steps: states });
+    save(receiptPath, receipt);
   }
 
   if (section('forward')) {

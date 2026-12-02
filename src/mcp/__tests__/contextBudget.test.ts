@@ -8,8 +8,8 @@ import { makeTestGateway, type TestGateway } from '../../__tests__/helpers/gatew
  */
 const PROFILES: Array<{ name: string; toolsets: string[]; tools: number; catalogBytes: number; instructionBytes: number }> = [
   { name: 'core', toolsets: ['core'], tools: 11, catalogBytes: 14_600, instructionBytes: 260 },
-  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 25_670, instructionBytes: 500 },
-  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 32_570, instructionBytes: 500 },
+  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 25_710, instructionBytes: 500 },
+  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 32_610, instructionBytes: 500 },
 ];
 
 let gw: TestGateway;
@@ -37,7 +37,7 @@ describe('context cost of connecting to the gateway', () => {
     const tools = await writer.tools();
     const send = tools.find(tool => tool.name === 'tg_send')!;
     // The reference of each message kind is served by op=capabilities, not carried in the catalog.
-    expect(bytes(send)).toBeLessThanOrEqual(1_950);
+    expect(bytes(send)).toBeLessThanOrEqual(1_990);
     // The argument for programs says so: a model that took it would lose the preview in some clients.
     expect((send.inputSchema as { properties: Record<string, { description?: string }> }).properties.response_format?.description).toBe('Programs only: adds structuredContent.');
     expect(JSON.stringify(send)).not.toMatch(/tg-spoiler|formatted_date|idempotency/);
@@ -55,7 +55,7 @@ describe('context cost of connecting to the gateway', () => {
     const kind = await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"text"}' });
     expect(index.text).toContain('kind=text: one message.');
     // Each ceiling sits a few percent above the measured size, so a reference that grows is noticed.
-    expect(bytes(index.text)).toBeLessThanOrEqual(3_400);
+    expect(bytes(index.text)).toBeLessThanOrEqual(3_450);
     expect(bytes(kind.text)).toBeLessThanOrEqual(2_100);
     // The media reference is fetched only by a session that sends a file.
     expect(index.text).not.toContain('kind=media: one message');

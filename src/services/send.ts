@@ -8,6 +8,7 @@ import bigInt from 'big-integer';
 import { Api } from 'teleproto';
 import { parsePeerKey } from '../core/chatId.js';
 import { peerKeyOfPeer, toInputChannel, toInputPeer, toInputUser } from '../core/entities.js';
+import { sha256Hex } from '../core/crypto.js';
 import { GatewayError, isGatewayError } from '../core/errors.js';
 import type { Logger } from '../core/log.js';
 import type { Tg, TgCallOptions } from '../core/tg.js';
@@ -23,7 +24,7 @@ import { checkSpans, coverageEntities, describeEntity, entityOf, isAutomatic, ty
 import { allowsCaption, heldMedia, mediaDifferences, named, PART_BYTES, uploadedMedia, uploadMinutes, uploadParts, type HeldCompanions, type StoredCompanions } from './sendMedia.js';
 import { forwardDifferences, forwardHint, sourceMessage, type ForwardedMessage, type SourceMessage } from './sendForward.js';
 import { quoteDifferences, quoteHint, sourceDigest } from './sendQuote.js';
-import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, type AlbumPlan, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan } from './sendPayload.js';
+import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan } from './sendPayload.js';
 import { assertOpens, checkSpecial, listedDice, pollFilePlaces, pollFileProblem, specialDifferences, specialHint, specialMedia, storedId, uploadTimeProblem, type PollFileIds, type PollFiles, type SpecialLimits } from './sendSpecial.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
 import type { WriteService } from './write.js';
@@ -107,9 +108,9 @@ function manualEntities(entities: Api.TypeMessageEntity[] | undefined): Api.Type
 
 type Delivered = Api.Message & { invertMedia?: boolean; silent?: boolean };
 /** A plan that becomes exactly one message the gateway writes. */
-type SinglePlan = Exclude<SendPlan, AlbumPlan | ForwardPlan | PartsPlan>;
+type SinglePlan = Exclude<SendPlan, AlbumPlan | ForwardPlan | PartsPlan | DraftPlan>;
 /** A plan that is one request to Telegram. A plan of several parts is one such plan per part. */
-type RequestPlan = Exclude<SendPlan, PartsPlan>;
+type RequestPlan = Exclude<SendPlan, PartsPlan | DraftPlan>;
 type SendRequest = Api.messages.SendMessage | Api.messages.SendMedia | Api.messages.SendMultiMedia | Api.messages.ForwardMessages;
 
 /** The messages the parts of one request quote: read together for the first part that needs one of them. */
@@ -220,6 +221,51 @@ export function unsentRest(intentId: string, reports: PartReport[]): { from: num
   return { from };
 }
 
+/**
+ * The draft Telegram returned for a dialog, as the gateway shows and compares it, or null when the chat has none. Formatting this
+ * build cannot name counts in the digest, so a draft that differs only in it is still another draft.
+ */
+export function draftView(draft: unknown): DraftView | null {
+  // Telegram returns an absent field of a draft as null, not as a missing key: both mean that the draft has none.
+  const found = draft as { className?: string; message?: string | null; entities?: Api.TypeMessageEntity[] | null; noWebpage?: boolean | null; invertMedia?: boolean | null; effect?: unknown;
+    replyTo?: { replyToMsgId?: number | null; topMsgId?: number | null; quoteText?: string | null; quoteOffset?: number | null } | null;
+    media?: { className?: string; url?: string | null; webpage?: { url?: string | null } | null } | null } | null | undefined;
+  if (found?.className !== 'DraftMessage' || ((found.message ?? '') === '' && !found.media && !found.replyTo)) return null;
+  const known: Span[] = [];
+  const unknown: string[] = [];
+  for (const entity of found.entities ?? []) {
+    try { known.push(describeEntity(entity)); } catch { unknown.push(`${entity.className}:${entity.offset}:${entity.length}`); }
+  }
+  const reply = found.replyTo ?? null;
+  const card = found.media?.url ?? found.media?.webpage?.url ?? null;
+  const extras = [
+    ...(reply?.quoteText != null ? [`it quotes ${[...reply.quoteText].length} characters of message ${reply.replyToMsgId ?? 'unknown'}`] : []),
+    ...(found.media ? [card ? `a link card for ${card}${found.invertMedia ? ', shown above the text' : ''}` : `an attachment (${found.media.className ?? 'unknown'})`] : []),
+    ...(found.effect != null ? ['a message effect'] : []),
+  ];
+  const view = { text: found.message ?? '', entities: known, reply_to: reply?.replyToMsgId ?? null, no_webpage: found.noWebpage === true, extras, unshown: unknown.length };
+  // The kind of an attachment and the address of a card are in extras; the rest of what Telegram returned is added here.
+  return { ...view, sha256: sha256Hex(canonicalJson({ ...view, unknown, quote: reply?.quoteText ?? null, quote_offset: reply?.quoteOffset ?? null, top: reply?.topMsgId ?? null,
+    above: found.invertMedia === true, effect: found.effect == null ? null : String(found.effect) })) };
+}
+
+/** Where a draft read back differs from the plan that wrote it. A plan without text removes the draft. */
+export function draftDifferences(plan: DraftPlan, read: DraftView | null): string[] {
+  if (plan.text === '') return read === null ? [] : ['text'];
+  if (read === null) return ['text'];
+  // Formatting is compared as the read-back of a message compares it: ranges Telegram detects itself do not count, and the same style
+  // written another way is the same style.
+  const manual = read.unshown ? null : read.entities.filter(span => !isAutomatic(span.type)).map(entityOf);
+  return [
+    ...(read.text !== plan.text ? ['text'] : []),
+    ...(!manual || JSON.stringify(fingerprints(manual)) !== JSON.stringify(fingerprints(plan.entities.map(entityOf))) ? ['entities'] : []),
+    // A card Telegram attached itself is no difference where the draft lets Telegram choose one.
+    ...(read.extras.some(extra => !(extra.startsWith('a link card') && !plan.no_webpage)) ? ['extras'] : []),
+    ...(read.reply_to !== plan.reply_to ? ['reply_to'] : []),
+    ...(read.no_webpage !== plan.no_webpage ? ['link_preview'] : []),
+  ];
+}
+
 /** A part about which nothing is left to find out: it was read back and matches, or Telegram published its video under an ID nobody can look up. */
 export function partSettled(report: PartReport | undefined): boolean {
   return report?.state === 'verified' || report?.processing_done === true;
@@ -292,6 +338,9 @@ function deliveryDifferences(plan: Pick<SendPlan, 'reply_to' | 'quote' | 'topic'
 }
 
 export class SendService {
+  /** The last draft save of each account and chat: the next one waits for it. */
+  private readonly draftTurns = new Map<string, Promise<void>>();
+
   constructor(private readonly deps: SendDeps) {}
 
   /** Seconds a schedule date must be ahead of the send request (gateway setting). */
@@ -318,6 +367,17 @@ export class SendService {
     if (!this.deps.profileCanWrite(userId)) throw new GatewayError('ACCESS_DENIED', 'This profile is read-only.');
     const chat = this.deps.chat(userId, plan.account, plan.chat, 'write');
     this.deps.write.assertCanMessage(plan.account, chat);
+    return chat;
+  }
+
+  /**
+   * Authority for a draft: the profile may write, and may write to and read the chat. The draft there now is read from the dialog,
+   * which also holds its last message. No new dialog is opened by a draft, so the daily limit of new dialogs does not apply.
+   */
+  assertDraftAccess(userId: string, plan: Pick<SendPlan, 'account' | 'chat'>): EntityRecord {
+    if (!this.deps.profileCanWrite(userId)) throw new GatewayError('ACCESS_DENIED', 'This profile is read-only.');
+    const chat = this.deps.chat(userId, plan.account, plan.chat, 'write');
+    if (!this.canVerify(userId, plan)) throw new GatewayError('ACCESS_DENIED', 'A draft is read from the dialog of the chat, which needs the right to read the chat, and this profile has none.');
     return chat;
   }
 
@@ -584,7 +644,8 @@ export class SendService {
    * `known` are limits of the account the caller has just read: they are not asked for again.
    */
   async preflight(userId: string, plan: SendPlan, phase: 'prepare' | 'submit', known?: SpecialLimits, app?: Api.help.TypeAppConfig, facts?: AccountFacts): Promise<EntityRecord> {
-    let chat = this.assertAccess(userId, plan);
+    const access = (): EntityRecord => (plan.kind === 'draft' ? this.assertDraftAccess(userId, plan) : this.assertAccess(userId, plan));
+    let chat = access();
     if (plan.kind === 'parts') {
       // Every part is checked as the plan it is sent as. What the checks read of the account and the chat is read once.
       const shared: AccountFacts = { ...facts, quoted: quotedBy(plan) };
@@ -597,14 +658,14 @@ export class SendService {
     if (plan.quote && !this.canVerify(userId, plan)) {
       throw new GatewayError('ACCESS_DENIED', 'The reply quotes a message of this chat, and this profile cannot read the chat. Prepare the request again without "quote".');
     }
-    this.assertVerifiable(userId, plan);
+    if (plan.kind !== 'draft') this.assertVerifiable(userId, plan);
     this.checkSchedule(plan, phase);
     // At preparation the quote was taken from the message a moment ago; at confirmation the message is read again.
     if (phase === 'submit') await this.assertQuote(userId, plan, facts?.quoted);
     const messages = planMessages(plan);
     for (const message of messages) checkSpans(message.text, message.entities);
     await this.assertPosts(plan, chat, facts);
-    if (plan.kind === 'text') {
+    if (plan.kind === 'text' || plan.kind === 'draft') {
       const length = [...plan.text].length;
       const limit = facts?.text ?? await this.textLimit(plan);
       if (facts) facts.text = limit;
@@ -685,7 +746,7 @@ export class SendService {
     }
     if (phase === 'submit') await this.assertAnswered(userId, plan);
     // The network checks above take time: grants may have changed meanwhile.
-    chat = this.assertAccess(userId, plan);
+    chat = access();
     return chat;
   }
 
@@ -758,6 +819,7 @@ export class SendService {
   }
 
   private request(plan: SinglePlan, chat: EntityRecord, randomId: string, file?: Api.TypeInputFile, pollFiles?: PollFiles, companions?: HeldCompanions): Api.messages.SendMessage | Api.messages.SendMedia {
+    if (!['text', 'media', 'poll', 'contact', 'location', 'dice'].includes(plan.kind)) throw new GatewayError('INVALID_ARGUMENT', `A plan of kind ${plan.kind} is not sent as a message.`);
     const entities = this.entities(plan.account, plan.entities);
     const common = {
       peer: toInputPeer(chat), message: plan.text, randomId: bigInt(randomId), entities: entities.length ? entities : undefined,
@@ -887,6 +949,7 @@ export class SendService {
    * `members` are the messages of the plan in order: one, or one per item of an album.
    */
   async verify(userId: string, plan: SendPlan, members: Member[], fetched?: Delivered[], known?: PartReport[]): Promise<SendOutcome> {
+    if (plan.kind === 'draft') return this.verifyDraft(userId, plan);
     if (plan.kind === 'parts') return this.verifyParts(userId, plan, members, known);
     // What Telegram stored for the files of a poll, for a cover or for the moving part of a Live Photo was journaled on the step of its message before that was sent.
     const noted = (index: number): StepNotes | null => (members[index]?.evidence ?? null) as StepNotes | null;
@@ -1134,6 +1197,7 @@ export class SendService {
       return { state: 'unknown', result: { message: 'This plan has no unsent step to execute.' } };
     }
     if (plan.kind === 'parts') return this.executeParts(intent, plan, steps);
+    if (plan.kind === 'draft') return this.executeDraft(intent, plan, steps);
 
     let request: SendRequest;
     try {
@@ -1161,6 +1225,89 @@ export class SendService {
     }
     if (outcome.state === 'verified' || outcome.state === 'scheduled_verified') this.noteVerified(intent, steps);
     return outcome;
+  }
+
+  /** The draft of a chat as Telegram holds it for the account. Read from the dialog: no message of the chat is read. */
+  async readDraft(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord): Promise<DraftView | null> {
+    const read = await this.deps.tg.invoke(plan.account, new Api.messages.GetPeerDialogs({ peers: [new Api.InputDialogPeer({ peer: toInputPeer(chat) }) as never] }),
+      { expectedTelegramUserId: plan.telegram_user_id }) as { dialogs?: Array<{ draft?: unknown }> };
+    return draftView(read.dialogs?.[0]?.draft);
+  }
+
+  /**
+   * Put a draft into the input field of the chat, or remove the one there. Nothing reaches the chat. The draft that is there is read
+   * again first: one the owner changed since the preview is not replaced. The request leaves once and is read back.
+   */
+  private async executeDraft(intent: IntentRecord, plan: DraftPlan, steps: StepRecord[]): Promise<SendOutcome> {
+    // Two drafts for one chat are not checked and saved at once: the second waits, finds the draft the first left, and is refused
+    // when that is not the one its preview showed.
+    const key = `${plan.account}/${plan.chat}`;
+    const before = this.draftTurns.get(key) ?? Promise.resolve();
+    let done!: () => void;
+    const turn = before.then(() => new Promise<void>(resolve => { done = resolve; }));
+    this.draftTurns.set(key, turn);
+    await before;
+    try {
+      return await this.saveDraft(intent, plan, steps);
+    } finally {
+      done();
+      if (this.draftTurns.get(key) === turn) this.draftTurns.delete(key);
+    }
+  }
+
+  private async saveDraft(intent: IntentRecord, plan: DraftPlan, steps: StepRecord[]): Promise<SendOutcome> {
+    let chat: EntityRecord;
+    try {
+      chat = await this.preflight(intent.userId, plan, 'submit');
+      const now = await this.readDraft(plan, chat);
+      if ((now?.sha256 ?? null) !== (plan.replaces?.sha256 ?? null)) {
+        throw new GatewayError('EDIT_CONFLICT', 'The draft of this chat changed since the preview, so it was left as it is. Prepare the draft again: the new preview shows the draft there now.');
+      }
+      this.assertNotCancelled(intent.id, 'The owner stopped this draft. Nothing was written.');
+    } catch (err) {
+      this.cancelled.delete(intent.id);
+      return this.refused(intent, plan, steps, err);
+    }
+    this.cancelled.delete(intent.id);
+    // From here the request may reach Telegram: this record must exist before the network call.
+    this.mark(intent, steps, { state: 'submitting' });
+    // A removal is the bare request with empty text: it leaves no reply target or card setting behind.
+    const request = plan.text === '' ? new Api.messages.SaveDraft({ peer: toInputPeer(chat), message: '' }) : new Api.messages.SaveDraft({
+      peer: toInputPeer(chat), message: plan.text, entities: plan.entities.length ? this.entities(plan.account, plan.entities) : undefined,
+      replyTo: plan.reply_to === null ? undefined : new Api.InputReplyToMessage({ replyToMsgId: plan.reply_to }), noWebpage: plan.no_webpage || undefined,
+    });
+    try {
+      await this.deps.tg.invoke(intent.accountId, request, { write: true, singleAttempt: true, expectedTelegramUserId: plan.telegram_user_id,
+        beforeInvoke: () => { this.assertNotCancelled(intent.id, 'The owner stopped this draft. Nothing was written.'); this.assertDraftAccess(intent.userId, plan); } });
+    } catch (err) {
+      if (isGatewayError(err) && !err.outcomeUnknown) return this.refused(intent, plan, steps, err);
+      const code = isGatewayError(err) ? err.code : 'UNAVAILABLE';
+      this.deps.store.updateSteps(intent.id, steps.map(step => ({ step: step.step, member: step.member, patch: { state: 'unknown' as const, evidence: { code } } })));
+      return { state: 'unknown', result: { draft: true, ...(plan.text === '' ? { cleared: true } : {}), code, message: 'Telegram did not return a definitive result.' } };
+    }
+    try {
+      this.mark(intent, steps, { state: 'acknowledged' });
+    } catch (err) {
+      this.deps.log.error('could not journal a saved draft', { intent: intent.id, error: (err as Error).message });
+      throw new GatewayError('UNAVAILABLE', 'Telegram took the draft, but the gateway could not record it. Read it with op=status; do not prepare it again.', { outcomeUnknown: true });
+    }
+    return this.verifyDraft(intent.userId, plan);
+  }
+
+  /** Read the draft back and compare it with the plan. A draft is the account's own: it is read from its dialog, not from the chat. */
+  private async verifyDraft(userId: string, plan: DraftPlan): Promise<SendOutcome> {
+    const cleared = plan.text === '' ? { cleared: true } : {};
+    try {
+      const chat = this.deps.chat(userId, plan.account, plan.chat, 'read');
+      const read = await this.readDraft(plan, chat);
+      // Access may have been revoked while the dialog was read: nothing of it is used afterwards.
+      this.deps.chat(userId, plan.account, plan.chat, 'read');
+      const differences = draftDifferences(plan, read);
+      return { state: differences.length ? 'acknowledged_unverified' : 'verified', result: { draft: true, ...cleared, differences } };
+    } catch (err) {
+      return { state: 'acknowledged_unverified', result: { draft: true, ...cleared, read_error: isGatewayError(err) ? err.code : 'UNAVAILABLE',
+        ...(isGatewayError(err) && err.retryAfter ? { retry_after: err.retryAfter } : {}) } };
+    }
   }
 
   /**
