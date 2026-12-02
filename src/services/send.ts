@@ -62,6 +62,8 @@ const SEND_AFTER_UPLOAD_WAIT_MS = 6 * 60_000;
 
 /** Why an unscheduled message has a queue ID instead of a message ID. */
 const PROCESSING = 'Telegram is still processing the video and publishes the message itself when that is done. The ID is a queue entry, not a post; read the chat later';
+/** The same, for a plan that reads nothing back: nobody looks when the video is published. */
+export const UNWATCHED = 'Telegram is still processing the video and publishes the message itself when that is done. The ID is a queue entry, not a post. With receipt_only the gateway does not look when that happens; read the chat later';
 
 interface Evidence { messageId: number | null; namespace: 'published' | 'scheduled' }
 
@@ -196,6 +198,26 @@ export function journaledStop(steps: StepRecord[]): PartStop | null {
   const facts = { ...(typeof evidence.telegram_code === 'string' ? { telegram_code: evidence.telegram_code } : {}), ...(typeof evidence.retry_after === 'number' ? { retry_after: evidence.retry_after } : {}) };
   if (reports[index]!.state === 'unknown') return { part: index + 1, state: 'unknown', code: evidence.code ?? 'UNAVAILABLE', message: 'Telegram did not return a definitive result', ...facts };
   return { part: index + 1, state: 'not_sent', code: evidence.code ?? 'UNAVAILABLE', message: typeof evidence.code === 'string' ? 'It was refused' : 'The gateway was interrupted before it was sent', ...facts };
+}
+
+/**
+ * What of a request of several parts can be sent after all: the first part that was not sent, once everything before it is
+ * certain. Otherwise the reason it cannot, with what to do.
+ */
+export function unsentRest(intentId: string, reports: PartReport[]): { from: number } | { refusal: string } {
+  const from = reports.findIndex(report => report.state === 'not_sent');
+  const numbers = (found: PartReport[]): string => `part${found.length > 1 ? 's' : ''} ${found.map(report => report.part).join(', ')}`;
+  const unsure = reports.filter(report => report.state === 'unknown' || report.missing_items !== undefined || (report.state !== 'not_sent' && report.message_id === null && report.processing_done !== true));
+  if (unsure.length) {
+    return { refusal: `It is not known whether all of ${numbers(unsure)} of intent ${intentId} arrived, so the rest is not sent after it. Check the chat for it. Then send what is missing as a new request.` };
+  }
+  if (from < 1 || reports.slice(from).some(report => report.state !== 'not_sent')) return { refusal: `Intent ${intentId} has no unsent rest after a part that is in the chat.` };
+  const video = reports.slice(0, from).find(report => report.namespace === 'scheduled' && report.processing_done !== true);
+  if (video?.reason === UNWATCHED) {
+    return { refusal: `Part ${video.part} of intent ${intentId} is a video Telegram was still processing, and with "verify":"receipt_only" the gateway does not look when it is published. Look for it in the chat, then send the rest as a new request.` };
+  }
+  if (video) return { refusal: `Telegram is still processing the video of part ${video.part} of intent ${intentId}. Read it with op=status until that says that the video is published, then call op=resume again.` };
+  return { from };
 }
 
 /** A part about which nothing is left to find out: it was read back and matches, or Telegram published its video under an ID nobody can look up. */
@@ -568,6 +590,7 @@ export class SendService {
       const shared: AccountFacts = { ...facts, quoted: quotedBy(plan) };
       chat = await this.assertWhole(userId, plan, shared);
       for (const [index, part] of plan.parts.entries()) chat = await inPart(index, () => this.preflight(userId, part, phase, undefined, app, shared));
+      if (phase === 'submit') await this.assertAnswered(userId, plan);
       return chat;
     }
     // A quote is read from the chat: without the right to read it, declining the read-back does not help.
@@ -660,9 +683,44 @@ export class SendService {
         throw err;
       }
     }
+    if (phase === 'submit') await this.assertAnswered(userId, plan);
     // The network checks above take time: grants may have changed meanwhile.
     chat = this.assertAccess(userId, plan);
     return chat;
+  }
+
+  /**
+   * The messages of an earlier request that its resumed rest answers are still in the chat, and with "verify":"required" still as
+   * they were approved. They are read again at confirmation, and once more after the upload of files.
+   */
+  private async assertAnswered(userId: string, plan: SendPlan): Promise<void> {
+    const answered = plan.resumes?.answered ?? [];
+    for (const { intent_id: source, part } of answered) {
+      // Each answered part is compared with the request that sent it: a rest of a rest may answer a part of the first request.
+      const original = this.deps.store.get(source)?.plan as unknown as PartsPlan | null | undefined;
+      if (!original) throw new GatewayError('EDIT_CONFLICT', `The approved content of intent ${source}, whose part ${part} the rest answers, is no longer kept. Send the rest as a new request.`);
+      const steps = this.deps.store.steps(source);
+      const members = (index: number): Member[] => steps.filter(step => step.step === index)
+        .map((step): Member => ({ messageId: step.messageId, namespace: step.namespace, evidence: step.evidence, state: 'acknowledged' }));
+      const index = part - 1;
+      const which = `Part ${part} of intent ${source}, which the rest answers,`;
+      const own = members(index);
+      if (plan.verify === 'required') {
+        // It is compared as it was sent: a part that answered another one carries that answer.
+        const answered = original.answers[index] ?? null;
+        const sent = answered === null ? original.parts[index]! : { ...original.parts[index]!, reply_to: members(answered)[0]?.messageId ?? null };
+        const problem = await this.unanswerable(userId, sent, which, own);
+        if (problem?.code === 'MESSAGE_NOT_FOUND') throw new GatewayError('MESSAGE_NOT_FOUND', `${which} is not in the chat any more. Send the rest as a new request without that answer.`);
+        if (problem) throw problem;
+      } else if (this.canVerify(userId, plan)) {
+        const chat = this.deps.chat(userId, plan.account, plan.chat, 'read');
+        const id = own[0]?.messageId ?? null;
+        const read = id === null ? [] : (await this.messagesById(plan.account, chat, [id], { expectedTelegramUserId: plan.telegram_user_id })).raw as Delivered[];
+        if (!read.some(message => message.className === 'Message' && message.id === id)) {
+          throw new GatewayError('MESSAGE_NOT_FOUND', `${which} is not in the chat any more. Send the rest as a new request without that answer.`);
+        }
+      }
+    }
   }
 
   private replyTo(plan: SendPlan): Api.InputReplyToMessage | undefined {
@@ -848,7 +906,7 @@ export class SendService {
     if (namespace === null) return unverified({ reason: `Telegram returned the ${plan.kind === 'forward' ? 'messages' : 'items of the album'} in different ID spaces.` });
     // An unscheduled message that came back as a queue entry: Telegram is still processing its video and publishes it itself.
     const processing = plan.schedule_at === null && namespace === 'scheduled';
-    if (plan.verify === 'receipt_only') return unverified({ reason: processing ? PROCESSING : 'receipt_only', ...(processing ? { processing_pending: true } : {}) });
+    if (plan.verify === 'receipt_only') return unverified({ reason: processing ? UNWATCHED : 'receipt_only', ...(processing ? { processing_pending: true } : {}) });
     try {
       const chat = this.deps.chat(userId, plan.account, plan.chat, 'read');
       const options = { expectedTelegramUserId: plan.telegram_user_id };
@@ -1083,6 +1141,7 @@ export class SendService {
       request = await this.build(intent, plan, chat, steps);
       // The upload of files took time: the answered message is read once more, so that an edit made meanwhile is not quoted.
       if (plan.quote && planAttachments(plan).length) await this.assertQuote(intent.userId, plan);
+      if (planAttachments(plan).length) await this.assertAnswered(intent.userId, plan);
       // Last moment to stop: the next line opens the submission.
       this.assertNotCancelled(intent.id);
     } catch (err) {
@@ -1108,9 +1167,8 @@ export class SendService {
    * Why a part must not be answered yet, or null: it has to read back as it was approved. A link card Telegram is still
    * resolving is no difference. A plan that asks for no read-back goes by Telegram's acknowledgement alone.
    */
-  private async unanswerable(userId: string, part: PartPlan, index: number, members: Member[]): Promise<GatewayError | null> {
+  private async unanswerable(userId: string, part: PartPlan, which: string, members: Member[]): Promise<GatewayError | null> {
     if (part.verify !== 'required') return null;
-    const which = `Part ${index + 1}, which this part answers,`;
     const unread = (code: GatewayError['code'], retryAfter?: number) => new GatewayError(code, `${which} could not be read back, so it is not certain that it arrived as approved.`, { retryAfter });
     try {
       const chat = this.deps.chat(userId, part.account, part.chat, 'read');
@@ -1149,6 +1207,7 @@ export class SendService {
       // The upload of files took time: the messages the parts quote are read once more, so that an edit made meanwhile is not quoted.
       const quoted = quotedBy(plan);
       if (files.length) for (const [index, part] of plan.parts.entries()) await inPart(index, () => this.assertQuote(intent.userId, part, quoted));
+      if (files.length) await this.assertAnswered(intent.userId, plan);
       // Last moment to stop with nothing sent: the next lines open the submission of the first part.
       this.assertNotCancelled(intent.id);
     } catch (err) {
@@ -1170,7 +1229,7 @@ export class SendService {
       let problem: unknown = null;
       if (answered !== null) {
         const target = accepted[answered]!;
-        if (!read.has(answered)) read.set(answered, await this.unanswerable(intent.userId, target.plan, answered, target.members));
+        if (!read.has(answered)) read.set(answered, await this.unanswerable(intent.userId, target.plan, `Part ${answered + 1}, which this part answers,`, target.members));
         problem = read.get(answered);
         sentAs = { ...part, reply_to: target.members[0]!.messageId };
         (requests[index] as { replyTo?: Api.TypeInputReplyTo }).replyTo = this.replyTo(sentAs);

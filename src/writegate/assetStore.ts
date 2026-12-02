@@ -129,6 +129,13 @@ export class AssetStore {
     ).all(assetId) as Row[]).map(r => ({ intentId: str(r.id), approvalId: r.approval === null || r.approval === undefined ? null : str(r.approval), state: str(r.state) }));
   }
 
+  /** A finalized, unexpired file of this profile and account with exactly these bytes: the one named by `asset`, else one under the same name, else the newest. */
+  matching(userId: string, accountId: string, file: { asset: string; sha256: string; bytes: number; filename: string }): string | null {
+    const found = this.list(userId).filter(item => item.accountId === accountId && item.state === 'finalized' && item.expiresAt > this.now()
+      && item.sha256 === file.sha256 && item.bytes === file.bytes);
+    return (found.find(item => item.id === file.asset) ?? found.find(item => item.filename === file.filename) ?? found.at(-1))?.id ?? null;
+  }
+
   /** Staged files of a plan. */
   assetsOf(intentId: string): string[] {
     return (this.db.prepare('SELECT asset_id AS id FROM send_asset_refs WHERE intent_id = ?').all(intentId) as Row[]).map(r => str(r.id));

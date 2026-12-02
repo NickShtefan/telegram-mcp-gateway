@@ -73,6 +73,9 @@ export interface MediaContext {
  * The approved description of one attachment. Refuses a presentation the file's content cannot
  * have and options that do not apply to it, so nothing is dropped or degraded later.
  */
+/** Said of a sound file that does not state its length. */
+export const NO_LENGTH = 'The file does not state its length, so players show 0:00. Add "duration" in seconds to set it.';
+
 export function mediaSpec(record: AssetRecord, request: MediaOptions, context: MediaContext): { spec: MediaSpec; notes: string[] } {
   const sniffed = record.sniffed ?? { type: 'unknown' as const, mime: 'application/octet-stream' };
   const as = request.as ?? defaultPresentation(record);
@@ -141,7 +144,7 @@ export function mediaSpec(record: AssetRecord, request: MediaOptions, context: M
   if (request.start_at !== undefined && duration !== null && request.start_at >= duration) {
     invalid(`start_at is a second inside the video, from 1 to ${duration - 1}; this video lasts ${duration} s.`);
   }
-  if ((as === 'audio' || as === 'voice') && duration === null) notes.push('The file does not state its length, so players show 0:00. Add "duration" in seconds to set it.');
+  if ((as === 'audio' || as === 'voice') && duration === null) notes.push(NO_LENGTH);
   if (as === 'photo') {
     if (!width || !height) invalid('The image does not state a valid size, so it cannot be sent as a photo. Use "as":"document".');
     if (record.bytes > PHOTO_MAX_BYTES) invalid(`A photo is at most ${PHOTO_MAX_BYTES} bytes; this file has ${record.bytes}. Use "as":"document" to send the original.`);

@@ -1073,6 +1073,25 @@ describe('access to previews and status', () => {
     expect(gw.tg.callsOf('messages.GetMessages')).toHaveLength(0);
   });
 
+  it('resumes a request to a send-only private chat without reading it, and says what was not checked', async () => {
+    writePrivateMode(gw.storage, 'user_a', 'agent', 'send');
+    let refused = false;
+    gw.tg.on('messages.SendMessage', req => {
+      if (req.message === 'Two' && !refused) { refused = true; throw new GatewayError('FLOOD_WAIT', 'Too many requests.', { retryAfter: 5 }); }
+      return deliver(req, new Api.PeerUser({ userId: bigInt(42) }));
+    });
+    const reply = await agent.call('tg_send', { op: 'prepare', chat: '@ann_user', request_json: json({ verify: 'receipt_only', parts: [{ text: 'One' }, { text: 'Two', reply_to: { part: 1 } }, { text: 'Three', reply_to: 12345 }] }) });
+    expect(reply.isError, reply.text).toBe(false);
+    expect((await confirm(reply)).structured).toMatchObject({ state: 'partial' });
+    const rest = await agent.call('tg_send', { op: 'resume', request_json: json({ intent_id: reply.structured!.intent_id }) });
+    expect(rest.isError, rest.text).toBe(false);
+    // Neither the answered part nor the message of the chat is looked up, and the preview says so for both.
+    expect(rest.text.split('The reply target was not checked: this profile cannot read the chat.')).toHaveLength(3);
+    await confirm(rest);
+    expect(gw.tg.callsOf('messages.GetMessages')).toHaveLength(0);
+    expect(gw.tg.callsOf('messages.SendMessage').map(call => [call.request.message, call.request.replyTo?.replyToMsgId])).toEqual([['One', undefined], ['Two', 100], ['Two', 100], ['Three', 12345]]);
+  });
+
   it('names an argument that belongs inside request_json', async () => {
     const reply = await agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', content: 'x', silent: true, schedule: '2h' });
     expect(reply.text).toBe('Error: INVALID_ARGUMENT\nUnknown argument for the selected operation: "silent", "schedule". Settings such as format, silent or schedule are keys of request_json.');

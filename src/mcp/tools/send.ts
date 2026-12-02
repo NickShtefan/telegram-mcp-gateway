@@ -113,6 +113,7 @@ function intentOutput(operation: SendOp, intent: IntentRecord, lead: string, now
       ...(Array.isArray(result.parts) ? { parts: result.parts }
         : intent.kind === 'parts' && intent.state === 'executing' && steps.some(step => step.state !== 'planned') ? { parts: journaledParts(steps, true) } : {}),
       ...(result.stopped !== null && typeof result.stopped === 'object' ? { stopped: result.stopped } : {}),
+      ...(typeof result.resumed_by === 'string' ? { resumed_by: result.resumed_by } : {}),
       ...(typeof result.link === 'string' ? { link: result.link } : {}),
       ...(Array.isArray(result.links) ? { links: result.links } : {}),
       ...(Array.isArray(result.differences) ? { differences: result.differences } : {}),
@@ -215,6 +216,12 @@ export async function structuredSend(ctx: ToolContext, args: SendArgs): Promise<
     return { accountId: intent.accountId, peerKey: intent.chatKey, text: shown.text,
       structuredContent: markers('cancel_scheduled', intent, { entries, page, pages, all_pages_issued: approval !== null,
         ...(approval ? { approval_id: approval.id, expires_at: Math.floor(approval.expiresAt / 1000) } : {}) }) };
+  }
+  if (args.op === 'resume') {
+    if (lookup.page !== undefined || lookup.digest !== undefined) invalid('op=resume takes "intent_id" only. The pages of its preview are read with op=preview and the intent_id it returns.');
+    const resumed = await sendPlans.resume(userId, lookup.intent_id, destinationLabel, args.account === undefined ? undefined : ctx.account(args.account));
+    return resumed.fresh ? pageOutput('resume', resumed.page)
+      : intentOutput('resume', resumed.intent, `Nothing new was prepared. The rest of intent ${lookup.intent_id} was taken over by`, ctx.now(), [], resumed.steps);
   }
   if (args.op === 'preview') return pageOutput('preview', sendPlans.preview(userId, lookup.intent_id, lookup.page, lookup.digest));
   if (lookup.page !== undefined) invalid('op=status takes no page.');

@@ -185,6 +185,7 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     transaction: fn => storage.transaction(fn),
     hasAccount: (userId, accountId) => storage.accounts.hasAccess(userId, accountId),
     holdAssets: (intentId, assetIds) => assetStore.hold(intentId, assetIds),
+    stagedAs: (userId, accountId, file) => assetStore.matching(userId, accountId, file),
     assetsDelivered: intentId => assets.delivered(assetStore.assetsOf(intentId)),
     accountLabel });
   // The approval carries identifiers only; the plan and its text cannot be replaced at confirmation.

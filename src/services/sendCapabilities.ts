@@ -87,7 +87,7 @@ const KINDS: Record<SendKind, string> = {
     'In a part, reply_to is a message ID of this chat, or {"part":1} to answer the first message of an earlier part. format, entities, link_preview, quote and the keys of a file stand in the part they apply to.',
     'Next to parts, for all of them: topic, silent, clear_draft, verify and idempotency_key. There is no schedule.',
     'After tg_confirm everything is checked and uploaded first, then the parts go out in order. A part that fails stops the ones after it, and so does one that is to be answered and does not read back as approved. tg_confirm action=reject stops the parts not sent yet.',
-    'The result lists "parts" with their states and IDs; "namespace":"scheduled" marks a queue entry, not a post. For state "partial" its text says what is in the chat, why the rest is not ("stopped") and what to do. Nothing is sent again or taken back.',
+    'The result lists "parts" with their states and IDs; "namespace":"scheduled" marks a queue entry, not a post. For state "partial" its text says what is in the chat, why the rest is not ("stopped") and what to do (op=resume prepares the unsent rest as approved, for a new approval). Nothing is sent again or taken back.',
     'Example: {"op":"prepare","chat":"@channel","request_json":"{\\"parts\\":[{\\"text\\":\\"**Release 1.2** is out\\"},{\\"media\\":\\"as_1a2b3c4d5e6f\\",\\"text\\":\\"The chart\\",\\"reply_to\\":{\\"part\\":1}}]}"}',
   ].join('\n'),
   contact: [

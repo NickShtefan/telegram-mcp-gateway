@@ -5,21 +5,22 @@
  */
 import { randomBytes } from 'node:crypto';
 import { Api } from 'teleproto';
-import { GatewayError, type GatewayErrorCode } from '../core/errors.js';
+import { GatewayError, isGatewayError, type GatewayErrorCode } from '../core/errors.js';
 import type { Logger } from '../core/log.js';
 import type { Tg } from '../core/tg.js';
+import { sha256Hex } from '../core/crypto.js';
 import { hidingCharacters } from '../policy/envelope.js';
 import type { EntityRecord } from '../storage/port.js';
 import type { Approvals } from '../writegate/approvals.js';
 import type { IntentRecord, IntentState, SendStore, StepRecord } from '../writegate/sendStore.js';
 import type { HistoryService } from './history.js';
 import { entityOf, parseSpans, type Span } from './postEntities.js';
-import { journaledParts, journaledStop, partSettled, type AccountFacts, type PartReport, type PartStop, type SendOutcome, type SendService } from './send.js';
+import { journaledParts, journaledStop, partSettled, unsentRest, UNWATCHED, type AccountFacts, type PartReport, type PartStop, type SendOutcome, type SendService } from './send.js';
 import { compileMarkup, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
-import { allowsCaption, companionSpec, describeMedia, mediaSpec, named, uploadMinutes } from './sendMedia.js';
-import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, labelProblem, MAX_TEXT_CONTENT, partError, partsFingerprint, planAttachments, planDigest, planMessages, requestFingerprint, resolveMoment,
+import { allowsCaption, companionSpec, describeMedia, mediaSpec, named, NO_LENGTH, uploadMinutes } from './sendMedia.js';
+import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, labelProblem, MAX_TEXT_CONTENT, partError, partsFingerprint, planAttachments, canonicalJson, planDigest, planMessages, requestFingerprint, resolveMoment,
   pollContent, resolveSchedule, retainedSince, SEND_CONTRACT, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ContactSpec, type ForwardPlan, type PollAttachmentRequest, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
-  type PartPlan, type PartsPlan, type PrepareRequest, type SendPlan, type SpecialPlan, type StagedFile, type TextPlan } from './sendPayload.js';
+  type PartPlan, type PartsPlan, type PrepareRequest, type QuoteSpec, type SendPlan, type SpecialPlan, type StagedFile, type TextPlan } from './sendPayload.js';
 import { describeCancellation, type Cancellation } from './sendCancel.js';
 import { bytes, paginate } from './previewPages.js';
 import { breakingCharacters, describeForward, type SourceMessage, type SourceView } from './sendForward.js';
@@ -80,6 +81,8 @@ export interface PreviewPage {
 export type PrepareResult = { fresh: true; page: PreviewPage } | { fresh: false; intent: IntentRecord; steps: StepRecord[] };
 
 export interface SendPlansDeps {
+  /** A staged copy of exactly this file, by its content and name: the one the plan names if it is still there, or another. Null when there is none. */
+  stagedAs(userId: string, accountId: string, file: Pick<MediaSpec, 'asset' | 'sha256' | 'bytes' | 'filename'>): string | null;
   /** Complete the record of a cancellation from what is known of it already. Contacts nobody. */
   healCancellation(userId: string, intentId: string): void;
   /** Most parts of one request of several parts, an owner setting; 0 for no limit. */
@@ -119,6 +122,67 @@ function describeHidden(text: string): string | null {
   if (counts.size === 0) return null;
   return `Invisible characters are kept as written: ${[...counts].map(([code, n]) => `${code} x${n}`).join(', ')}.`;
 }
+
+/** What readers see in place of the label of a date. */
+function dateNotes(spans: Span[]): string[] {
+  return spans.filter(span => span.type === 'formatted_date').slice(0, 5)
+    .map(span => `Date ${span.date} is ${utc(span.date ?? 0)} UTC; readers see it in their own format instead of the label.`);
+}
+
+/** Where the captions of an album show depends on how many items carry one: said before the owner approves. */
+function captionNotes(plan: AlbumPlan): string[] {
+  const captions = plan.items.filter(item => item.text !== '').length;
+  const visual = plan.items[0]!.media.as === 'photo' || plan.items[0]!.media.as === 'video';
+  if (!visual) return captions ? ['Each file of this album is shown with its own caption below it.'] : [];
+  return captions === 1 ? ['One item has a caption: Telegram shows it under the whole album.']
+    : captions > 1 ? [`${captions} items have captions: Telegram shows none under the album, each one appears when its item is opened.`] : [];
+}
+
+/**
+ * The notes of an approved part, from its content alone, as its first preview gave them: invisible characters and dates in its texts,
+ * a sound file without a length, invisible characters in file names, where the captions of an album show, and what the quoted words
+ * hold. Notes about how the request was written (dropped whitespace, literal headings) are not repeated: the plan keeps what is sent.
+ */
+function planNotes(plan: PartPlan): string[] {
+  const notes = planMessages(plan).flatMap(message => [...(describeHidden(message.text) ? [describeHidden(message.text)!] : []), ...dateNotes(message.entities)]);
+  const specs = plan.kind === 'media' ? [plan.media] : plan.kind === 'album' ? plan.items.map(item => item.media) : [];
+  for (const [index, spec] of specs.entries()) {
+    const label = specs.length > 1 ? `Item ${index + 1}: ` : '';
+    if ((spec.as === 'audio' || spec.as === 'voice') && spec.duration === null) notes.push(`${label}${NO_LENGTH}`);
+  }
+  for (const [index, spec] of specs.entries()) {
+    const where = specs.length > 1 ? `Item ${index + 1}: in` : 'In';
+    const hidden = describeHidden([spec.filename, spec.title ?? '', spec.performer ?? ''].join(''));
+    if (hidden) notes.push(`${where} the file name or audio tags: ${hidden}`);
+    for (const [role, second] of [['the cover', spec.cover], ['the moving part', spec.motion]] as const) {
+      const unseen = second ? describeHidden(second.filename) : null;
+      if (unseen) notes.push(`${where} the file name of ${role}: ${unseen}`);
+    }
+  }
+  if (plan.kind === 'album') notes.push(...captionNotes(plan));
+  return notes;
+}
+
+/** What the preview says of quoted words: formatting a quote does not keep, invisible characters and characters that break a line. */
+function quoteNotes(source: QuoteSource, id: number, quote: QuoteSpec): string[] {
+  const notes: string[] = [];
+  // The place of the words in the message is found as it was at preparation: the words, then the occurrence at the approved place.
+  for (let occurrence = 1; occurrence <= 100; occurrence++) {
+    let located: ReturnType<typeof locateQuote>;
+    try { located = locateQuote(source, id, quote.text, occurrence); } catch { break; }
+    if (located.quote.offset === quote.offset) { notes.push(...located.notes.map(note => `Quote: ${note}`)); break; }
+  }
+  const hidden = describeHidden(quote.text);
+  if (hidden) notes.push(`In the quoted words: ${hidden}`);
+  const breaking = breakingCharacters(quote.text);
+  if (breaking) notes.push(`The quoted words hold characters that break or reorder a line; they are kept as written: ${breaking}.`);
+  return notes;
+}
+
+/** Said of a reply whose target this profile may not read. */
+const UNCHECKED_TARGET = 'The reply target was not checked: this profile cannot read the chat. Telegram refuses the send if it does not exist.';
+/** Said of a request of several parts in a group where the account has to wait between messages. */
+const SLOW_MODE = 'This group has slow mode: Telegram makes this account wait between messages, so it is expected to refuse the second part. Send each message with a request of its own instead.';
 
 interface Draft { text: string; spans: Span[]; notes: string[] }
 
@@ -172,9 +236,7 @@ export class SendPlans {
     if (format === 'markdown' && /^(?:#{1,6} \S|\|.+\|[ \t]*$)/m.test(compiled.text)) {
       notes.push(`Heading and table syntax stays literal text in kind=${request.kind ?? 'text'}.`);
     }
-    for (const span of compiled.spans.filter(s => s.type === 'formatted_date').slice(0, 5)) {
-      notes.push(`Date ${span.date} is ${utc(span.date ?? 0)} UTC; readers see it in their own format instead of the label.`);
-    }
+    notes.push(...dateNotes(compiled.spans));
     return { text: compiled.text, spans: compiled.spans, notes };
   }
 
@@ -714,14 +776,7 @@ export class SendPlans {
       const breaking = breakingCharacters(written);
       if (breaking) notes.push(`The source messages hold characters that break or reorder a line; they are kept as written: ${breaking}.`);
     }
-    if (plan.kind === 'album') {
-      // Where a caption shows depends on how many items carry one: say so before the owner approves.
-      const captions = plan.items.filter(item => item.text !== '').length;
-      const visual = plan.items[0]!.media.as === 'photo' || plan.items[0]!.media.as === 'video';
-      if (!visual) { if (captions) notes.push('Each file of this album is shown with its own caption below it.'); }
-      else if (captions === 1) notes.push('One item has a caption: Telegram shows it under the whole album.');
-      else if (captions > 1) notes.push(`${captions} items have captions: Telegram shows none under the album, each one appears when its item is opened.`);
-    }
+    if (plan.kind === 'album') notes.push(...captionNotes(plan));
     if (plan.kind === 'text') plan.link_preview = await this.linkPreview(plan, request);
     // The topic is the same for every part of a request: it is looked up once.
     if (plan.topic !== null && !facts?.topic) {
@@ -762,7 +817,7 @@ export class SendPlans {
       } else {
         // A profile that may only write to this chat learns nothing about its messages, not even whether an ID exists.
         if (request.quote !== undefined) invalid('A quote is taken from the answered message itself, and this profile cannot read this chat. Omit "quote".');
-        notes.push('The reply target was not checked: this profile cannot read the chat. Telegram refuses the send if it does not exist.');
+        notes.push(UNCHECKED_TARGET);
       }
     }
     await send.preflight(input.userId, plan, 'prepare', listed?.limits, app, facts);
@@ -773,10 +828,7 @@ export class SendPlans {
   /** The parts of a request as requests of their own: each with its text, and with the options that hold for every part. */
   private pieces(input: PrepareInput): PrepareInput[] {
     const { request } = input;
-    const max = this.deps.partsMax;
-    if (max > 0 && request.parts!.length > max) {
-      throw new GatewayError('LIMIT_REACHED', `This request has ${request.parts!.length} parts; one approval covers up to ${max}. Send the rest with a second request. The limit is a gateway setting (TG_MCP_LIMIT_PARTS), only the owner can change it.`);
-    }
+    this.assertPartsLimit(request.parts!.length, 'This request has', 'Send the rest with a second request.');
     if (input.content !== undefined && input.content !== '') invalid('A request of several parts carries its texts in the parts. Omit content and write each text as "text" of its part.');
     const shared = { ...(request.topic === undefined ? {} : { topic: request.topic }), ...(request.silent === undefined ? {} : { silent: request.silent }),
       ...(request.clear_draft === undefined ? {} : { clear_draft: request.clear_draft }), ...(request.verify === undefined ? {} : { verify: request.verify }) };
@@ -802,7 +854,7 @@ export class SendPlans {
     // A repeated request is answered from the record before any Telegram call and before checks
     // that only make sense for a new plan, such as a schedule time that has since passed.
     const earlier = this.deps.transaction(() => this.existing(input, chat.peerKey, fingerprint));
-    if (earlier.found) return { fresh: false, intent: earlier.found, steps: store.steps(earlier.found.id) };
+    if (earlier.found) return { fresh: false, intent: this.withRest(earlier.found), steps: store.steps(earlier.found.id) };
 
     const planned: Planned[] = [];
     // What the checks of one part read of the account and the chat serves the parts after it.
@@ -812,9 +864,7 @@ export class SendPlans {
     if (facts) {
       const whole = { account: input.accountId, chat: chat.peerKey, telegram_user_id: telegramUserId, verify: request.verify ?? 'required' } as const;
       await send.assertWhole(input.userId, whole, facts);
-      if (await send.slowMode(whole, chat)) {
-        general.push('This group has slow mode: Telegram makes this account wait between messages, so it is expected to refuse the second part. Send each message with a request of its own instead.');
-      }
+      if (await send.slowMode(whole, chat)) general.push(SLOW_MODE);
     }
     for (const [index, piece] of inputs.entries()) {
       try { planned.push(await this.planOf(piece, telegramUserId, shapes[index]!, facts)); } catch (err) { throw pieces ? partError(index, err) : err; }
@@ -830,11 +880,9 @@ export class SendPlans {
     // Lookup and insert are one synchronous transaction: two identical requests cannot both create an intent.
     const { intent, fresh } = this.deps.transaction(() => {
       const again = this.existing(input, plan.chat, fingerprint);
-      if (again.found) return { intent: again.found, fresh: false };
+      if (again.found) return { intent: this.withRest(again.found), fresh: false };
       if (again.replace) store.remove(again.replace);
-      if (store.count(input.userId) >= INTENT_QUOTA) {
-        throw new GatewayError('LIMIT_REACHED', `This profile holds ${INTENT_QUOTA} publishing records, the gateway limit. Records are removed about 30 to 60 days after they are created.`);
-      }
+      this.assertQuota(input.userId);
       const id = `in_${randomBytes(6).toString('hex')}`;
       const created = store.create({
         id, userId: input.userId, accountId: plan.account, telegramUserId, chatKey: plan.chat, kind: plan.kind, contract: plan.contract,
@@ -855,6 +903,176 @@ export class SendPlans {
     });
     if (!fresh) return { fresh: false, intent, steps: store.steps(intent.id) };
     return { fresh: true, page: this.issue(intent, 0) };
+  }
+
+  /**
+   * Prepare what a request of several parts did not send, as a plan of its own with a preview and an approval of its own. Its
+   * content, order, options, answers and request IDs are the approved ones. Only a rest that was certainly not sent is taken, and
+   * the request records which plan took it, in the transaction that creates that plan: there is never a second one that could
+   * send the same parts, unless the first certainly sent nothing.
+   */
+  async resume(userId: string, intentId: string, describe: (chat: EntityRecord) => string, account?: string): Promise<PrepareResult> {
+    const { store, send } = this.deps;
+    const found = await this.status(userId, intentId);
+    const root = found.intent;
+    if (account !== undefined && account !== root.accountId) invalid(`Intent ${intentId} belongs to account ${root.accountId}. Omit "account", or name that one.`);
+    const chat = send.assertAccess(userId, { account: root.accountId, chat: root.chatKey });
+    const claimed = root.result?.resumed_by;
+    if (typeof claimed === 'string' && !store.get(claimed)) {
+      invalid(`The record of intent ${claimed}, which took over the rest of intent ${intentId}, is no longer kept, so it is not known what it sent. Check the chat, then send what is missing as a new request.`);
+    }
+    const taken = this.taker(root);
+    if (taken) return { fresh: false, intent: taken, steps: store.steps(taken.id) };
+    if (root.kind !== 'parts') invalid(`op=resume sends the unsent rest of a request of several parts. Intent ${intentId} is kind=${root.kind}: it is sent as a whole, and its state is ${root.state}.`);
+    if (root.state !== 'partial') invalid(`Intent ${intentId} is ${root.state}: there is no unsent rest to send.${root.state === 'unknown' ? ' Check the chat before preparing its content again.' : ''}`);
+    const plan = root.plan as unknown as PartsPlan | null;
+    if (!plan) invalid(`The approved content of intent ${intentId} is no longer kept. Send what is missing as a new request.`);
+    const reports = (root.result?.parts ?? []) as PartReport[];
+    const rest = unsentRest(intentId, reports);
+    if ('refusal' in rest) invalid(rest.refusal);
+    const { from } = rest;
+    this.assertPartsLimit(plan.parts.length - from, 'The rest has', 'Send it as new requests.');
+
+    // The account still has to be the Telegram user the request was approved for.
+    if ((await this.deps.tg.whoami(root.accountId)).tgUserId !== plan.telegram_user_id) {
+      invalid(`Account ${root.accountId} is now logged in as another Telegram user than the one intent ${intentId} was approved for. Send the rest as a new request.`);
+    }
+    // An answer to a part in the chat becomes an answer to its first message, under the ID Telegram gave it. Where each answered
+    // part came from is kept, also over a rest of a rest, so that it is compared with the request that sent it.
+    const firstOf = (source: string, part: number): number | null => this.deps.store.steps(source).find(step => step.step === part - 1 && step.member === 0)?.messageId ?? null;
+    const answered = new Map<number, { intent_id: string; part: number }>();
+    for (const earlier of plan.resumes?.answered ?? []) {
+      const id = firstOf(earlier.intent_id, earlier.part);
+      if (id !== null) answered.set(id, earlier);
+    }
+    const parts = plan.parts.slice(from).map((part, index): PartPlan => {
+      const target = plan.answers[from + index] ?? null;
+      if (target === null || target >= from) return part;
+      const id = reports[target]!.processing_done === true ? null : found.steps.find(step => step.step === target && step.member === 0)?.messageId ?? null;
+      if (id === null) {
+        invalid(`Part ${from + index + 1} answers part ${target + 1}, a video Telegram published under an ID it did not give. Find the post in the chat and send the rest as a new request, with its ID as reply_to.`);
+      }
+      answered.set(id, { intent_id: intentId, part: target + 1 });
+      return { ...part, reply_to: id };
+    });
+    const used = new Set(parts.flatMap(part => part.reply_to ?? []));
+    const resumes = { intent_id: intentId, part: from + 1, answered: [...answered].filter(([id]) => used.has(id)).map(([, source]) => source)
+      .sort((a, b) => a.intent_id.localeCompare(b.intent_id) || a.part - b.part) };
+    const answers = plan.answers.slice(from).map(part => (part !== null && part >= from ? part - from : null));
+    const bound = this.rebind(userId, root.accountId, parts);
+    const next: SendPlan = bound.length === 1 ? { ...bound[0]!, resumes } : { ...plan, parts: bound, answers, resumes };
+
+    // Everything is checked as for a new request: what the rest answers, quotes and refers to is read again.
+    const notes = bound.map(planNotes);
+    const general: string[] = [];
+    if (next.kind === 'parts' && await send.slowMode(next, chat)) general.push(SLOW_MODE);
+    if (next.topic !== null) await send.assertTopic(next, chat);
+    const readable = send.canVerify(userId, next);
+    /** A message of the chat that a part answers, as opposed to a part of the request family, which is checked as such. */
+    const explicit = (part: PartPlan, index: number): boolean => part.reply_to !== null && (plan.answers[from + index] ?? null) === null && !answered.has(part.reply_to);
+    const targets = [...new Set(bound.flatMap((part, index) => (explicit(part, index) ? [part.reply_to!] : [])))];
+    const read = targets.length && readable ? await send.messagesById(next.account, chat, targets, { expectedTelegramUserId: next.telegram_user_id }) : null;
+    const quoted = bound.map((part, index) => {
+      if (part.reply_to === null) return undefined;
+      if (!readable) { notes[index]!.push(UNCHECKED_TARGET); return undefined; }
+      if (!explicit(part, index)) return undefined;
+      const message = (read!.raw as Array<QuoteSource & { className?: string; id?: number }>).find(item => item.className === 'Message' && item.id === part.reply_to);
+      if (!message) throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${part.reply_to}, which part ${from + index + 1} answers, is not in the chat any more. Send the rest as a new request without that answer.`);
+      if (!part.quote) return undefined;
+      notes[index]!.push(...quoteNotes(message, part.reply_to, part.quote));
+      const text = message.message ?? '';
+      return { from: [...text.slice(0, part.quote.offset)].length + 1, total: [...text].length };
+    });
+    try { await send.preflight(userId, next, 'submit'); } catch (err) {
+      // A refusal names the part as the request the model holds numbers it, and says what to do with a rest.
+      if (!isGatewayError(err)) throw err;
+      const own = /^Part (\d+): /.exec(err.message);
+      const number = own ? from + Number(own[1]) : bound.length === 1 ? from + 1 : null;
+      const message = (own ? err.message.slice(own[0].length) : err.message).replace('Prepare the request again.', 'The rest cannot be sent as approved: send it as a new request.');
+      throw new GatewayError(err.code, `${number === null ? '' : `Part ${number} of intent ${intentId}: `}${message}`, { retryAfter: err.retryAfter });
+    }
+    const planned = bound.map((part, index): Planned => ({ plan: part, notes: notes[index]!, quoted: quoted[index] }));
+
+    // What is known of the parts sent before is said as it is: a part read back, one that differs, one that could not be read.
+    const earlier = reports.slice(0, from);
+    const state = earlier.map(report => {
+      const differences = Array.isArray(report.differences) ? report.differences.filter(name => name !== 'link_preview_pending') : [];
+      return differences.length ? ` Part ${report.part} differs from the approved plan in: ${differences.join(', ')}.`
+        : report.read_error === 'MESSAGE_NOT_FOUND' ? ` Part ${report.part} was not found when it was read back: it may have been deleted.`
+          : typeof report.read_error === 'string' ? ` Part ${report.part} could not be read back (${report.read_error}).` : '';
+    }).join('');
+    const about = `This sends the unsent rest of intent ${intentId}: ${bound.length === 1 ? `its part ${from + 1}` : `its parts ${from + 1} to ${plan.parts.length}`} of ${plan.parts.length}, as approved then. `
+      + `Sent before, and not sent again: ${earlier.map(report => (report.processing_done === true ? `part ${report.part} a video Telegram published under an ID it did not give` : partIds(report))).join('; ')}.`
+      + `${bound.length > 1 ? ` Here part 1 is part ${from + 1} of that request.` : ''}${state}`;
+    const digest = planDigest(next);
+    const now = this.deps.now();
+    const input: PrepareInput = { userId, accountId: root.accountId, chat, destination: describe(chat), content: undefined, request: {} };
+    const result = this.deps.transaction((): PrepareResult | { intent: IntentRecord } => {
+      // Nothing may have taken the rest, or changed what is known of the parts, while the chat was read.
+      const current = store.get(intentId);
+      const other = current ? this.taker(current) : null;
+      if (other) return { fresh: false, intent: other, steps: store.steps(other.id) };
+      if (!current || current.state !== 'partial' || current.result?.resumed_by !== claimed || JSON.stringify(current.result?.parts) !== JSON.stringify(reports)) {
+        throw new GatewayError('EDIT_CONFLICT', `Intent ${intentId} changed while its rest was prepared. Call op=resume again.`);
+      }
+      this.assertQuota(userId);
+      const id = `in_${randomBytes(6).toString('hex')}`;
+      const fingerprint = sha256Hex(canonicalJson({ resumes, digest: root.digest }));
+      const created = store.create({
+        id, userId, accountId: next.account, telegramUserId: next.telegram_user_id, chatKey: next.chat, kind: next.kind, contract: next.contract,
+        digest, requestDigest: fingerprint, idemKey: autoKey(fingerprint, now, randomBytes(6).toString('hex')), idemAuto: true, expiresAt: now + this.deps.approvals.ttl,
+        plan: next as unknown as Record<string, unknown>,
+        preview: next.kind === 'parts' ? this.partsPreview(next, id, digest, input, [about, ...general], planned)
+          : this.previewPages(next, id, digest, input, [about, ...planned[0]!.notes], [], planned[0]!.quoted),
+        // The request IDs chosen when the parts were first approved: should one have arrived after all, Telegram reports it as a repeat.
+        randomIds: bound.map((_, index) => found.steps.filter(step => step.step === from + index).map(step => step.randomId)),
+      });
+      // The claim is written with the plan that makes it: no second plan can take the same parts.
+      if (!store.transition(intentId, ['partial'], 'partial', { ...current.result, resumed_by: id })) throw new GatewayError('EDIT_CONFLICT', `Intent ${intentId} changed while its rest was prepared. Call op=resume again.`);
+      const gone = this.deps.holdAssets(id, planAttachments(next).map(file => file.asset));
+      if (gone !== null) throw new GatewayError('NOT_FOUND', `Asset ${gone} was removed while the rest was prepared. Run tg-mcp upload for the file again, then call op=resume again.`);
+      return { intent: created };
+    });
+    return 'fresh' in result ? result : { fresh: true, page: this.issue(result.intent, 0) };
+  }
+
+  /** Refuse more parts than one approval may cover: an owner setting. */
+  private assertPartsLimit(count: number, lead: string, rest: string): void {
+    const max = this.deps.partsMax;
+    if (max > 0 && count > max) {
+      throw new GatewayError('LIMIT_REACHED', `${lead} ${count} parts; one approval covers up to ${max}. ${rest} The limit is a gateway setting (TG_MCP_LIMIT_PARTS), only the owner can change it.`);
+    }
+  }
+
+  private assertQuota(userId: string): void {
+    if (this.deps.store.count(userId) >= INTENT_QUOTA) {
+      throw new GatewayError('LIMIT_REACHED', `This profile holds ${INTENT_QUOTA} publishing records, the gateway limit. Records are removed about 30 to 60 days after they are created.`);
+    }
+  }
+
+  /** The plan that took the unsent rest of a request, unless it certainly sent nothing and so let it go. */
+  private taker(root: IntentRecord): IntentRecord | null {
+    const id = root.result?.resumed_by;
+    const found = typeof id === 'string' ? this.deps.store.get(id) : null;
+    const current = found ? this.expireIfDue(found) : null;
+    return current && !NEVER_SENT.includes(current.state) ? current : null;
+  }
+
+  /** The same parts with each file bound to a staged copy of exactly the approved bytes: the one held then, or the same bytes staged again. Name and presentation stay the approved ones. */
+  private rebind(userId: string, accountId: string, parts: PartPlan[]): PartPlan[] {
+    const missing: string[] = [];
+    const bind = (file: MediaSpec): MediaSpec => {
+      const asset = this.deps.stagedAs(userId, accountId, file);
+      if (asset === null) missing.push(`"${file.filename}" (${file.bytes} bytes, SHA-256 ${file.sha256})`);
+      return { ...file, asset: asset ?? file.asset, ...(file.cover ? { cover: bind(file.cover) } : {}), ...(file.motion ? { motion: bind(file.motion) } : {}) };
+    };
+    const bound = parts.map((part): PartPlan => (part.kind === 'media' ? { ...part, media: bind(part.media) }
+      : part.kind === 'album' ? { ...part, items: part.items.map(item => ({ ...item, media: bind(item.media) })) } : part));
+    if (missing.length) {
+      throw new GatewayError('NOT_FOUND', `${missing.length > 1 ? 'These approved files are' : 'This approved file is'} no longer staged: ${missing.join(', ')}. `
+        + 'Run tg-mcp upload for exactly the same bytes, then call op=resume again. Other content needs a new request.');
+    }
+    return bound;
   }
 
   // ---------- preview ----------
@@ -929,7 +1147,8 @@ export class SendPlans {
       && ['scheduled_verified', 'acknowledged_unverified', 'partial'].includes(outcome.state)) {
       this.deps.store.keepUntil(intent.id, outcome.result.schedule_date * 1000);
     }
-    if (intent.kind !== 'text' && ['verified', 'scheduled_verified', 'acknowledged_unverified', 'partial'].includes(outcome.state)) {
+    // The files of a request that stopped part of the way are kept as long as any staged file: its rest may still need them.
+    if (intent.kind !== 'text' && !(intent.kind === 'parts' && outcome.state === 'partial') && ['verified', 'scheduled_verified', 'acknowledged_unverified', 'partial'].includes(outcome.state)) {
       try { this.deps.assetsDelivered(intent.id); } catch (err) {
         this.deps.log.warn('could not shorten the staging of a delivered file', { intent: intent.id, error: (err as Error).message });
       }
@@ -945,6 +1164,11 @@ export class SendPlans {
     if (plan === null || planDigest(plan) !== intent.digest) {
       // The approved content is gone or no longer the approved one: this plan can never run.
       const error = new GatewayError('EDIT_CONFLICT', 'The stored plan does not match its approved digest. Prepare the request again.');
+      store.transition(intent.id, ['prepared'], 'not_sent', { code: error.code, message: error.message });
+      throw error;
+    }
+    if (plan.resumes && store.get(plan.resumes.intent_id)?.result?.resumed_by !== intent.id) {
+      const error = new GatewayError('EDIT_CONFLICT', `The rest of intent ${plan.resumes.intent_id} is not this plan's to send any more. Nothing was sent. Call op=resume for that intent.`);
       store.transition(intent.id, ['prepared'], 'not_sent', { code: error.code, message: error.message });
       throw error;
     }
@@ -1036,9 +1260,11 @@ export class SendPlans {
         const outcome = await this.deps.send.verify(userId, plan, steps, undefined, known);
         // Differences of an earlier read are replaced by what was observed now.
         const { differences: _differences, read_error: _error, reason: _reason, retry_after: _retry, ...kept } = intent.result ?? {};
-        const result = { ...kept, ...outcome.result };
+        // Who took the rest of the request may have been recorded while the chat was read.
+        const stored = store.get(intent.id)?.result;
+        const result = { ...kept, ...outcome.result, ...(stored?.resumed_by !== undefined ? { resumed_by: stored.resumed_by } : {}) };
         // A cancellation that was recorded while the chat was read is newer than what was read.
-        if (!store.get(intent.id)?.result?.cancellation && store.transition(intent.id, [before], outcome.state, result)) {
+        if (!stored?.cancellation && store.transition(intent.id, [before], outcome.state, result)) {
           const reports = plan.kind === 'parts' ? outcome.result.parts as PartReport[] : null;
           // A part that matched is noted on its own steps, whatever became of the other parts.
           const matched = reports ? steps.filter(step => step.state === 'acknowledged' && reports[step.step]?.state === 'verified')
@@ -1049,7 +1275,15 @@ export class SendPlans {
         intent = store.get(intent.id)!;
       }
     }
-    return { intent, steps: store.steps(intent.id) };
+    return { intent: this.withRest(intent), steps: store.steps(intent.id) };
+  }
+
+  /** A request of several parts with the state of the plan that took its rest, for what it says. Nothing of it is stored. */
+  private withRest(intent: IntentRecord): IntentRecord {
+    const id = intent.result?.resumed_by;
+    if (typeof id !== 'string') return intent;
+    const taker = this.deps.store.get(id);
+    return { ...intent, result: { ...intent.result, rest_state: taker ? this.expireIfDue(taker).state : 'gone' } };
   }
 
   /** The intent of an approval with its step journal, for the confirming profile. */
@@ -1154,14 +1388,19 @@ function describeParts(state: IntentState, r: Record<string, unknown>): string {
   // A message that may or may not exist is looked for before anything is sent: sending it again could show it twice.
   const unsure = parts.filter(part => part.state === 'unknown' || nameless.includes(part.part) || part.missing_items !== undefined).map(part => part.part);
   const waiting = stopped?.state === 'processing' && video?.processing_done !== true;
+  /** The plan that took over the rest: the parts this request did not send may have been sent by it. */
+  const taken = typeof r.resumed_by === 'string' ? r.resumed_by : null;
   const advice = [
     ...(unsure.length ? [`It is not known whether all of ${listed(unsure)} arrived: check the chat for it before sending anything.`] : []),
-    ...(!unsent.length ? [] : waiting ? ['Send the rest as a new request once op=status says that the video is published.']
-      : stopped?.state === 'owner' ? ['Prepare the rest only if the owner asks for it.']
-        : [`Send ${unsure.length ? 'the rest only after that, ' : 'what was not sent '}as a new request.`]),
+    ...(!unsent.length ? [] : taken ? [NEVER_SENT.includes(r.rest_state as IntentState) ? `Intent ${taken}, which took over the rest, sent nothing (${String(r.rest_state)}): op=resume prepares the rest again.`
+      : `Intent ${taken} took over the rest${typeof r.rest_state === 'string' ? ` and is ${r.rest_state}` : ''}: read it with op=status, and do not send the rest again.`]
+      : waiting && video?.reason === UNWATCHED ? ['With "verify":"receipt_only" the gateway does not look when the video is published: look for it in the chat, then send the rest as a new request.']
+        : waiting ? ['Once op=status says that the video is published, op=resume prepares the rest.']
+      : stopped?.state === 'owner' ? ['Prepare the rest, with op=resume, only if the owner asks for it.']
+        : unsure.length ? ['Send the rest only after that, as a new request.'] : ['op=resume with this intent_id prepares exactly what was not sent, for a new approval.']),
   ];
   return `partial. ${posted.length ? `${posted.length} of ${parts.length} parts ${posted.length === 1 ? 'is' : 'are'} in the chat: ${where}; ${why || 'what is there matches the approved plan'}` : `None of the ${parts.length} parts is known to be in the chat`}. ${unnamed}${queued}${cause}`
-    + (rest.length ? `${listed(rest).replace('p', 'P')} ${rest.length > 1 ? 'were' : 'was'} not sent${waiting ? ', so that nothing appears before the video' : ''}. ` : '')
+    + (rest.length ? `${listed(rest).replace('p', 'P')} ${rest.length > 1 ? 'were' : 'was'} not sent${taken ? ' by this request' : ''}${waiting ? ', so that nothing appears before the video' : ''}. ` : '')
     + `Nothing is sent again or taken back.${advice.length ? ` ${advice.join(' ')}` : ''}`;
 }
 

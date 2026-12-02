@@ -14,7 +14,7 @@ export const SEND_CONTRACT = 1;
 export const SEND_INTENT = 'send_intent';
 /** Approval kind of a cancellation. It carries the queue entries the owner was shown, each with a digest of what was shown. */
 export const SEND_CANCEL = 'send_cancel';
-export const sendOps = ['prepare', 'preview', 'status', 'cancel_scheduled', 'capabilities', 'upload_status', 'upload_abort'] as const;
+export const sendOps = ['prepare', 'preview', 'status', 'resume', 'cancel_scheduled', 'capabilities', 'upload_status', 'upload_abort'] as const;
 export type SendOp = typeof sendOps[number];
 export const sendKinds = ['text', 'media', 'album', 'poll', 'contact', 'location', 'dice', 'forward', 'parts'] as const;
 export type SendKind = typeof sendKinds[number];
@@ -671,6 +671,11 @@ export interface TextPlan {
   verify: 'required' | 'receipt_only';
   /** Stars this plan may spend. Structured sends never spend unless a plan says so. */
   max_stars: 0;
+  /**
+   * The request whose unsent rest this plan sends, and the first of its parts that does. `answered` names each part in the chat that the
+   * rest answers, by the request that sent it and its number there from 1. Present only in a plan that resumes one.
+   */
+  resumes?: { intent_id: string; part: number; answered: Array<{ intent_id: string; part: number }> };
 }
 /** A quote as approved: the words, where they stand in the answered message in UTF-16 units, their formatting, and the message they were taken from. */
 export interface QuoteSpec {

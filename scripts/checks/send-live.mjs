@@ -34,6 +34,8 @@ const [sha, only = ''] = process.argv.slice(2);
 const SECTIONS = ['text', 'media', 'album', 'special', 'parts', 'forward', 'schedule'];
 const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audio_mp3', 'video_mp4', 'video_cover', 'live_photo', 'video_soundless', 'animation_mp4', 'voice_opus',
   'poll_regular', 'poll_quiz', 'poll_options', 'poll_quiz_multiple', 'poll_hidden', 'poll_described', 'poll_files', 'poll_other_files', 'quiz_file', 'quiz_file_only', 'contact', 'location_venue', 'location_point', 'dice'];
+/** Rows of a section that can also run on their own. */
+const PART_ROWS = ['parts_resume'];
 const selected = only === '' ? SECTIONS : only.split(',');
 /** Whether a section runs, or one named row of it. */
 const section = (name, row) => selected.includes(name) || (row !== undefined && selected.includes(row));
@@ -42,7 +44,7 @@ const state = join(root, 'state');
 const channel = { handle: '@devwip', id: '-1002659288352' };
 const accountId = 'devwip_test';
 const userId = 'live_owner';
-const scenario = 'send-text-media-album-special-parts-forward-v13';
+const scenario = 'send-text-media-album-special-parts-forward-v14';
 const consent = { policy: 'devwip-channel-tests-v2', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 // A run that only reads the limits keeps the record of the last run that published.
 const receiptPath = join(state, only === 'limits' ? 'send-limits.json' : 'send-result.json');
@@ -147,8 +149,8 @@ function schemaVersion() {
 }
 
 process.umask(0o077);
-check(process.getuid && [3, 4].includes(process.argv.length) && /^[a-f0-9]{40}$/.test(sha ?? '') && selected.every(name => SECTIONS.includes(name) || MEDIA_ROWS.includes(name) || name === 'limits'),
-  'Usage: node scripts/checks/send-live.mjs FULL_COMMIT_SHA [' + ['limits', ...SECTIONS, ...MEDIA_ROWS].join(',') + ']');
+check(process.getuid && [3, 4].includes(process.argv.length) && /^[a-f0-9]{40}$/.test(sha ?? '') && selected.every(name => SECTIONS.includes(name) || MEDIA_ROWS.includes(name) || PART_ROWS.includes(name) || name === 'limits'),
+  'Usage: node scripts/checks/send-live.mjs FULL_COMMIT_SHA [' + ['limits', ...SECTIONS, ...MEDIA_ROWS, ...PART_ROWS].join(',') + ']');
 for (const dir of [root, state]) privatePath(dir, true);
 for (const file of ['.env', 'session.key', 'gateway.sqlite', 'approval.json']) privatePath(join(state, file), false);
 check(!existsSync(journalPath), 'A previous run was interrupted. Inspect ' + journalPath + ' and the channel before sending anything new.');
@@ -185,6 +187,8 @@ try {
   /** The photos and documents Telegram stored without a message since the open step began, in the order they were stored. */
   let storedIds = [];
   let sentIds = [];
+  /** Called once a write of the open step has its reply: a row stops its own request there, as the owner can. */
+  let afterWrite = null;
   /** How Telegram reported the last removal from the queue: which updates, how many entries each names, and how many posts. */
   let removal = null;
   const channelOf = peer => (peer?.className === 'InputPeerChannel' || peer?.className === 'InputChannel' ? String(BigInt(String(peer.channelId)) + 1000000000000n) : '');
@@ -214,7 +218,15 @@ try {
     }
     let answer = realInvoke(id, request, { ...options, expectedTelegramUserId: actor.tgUserId });
     // The IDs Telegram gave to the messages of each write of the open step, in the order of the writes: a later part has to answer exactly these.
-    if (writes.has(request.className)) answer = answer.then(reply => { sentIds.push((reply?.updates ?? []).filter(update => update.className === 'UpdateMessageID').map(update => update.id)); return reply; });
+    if (writes.has(request.className)) {
+      answer = answer.then(reply => {
+        sentIds.push((reply?.updates ?? []).filter(update => update.className === 'UpdateMessageID').map(update => update.id));
+        const then = afterWrite;
+        afterWrite = null;
+        then?.();
+        return reply;
+      });
+    }
     if (request.className === 'messages.DeleteScheduledMessages') {
       answer = answer.then(reply => {
         removal = { reply: reply?.className ?? null, updates: (reply?.updates ?? (reply?.update ? [reply.update] : [])).map(update => ({ update: update.className,
@@ -785,6 +797,62 @@ try {
     // The same request again is the same plan: nothing new is prepared and nothing is sent.
     const again = await ok('tg_send', send('', request));
     check(again.text.includes('Nothing new was prepared') && again.data.intent_id === prepared.data.intent_id, 'parts_thread: a repeated request was prepared again.');
+  }
+
+  if (section('parts', 'parts_resume')) {
+    // A request of several parts that the owner stops after its first part, and its rest, prepared with op=resume and sent under an approval of its own.
+    receipt.stage = 'parts_resume';
+    await room();
+    const texts = [tag + ' resumed thread, part one', tag + ' resumed thread, part two', tag + ' resumed thread, part three'];
+    const request = { silent: true, parts: [{ text: texts[0] }, { text: texts[1], reply_to: { part: 1 } }, { text: texts[2], reply_to: { part: 2 } }] };
+    const prepared = await ok('tg_send', send('', request));
+    check(prepared.data.kind === 'parts' && prepared.data.approval_id && prepared.text.includes('Result: 3 messages in 3 parts'), 'parts_resume: the request was not prepared.');
+    const intent = prepared.data.intent_id;
+    console.log(JSON.stringify({ row: 'parts_resume', intent, digest: prepared.data.digest, preview_bytes: Buffer.byteLength(prepared.text), authorization: consent.policy }));
+    save(journalPath, { sha, marker, row: 'parts_resume', intent_id: intent });
+    const first = services.writeGate.sendStore.steps(intent).map(step => step.randomId);
+    // The owner stops the request as soon as Telegram has answered for the first part: the gateway asks once more before the second leaves.
+    // Nothing is thrown there: the reply of the first part has to reach the gateway as Telegram gave it.
+    let stopping = null;
+    afterWrite = () => { stopping = services.writeGate.sendPlans.cancel(prepared.data.approval_id, userId); };
+    permitSeries([{ method: 'messages.SendMessage', accept: r => r.message === texts[0] && r.silent === true && r.replyTo === undefined && String(r.randomId) === first[0] }]);
+    const stopped = await call('tg_confirm', { approval_id: prepared.data.approval_id });
+    check(!permitted, 'parts_resume: the first part was not sent.');
+    check(stopping === true, 'parts_resume: the request could not be stopped after its first part.');
+    const head = stopped.data.parts?.[0]?.message_id;
+    receipt.rows.push({ row: 'parts_resume_stop', state: stopped.data.state ?? 'error', stopped: stopped.data.stopped ?? null, message_ids: [head ?? null] });
+    save(receiptPath, receipt);
+    check(stopped.data.state === 'partial' && stopped.data.stopped?.part === 2 && stopped.data.stopped?.state === 'owner' && Number.isInteger(head) && JSON.stringify(sentIds) === JSON.stringify([[head]]),
+      'parts_resume: the request did not stop after its first part: ' + stopped.text.replace(/\s+/g, ' ').slice(0, 300));
+    // The rest: a plan of its own that names what is in the chat and answers its first post by its ID. Asked twice, it is one plan.
+    const rest = await ok('tg_send', { op: 'resume', account: accountId, request_json: JSON.stringify({ intent_id: intent }) });
+    check(rest.data.operation === 'resume' && rest.data.kind === 'parts' && rest.data.state === 'prepared' && rest.data.approval_id && rest.data.intent_id !== intent, 'parts_resume: the rest was not prepared for an approval of its own.');
+    check(rest.text.includes('This sends the unsent rest of intent ' + intent + ': its parts 2 to 3 of 3, as approved then. Sent before, and not sent again: part 1 message ' + head)
+      && rest.text.includes('answers message ' + head) && rest.text.includes('answers part 1') && rest.text.includes('To: ' + channel.handle + ' (channel, ID ' + channel.id + ')'),
+      'parts_resume: the preview of the rest does not say what it sends and what it answers.');
+    const again = await ok('tg_send', { op: 'resume', account: accountId, request_json: JSON.stringify({ intent_id: intent }) });
+    check(again.text.includes('Nothing new was prepared') && again.data.intent_id === rest.data.intent_id, 'parts_resume: the rest was prepared a second time.');
+    save(journalPath, { sha, marker, row: 'parts_resume', intent_id: rest.data.intent_id });
+    await room();
+    // The rest leaves with the request IDs chosen for those parts at first, the second part answering the post of the first request.
+    permitSeries([
+      { method: 'messages.SendMessage', accept: r => r.message === texts[1] && r.silent === true && r.replyTo?.replyToMsgId === head && r.replyTo.quoteText === undefined && String(r.randomId) === first[1] },
+      { method: 'messages.SendMessage', accept: r => r.message === texts[2] && r.silent === true && sentIds.length === 1 && r.replyTo?.replyToMsgId === sentIds[0][0] && String(r.randomId) === first[2] },
+    ]);
+    const done = await call('tg_confirm', { approval_id: rest.data.approval_id });
+    unlinkSync(journalPath);
+    check(!permitted, 'parts_resume: a part of the rest was not sent.');
+    const ids = [head, ...(done.data.parts ?? []).map(part => part.message_id)];
+    const settled = await ok('tg_send', { op: 'status', account: accountId, request_json: JSON.stringify({ intent_id: intent }) });
+    const read = await postsOf(ids);
+    const answered = read.map(post => (post?.replyTo?.className === 'MessageReplyHeader' ? post.replyTo.replyToMsgId ?? null : null));
+    receipt.rows.push({ row: 'parts_resume', state: done.data.state ?? 'error', namespace: 'published', message_ids: ids, resumed_by: settled.data.resumed_by ?? null,
+      texts: read.map(post => post?.message ?? null), answers: answered, ...(done.error ? { error: done.text.replace(/\s+/g, ' ').slice(0, 300) } : {}) });
+    save(receiptPath, receipt);
+    check(done.data.state === 'verified' && ids.length === 3 && ids.every(Number.isInteger) && JSON.stringify(sentIds.flat()) === JSON.stringify(ids.slice(1)), 'parts_resume: the rest was not verified: ' + done.text.replace(/\s+/g, ' ').slice(0, 400));
+    check(read.every(Boolean) && JSON.stringify(read.map(post => post.message)) === JSON.stringify(texts) && answered[0] === null && answered[1] === ids[0] && answered[2] === ids[1],
+      'parts_resume: the posts do not carry the approved texts and answers: ' + JSON.stringify(answered));
+    check(settled.data.state === 'partial' && settled.data.resumed_by === rest.data.intent_id, 'parts_resume: the first request does not name the plan that took its rest.');
   }
 
   if (section('forward')) {
