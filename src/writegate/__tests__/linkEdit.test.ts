@@ -233,7 +233,8 @@ describe('hidden-link edit contract', () => {
     const closed = await prepare();
     post.replies = undefined;
     expect((await confirm(closed)).structured?.outcome).toBe('conflict');
-    // So is a move after the edit, and comments that Telegram reports open without a group.
+    // So is a move after the edit. Telegram carries comments and their group in one flag, so it cannot report comments open
+    // without a group; the rule does not lean on that.
     const after = (replies: Api.MessageReplies) => { fresh(); gw.tg.on('messages.EditMessage', req => { Object.assign(post, { entities: req.entities, message: req.message, replies }); return {}; }); };
     post.replies = opening().replies;
     const movedAfter = await prepare();

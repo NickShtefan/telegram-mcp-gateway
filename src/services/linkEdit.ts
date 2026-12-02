@@ -148,8 +148,8 @@ export function postEditState(target: PostTarget, post: PublishedPost, telegramU
 export type PostEditState = ReturnType<typeof postEditState>;
 
 /** A revision read earlier is this state's, or the one it had before Telegram opened the comments of the post. */
-export function sameRevision(earlier: string, state: Pick<PostEditState, 'revision' | 'unopened'>): boolean {
-  return earlier === state.revision || earlier === state.unopened?.revision;
+export function sameRevision(earlier: string, state: { revision: string; unopened: { revision: string } | null }): boolean {
+  return typeof earlier === 'string' && (earlier === state.revision || (state.unopened !== null && earlier === state.unopened.revision));
 }
 
 /** Earlier approvals hashed the displayed spelling of the page URL. All other fields must still match. */
