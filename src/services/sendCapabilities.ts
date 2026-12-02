@@ -26,7 +26,7 @@ const KINDS: Record<SendKind, string> = {
     'format: "markdown" (default), "html" or "plain".',
     'entities: with "plain" only, an array of {type, offset, length} in UTF-16 units. Types: bold, italic, underline, strike, spoiler, code, pre (language), blockquote (collapsed), text_url (url), mention_name (user_id), custom_emoji (document_id), formatted_date (date, flags). IDs are decimal strings.',
     'link_preview: "off" (default), "auto" (Telegram picks the card; the preview names it) or one https URL. preview_size: "small" or "large". preview_position: "top" or "bottom".',
-    'reply_to: message ID in this chat; quote: its exact words to show above the reply. topic: forum topic ID from tg_list_topics.',
+    'reply_to: message ID in this chat; quote: its exact words to show above the reply. topic: forum topic ID from tg_list_topics. Comments, other chats, stories, poll answers, checklist items: {"kind":"routes"}.',
     'silent: true sends without a notification. clear_draft: true clears the draft of this chat. send_as: in a group, a channel to post as (op=capabilities with the chat lists them).',
     'schedule: {"in":"2h"} (units m, h, d, w) or {"at":"YYYY-MM-DDTHH:MM:SSZ"} (no zone means UTC; Unix seconds also work).',
     'verify: "required" (default) reads the delivered message back; "receipt_only" for a chat this profile may write but not read.',
@@ -85,7 +85,7 @@ const KINDS: Record<SendKind, string> = {
     'kind=parts: RANGE messages or albums (gateway setting), sent one after another to one chat under one approval. No content. request_json keys:',
     'parts: the parts in the order they are sent (required; it also selects this kind). A part is what request_json is for a text, a media message or an album, with "text" in place of content: {"text":"..."}, {"media":"as_...","text":"its caption"}, {"album":[...],"text":"caption of the first item"}. A poll, contact, location, dice or forward is sent with a request of its own.',
     'In a part, reply_to is a message ID of this chat, or {"part":1} to answer the first message of an earlier part. format, entities, link_preview, quote and the keys of a file stand in the part they apply to.',
-    'Next to parts, for all of them: topic, silent, clear_draft, verify, idempotency_key and send_as. There is no schedule.',
+    'Next to parts, for all of them: topic or comment_on, silent, clear_draft, verify, idempotency_key and send_as. There is no schedule.',
     'After tg_confirm everything is checked and uploaded first, then the parts go out in order. A part that fails stops the ones after it, and so does one that is to be answered and does not read back as approved. tg_confirm action=reject stops the parts not sent yet.',
     'The result lists "parts" with their states and IDs; "namespace":"scheduled" marks a queue entry, not a post. For state "partial" its text says what is in the chat, why the rest is not ("stopped") and what to do (op=resume prepares the unsent rest as approved, for a new approval). Nothing is sent again or taken back.',
     'Example: {"op":"prepare","chat":"@channel","request_json":"{\\"parts\\":[{\\"text\\":\\"**Release 1.2** is out\\"},{\\"media\\":\\"as_1a2b3c4d5e6f\\",\\"text\\":\\"The chart\\",\\"reply_to\\":{\\"part\\":1}}]}"}',
@@ -117,14 +117,28 @@ const KINDS: Record<SendKind, string> = {
   ].join('\n'),
 };
 
+/** What a message answers and where it goes besides its chat: served on its own, for a model that needs more than reply_to. */
+const ROUTES = [
+  'Reply targets and routes: request_json keys of kind=text, media, album, poll, contact, location and dice.',
+  'reply_to: a message ID of this chat. {"chat":"@other","id":120} answers a message of another chat this profile may read; Telegram shows its author, and its attachment or the quoted words, to the readers of this chat. {"story":7} answers a story of the person of a private chat.',
+  'quote: exact words of the answered message, shown above the reply. quote_occurrence: which of several equal places, from 1.',
+  'poll_option: N is about answer N of the poll that reply_to names; checklist_item: N about item N of the checklist there. Both count from 1, take no quote, and the preview shows the words.',
+  'comment_on: a post ID of the channel in chat. The message goes to the comments of that post, in the discussion group of the channel; reply_to is then a comment there, and without it the message answers the post. This profile needs to read the channel and to write to the group. With "parts" it stands next to them.',
+  'topic: a forum topic ID from tg_list_topics, not with comment_on. A story takes none of quote, poll_option, checklist_item, topic or comment_on.',
+  'At confirmation the gateway reads again a message of another chat, a quote, an answer, an item, a story and the comments of a post: one that is gone or changed, or a lost right to read, stops the request.',
+  'A forward takes topic only. A draft takes reply_to as a message ID of its chat. A part takes reply_to as a message ID (a comment, with comment_on) or {"part":N}.',
+  'Example: {"op":"prepare","chat":"@channel","content":"Thanks!","request_json":"{\\"comment_on\\":120}"}',
+].join('\n');
+
 export function capabilitiesIndex(): string {
   return INDEX;
 }
 
 /** The reference of one kind. `partsMax` is the owner setting that bounds a request of several parts. */
 export function kindReference(kind: string, partsMax: number): string {
+  if (kind === 'routes') return ROUTES;
   if (!Object.hasOwn(KINDS, kind)) {
-    throw new GatewayError('INVALID_ARGUMENT', `Kind "${kind}" is not available in this gateway build. Kinds: ${sendKinds.join(', ')}.`);
+    throw new GatewayError('INVALID_ARGUMENT', `Kind "${kind}" is not available in this gateway build. Kinds: ${sendKinds.join(', ')}; reply targets and routes: "routes".`);
   }
   return KINDS[kind as SendKind].replace('RANGE', partsRange(partsMax));
 }

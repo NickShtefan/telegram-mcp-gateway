@@ -287,10 +287,16 @@ const prepareSchema = z.strictObject({
   link_preview: z.string().min(1).max(2048).optional(),
   preview_size: z.enum(['small', 'large']).optional(),
   preview_position: z.enum(cardPositions).optional(),
-  reply_to: messageId.optional(),
+  // A message of this chat by its ID, a message of another chat the profile reads, or a story of the person of a private chat.
+  reply_to: z.union([messageId, z.strictObject({ chat: z.union([z.string().min(1).max(256), z.number().int()]), id: messageId }), z.strictObject({ story: messageId })]).optional(),
   quote: z.string().min(1).max(MAX_QUOTE_CONTENT).optional(),
   quote_occurrence: z.number().int().min(1).max(10_000).optional(),
+  // One answer of the poll, or one item of the checklist, that the reply is about: its place in the message, counted from 1.
+  poll_option: z.number().int().min(1).max(255).optional(),
+  checklist_item: z.number().int().min(1).max(255).optional(),
   topic: messageId.optional(),
+  // A post of the channel in "chat": the message goes to the comments of that post, in the discussion group of the channel.
+  comment_on: messageId.optional(),
   silent: z.boolean().optional(),
   clear_draft: z.boolean().optional(),
   // kind=draft: the text goes into the input field of the chat instead of being sent.
@@ -319,7 +325,13 @@ const prepareSchema = z.strictObject({
   parts: z.array(z.custom<PartRequest>(value => value !== null && typeof value === 'object' && !Array.isArray(value), 'expected an object such as {"text":"..."}'))
     .min(PARTS_MIN, `a request of several parts has at least ${PARTS_MIN} parts; send one message with a request of its own`).optional(),
 });
-export type PrepareRequest = z.infer<typeof prepareSchema>;
+/** A request as it was written: "reply_to" may still name a message of another chat or a story. */
+type WrittenRequest = z.infer<typeof prepareSchema>;
+/**
+ * A request as the gateway reads it. "reply_to" is the ID of a message; a message of another chat adds the chat as it was written
+ * in "reply_chat", and a story is "reply_story" without "reply_to".
+ */
+export type PrepareRequest = Omit<WrittenRequest, 'reply_to'> & { reply_to?: number; reply_chat?: string | number; reply_story?: number };
 /**
  * One part of a request of several parts: a text, media or album request of its own. `text` stands for what `content` is to a
  * request sent on its own; `reply_part` is the earlier part it answers, counted from 0.
@@ -427,6 +439,7 @@ const DRAFT_KEYS = new Set(['schema_version', 'kind', 'draft', 'format', 'entiti
 /** Rules of a draft that need no network. A draft is text in the input field of the chat: nothing of it reaches the chat. */
 function checkDraft(request: PrepareRequest): PrepareRequest {
   if (request.kind !== undefined && request.kind !== 'draft') invalid(`request_json.draft belongs to "kind":"draft", not "kind":"${request.kind}".`);
+  if (request.reply_chat !== undefined || request.reply_story !== undefined) invalid('A draft answers a message of its own chat: its reply_to is the ID of that message.');
   const stray = Object.keys(request).find(key => !DRAFT_KEYS.has(key) && request[key as keyof PrepareRequest] !== undefined);
   if (stray) invalid(`request_json.${stray} does not apply to a draft. A draft takes format, entities, reply_to and link_preview ("off" or "auto").`);
   if (request.entities && request.format !== 'plain') invalid('request_json.entities needs "format":"plain". Markdown and HTML carry their own formatting.');
@@ -441,8 +454,10 @@ function checkForward(request: PrepareRequest): PrepareRequest {
   const forward = request.forward;
   if (forward === undefined) invalid('"kind":"forward" needs "forward", for example {"from":"@source","ids":[120]}.');
   const stray = [...MEDIA_KEYS, 'album' as const, 'format' as const, 'entities' as const, 'link_preview' as const, 'preview_size' as const, 'preview_position' as const,
-    'reply_to' as const, 'quote' as const, 'quote_occurrence' as const, 'clear_draft' as const].find(key => request[key] !== undefined && !(key === 'link_preview' && request.link_preview === 'off'));
-  if (stray) invalid(`request_json.${stray} does not apply to "kind":"forward".`);
+    'reply_to' as const, 'reply_chat' as const, 'reply_story' as const, 'quote' as const, 'quote_occurrence' as const, 'poll_option' as const, 'checklist_item' as const,
+    'comment_on' as const, 'clear_draft' as const].find(key => request[key] !== undefined && !(key === 'link_preview' && request.link_preview === 'off'));
+  // A forward goes to the chat, or to a topic of a forum: it answers nothing and goes to no comments.
+  if (stray) invalid(`request_json.${writtenKey(stray)} does not apply to "kind":"forward".${stray === 'comment_on' ? ' A forward goes to the chat itself, or to a forum topic with "topic".' : ''}`);
   const twice = forward.ids.find((id, index) => forward.ids.indexOf(id) !== index);
   if (twice !== undefined) invalid(`request_json.forward.ids names message ${twice} twice.`);
   if (forward.drop_captions === true && forward.as !== 'copy') invalid('request_json.forward.drop_captions applies to a copy: add "as":"copy", or omit it.');
@@ -451,7 +466,7 @@ function checkForward(request: PrepareRequest): PrepareRequest {
 }
 
 /** Keys that hold for every part of a request of several parts: they stand next to "parts", not inside a part. */
-const SHARED_KEYS = ['silent', 'topic', 'clear_draft', 'verify', 'idempotency_key', 'send_as'] as const;
+const SHARED_KEYS = ['silent', 'topic', 'comment_on', 'clear_draft', 'verify', 'idempotency_key', 'send_as'] as const;
 /** Keys of one part, for the message about an unknown one. */
 const PART_KEYS = ['text', 'kind', 'format', 'entities', 'link_preview', 'preview_size', 'preview_position', 'reply_to', 'quote', 'quote_occurrence', ...MEDIA_KEYS, 'album'];
 
@@ -486,7 +501,8 @@ function readParts(request: PrepareRequest): PrepareRequest {
   if (alone) invalid(`request_json.${alone}: a ${alone} is ${alone === 'draft' ? 'saved' : 'sent'} with a request of its own, not next to "parts".`);
   const kept: string[] = ['schema_version', 'kind', 'parts', ...SHARED_KEYS];
   const stray = Object.keys(request).find(key => request[key as keyof PrepareRequest] !== undefined && !kept.includes(key));
-  if (stray) invalid(`request_json.${stray} belongs to one part: write it inside the part it applies to.`);
+  if (stray) invalid(`request_json.${writtenKey(stray)} belongs to one part: write it inside the part it applies to.`);
+  checkRoute(request);
   const parts = (request.parts as unknown as Array<Record<string, unknown>>).map((written, index): PartRequest => {
     const where = `request_json.parts.${index}`;
     const { text, reply_to: answered, ...rest } = written;
@@ -510,12 +526,53 @@ function readParts(request: PrepareRequest): PrepareRequest {
       if (quoting) invalid(`${where}.${quoting} is about words of a message that is in the chat already. Omit "quote" and "quote_occurrence", or give "reply_to" the ID of such a message.`);
       reply_part = named - 1;
     } else if (answered !== undefined) rest.reply_to = answered;
+    const about = (['poll_option', 'checklist_item'] as const).find(key => rest[key] !== undefined);
+    if (about) invalid(`${where}.${about}: a reply about one answer of a poll or one item of a checklist is sent with a request of its own.`);
     const parsed = inPart(index, () => readRequest(rest, PART_KEYS));
     if (!(partKinds as readonly string[]).includes(parsed.kind!)) invalid(`${where}: a part is a text, a media message or an album.`);
     if (parsed.kind === 'text' && (text === undefined || text === '')) invalid(`${where} needs "text": the text of the message.`);
     return { ...(text === undefined ? {} : { text }), ...(reply_part === undefined ? {} : { reply_part }), request: parsed };
   });
   return { ...request, kind: 'parts', parts };
+}
+
+/** The key a request wrote for one the gateway reads: a message of another chat and a story are both written as "reply_to". */
+function writtenKey(key: string): string {
+  return key === 'reply_chat' || key === 'reply_story' ? 'reply_to' : key;
+}
+
+/** "reply_to" as the gateway reads it: the ID of a message, with the chat of a message elsewhere, or a story. */
+function readReply(written: WrittenRequest): PrepareRequest {
+  const { reply_to: target, ...rest } = written;
+  if (target === undefined) return rest;
+  if (typeof target === 'number') return { ...rest, reply_to: target };
+  if ('story' in target) return { ...rest, reply_story: target.story };
+  return { ...rest, reply_to: target.id, reply_chat: target.chat };
+}
+
+/**
+ * Where a message goes besides its chat, and what of the answered message it is about. A message is about one thing: a message, a
+ * story, one answer of a poll or one item of a checklist; it goes to a forum topic or to the comments of a post, not both.
+ */
+function checkRoute(request: PrepareRequest): void {
+  if (request.reply_story !== undefined) {
+    const other = (['quote', 'quote_occurrence', 'poll_option', 'checklist_item', 'topic', 'comment_on'] as const).find(key => request[key] !== undefined);
+    if (other) invalid(`request_json.${other} does not apply to a reply to a story: it answers the story itself, in the private chat with its author.`);
+  }
+  if (request.poll_option !== undefined && request.checklist_item !== undefined) {
+    invalid('request_json names "poll_option" and "checklist_item": a reply is about one answer of a poll or one item of a checklist.');
+  }
+  const about = request.poll_option !== undefined ? 'poll_option' : request.checklist_item !== undefined ? 'checklist_item' : undefined;
+  if (about !== undefined) {
+    const what = about === 'poll_option' ? 'an answer of the poll' : 'an item of the checklist';
+    // A comment without reply_to answers the post, which may be a poll or a checklist itself.
+    if (request.reply_to === undefined && request.comment_on === undefined) invalid(`request_json.${about} picks ${what} that "reply_to" names: add "reply_to" with the ID of that message.`);
+    if (request.quote !== undefined) invalid(`request_json.quote takes words of a text; a reply about ${what} quotes none. Omit "quote".`);
+  }
+  if (request.comment_on !== undefined) {
+    if (request.topic !== undefined) invalid('request_json.comment_on sends the message to the comments of a post, and "topic" names a topic of a forum. Omit one of them.');
+    if (request.reply_chat !== undefined) invalid('In the comments of a post, "reply_to" is the ID of a comment there; without it the message answers the post.');
+  }
 }
 
 export function parsePrepareRequest(json: string | undefined): PrepareRequest {
@@ -531,7 +588,7 @@ function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequ
     for (const key of ['media', 'solution_media']) if (typeof poll[key] === 'string') poll[key] = { media: poll[key] };
     if (Array.isArray(poll.answer_media)) poll.answer_media = poll.answer_media.map(item => (typeof item === 'string' ? { media: item } : item));
   }
-  const request = check(prepareSchema, raw, 'request_json', keys);
+  const request = readReply(check(prepareSchema, raw, 'request_json', keys));
   if (request.schedule && (request.schedule.at === undefined) === (request.schedule.in === undefined)) {
     invalid('request_json.schedule takes exactly one of "at" (a date-time) or "in" (a delay such as "2h").');
   }
@@ -545,8 +602,9 @@ function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequ
   const kind = request.kind ?? special[0] ?? (request.album !== undefined ? 'album' : request.media !== undefined ? 'media' : 'text');
   for (const key of keyed) if (request[key] !== undefined && key !== kind) invalid(`request_json.${key} belongs to "kind":"${key}".`);
   // The kind is known before any key is judged, so no refusal points to a key the kind does not take.
+  if (kind !== 'forward') checkRoute(request);
   // A quote is a part of the message that is answered; a forward answers none and refuses both keys by its own rule.
-  if (kind !== 'forward' && request.quote !== undefined && request.reply_to === undefined) invalid('request_json.quote is taken from the message this one answers: add "reply_to" with the ID of that message.');
+  if (kind !== 'forward' && request.quote !== undefined && request.reply_to === undefined && request.comment_on === undefined) invalid('request_json.quote is taken from the message this one answers: add "reply_to" with the ID of that message.');
   if (kind !== 'forward' && request.quote_occurrence !== undefined && request.quote === undefined) invalid('request_json.quote_occurrence picks one of several equal places of "quote". Omit it, or add "quote".');
   if ((specialKinds as readonly string[]).includes(kind)) return { ...checkSpecial(request, kind as SpecialKind), kind };
   if (kind === 'forward') return { ...checkForward(request), kind };
@@ -685,6 +743,19 @@ export interface TextPlan {
   reply_to: number | null;
   /** The part of the answered message that is quoted. The key is present only in a plan that quotes. */
   quote?: QuoteSpec;
+  /** The canonical key of the chat of the answered message, when that is another chat than this one. Present only for such a reply. */
+  reply_chat?: string;
+  /** The story of the person of this private chat that the message answers; reply_to is null then. Present only for such a reply. */
+  reply_story?: number;
+  /** The answer of the poll the reply is about: its place from 1, its option bytes in base64 and its text. Present only for such a reply. */
+  poll_option?: PollOptionTarget;
+  /** The item of the checklist the reply is about: its place from 1, its ID and its title. Present only for such a reply. */
+  checklist_item?: ChecklistItemTarget;
+  /**
+   * The comments of a channel post the message goes to: the chat is the discussion group of the channel, and root the copy of the
+   * post there, which the comments answer. Present only for a comment.
+   */
+  thread?: CommentThread;
   topic: number | null;
   silent: boolean;
   clear_draft: boolean;
@@ -701,6 +772,9 @@ export interface TextPlan {
    */
   resumes?: { intent_id: string; part: number; answered: Array<{ intent_id: string; part: number }> };
 }
+export interface PollOptionTarget { position: number; option: string; text: string }
+export interface ChecklistItemTarget { position: number; id: number; title: string }
+export interface CommentThread { channel: string; post: number; root: number }
 /** A quote as approved: the words, where they stand in the answered message in UTF-16 units, their formatting, and the message they were taken from. */
 export interface QuoteSpec {
   text: string;
@@ -833,7 +907,7 @@ export type PartPlan = TextPlan | MediaPlan | AlbumPlan;
  * Several messages and albums sent one after another to one chat, each with its own request. A part is sent only after the
  * part before it was accepted, and a part that is refused stops the parts after it.
  */
-export interface PartsPlan extends Omit<TextPlan, 'kind' | 'link_preview' | 'text' | 'entities' | 'reply_to' | 'quote'> {
+export interface PartsPlan extends Omit<TextPlan, 'kind' | 'link_preview' | 'text' | 'entities' | 'reply_to' | 'quote' | 'reply_chat' | 'reply_story' | 'poll_option' | 'checklist_item'> {
   kind: 'parts';
   /** The plan itself answers nothing: each part names what it answers. */
   reply_to: null;
@@ -949,7 +1023,11 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
   /** The poll, contact, location or dice in its approved form: two spellings of one message are one request. */
   special?: PollSpec | ContactSpec | LocationSpec | string;
   /** The source chat by its numeric key and the messages in the order of that chat. */
-  forward?: { source: string; ids: number[]; copy: boolean; drop_captions: boolean } }): string {
+  forward?: { source: string; ids: number[]; copy: boolean; drop_captions: boolean };
+  /** The chat of the answered message by its canonical key, when it is another chat than the destination. */
+  replyChat?: string;
+  /** The channel and the post whose comments the message goes to; `chat` is then the discussion group. */
+  commentOn?: { channel: string; post: number } }): string {
   const r = input.request;
   return sha256Hex(canonicalJson({
     contract: SEND_CONTRACT, kind: r.kind ?? specialKinds.find(key => r[key] !== undefined) ?? (r.forward !== undefined ? 'forward' : r.album !== undefined ? 'album' : r.media !== undefined ? 'media' : 'text'), account: input.account, telegram_user_id: input.telegramUserId, chat: input.chat,
@@ -957,6 +1035,8 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
     preview_position: r.preview_position ?? null, reply_to: r.reply_to ?? null, topic: r.topic ?? null, silent: r.silent === true,
     // Present only for a request that quotes, so the fingerprint of every other request is what it was.
     quote: r.quote === undefined ? undefined : { text: r.quote.trim(), occurrence: r.quote_occurrence ?? null },
+    // Each route is present only when the request takes it, for the same reason.
+    reply_chat: input.replyChat, reply_story: r.reply_story, poll_option: r.poll_option, checklist_item: r.checklist_item, comment_on: input.commentOn,
     clear_draft: r.clear_draft === true, verify: r.verify ?? 'required',
     // Present only for a request that names a sender, so the fingerprint of every other request is what it was. The spelling is
     // read the way the sender is looked up: without "@", in any case, and a bare channel ID as its canonical key.

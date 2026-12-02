@@ -14,9 +14,14 @@ import { cardUrls, httpUrl } from '../../services/webPreview.js';
 
 const gw = makeTestGateway();
 const channel = rawChannel(500, { username: 'fixture_channel' });
-/** A group where Telegram offers the account the fixture channel as a sender, and the messages written there. */
+/**
+ * A group where Telegram offers the account the fixture channel as a sender, and the messages written there. It is the discussion group
+ * of the channel: post 42 has its copy there, which the comments of the post answer.
+ */
 const group = rawChannel(700, { username: 'fixture_group', title: 'Fixture Group', megagroup: true, broadcast: false });
-const groupPosts = new Map<number, Record<string, unknown>>();
+const DISCUSSED = 42;
+const ROOT = 4200;
+const groupPosts = new Map<number, Record<string, unknown>>([[ROOT, rawMessage(700, ROOT, { message: 'Original fixture post', fwdFrom: { date: 1, savedFromMsgId: DISCUSSED } })]]);
 const posts = new Map([[42, rawMessage(500, 42, { post: true, message: 'Original fixture post' })],
   [41, rawMessage(500, 41, { post: true, message: '  Read our channel 👩‍💻  ', entities: [
     new Api.MessageEntityTextUrl({ offset: 11, length: 7, url: 'https://t.me/fixture_old' }),
@@ -69,6 +74,10 @@ gw.tg.on('channels.GetMessages', req => {
   return { chats: [String(req.channel?.channelId) === '700' ? group : channel],
     messages: req.id.filter((item: { id: number }) => held.has(item.id)).map((item: { id: number }) => held.get(item.id)) };
 });
+gw.tg.on('messages.GetDiscussionMessage', req => {
+  if (req.msgId !== DISCUSSED) throw new GatewayError('MESSAGE_NOT_FOUND', 'Telegram answered MSG_ID_INVALID.', { telegramCode: 'MSG_ID_INVALID' });
+  return { messages: [groupPosts.get(ROOT)], chats: [group, channel], users: [] };
+});
 gw.tg.on('channels.GetSendAs', () => ({ className: 'channels.SendAsPeers', chats: [channel], users: [],
   peers: [new Api.SendAsPeer({ peer: new Api.PeerUser({ userId: bigInt(1001) }) }), new Api.SendAsPeer({ peer: new Api.PeerChannel({ channelId: bigInt(500) }) })] }));
 gw.tg.on('channels.GetParticipant', () => ({ participant: { className: 'ChannelParticipantCreator' } }));
@@ -82,9 +91,9 @@ gw.tg.on('messages.GetWebPagePreview', req => ({ media: automaticFixtureCard(req
  * The reply header Telegram stores for a request. A quote comes back only when the answered post holds the quoted words at the place
  * the request names: Telegram refuses any other quote.
  */
-function replyHeader(replyTo: { replyToMsgId: number; quoteText?: string; quoteOffset?: number; quoteEntities?: unknown } | undefined): { replyTo?: Record<string, unknown> } {
+function replyHeader(replyTo: { replyToMsgId: number; topMsgId?: number; quoteText?: string; quoteOffset?: number; quoteEntities?: unknown } | undefined): { replyTo?: Record<string, unknown> } {
   if (!replyTo) return {};
-  if (replyTo.quoteText === undefined) return { replyTo: { className: 'MessageReplyHeader', replyToMsgId: replyTo.replyToMsgId } };
+  if (replyTo.quoteText === undefined) return { replyTo: { className: 'MessageReplyHeader', replyToMsgId: replyTo.replyToMsgId, ...(replyTo.topMsgId ? { replyToTopId: replyTo.topMsgId } : {}) } };
   const answered = String((posts.get(replyTo.replyToMsgId) as { message?: string } | undefined)?.message ?? '');
   const at = replyTo.quoteOffset ?? 0;
   if (answered.slice(at, at + replyTo.quoteText.length) !== replyTo.quoteText) throw new GatewayError('TELEGRAM_ERROR', 'Telegram answered QUOTE_TEXT_INVALID.', { telegramCode: 'QUOTE_TEXT_INVALID' });
@@ -108,7 +117,7 @@ gw.tg.on('messages.SendMessage', req => {
   }
   // In the group the author is the account, or the channel the request names.
   if (String(req.peer?.channelId) === '700') {
-    const id = 600 + groupPosts.size;
+    const id = 599 + groupPosts.size;
     const stored = rawMessage(700, id, { out: true, message: req.message, entities: req.entities, silent: req.silent, ...replyHeader(req.replyTo),
       fromId: req.sendAs ? new Api.PeerChannel({ channelId: bigInt(req.sendAs.channelId) }) : new Api.PeerUser({ userId: bigInt(1001) }) });
     groupPosts.set(id, stored);

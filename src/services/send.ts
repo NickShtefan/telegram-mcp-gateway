@@ -25,7 +25,9 @@ import { checkSpans, coverageEntities, describeEntity, entityOf, isAutomatic, ty
 import { allowsCaption, heldMedia, mediaDifferences, named, PART_BYTES, uploadedMedia, uploadMinutes, uploadParts, type HeldCompanions, type StoredCompanions } from './sendMedia.js';
 import { forwardDifferences, forwardHint, sourceMessage, type ForwardedMessage, type SourceMessage } from './sendForward.js';
 import { quoteDifferences, quoteHint, sourceDigest } from './sendQuote.js';
-import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan } from './sendPayload.js';
+import { discussionRoot } from './comments.js';
+import { sameChecklistItem, samePollOption } from './sendRoute.js';
+import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
 import { assertOpens, checkSpecial, listedDice, pollFilePlaces, pollFileProblem, specialDifferences, specialHint, specialMedia, storedId, uploadTimeProblem, type PollFileIds, type PollFiles, type SpecialLimits } from './sendSpecial.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
 import type { WriteService } from './write.js';
@@ -108,6 +110,12 @@ function manualEntities(entities: Api.TypeMessageEntity[] | undefined): Api.Type
 }
 
 type Delivered = Api.Message & { invertMedia?: boolean; silent?: boolean };
+/** Where a plan leads besides its chat. A plan of several parts carries only the comments its parts go to. */
+type RouteFields = Partial<Pick<TextPlan, 'reply_chat' | 'reply_story' | 'poll_option' | 'checklist_item' | 'thread'>>;
+/** The route fields of any plan. */
+function routeOf(plan: SendPlan): RouteFields {
+  return plan;
+}
 /** A plan that becomes exactly one message the gateway writes. */
 type SinglePlan = Exclude<SendPlan, AlbumPlan | ForwardPlan | PartsPlan | DraftPlan>;
 /** A plan that is one request to Telegram. A plan of several parts is one such plan per part. */
@@ -127,6 +135,8 @@ export interface AccountFacts {
   /** The configuration of the account, from whichever check read it first. */
   app?: Api.help.TypeAppConfig;
   topic?: boolean;
+  /** The comments of the post the parts go to were checked. */
+  thread?: boolean;
   /** The messages of the chat the parts answer, and what one reading found of them. */
   targets?: number[];
   found?: Pick<HistoryPage, 'messages' | 'raw'>;
@@ -330,12 +340,26 @@ export function planDifferences(plan: SinglePlan, message: Delivered, namespace:
 }
 
 /** Where and how a message arrived: its reply target, topic, sender, notification and date. The same for a message the gateway wrote and for a forward. */
-function deliveryDifferences(plan: Pick<SendPlan, 'chat' | 'reply_to' | 'quote' | 'topic' | 'telegram_user_id' | 'silent' | 'schedule_at' | 'send_as'>, message: Delivered, namespace: 'published' | 'scheduled'): string[] {
+function deliveryDifferences(plan: Pick<SendPlan, 'chat' | 'reply_to' | 'quote' | 'topic' | 'telegram_user_id' | 'silent' | 'schedule_at' | 'send_as'> & RouteFields, message: Delivered, namespace: 'published' | 'scheduled'): string[] {
   const diff: string[] = [];
   const reply = message.replyTo?.className === 'MessageReplyHeader' ? message.replyTo : undefined;
-  if (plan.reply_to !== null && reply?.replyToMsgId !== plan.reply_to) diff.push('reply_to');
+  if (plan.reply_story !== undefined) {
+    // A reply to a story names the story and the person who posted it, who is the person of this chat.
+    const header = message.replyTo as Api.TypeMessageReplyHeader | undefined;
+    const story = header?.className === 'MessageReplyStoryHeader' ? header : undefined;
+    if (!story || story.storyId !== plan.reply_story || peerKeyOfPeer(story.peer) !== plan.chat) diff.push('reply_to');
+  } else if (plan.reply_to !== null && reply?.replyToMsgId !== plan.reply_to) diff.push('reply_to');
+  // The answered message is in the chat the plan names: Telegram names another chat only for a reply to a message there.
+  else if (plan.reply_to !== null && (reply?.replyToPeerId ? peerKeyOfPeer(reply.replyToPeerId) : plan.chat) !== (plan.reply_chat ?? plan.chat)) diff.push('reply_to');
   // A reply the gateway wrote quotes what was approved and nothing else. A forward keeps whatever reply header its source has.
   else if (plan.reply_to !== null) diff.push(...quoteDifferences(plan.quote, reply, (plan.quote?.entities ?? []).map(entityOf)));
+  if (plan.reply_to !== null) {
+    // A reply is about the answer or the item that was approved, or about none.
+    if ((reply?.pollOption?.length ? Buffer.from(reply.pollOption).toString('base64') : null) !== (plan.poll_option?.option ?? null)) diff.push('poll_option');
+    if ((reply?.todoItemId ?? null) !== (plan.checklist_item?.id ?? null)) diff.push('checklist_item');
+    // A comment that answers another comment stands in the thread of the post.
+    if (plan.thread && plan.reply_to !== plan.thread.root && reply?.replyToTopId !== plan.thread.root) diff.push('thread');
+  }
   // A message is in a topic only when Telegram marks the reply header as a forum topic.
   if (plan.topic !== null && (reply?.forumTopic !== true || (reply.replyToTopId ?? reply.replyToMsgId) !== plan.topic)) diff.push('topic');
   if (plan.reply_to === null && plan.topic === null && reply?.replyToMsgId !== undefined) diff.push('reply_to');
@@ -426,6 +450,48 @@ export class SendService {
       return true;
     } catch {
       return false;
+    }
+  }
+
+  /** A chat this profile may read, from the cache of the account. */
+  readableChat(userId: string, account: string, key: string): EntityRecord {
+    return this.deps.chat(userId, account, key, 'read');
+  }
+
+  /** Whether story `id` of the person of this private chat is there for the account. */
+  async storyExists(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord, id: number): Promise<boolean> {
+    const found = await this.deps.tg.invoke(plan.account, new Api.stories.GetStoriesByID({ peer: toInputPeer(chat), id: [id] }), { expectedTelegramUserId: plan.telegram_user_id });
+    return found.stories.some(story => story.className === 'StoryItem' && story.id === id);
+  }
+
+  /**
+   * The chats a plan reads besides its own, under the read rights of the profile: the chat of the answered message and the channel
+   * whose post the comments belong to. Returns the chat of the answered message, or null.
+   */
+  private routeChats(userId: string, plan: SendPlan): EntityRecord | null {
+    const route = routeOf(plan);
+    if (route.thread) this.deps.chat(userId, plan.account, route.thread.channel, 'read');
+    return route.reply_chat === undefined ? null : this.deps.chat(userId, plan.account, route.reply_chat, 'read');
+  }
+
+  /**
+   * The post still has its comments in the discussion group the plan was approved for, in the same thread. Read again at confirmation:
+   * a channel may link another group, or none, after the preview, and a deleted post takes its thread with it.
+   */
+  async assertThread(userId: string, plan: Pick<SendPlan, 'account' | 'telegram_user_id' | 'chat'> & RouteFields): Promise<void> {
+    const thread = plan.thread;
+    if (!thread) return;
+    const channel = this.deps.chat(userId, plan.account, thread.channel, 'read');
+    let result: unknown;
+    try {
+      result = await this.deps.tg.invoke(plan.account, new Api.messages.GetDiscussionMessage({ peer: toInputPeer(channel), msgId: thread.post }), { expectedTelegramUserId: plan.telegram_user_id });
+    } catch (err) {
+      if (isGatewayError(err, 'MESSAGE_NOT_FOUND')) throw new GatewayError('MESSAGE_NOT_FOUND', `Post ${thread.post} was deleted, or its comments were closed, after the preview. Nothing was sent.`);
+      throw err;
+    }
+    const root = discussionRoot(result, thread.post);
+    if (!root || root.key !== plan.chat || root.id !== thread.root) {
+      throw new GatewayError('EDIT_CONFLICT', `The comments of post ${thread.post} are no longer where the preview showed them: the channel changed its discussion group. Prepare the request again.`);
     }
   }
 
@@ -656,24 +722,39 @@ export class SendService {
    * `known` are limits of the account the caller has just read: they are not asked for again.
    */
   async preflight(userId: string, plan: SendPlan, phase: 'prepare' | 'submit', known?: SpecialLimits, app?: Api.help.TypeAppConfig, facts?: AccountFacts): Promise<EntityRecord> {
-    const access = (): EntityRecord => (plan.kind === 'draft' ? this.assertDraftAccess(userId, plan) : this.assertAccess(userId, plan));
+    const access = (): EntityRecord => {
+      const own = plan.kind === 'draft' ? this.assertDraftAccess(userId, plan) : this.assertAccess(userId, plan);
+      this.routeChats(userId, plan);
+      return own;
+    };
     let chat = access();
+    // At confirmation the comments of the post are looked up again: once for all parts that go there.
+    if (phase === 'submit' && !facts?.thread) {
+      await this.assertThread(userId, { ...plan, ...routeOf(plan) });
+      if (facts) facts.thread = true;
+    }
     if (plan.kind === 'parts') {
       // Every part is checked as the plan it is sent as. What the checks read of the account and the chat is read once.
-      const shared: AccountFacts = { ...facts, quoted: quotedBy(plan) };
+      const shared: AccountFacts = { ...facts, quoted: quotedBy(plan), thread: true };
       chat = await this.assertWhole(userId, plan, shared);
       for (const [index, part] of plan.parts.entries()) chat = await inPart(index, () => this.preflight(userId, part, phase, undefined, app, shared));
       if (phase === 'submit') await this.assertAnswered(userId, plan);
       return chat;
     }
-    // A quote is read from the chat: without the right to read it, declining the read-back does not help.
-    if (plan.quote && !this.canVerify(userId, plan)) {
+    // A quote is read from the chat: without the right to read it, declining the read-back does not help. A quote of a message of
+    // another chat is read there, under the rights the access check above asked for.
+    if (plan.quote && routeOf(plan).reply_chat === undefined && !this.canVerify(userId, plan)) {
       throw new GatewayError('ACCESS_DENIED', 'The reply quotes a message of this chat, and this profile cannot read the chat. Prepare the request again without "quote".');
     }
     if (plan.kind !== 'draft') this.assertVerifiable(userId, plan);
     this.checkSchedule(plan, phase);
     // At preparation the quote was taken from the message a moment ago; at confirmation the message is read again.
     if (phase === 'submit') await this.assertQuote(userId, plan, facts?.quoted);
+    // A story expires: it is looked up again at confirmation, where the profile may read this chat.
+    const story = routeOf(plan).reply_story;
+    if (phase === 'submit' && story !== undefined && this.canVerify(userId, plan) && !await this.storyExists(plan, chat, story)) {
+      throw new GatewayError('MESSAGE_NOT_FOUND', `Story ${story}, which the reply answers, is no longer there: it expired or was deleted. Nothing was sent.`);
+    }
     const messages = planMessages(plan);
     for (const message of messages) checkSpans(message.text, message.entities);
     await this.assertPosts(plan, chat, facts);
@@ -797,13 +878,21 @@ export class SendService {
     }
   }
 
-  private replyTo(plan: SendPlan): Api.InputReplyToMessage | undefined {
+  /** What the message answers and where it stands, as Telegram takes it. The chats it names are taken under the rights of `userId`. */
+  private replyTo(plan: Exclude<SendPlan, PartsPlan>, userId: string): Api.TypeInputReplyTo | undefined {
+    // The story is one of the person of this private chat.
+    if (plan.reply_story !== undefined) return new Api.InputReplyToStory({ peer: toInputPeer(this.deps.chat(userId, plan.account, plan.chat, 'write')), storyId: plan.reply_story });
     if (plan.reply_to === null) return plan.topic !== null ? new Api.InputReplyToMessage({ replyToMsgId: plan.topic }) : undefined;
     const quote = plan.quote;
     const ranges = quote ? this.entities(plan.account, quote.entities) : [];
-    return new Api.InputReplyToMessage({ replyToMsgId: plan.reply_to, topMsgId: plan.topic ?? undefined,
+    // A comment that answers another comment names the thread it stands in; one that answers the post needs no more.
+    const thread = plan.thread && plan.reply_to !== plan.thread.root ? plan.thread.root : undefined;
+    return new Api.InputReplyToMessage({ replyToMsgId: plan.reply_to, topMsgId: plan.topic ?? thread,
+      ...(plan.reply_chat !== undefined ? { replyToPeerId: toInputPeer(this.deps.chat(userId, plan.account, plan.reply_chat, 'read')) } : {}),
       // The quote goes out with the place it has in the answered message: Telegram looks for it there.
-      ...(quote ? { quoteText: quote.text, quoteOffset: quote.offset, quoteEntities: ranges.length ? ranges : undefined } : {}) });
+      ...(quote ? { quoteText: quote.text, quoteOffset: quote.offset, quoteEntities: ranges.length ? ranges : undefined } : {}),
+      ...(plan.poll_option ? { pollOption: Buffer.from(plan.poll_option.option, 'base64') } : {}),
+      ...(plan.checklist_item ? { todoItemId: plan.checklist_item.id } : {}) });
   }
 
   /** The configuration of the sending account and the longest quote it allows, in characters. The configuration is handed on to the checks that follow. */
@@ -817,26 +906,33 @@ export class SendService {
    * profile: a message that was edited or deleted since the preview is not the one whose words were approved.
    */
   private async assertQuote(userId: string, plan: SendPlan, shared?: QuotedSources): Promise<void> {
-    if (!plan.quote || plan.reply_to === null) return;
-    const chat = this.deps.chat(userId, plan.account, plan.chat, 'read');
+    const route = routeOf(plan);
+    if (plan.reply_to === null || !(plan.quote || route.reply_chat !== undefined || route.poll_option || route.checklist_item)) return;
+    // The answered message is read where it is: in this chat, or in the chat the reply names.
+    const key = route.reply_chat ?? plan.chat;
+    const chat = this.deps.chat(userId, plan.account, key, 'read');
     // The parts of one request that quote are checked against one reading of the messages they quote.
     const read = shared?.read ?? (await this.messagesById(plan.account, chat, shared?.ids ?? [plan.reply_to], { expectedTelegramUserId: plan.telegram_user_id })).raw as Delivered[];
     if (shared) shared.read = read;
     // Access may have been revoked while the read was in flight: nothing of the message is used afterwards.
-    this.deps.chat(userId, plan.account, plan.chat, 'read');
+    this.deps.chat(userId, plan.account, key, 'read');
     const source = read.find(message => message.className === 'Message' && message.id === plan.reply_to);
-    if (!source) throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${plan.reply_to}, which the reply quotes, no longer exists. Prepare the request again without the quote, or answer another message.`);
-    if (sourceDigest(source) !== plan.quote.source_sha256) {
+    const takes = plan.quote ? 'quotes' : route.poll_option ? 'is about an answer of' : route.checklist_item ? 'is about an item of' : 'answers';
+    if (!source) throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${plan.reply_to}, which the reply ${takes}, no longer exists. Prepare the request again, or answer another message.`);
+    if (plan.quote && sourceDigest(source) !== plan.quote.source_sha256) {
       throw new GatewayError('EDIT_CONFLICT', `Message ${plan.reply_to}, which the reply quotes, changed since the preview. Prepare the request again.`);
+    }
+    if ((route.poll_option && !samePollOption(source, route.poll_option)) || (route.checklist_item && !sameChecklistItem(source, route.checklist_item))) {
+      throw new GatewayError('EDIT_CONFLICT', `The ${route.poll_option ? 'answer of the poll' : 'item of the checklist'} the reply is about changed in message ${plan.reply_to} since the preview. Prepare the request again.`);
     }
   }
 
-  private request(plan: SinglePlan, chat: EntityRecord, randomId: string, file?: Api.TypeInputFile, pollFiles?: PollFiles, companions?: HeldCompanions): Api.messages.SendMessage | Api.messages.SendMedia {
+  private request(userId: string, plan: SinglePlan, chat: EntityRecord, randomId: string, file?: Api.TypeInputFile, pollFiles?: PollFiles, companions?: HeldCompanions): Api.messages.SendMessage | Api.messages.SendMedia {
     if (!['text', 'media', 'poll', 'contact', 'location', 'dice'].includes(plan.kind)) throw new GatewayError('INVALID_ARGUMENT', `A plan of kind ${plan.kind} is not sent as a message.`);
     const entities = this.entities(plan.account, plan.entities);
     const common = {
       peer: toInputPeer(chat), message: plan.text, randomId: bigInt(randomId), entities: entities.length ? entities : undefined,
-      silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined, replyTo: this.replyTo(plan), scheduleDate: plan.schedule_at ?? undefined,
+      silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined, replyTo: this.replyTo(plan, userId), scheduleDate: plan.schedule_at ?? undefined,
     };
     if (plan.kind === 'media') {
       return new Api.messages.SendMedia({ ...common, media: uploadedMedia(plan.media, file!, companions), invertMedia: plan.caption_above || undefined });
@@ -871,7 +967,7 @@ export class SendService {
       });
     }
     const attachments = planAttachments(plan);
-    if (plan.kind !== 'media' && plan.kind !== 'album' && attachments.length === 0) return this.request(plan, chat, steps[0]!.randomId);
+    if (plan.kind !== 'media' && plan.kind !== 'album' && attachments.length === 0) return this.request(intent.userId, plan, chat, steps[0]!.randomId);
     const meter: UploadMeter = shared ?? { uploaded: 0, total: attachments.reduce((parts, file) => parts + Math.ceil(file.bytes / PART_BYTES), 0), first: steps[0]! };
     /** The step that carries the progress of the upload is the first step of this request. */
     const counts = meter.first === steps[0];
@@ -928,7 +1024,7 @@ export class SendService {
     if (plan.kind === 'media') {
       const second = await companions(plan.media, '');
       if (second) journal(0, { companions: second.ids });
-      return this.request(plan, chat, steps[0]!.randomId, await this.upload(intent, plan, plan.media, onPart), undefined, second?.held);
+      return this.request(intent.userId, plan, chat, steps[0]!.randomId, await this.upload(intent, plan, plan.media, onPart), undefined, second?.held);
     }
     if (plan.kind === 'poll') {
       const files: PollFiles = { answers: [] };
@@ -940,7 +1036,7 @@ export class SendService {
         else { files.solution = kept.input; if (kept.id) ids.solution = kept.id; }
       }
       journal(0, { poll_files: ids });
-      return this.request(plan, chat, steps[0]!.randomId, undefined, files);
+      return this.request(intent.userId, plan, chat, steps[0]!.randomId, undefined, files);
     }
     if (plan.kind !== 'album') throw new GatewayError('UNAVAILABLE', 'This kind of message takes no file.');
     const held: Api.TypeInputMedia[] = [];
@@ -950,7 +1046,7 @@ export class SendService {
       held.push((await hold(item.media, `Item ${index + 1}`, second?.held)).input);
     }
     return new Api.messages.SendMultiMedia({
-      peer: toInputPeer(chat), silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined, replyTo: this.replyTo(plan),
+      peer: toInputPeer(chat), silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined, replyTo: this.replyTo(plan, intent.userId),
       scheduleDate: plan.schedule_at ?? undefined, invertMedia: plan.caption_above || undefined,
       multiMedia: plan.items.map((item, index) => {
         const entities = this.entities(plan.account, item.entities);
@@ -1165,7 +1261,9 @@ export class SendService {
           if (plan.send_as !== undefined) this.assertWriteAs(intent.userId, plan.account, plan.send_as);
           // A forward reads its source to the last moment under the rights of the profile, and so does a reply that quotes.
           if (plan.kind === 'forward') this.sourceOf(intent.userId, plan);
-          if (plan.quote) this.deps.chat(intent.userId, plan.account, plan.chat, 'read');
+          if (plan.quote) this.deps.chat(intent.userId, plan.account, plan.reply_chat ?? plan.chat, 'read');
+          // So do the chat of a message elsewhere that the reply answers and the channel whose post the comments belong to.
+          this.routeChats(intent.userId, plan);
           this.checkSchedule(plan, 'submit');
           // The upload of its files took time: a poll whose closing date came too near meanwhile is not sent.
           if (plan.kind === 'poll') assertOpens(plan, Math.floor(this.deps.now() / 1000));
@@ -1224,8 +1322,9 @@ export class SendService {
     try {
       const chat = await this.preflight(intent.userId, plan, 'submit');
       request = await this.build(intent, plan, chat, steps);
-      // The upload of files took time: the answered message is read once more, so that an edit made meanwhile is not quoted.
-      if (plan.quote && planAttachments(plan).length) await this.assertQuote(intent.userId, plan);
+      // The upload of files took time: the answered message is read once more, so that an edit made meanwhile is not quoted, and an
+      // answer or an item that changed meanwhile is not answered. assertQuote reads only for a reply that takes something from it.
+      if (planAttachments(plan).length) await this.assertQuote(intent.userId, plan);
       if (planAttachments(plan).length) await this.assertAnswered(intent.userId, plan);
       // Last moment to stop: the next line opens the submission.
       this.assertNotCancelled(intent.id);
@@ -1461,7 +1560,7 @@ export class SendService {
         if (!read.has(answered)) read.set(answered, await this.unanswerable(intent.userId, target.plan, `Part ${answered + 1}, which this part answers,`, target.members));
         problem = read.get(answered);
         sentAs = { ...part, reply_to: target.members[0]!.messageId };
-        (requests[index] as { replyTo?: Api.TypeInputReplyTo }).replyTo = this.replyTo(sentAs);
+        (requests[index] as { replyTo?: Api.TypeInputReplyTo }).replyTo = this.replyTo(sentAs, intent.userId);
       }
       try { ownerStop(); } catch (err) { problem = err; }
       // A part after the first waits for a busy minute of the account queue: a plan is not cut in two for it.

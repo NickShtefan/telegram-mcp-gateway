@@ -26,6 +26,7 @@ import { bytes, paginate } from './previewPages.js';
 import { breakingCharacters, describeForward, type SourceMessage, type SourceView } from './sendForward.js';
 import { blank, describeSpecial, pollFileAdvice, span, specialTexts, timedFrom } from './sendSpecial.js';
 import { locateQuote, nested, quoteTooLong, type QuoteSource } from './sendQuote.js';
+import { checklistItemOf, pollOptionOf, shownWords, threadOf, type RouteSource } from './sendRoute.js';
 import { httpUrl, readCard, sameCardUrl, type Size } from './webPreview.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
@@ -53,6 +54,13 @@ export interface PrepareInput {
   source?: { chat: EntityRecord; describe(chat: EntityRecord): string };
   /** Set for a part of a request of several parts, counted from 0: its text is written as "text" of the part. */
   part?: number;
+  /** The chat of the answered message, when the request answers a message of another chat: opened under the read rights of the profile. */
+  replyChat?: { chat: EntityRecord; label: string };
+  /**
+   * The comments of a channel post the message goes to: `chat` is then the discussion group of the channel, and `root` the copy of
+   * the post there. The channel is opened under the read rights of the profile.
+   */
+  thread?: { channel: EntityRecord; post: number; root: number; label: string };
 }
 
 /** A finalized staged file as the plan reads it. */
@@ -180,7 +188,33 @@ function quoteNotes(source: QuoteSource, id: number, quote: QuoteSpec): string[]
 }
 
 /** Said of a reply whose target this profile may not read. */
+/** The message a reply answers, as the preview names it: a comment of the thread, the post itself, or a message. */
+function targetName(plan: Pick<TextPlan, 'reply_to' | 'thread'>): string {
+  return !plan.thread ? `message ${plan.reply_to}` : plan.reply_to === plan.thread.root ? 'the post' : `comment ${plan.reply_to}`;
+}
+
+/** Where a message goes besides its chat and what it answers, for the line of options. The chats a plan names are described by `input`. */
+function routeOptions(plan: Partial<Pick<TextPlan, 'reply_to' | 'quote' | 'reply_chat' | 'reply_story' | 'poll_option' | 'checklist_item' | 'thread'>>, input: Pick<PrepareInput, 'replyChat' | 'thread'>): string[] {
+  const lines: string[] = [];
+  const { thread } = plan;
+  if (thread) lines.push(`comment on post ${thread.post} of ${input.thread?.label ?? `channel ${thread.channel}`}`);
+  if (plan.reply_story !== undefined) lines.push(`reply to story ${plan.reply_story} of this person`);
+  // A comment answers the post anyway: that is said only when the reply takes something from it.
+  const reply = plan.reply_to ?? null;
+  if (reply !== null && !(thread && reply === thread.root && !plan.quote)) {
+    const of = plan.reply_chat ? ` of ${input.replyChat?.label ?? `chat ${plan.reply_chat}`}` : '';
+    const about = plan.poll_option ? `, about answer ${plan.poll_option.position} of its poll, ${shownWords(plan.poll_option.text)}`
+      : plan.checklist_item ? `, about item ${plan.checklist_item.position} of its checklist, ${shownWords(plan.checklist_item.title)}` : '';
+    lines.push(`reply to ${targetName({ reply_to: reply, thread })}${of}${plan.quote ? ' with a quote of it' : ''}${about}`);
+  }
+  return lines;
+}
+
 const UNCHECKED_TARGET = 'The reply target was not checked: this profile cannot read the chat. Telegram refuses the send if it does not exist.';
+/** Said of a reply to a story the profile cannot check. */
+const UNCHECKED_STORY = 'The story was not checked: this profile cannot read this chat. Telegram refuses the send if the story does not exist.';
+/** Said of a reply to a message of another chat. */
+const ELSEWHERE = 'The reply answers a message of another chat: Telegram shows its author, and its attachment or the quoted words, above the reply to everyone who reads this chat, also to those who cannot open that chat.';
 /** Said of a request of several parts in a group where the account has to wait between messages. */
 const SLOW_MODE = 'This group has slow mode: Telegram makes this account wait between messages, so it is expected to refuse the second part. Send each message with a request of its own instead.';
 
@@ -319,7 +353,7 @@ export class SendPlans {
     const options = [
       ...(plan.kind === 'text' ? [plan.link_preview ? `link preview ${plan.link_preview.url} (${plan.link_preview.position}${plan.link_preview.size === 'auto' ? '' : ', ' + plan.link_preview.size})` : 'link preview off']
         : plan.kind === 'media' || plan.kind === 'album' ? [plan.caption_above ? 'caption above the attachment' : 'caption below the attachment'] : []),
-      ...(plan.reply_to !== null ? [`reply to message ${plan.reply_to}${plan.quote ? ' with a quote of it' : ''}`] : []), ...(plan.topic !== null ? [`forum topic ${plan.topic}`] : []),
+      ...routeOptions(plan, input), ...(plan.topic !== null ? [`forum topic ${plan.topic}`] : []),
       ...(plan.silent ? ['silent'] : []), ...(plan.clear_draft ? ['clears the chat draft'] : []),
       ...(plan.verify === 'receipt_only' ? ['no read-back (receipt only)'] : []),
     ];
@@ -429,14 +463,14 @@ export class SendPlans {
     /** The end of the line that opens a text, and the text under it. */
     const body = (what: string, message: { text: string; entities: Span[] }): string => (message.text === '' ? `no ${what} ---`
       : `${what} of ${[...message.text].length} characters, ${message.entities.length ? `${message.entities.length} formatted ranges shown as HTML tags` : 'no formatting'} ---\n${html(message)}`);
-    const options = [...(plan.topic !== null ? [`forum topic ${plan.topic}`] : []), ...(plan.silent ? ['silent'] : []), ...(plan.clear_draft ? ['clears the chat draft'] : []),
+    const options = [...routeOptions(plan, input), ...(plan.topic !== null ? [`forum topic ${plan.topic}`] : []), ...(plan.silent ? ['silent'] : []), ...(plan.clear_draft ? ['clears the chat draft'] : []),
       ...(plan.verify === 'receipt_only' ? ['no read-back (receipt only)'] : [])];
     const sections: string[] = [];
     for (const [index, part] of plan.parts.entries()) {
       const opens = `--- ${mark} part ${index + 1}`;
       const { notes, quoted } = planned[index]!;
       const answered = plan.answers[index] ?? null;
-      const answers = answered !== null ? `; answers part ${answered + 1}` : part.reply_to !== null ? `; answers message ${part.reply_to}${part.quote ? ' with a quote of it' : ''}` : '';
+      const answers = answered !== null ? `; answers part ${answered + 1}` : part.reply_to !== null ? `; answers ${targetName(part)}${part.quote ? ' with a quote of it' : ''}` : '';
       const captions = planMessages(part).some(message => message.text !== '');
       const placed = part.kind !== 'text' && captions ? `; caption ${part.caption_above ? 'above' : 'below'} the attachment` : '';
       const card = part.kind !== 'text' || !part.link_preview ? 'off'
@@ -750,6 +784,8 @@ export class SendPlans {
       ...(request.kind === 'media' ? { file: fileOf(0) } : {}),
       ...(request.kind === 'forward' ? { forward: { source: this.source(input).chat.peerKey, ids: [...request.forward!.ids].sort((a, b) => a - b),
         copy: request.forward!.as === 'copy', drop_captions: request.forward!.drop_captions === true } } : {}),
+      ...(input.replyChat ? { replyChat: input.replyChat.chat.peerKey } : {}),
+      ...(input.thread ? { commentOn: { channel: input.thread.channel.peerKey, post: input.thread.post } } : {}),
       ...(request.kind === 'album' ? { album: drafts.map((draft, index) => ({ file: fileOf(index), text: draft.text, entities: draft.spans })) } : {}) });
   }
 
@@ -802,7 +838,11 @@ export class SendPlans {
     const sender = request.send_as === undefined ? undefined : await this.senderOf(input, telegramUserId, known!);
     const common = {
       contract: SEND_CONTRACT, account: input.accountId, telegram_user_id: telegramUserId, chat: chat.peerKey, ...(sender ? { send_as: sender.peerKey } : {}),
-      reply_to: request.reply_to ?? null, topic: request.topic ?? null,
+      // A comment without reply_to answers the post. A part that answers an earlier part is sent as an answer to that one instead.
+      reply_to: request.reply_to ?? input.thread?.root ?? null, topic: request.topic ?? null,
+      ...(input.replyChat ? { reply_chat: input.replyChat.chat.peerKey } : {}),
+      ...(request.reply_story !== undefined ? { reply_story: request.reply_story } : {}),
+      ...(input.thread ? { thread: { channel: input.thread.channel.peerKey, post: input.thread.post, root: input.thread.root } } : {}),
       silent: request.silent === true, clear_draft: request.clear_draft === true,
       schedule_at: request.schedule ? resolveSchedule(request.schedule, this.deps.now()) : null,
       verify: request.verify ?? 'required', max_stars: 0,
@@ -872,18 +912,41 @@ export class SendPlans {
     let quoted: { from: number; total: number } | undefined;
     /** The configuration of the account, when a check before the others has read it. */
     let app: Api.help.TypeAppConfig | undefined;
+    if (plan.reply_story !== undefined) {
+      // A story is answered in the private chat with the person who posted it.
+      if (!privateChat) invalid('A reply to a story goes to the private chat with the person who posted it: "chat" names that person.');
+      if (!send.canVerify(input.userId, plan)) notes.push(UNCHECKED_STORY);
+      else if (!await send.storyExists(plan, chat, plan.reply_story)) {
+        throw new GatewayError('MESSAGE_NOT_FOUND', `Story ${plan.reply_story} of this person was not found: it expired or was deleted, it is hidden from this account, or the ID is wrong.`);
+      }
+    }
     if (plan.reply_to !== null) {
-      if (send.canVerify(input.userId, plan)) {
-        // Existence only, unless the reply quotes: the text of the target is not shown here otherwise.
+      // The answered message is read where it is: in this chat, or in the chat the reply names.
+      const where = input.replyChat?.chat ?? chat;
+      const readable = () => send.canVerify(input.userId, { account: plan.account, chat: where.peerKey });
+      const about = request.poll_option !== undefined ? 'poll_option' : request.checklist_item !== undefined ? 'checklist_item' : undefined;
+      // The post a comment answers was found a moment ago: it is read again only for what the reply takes from it.
+      const known = plan.thread !== undefined && plan.reply_to === plan.thread.root && request.quote === undefined && about === undefined;
+      if (known) { /* nothing more to read */ } else if (readable()) {
+        // Existence only, unless the reply takes something from the message: its text is not shown here otherwise.
         // The messages the parts of one request answer are read together.
-        const found = facts?.found ?? await send.messagesById(plan.account, chat, facts?.targets ?? [plan.reply_to], { expectedTelegramUserId: telegramUserId });
+        const found = facts?.found ?? await send.messagesById(plan.account, where, facts?.targets ?? [plan.reply_to], { expectedTelegramUserId: telegramUserId });
         if (facts) facts.found = found;
-        if (!found.messages.some(message => message.id === plan.reply_to)) throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${plan.reply_to} was not found in this chat: it was deleted or the ID is wrong.`);
+        const elsewhere = input.replyChat ? ` in ${input.replyChat.label}` : ' in this chat';
+        if (!found.messages.some(message => message.id === plan.reply_to)) throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${plan.reply_to} was not found${elsewhere}: it was deleted or the ID is wrong.`);
+        const source = (found.raw as Array<QuoteSource & RouteSource>).find(message => message.id === plan.reply_to) ?? {};
+        // The right to read may have been taken back while the message was read: nothing of it is used afterwards.
+        if (!readable()) {
+          throw new GatewayError('ACCESS_DENIED', !input.replyChat && request.quote !== undefined ? 'This profile can no longer read this chat, so it cannot quote from it.'
+            : 'This profile can no longer read the chat of the answered message.');
+        }
+        if (plan.thread && plan.reply_to !== plan.thread.root && threadOf(source) !== plan.thread.root) {
+          invalid(`Message ${plan.reply_to} is not a comment of post ${plan.thread.post}. Omit "reply_to" to answer the post, or give the ID of one of its comments.`);
+        }
+        if (request.poll_option !== undefined) plan.poll_option = pollOptionOf(source, request.poll_option);
+        if (request.checklist_item !== undefined) plan.checklist_item = checklistItemOf(source, request.checklist_item);
         if (request.quote !== undefined) {
           // The words are taken from the message itself, with the place and the formatting they have there.
-          const source = (found.raw as Array<QuoteSource & { id?: number }>).find(message => message.id === plan.reply_to) ?? {};
-          // The right to read may have been taken back while the message was read: nothing of it is used afterwards.
-          if (!send.canVerify(input.userId, plan)) throw new GatewayError('ACCESS_DENIED', 'This profile can no longer read this chat, so it cannot quote from it.');
           const located = locateQuote(source, plan.reply_to, request.quote, request.quote_occurrence);
           // The limit is read once the words are found: a quote that is refused for another reason costs no reading. The same reading serves the checks that follow.
           const account = await send.quoteLimit(plan, facts?.app);
@@ -899,11 +962,18 @@ export class SendPlans {
           const breaking = breakingCharacters(located.quote.text);
           if (breaking) notes.push(`The quoted words hold characters that break or reorder a line; they are kept as written: ${breaking}.`);
         }
+        const words = plan.poll_option?.text ?? plan.checklist_item?.title;
+        const hidden = words === undefined ? null : describeHidden(words);
+        if (hidden) notes.push(`In the ${plan.poll_option ? 'answer of the poll' : 'item of the checklist'}: ${hidden}`);
       } else {
         // A profile that may only write to this chat learns nothing about its messages, not even whether an ID exists.
+        if (input.replyChat) throw new GatewayError('ACCESS_DENIED', 'This profile cannot read the chat of the answered message, so it cannot answer a message there.');
         if (request.quote !== undefined) invalid('A quote is taken from the answered message itself, and this profile cannot read this chat. Omit "quote".');
+        if (about) invalid(`${about} is read from the answered message itself, and this profile cannot read this chat. Omit "${about}".`);
         notes.push(UNCHECKED_TARGET);
       }
+      // Telegram shows a message of another chat above the reply to everyone in this one.
+      if (input.replyChat) notes.push(ELSEWHERE);
     }
     await send.preflight(input.userId, plan, 'prepare', listed?.limits, app, known);
 
@@ -917,7 +987,7 @@ export class SendPlans {
     if (input.content !== undefined && input.content !== '') invalid('A request of several parts carries its texts in the parts. Omit content and write each text as "text" of its part.');
     const shared = { ...(request.topic === undefined ? {} : { topic: request.topic }), ...(request.silent === undefined ? {} : { silent: request.silent }),
       ...(request.clear_draft === undefined ? {} : { clear_draft: request.clear_draft }), ...(request.verify === undefined ? {} : { verify: request.verify }),
-      ...(request.send_as === undefined ? {} : { send_as: request.send_as }) };
+      ...(request.send_as === undefined ? {} : { send_as: request.send_as }), ...(request.comment_on === undefined ? {} : { comment_on: request.comment_on }) };
     return request.parts!.map((part, index) => ({ ...input, content: part.text, request: { ...part.request, ...shared }, part: index }));
   }
 
@@ -962,6 +1032,8 @@ export class SendPlans {
       silent: request.silent === true, clear_draft: request.clear_draft === true, schedule_at: null, verify: request.verify ?? 'required', max_stars: 0,
       // Every part goes out as the same sender: the whole request names it once.
       ...(planned[0]!.plan.send_as !== undefined ? { send_as: planned[0]!.plan.send_as } : {}),
+      // Every part goes to the same comments.
+      ...(planned[0]!.plan.thread !== undefined ? { thread: planned[0]!.plan.thread } : {}),
       parts: planned.map(part => part.plan as PartPlan), answers: request.parts!.map(part => part.reply_part ?? null),
     } satisfies PartsPlan;
     const files = planAttachments(plan);
@@ -1096,7 +1168,9 @@ export class SendPlans {
       + `${bound.length > 1 ? ` Here part 1 is part ${from + 1} of that request.` : ''}${state}`;
     const digest = planDigest(next);
     const now = this.deps.now();
-    const input: PrepareInput = { userId, accountId: root.accountId, chat, destination: describe(chat), content: undefined, request: {} };
+    const channel = next.thread ? send.readableChat(userId, next.account, next.thread.channel) : null;
+    const input: PrepareInput = { userId, accountId: root.accountId, chat, destination: describe(chat), content: undefined, request: {},
+      ...(next.thread && channel ? { thread: { channel, post: next.thread.post, root: next.thread.root, label: describe(channel) } } : {}) };
     const result = this.deps.transaction((): PrepareResult | { intent: IntentRecord } => {
       // Nothing may have taken the rest, or changed what is known of the parts, while the chat was read.
       const current = store.get(intentId);

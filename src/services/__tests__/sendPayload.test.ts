@@ -232,6 +232,22 @@ describe('album requests', () => {
     expect(new Set([withCover, ...changed]).size).toBe(changed.length + 1);
   });
 
+  it('tells every reply target and route apart, and keeps the fingerprint of a request that names none', () => {
+    const base = { account: 'agent', telegramUserId: '1001', chat: '-1000000000600', text: 'Hello', entities: [] };
+    const print = (request: Record<string, unknown>, extra: Record<string, unknown> = {}) => requestFingerprint({ ...base, request: parsePrepareRequest(JSON.stringify(request)), ...extra });
+    // Computed before routes existed: a stored request is still recognized.
+    expect(requestFingerprint({ ...base, chat: '-1000000000500', request: parsePrepareRequest('{"reply_to":7,"quote":"words"}') })).toBe('1f3bf7f9c1657bd38faa48b49f8a36f69a40b802b790a7e13b3c53097f804d6b');
+    const prints = [print({ reply_to: 7 }), print({ reply_to: { story: 7 } }), print({ reply_to: 7 }, { replyChat: '-1000000000700' }), print({ reply_to: 7 }, { replyChat: '-1000000000800' }),
+      print({ reply_to: 7, poll_option: 1 }), print({ reply_to: 7, poll_option: 2 }), print({ reply_to: 7, checklist_item: 1 }),
+      print({ comment_on: 30 }, { commentOn: { channel: '-1000000000500', post: 30 } }), print({ comment_on: 31 }, { commentOn: { channel: '-1000000000500', post: 31 } }),
+      print({ comment_on: 30, reply_to: 7 }, { commentOn: { channel: '-1000000000500', post: 30 } })];
+    expect(new Set(prints).size).toBe(prints.length);
+    // The chat of the answered message is read as it was written only to find that chat: the request names it by its key.
+    expect(print({ reply_to: { chat: '@other', id: 7 } }, { replyChat: '-1000000000700' })).toBe(print({ reply_to: { chat: -1000000000700, id: 7 } }, { replyChat: '-1000000000700' }));
+    expect(parsePrepareRequest('{"reply_to":{"chat":"@other","id":7}}')).toMatchObject({ reply_to: 7, reply_chat: '@other' });
+    expect(parsePrepareRequest('{"reply_to":{"story":7}}')).toEqual({ kind: 'text', reply_story: 7 });
+  });
+
   it('identifies a cover and a moving part by their content, and uploads them before the file they belong to', () => {
     const common = { contract: 1 as const, account: 'agent', telegram_user_id: '1001', chat: '-1000000000500', text: 'Hello', entities: [], reply_to: null, topic: null, silent: false,
       clear_draft: false, schedule_at: null, verify: 'required' as const, max_stars: 0 as const };

@@ -927,7 +927,7 @@ describe('capabilities on demand', () => {
     expect(kind.text).toContain('idempotency_key');
     expect(kind.text).not.toContain('tg_send contract v1');
     expect(gw.tg.calls.length).toBe(before);
-    expect((await agent.call('tg_send', { op: 'capabilities', request_json: '{"kind":"rich"}' })).text).toContain('Kind "rich" is not available in this gateway build. Kinds: text, media, album, poll, contact, location, dice, forward, parts, draft.');
+    expect((await agent.call('tg_send', { op: 'capabilities', request_json: '{"kind":"rich"}' })).text).toContain('Kind "rich" is not available in this gateway build. Kinds: text, media, album, poll, contact, location, dice, forward, parts, draft; reply targets and routes: "routes".');
   });
 
   it('every example in the reference is a valid call', async () => {
