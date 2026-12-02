@@ -116,6 +116,8 @@ function intentOutput(operation: SendOp, intent: IntentRecord, lead: string, now
         : intent.kind === 'parts' && intent.state === 'executing' && steps.some(step => step.state !== 'planned') ? { parts: journaledParts(steps, true) } : {}),
       ...(result.stopped !== null && typeof result.stopped === 'object' ? { stopped: result.stopped } : {}),
       ...(typeof result.resumed_by === 'string' ? { resumed_by: result.resumed_by } : {}),
+      // A draft is no message: the result says it is one, and whether it removed the draft.
+      ...(result.draft === true ? { draft: true, ...(result.cleared === true ? { cleared: true } : {}) } : {}),
       ...(typeof result.link === 'string' ? { link: result.link } : {}),
       ...(Array.isArray(result.links) ? { links: result.links } : {}),
       ...(Array.isArray(result.differences) ? { differences: result.differences } : {}),
@@ -205,7 +207,7 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
       ...(special && kind === 'poll' ? { poll: { answers: special.pollAnswers, closeSeconds: special.pollClosePeriod, countries: special.pollCountries,
         allowed: rights?.allowed ?? null, forbiddenFiles: rights?.forbidden ?? [] } } : {}),
       ...(special && kind === 'dice' ? { dice: special.dice } : {}),
-      minLeadSeconds: kind === 'parts' ? null : send.minLeadSeconds, newDialogsLeft: write.newDialogsLeft(accountId, chat),
+      minLeadSeconds: kind === 'parts' || kind === 'draft' ? null : send.minLeadSeconds, newDialogsLeft: write.newDialogsLeft(accountId, chat),
     }));
     return { accountId, peerKey: chat.peerKey, text: parts.join('\n'), structuredContent: markers('capabilities') };
   }

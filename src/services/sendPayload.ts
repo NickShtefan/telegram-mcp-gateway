@@ -16,7 +16,7 @@ export const SEND_INTENT = 'send_intent';
 export const SEND_CANCEL = 'send_cancel';
 export const sendOps = ['prepare', 'preview', 'status', 'resume', 'cancel_scheduled', 'capabilities', 'upload_status', 'upload_abort'] as const;
 export type SendOp = typeof sendOps[number];
-export const sendKinds = ['text', 'media', 'album', 'poll', 'contact', 'location', 'dice', 'forward', 'parts'] as const;
+export const sendKinds = ['text', 'media', 'album', 'poll', 'contact', 'location', 'dice', 'forward', 'parts', 'draft'] as const;
 export type SendKind = typeof sendKinds[number];
 /** How one attachment is presented in Telegram. `document` delivers the original file. */
 export const mediaPresentations = ['photo', 'video', 'animation', 'document', 'audio', 'voice', 'video_note', 'sticker'] as const;
@@ -292,6 +292,8 @@ const prepareSchema = z.strictObject({
   topic: messageId.optional(),
   silent: z.boolean().optional(),
   clear_draft: z.boolean().optional(),
+  // kind=draft: the text goes into the input field of the chat instead of being sent.
+  draft: z.literal(true).optional(),
   schedule: z.strictObject({ at: z.union([z.string().min(1).max(40), z.number().int().positive()]).optional(), in: z.string().min(2).max(12).optional() }).optional(),
   verify: z.enum(['required', 'receipt_only']).optional(),
   idempotency_key: z.string().min(1).max(96).optional(),
@@ -416,6 +418,21 @@ function checkSpecial(request: PrepareRequest, kind: SpecialKind): PrepareReques
   return request;
 }
 
+/** Keys a draft takes: its text and formatting, what it answers, whether a link card is shown, and the client key. */
+const DRAFT_KEYS = new Set(['schema_version', 'kind', 'draft', 'format', 'entities', 'reply_to', 'link_preview', 'idempotency_key']);
+
+/** Rules of a draft that need no network. A draft is text in the input field of the chat: nothing of it reaches the chat. */
+function checkDraft(request: PrepareRequest): PrepareRequest {
+  if (request.kind !== undefined && request.kind !== 'draft') invalid(`request_json.draft belongs to "kind":"draft", not "kind":"${request.kind}".`);
+  const stray = Object.keys(request).find(key => !DRAFT_KEYS.has(key) && request[key as keyof PrepareRequest] !== undefined);
+  if (stray) invalid(`request_json.${stray} does not apply to a draft. A draft takes format, entities, reply_to and link_preview ("off" or "auto").`);
+  if (request.entities && request.format !== 'plain') invalid('request_json.entities needs "format":"plain". Markdown and HTML carry their own formatting.');
+  if (request.link_preview !== undefined && request.link_preview !== 'off' && request.link_preview !== 'auto') {
+    invalid('A draft takes link_preview "off" or "auto": the card is chosen by Telegram when the draft is sent.');
+  }
+  return { ...request, kind: 'draft', draft: true };
+}
+
 /** Rules of a forward that need no network. A forward sends messages that exist: it takes nothing that would write a new one. */
 function checkForward(request: PrepareRequest): PrepareRequest {
   const forward = request.forward;
@@ -462,8 +479,8 @@ function readParts(request: PrepareRequest): PrepareRequest {
   }
   if (request.kind !== undefined && request.kind !== 'parts') invalid('request_json.parts belongs to "kind":"parts".');
   if (request.schedule) invalid('A request of several parts is sent at once, one part after another: it takes no "schedule". Schedule each message with a request of its own.');
-  const alone = [...specialKinds, 'forward' as const].find(key => request[key] !== undefined);
-  if (alone) invalid(`request_json.${alone}: a ${alone} is sent with a request of its own, not next to "parts".`);
+  const alone = [...specialKinds, 'forward' as const, 'draft' as const].find(key => request[key] !== undefined);
+  if (alone) invalid(`request_json.${alone}: a ${alone} is ${alone === 'draft' ? 'saved' : 'sent'} with a request of its own, not next to "parts".`);
   const kept: string[] = ['schema_version', 'kind', 'parts', ...SHARED_KEYS];
   const stray = Object.keys(request).find(key => request[key as keyof PrepareRequest] !== undefined && !kept.includes(key));
   if (stray) invalid(`request_json.${stray} belongs to one part: write it inside the part it applies to.`);
@@ -474,10 +491,10 @@ function readParts(request: PrepareRequest): PrepareRequest {
     const shared = [...SHARED_KEYS, 'schema_version'].find(key => rest[key] !== undefined);
     if (shared) invalid(`${where}.${shared} holds for the whole request: write it next to "parts".`);
     if (rest.schedule !== undefined) invalid(`${where}.schedule: a request of several parts is sent at once and takes no schedule.`);
-    const other = [...specialKinds, 'forward'].find(key => rest[key] !== undefined)
+    const other = [...specialKinds, 'forward', 'draft'].find(key => rest[key] !== undefined)
       ?? (typeof rest.kind === 'string' && (sendKinds as readonly string[]).includes(rest.kind) && !(partKinds as readonly string[]).includes(rest.kind) ? rest.kind : undefined);
     if (rest.parts !== undefined || other === 'parts') invalid(`${where}: a part holds no parts of its own. List every part in the one "parts" of the request.`);
-    if (other) invalid(`${where}: a part is a text, a media message or an album. A ${other} is sent with a request of its own.`);
+    if (other) invalid(`${where}: a part is a text, a media message or an album. A ${other} is ${other === 'draft' ? 'saved' : 'sent'} with a request of its own.`);
     let reply_part: number | undefined;
     if (answered !== null && typeof answered === 'object') {
       const named = (answered as { part?: unknown }).part;
@@ -491,6 +508,7 @@ function readParts(request: PrepareRequest): PrepareRequest {
       reply_part = named - 1;
     } else if (answered !== undefined) rest.reply_to = answered;
     const parsed = inPart(index, () => readRequest(rest, PART_KEYS));
+    if (!(partKinds as readonly string[]).includes(parsed.kind!)) invalid(`${where}: a part is a text, a media message or an album.`);
     if (parsed.kind === 'text' && (text === undefined || text === '')) invalid(`${where} needs "text": the text of the message.`);
     return { ...(text === undefined ? {} : { text }), ...(reply_part === undefined ? {} : { reply_part }), request: parsed };
   });
@@ -516,6 +534,7 @@ function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequ
   }
   // "parts" selects its kind before any other key is judged: every other key is judged inside its part.
   if (request.parts !== undefined || request.kind === 'parts') return readParts(request);
+  if (request.draft !== undefined || request.kind === 'draft') return checkDraft(request);
   // Each of these keys selects its kind.
   const keyed = [...specialKinds, 'forward' as const];
   const special = keyed.filter(key => request[key] !== undefined);
@@ -819,7 +838,30 @@ export interface PartsPlan extends Omit<TextPlan, 'kind' | 'link_preview' | 'tex
   /** For each part, the earlier part whose first message it answers, counted from 0, or null. A part answers either that or the message its own `reply_to` names. */
   answers: Array<number | null>;
 }
-export type SendPlan = TextPlan | MediaPlan | AlbumPlan | SpecialPlan | ForwardPlan | PartsPlan;
+/** The draft of a chat as Telegram holds it: its text, formatting, what it answers and whether it hides the link card, with a digest of all of it. */
+export interface DraftView {
+  text: string;
+  entities: Span[];
+  reply_to: number | null;
+  no_webpage: boolean;
+  /** What the draft holds besides its text and the formatting named in entities, said in words: a quote, a link card, an effect. */
+  extras: string[];
+  /** Ranges of formatting this build cannot name: they are not in entities. */
+  unshown: number;
+  /** SHA-256 of what Telegram returned for the draft, including formatting this build cannot name. */
+  sha256: string;
+}
+
+/** A draft for the input field of one chat. Nothing of it reaches the chat; the owner sends it, or not. */
+export interface DraftPlan extends Omit<TextPlan, 'kind' | 'link_preview'> {
+  kind: 'draft';
+  /** Telegram picks no link card when the draft is sent. */
+  no_webpage: boolean;
+  /** The draft this one replaces, as the preview showed it, or null when the chat had none. */
+  replaces: DraftView | null;
+}
+
+export type SendPlan = TextPlan | MediaPlan | AlbumPlan | SpecialPlan | ForwardPlan | PartsPlan | DraftPlan;
 
 /** The messages a plan creates, in order: one for text and media, one per item for an album. */
 export function planMessages(plan: SendPlan): Array<{ text: string; entities: Span[]; media: MediaSpec | null }> {
