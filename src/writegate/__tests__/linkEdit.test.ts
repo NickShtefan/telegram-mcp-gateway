@@ -209,6 +209,13 @@ describe('hidden-link edit contract', () => {
     expect(gw.tg.callsOf('messages.EditMessage')).toHaveLength(0);
   });
 
+  it('edits a post that Telegram edited itself after the preview', async () => {
+    const first = await prepare();
+    Object.assign(post, { editDate: 400, editHide: true });
+    expect((await confirm(first)).structured).toMatchObject({ outcome: 'verified', differences: [] });
+    expect(gw.tg.callsOf('messages.EditMessage')).toHaveLength(1);
+  });
+
   it('reports a preflight conflict, and precise differences for a changed read-back', async () => {
     const first = await prepare();
     post.editDate = 456;

@@ -4,6 +4,7 @@ import bigInt from 'big-integer';
 import { sha256Hex } from '../core/crypto.js';
 import { peerKeyOfPeer } from '../core/entities.js';
 import { GatewayError } from '../core/errors.js';
+import { shownEditDate } from './editDate.js';
 import { cardFields, cardUrlKey, readCard, sameCardUrl, type CardInfo } from './webPreview.js';
 
 /** This operation targets an existing TextUrl and preserves the server's other entities. */
@@ -109,7 +110,7 @@ export function unsupported(post: PublishedPost, content: boolean, card: CardInf
 }
 
 function postRevision(target: PostTarget, user: string, post: PublishedPost, fields: Fields) {
-  return digest([2, target.accountId, user, target.chatKey, target.postId, post.editDate ?? null, fields]);
+  return digest([2, target.accountId, user, target.chatKey, target.postId, shownEditDate(post), fields]);
 }
 
 export function postEditState(target: PostTarget, post: PublishedPost, telegramUserId: string) {

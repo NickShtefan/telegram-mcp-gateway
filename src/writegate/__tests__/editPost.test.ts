@@ -54,6 +54,17 @@ describe('published channel posts', () => {
     expect(gw.services.writeGate.store.writesSince('agent', 'edit', 0)).toBe(1);
   });
 
+  it('edits a post that Telegram edited itself after the preview, and stops on an edit a person made', async () => {
+    // Telegram edits a fresh post of a channel with a discussion group a few seconds after it is published, and hides that edit.
+    const hidden = approval((await draft()).text);
+    Object.assign(post, { editDate: 1_800_000_003, editHide: true });
+    expect((await approve(hidden)).text).toContain('Edited: ' + link);
+    const shown = approval((await draft({ text: 'Newer text' })).text);
+    Object.assign(post, { editDate: 1_800_000_060, editHide: false });
+    expect((await approve(shown)).text).toContain('The post changed since the preview');
+    expect(gw.tg.callsOf('messages.EditMessage')).toHaveLength(1);
+  });
+
   it('edits a photo caption while preserving its media and position', async () => {
     post.media = { className: 'MessageMediaPhoto', photo: { className: 'Photo', id: 17n } };
     post.invertMedia = true;

@@ -22,6 +22,7 @@ import type { EntityRecord } from '../storage/port.js';
 import { buttonAt, type LocatedButton } from './buttons.js';
 import type { CommentsService } from './comments.js';
 import type { HistoryService } from './history.js';
+import { shownEditDate } from './editDate.js';
 import { messageLink } from './links.js';
 import type { MessageDto } from './messages.js';
 import { changedEntities, differences, entityFingerprints, isCaption, matchesPostRevision, postEditState, requireBoundLinkPlan, type LinkPlan, type PostEditState, type PostTarget, type PublishedPost } from './linkEdit.js';
@@ -390,7 +391,7 @@ export class WriteService {
     const text = post.message ?? '';
     const invertMedia = post.invertMedia === true;
     const revision = sha256Hex(JSON.stringify([
-      text, post.editDate, (post.entities ?? []).map(entity => entity.getBytes().toString('hex')),
+      text, shownEditDate(post), (post.entities ?? []).map(entity => entity.getBytes().toString('hex')),
       media?.className, mediaId?.toString(), invertMedia,
     ]));
     return { text, revision, caption, webpage, invertMedia, chat };

@@ -11,6 +11,7 @@ import { hidingCharacters } from '../policy/envelope.js';
 import { normalizeButtons } from './buttons.js';
 import { describeEntity, isAutomatic, type Span } from './postEntities.js';
 import { renderHtml } from './sendMarkup.js';
+import { shownEditDate } from './editDate.js';
 import { canonicalJson, type ForwardItem, type ForwardPlan } from './sendPayload.js';
 
 type Entity = { className?: string; offset?: number; length?: number; url?: unknown; userId?: unknown; documentId?: unknown; language?: unknown; collapsed?: unknown; date?: unknown };
@@ -35,6 +36,7 @@ export interface ForwardedMessage {
   id: number;
   date: number;
   editDate?: number | null;
+  editHide?: boolean | null;
   message?: string | null;
   entities?: Entity[] | null;
   media?: Media;
@@ -250,8 +252,8 @@ export function sourceMessage(message: ForwardedMessage | undefined, id: number,
   const album = message.groupedId ? message.groupedId.toString() : null;
   const item: ForwardItem = {
     id,
-    // Everything the owner is shown stands in the digest, with the last edit: a source that changed in any of it is not the approved one.
-    sha256: sha256Hex(canonicalJson({ id, stated, text: raw, formatting: formatting(message.entities), attachment: attached.identity, album, edited: message.editDate ?? null })),
+    // Everything the owner is shown stands in the digest, with the last edit a person made: a source that changed in any of it is not the approved one.
+    sha256: sha256Hex(canonicalJson({ id, stated, text: raw, formatting: formatting(message.entities), attachment: attached.identity, album, edited: shownEditDate(message) })),
     text_sha256: sha256Hex(dropped ? '' : raw), formatting: formatting(dropped ? [] : message.entities), attachment: attached.identity, album, reply: reply >= 0 ? reply : null,
   };
   return { item, raw: dropped ? '' : raw, publicPoll: message.media?.poll?.publicVoters === true,
