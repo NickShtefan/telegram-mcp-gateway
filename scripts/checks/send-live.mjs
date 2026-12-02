@@ -32,7 +32,7 @@ import { MIGRATIONS } from '../../dist/storage/migrations.js';
 import { openStorage } from '../../dist/storage/sqlite.js';
 
 const [sha, only = ''] = process.argv.slice(2);
-const SECTIONS = ['text', 'media', 'album', 'special', 'parts', 'draft', 'forward', 'send_as', 'schedule'];
+const SECTIONS = ['text', 'media', 'album', 'special', 'parts', 'draft', 'forward', 'send_as', 'routes', 'schedule'];
 const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audio_mp3', 'video_mp4', 'video_cover', 'live_photo', 'video_soundless', 'animation_mp4', 'voice_opus',
   'poll_regular', 'poll_quiz', 'poll_options', 'poll_quiz_multiple', 'poll_hidden', 'poll_described', 'poll_files', 'poll_other_files', 'quiz_file', 'quiz_file_only', 'contact', 'location_venue', 'location_point', 'dice'];
 /** Rows of a section that can also run on their own. */
@@ -47,7 +47,7 @@ const accountId = 'devwip_test';
 /** The Premium test account the owner logged in to this profile; it owns the discussion group and speaks there as the channel or as the group. */
 const premiumId = 'devwip_premium';
 const userId = 'live_owner';
-const scenario = 'send-text-media-album-special-parts-forward-sendas-v15';
+const scenario = 'send-text-media-album-special-parts-forward-sendas-routes-v16';
 const consent = { policy: 'devwip-channel-tests-v3', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 // A run that only reads the limits keeps the record of the last run that published.
 const receiptPath = join(state, only === 'limits' ? 'send-limits.json' : 'send-result.json');
@@ -189,7 +189,7 @@ try {
   tg.whoami = id => { check(id === speaker, 'Account switch refused.'); return realIdentity(id); };
   const reads = new Set(['contacts.ResolveUsername', 'channels.GetMessages', 'channels.GetChannels', 'channels.GetParticipant', 'help.GetConfig', 'help.GetAppConfig', 'users.GetUsers',
     'messages.GetScheduledMessages', 'messages.GetScheduledHistory', 'messages.GetWebPagePreview', 'messages.GetHistory', 'updates.GetState', 'messages.GetPeerDialogs',
-    'channels.GetFullChannel', 'channels.GetSendAs']);
+    'channels.GetFullChannel', 'channels.GetSendAs', 'messages.GetDiscussionMessage', 'messages.GetReplies']);
   /** File parts of a media row and the storing of an album file. They are no message; they are allowed only while that row's send is the open step. */
   const parts = new Set(['upload.SaveFilePart', 'upload.SaveBigFilePart', 'messages.UploadMedia']);
   const writes = new Set(['messages.SendMessage', 'messages.SendMedia', 'messages.SendMultiMedia', 'messages.ForwardMessages', 'messages.DeleteScheduledMessages', 'messages.SaveDraft']);
@@ -216,6 +216,11 @@ try {
     // The group is named by Telegram, from the full record of the test channel; its senders are read only for the group.
     if (method === 'channels.GetFullChannel') check(channelOf(request.channel) === channel.id.slice(1), 'Full record of another chat refused.');
     if (method === 'channels.GetSendAs') check(discussion !== null && channelOf(request.peer) === discussion.numeric, 'Senders of another chat refused.');
+    // The thread of a post is looked up only for a post of the test channel.
+    if (method === 'messages.GetDiscussionMessage') check(channelOf(request.peer) === channel.id.slice(1), 'Thread of another chat refused.');
+    // A reply may answer a message of the other chat of the scenario, never one of a third chat, and never a story.
+    if (request.replyTo?.replyToPeerId) check(ours(channelOf(request.replyTo.replyToPeerId)), 'Reply to a message of another chat refused.');
+    check(request.replyTo?.className !== 'InputReplyToStory', 'Reply to a story refused.');
     // A forward names two chats, and a channel lookup a list of them: each has to be the test channel.
     if (method === 'messages.ForwardMessages') check(channelOf(request.fromPeer) === channel.id.slice(1) && channelOf(request.toPeer) === channel.id.slice(1), 'Forward from or to another chat refused.');
     // The draft of a dialog is read only for the test channel.
@@ -290,8 +295,20 @@ try {
     return r;
   };
   /** A confirmation is never repeated, so each one starts with room in the minute for its own calls. */
-  const room = async () => {
-    for (let lane = tg.laneStatus(accountId); lane.callsInWindow > lane.perMinute - 25; lane = tg.laneStatus(accountId)) await new Promise(resolve => setTimeout(resolve, 2000));
+  const room = async (id = accountId) => {
+    for (let lane = tg.laneStatus(id); lane.callsInWindow > lane.perMinute - 25; lane = tg.laneStatus(id)) await new Promise(resolve => setTimeout(resolve, 2000));
+  };
+  /** The discussion group Telegram links to the test channel, as the Premium account that owns it reads it. The harness does not guess it. */
+  const linkDiscussion = async () => {
+    await tg.invoke(premiumId, new Api.contacts.ResolveUsername({ username: channel.handle.slice(1) }));
+    const full = await tg.invoke(premiumId, new Api.channels.GetFullChannel({ channel: toInputChannel(storage.entities.get(premiumId, channel.id)) }));
+    const linked = full.fullChat?.linkedChatId;
+    check(linked !== undefined && linked !== null, 'The test channel has no discussion group.');
+    const groupKey = peerKey({ kind: 'channel', id: BigInt(String(linked)) });
+    const group = storage.entities.get(premiumId, groupKey);
+    check(group?.kind === 'channel' && group.meta?.broadcast !== true, 'The discussion group is not known to the account as a group.');
+    discussion = { id: groupKey, numeric: groupKey.slice(1) };
+    return group;
   };
 
   const clock = await tg.invoke(accountId, new Api.updates.GetState());
@@ -1034,14 +1051,7 @@ try {
   // itself with the account anonymous. Telegram names the group; the harness does not guess it, and allows no other sender.
   receipt.stage = 'send_as';
   speaker = premiumId;
-  await tg.invoke(premiumId, new Api.contacts.ResolveUsername({ username: channel.handle.slice(1) }));
-  const full = await tg.invoke(premiumId, new Api.channels.GetFullChannel({ channel: toInputChannel(storage.entities.get(premiumId, channel.id)) }));
-  const linked = full.fullChat?.linkedChatId;
-  check(linked !== undefined && linked !== null, 'The test channel has no discussion group.');
-  const groupKey = peerKey({ kind: 'channel', id: BigInt(String(linked)) });
-  const group = storage.entities.get(premiumId, groupKey);
-  check(group?.kind === 'channel' && group.meta?.broadcast !== true, 'The discussion group is not known to the account as a group.');
-  discussion = { id: groupKey, numeric: groupKey.slice(1) };
+  const group = await linkDiscussion();
   const reference = await ok('tg_send', { op: 'capabilities', account: premiumId, chat: discussion.id, request_json: '{"kind":"text"}' });
   const offers = reference.text.split('\n').find(line => line.startsWith('Senders offered here')) ?? '';
   const asChannel = channel.handle + ' (channel, ID ' + channel.id + ')';
@@ -1083,10 +1093,126 @@ try {
     check(delivered?.message === content && peerKeyOfPeer(delivered.peerId) === discussion.id && (author === expectedSender || (author === null && expectedSender === discussion.id)),
       row + ': the delivered message is not from the approved sender: ' + JSON.stringify({ author }));
   };
-  await room();
+  await room(premiumId);
   await speakAs('send_as_channel', channel.handle, asChannel, channel.id);
-  await room();
+  await room(premiumId);
   await speakAs('send_as_group', discussion.id, asGroup, discussion.id);
+  speaker = accountId;
+  }
+
+  if (section('routes')) {
+  // Replies that lead elsewhere than the chat's own last message: a reply about one answer of a poll, a comment under a post of the
+  // test channel, a comment that answers that comment, a reply in the discussion group to the post in the channel with a quote of
+  // it, and a reply about one item of a checklist the owner made in the group. The harness reads where Telegram put each one itself.
+  receipt.stage = 'routes';
+  const postText = tag + ' post with comments';
+  const post = await publish('routes_post', postText, { silent: true }, postText);
+  check(post.result.state === 'verified' && post.result.differences?.length === 0, 'routes_post was not verified: ' + JSON.stringify(post.result));
+  const postId = post.result.message_id;
+  // A reply about an answer of a poll, on a message without a poll, is refused before approval.
+  const notPoll = await call('tg_send', send(tag + ' never sent', { reply_to: postId, poll_option: 1, silent: true }));
+  check(notPoll.error && notPoll.text.includes('Message ' + postId + ' is not a poll'), 'poll_option on a message without a poll was accepted: ' + notPoll.text.slice(0, 300));
+
+  // A reply in the channel about the second answer of a poll of the channel.
+  const question = tag + ' which colour?';
+  const poll = await publish('routes_poll', question, { poll: { answers: ['Red', 'Green', 'Blue'] }, silent: true }, '', 'messages.SendMedia', pollIs({ question, answers: ['Red', 'Green', 'Blue'] }));
+  check(poll.result.state === 'verified', 'routes_poll was not verified: ' + JSON.stringify(poll.result));
+  const pollId = poll.result.message_id;
+  const option = (await postsOf([pollId]))[0]?.media?.poll?.answers?.[1]?.option;
+  check(option?.length > 0, 'The poll of the run has no second answer.');
+  const aboutText = tag + ' about the second answer';
+  const about = await publish('routes_poll_option', aboutText, { reply_to: pollId, poll_option: 2, silent: true }, aboutText, 'messages.SendMessage',
+    r => r.replyTo?.className === 'InputReplyToMessage' && r.replyTo.replyToMsgId === pollId && Buffer.from(r.replyTo.pollOption ?? []).equals(Buffer.from(option))
+      && [r.replyTo.topMsgId, r.replyTo.replyToPeerId, r.replyTo.quoteText, r.replyTo.todoItemId, r.replyTo.monoforumPeerId].every(value => value === undefined));
+  check(about.prepared.text.includes('reply to message ' + pollId + ', about answer 2 of its poll, "Green"'), 'routes_poll_option: the preview does not name the answer.');
+  check(about.result.state === 'verified' && about.result.differences?.length === 0, 'routes_poll_option was not verified: ' + JSON.stringify(about.result));
+  const aboutHeader = (await postsOf([about.result.message_id]))[0]?.replyTo;
+  receipt.rows.push({ row: 'routes_poll_option_read_back', reply_to: aboutHeader?.replyToMsgId ?? null, poll_option: aboutHeader?.pollOption ? Buffer.from(aboutHeader.pollOption).equals(Buffer.from(option)) : null });
+  save(receiptPath, receipt);
+  check(aboutHeader?.replyToMsgId === pollId && aboutHeader.pollOption && Buffer.from(aboutHeader.pollOption).equals(Buffer.from(option)), 'routes_poll_option: Telegram does not show the reply about that answer.');
+
+  // Telegram opens the comments of a fresh post a few seconds after it is published, with the post's copy in the discussion group.
+  for (let tries = 0; tries < 15 && (await postsOf([postId]))[0]?.replies?.comments !== true; tries++) await new Promise(resolve => setTimeout(resolve, 2000));
+  check((await postsOf([postId]))[0]?.replies?.comments === true, 'Telegram did not open the comments of the post.');
+
+  // The rest is written in the discussion group by the Premium account that owns it.
+  speaker = premiumId;
+  const group = await linkDiscussion();
+  const thread = await tg.invoke(premiumId, new Api.messages.GetDiscussionMessage({ peer: toInputPeer(storage.entities.get(premiumId, channel.id)), msgId: postId }));
+  const root = (thread.messages ?? []).filter(m => m.className === 'Message' && peerKeyOfPeer(m.peerId) === discussion.id).map(m => m.id).sort((a, b) => a - b)[0];
+  check(Number.isInteger(root), 'Telegram names no copy of the post in the discussion group.');
+  const nobody = reply => [reply.replyToPeerId, reply.quoteText, reply.pollOption, reply.todoItemId, reply.monoforumPeerId].every(value => value === undefined);
+
+  /** Prepare a message of the Premium account in the group, check its preview, confirm it under the standing consent and read it back. */
+  const routed = async (row, chat, content, request, shows, accept) => {
+    receipt.stage = row;
+    await room(premiumId);
+    const prepared = await ok('tg_send', { op: 'prepare', account: premiumId, chat, content, request_json: JSON.stringify({ ...request, silent: true }) });
+    check(prepared.data.operation === 'prepare' && prepared.data.kind === 'text' && prepared.data.approval_id, row + ': the preparation lacks the contract markers or its approval.');
+    const to = prepared.text.split('\n').find(line => line.includes('To: ')) ?? '';
+    check(to.includes('ID ' + discussion.id + ')') && prepared.text.includes('Telegram ID ' + premium.tgUserId) && shows.every(text => prepared.text.includes(text)),
+      row + ': the preview does not show where the message goes: ' + prepared.text.slice(0, 600));
+    console.log(JSON.stringify({ row, intent: prepared.data.intent_id, digest: prepared.data.digest, preview_bytes: Buffer.byteLength(prepared.text), authorization: consent.policy }));
+    save(journalPath, { sha, marker, row, intent_id: prepared.data.intent_id });
+    permit('messages.SendMessage', r => r.message === content && r.silent === true && r.scheduleDate === undefined && channelOf(r.peer) === discussion.numeric && r.sendAs === undefined
+      && r.replyTo?.className === 'InputReplyToMessage' && accept(r.replyTo));
+    const done = await call('tg_confirm', { approval_id: prepared.data.approval_id });
+    unlinkSync(journalPath);
+    const result = { row, state: done.data.state ?? 'error', message_id: done.data.message_id ?? null, differences: done.data.differences ?? null,
+      ...(done.error ? { error: done.text.replace(/\s+/g, ' ').slice(0, 300) } : {}) };
+    receipt.rows.push(result);
+    save(receiptPath, receipt);
+    check(result.state === 'verified' && result.differences?.length === 0, row + ' was not verified: ' + JSON.stringify(result));
+    // How Telegram stores the reply: where it leads, in which thread, and what it shows of the answered message.
+    const read = await tg.invoke(premiumId, new Api.channels.GetMessages({ channel: toInputChannel(group), id: [new Api.InputMessageID({ id: result.message_id })] }));
+    const delivered = read.messages.find(m => m.className === 'Message' && m.id === result.message_id && peerKeyOfPeer(m.peerId) === discussion.id);
+    check(delivered?.message === content, row + ': the delivered message is not in the discussion group.');
+    const header = delivered.replyTo?.className === 'MessageReplyHeader' ? delivered.replyTo : null;
+    receipt.rows.push({ row: row + '_read_back', reply_to: header?.replyToMsgId ?? null, top: header?.replyToTopId ?? null, peer: header?.replyToPeerId ? peerKeyOfPeer(header.replyToPeerId) : null,
+      quote: header?.quote === true, quote_offset: header?.quoteOffset ?? null, reply_from: Boolean(header?.replyFrom), reply_media: Boolean(header?.replyMedia), todo_item: header?.todoItemId ?? null,
+      replies_counted: delivered.replies?.replies ?? null });
+    save(receiptPath, receipt);
+    return { prepared, result, header };
+  };
+
+  const onPost = 'comment on post ' + postId + ' of ' + channel.handle + ' (channel, ID ' + channel.id + ')';
+  const commentText = tag + ' comment under the post';
+  const comment = await routed('routes_comment', channel.handle, commentText, { comment_on: postId }, [onPost],
+    reply => reply.replyToMsgId === root && reply.topMsgId === undefined && nobody(reply));
+  check(comment.header?.replyToMsgId === root, 'routes_comment: Telegram did not put the comment under the post.');
+  const commentId = comment.result.message_id;
+
+  const answerText = tag + ' answer to the comment';
+  const answer = await routed('routes_comment_reply', channel.handle, answerText, { comment_on: postId, reply_to: commentId }, [onPost + '; reply to comment ' + commentId],
+    reply => reply.replyToMsgId === commentId && reply.topMsgId === root && nobody(reply));
+  check(answer.header?.replyToMsgId === commentId && answer.header.replyToTopId === root, 'routes_comment_reply: Telegram did not keep the answer in the thread of the post.');
+  // Both are comments of the post as a reader of the channel finds them.
+  const shown = await ok('tg_get_comments', { account: premiumId, chat: channel.handle, id: postId });
+  check(shown.text.includes(commentText) && shown.text.includes(answerText), 'The comments of the post do not show the comment and the answer.');
+
+  // A reply in the group to the post in the channel, with a quote of it: a message of another chat.
+  const quote = 'post with comments';
+  const elsewhereText = tag + ' reply from the group to the channel';
+  const elsewhere = await routed('routes_other_chat', discussion.id, elsewhereText, { reply_to: { chat: channel.handle, id: postId }, quote },
+    ['reply to message ' + postId + ' of ' + channel.handle + ' (channel, ID ' + channel.id + ') with a quote of it', 'The reply answers a message of another chat'],
+    reply => reply.replyToMsgId === postId && channelOf(reply.replyToPeerId) === channel.id.slice(1) && reply.quoteText === quote && reply.quoteOffset === postText.indexOf(quote)
+      && (reply.quoteEntities ?? []).length === 0 && [reply.topMsgId, reply.pollOption, reply.todoItemId, reply.monoforumPeerId].every(value => value === undefined));
+  check(elsewhere.header?.replyToMsgId === postId && elsewhere.header.replyToPeerId && peerKeyOfPeer(elsewhere.header.replyToPeerId) === channel.id && elsewhere.header.quote === true,
+    'routes_other_chat: Telegram does not show the reply to the post of the channel with its quote.');
+
+  // A reply about the first item of a checklist the owner made in the group by hand: the gateway makes no checklists.
+  const owner = peerKey({ kind: 'user', id: BigInt(String(premium.tgUserId)) });
+  const history = await tg.invoke(premiumId, new Api.messages.GetHistory({ peer: toInputPeer(group), offsetId: 0, offsetDate: 0, addOffset: 0, limit: 100, maxId: 0, minId: 0, hash: bigInt.zero }));
+  const checklist = (history.messages ?? []).find(m => m.className === 'Message' && m.media?.className === 'MessageMediaToDo' && m.media.todo?.list?.length > 0
+    && (!m.fromId || [owner, discussion.id].includes(peerKeyOfPeer(m.fromId))));
+  if (!checklist) receipt.rows.push({ row: 'routes_checklist_item', skipped: 'no checklist of the owner among the last 100 messages of the discussion group' });
+  else {
+    const first = checklist.media.todo.list[0];
+    const itemText = tag + ' about the first item';
+    const item = await routed('routes_checklist_item', discussion.id, itemText, { reply_to: checklist.id, checklist_item: 1 }, ['reply to message ' + checklist.id + ', about item 1 of its checklist, '],
+      reply => reply.replyToMsgId === checklist.id && reply.todoItemId === first.id && [reply.topMsgId, reply.replyToPeerId, reply.quoteText, reply.pollOption, reply.monoforumPeerId].every(value => value === undefined));
+    check(item.header?.replyToMsgId === checklist.id && item.header.todoItemId === first.id, 'routes_checklist_item: Telegram does not show the reply about that item.');
+  }
   speaker = accountId;
   }
 

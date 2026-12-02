@@ -28,7 +28,18 @@ export interface DiscussionRoot {
   rootId: number;
 }
 
-function commentsUnavailable(err: unknown): never {
+/**
+ * The copy of a channel post in its discussion group, from what messages.getDiscussionMessage returned: the group by its key and the
+ * ID of the copy there, or null.
+ */
+export function discussionRoot(result: unknown, postId: number): { key: string; id: number } | null {
+  const messages = ((result as { messages?: unknown[] } | null)?.messages ?? []) as Array<{ className?: string; id?: number; peerId?: unknown; fwdFrom?: { savedFromMsgId?: number } }>;
+  const root = messages.find(m => m?.className === 'Message' && m.fwdFrom?.savedFromMsgId === postId) ?? messages.find(m => m?.className === 'Message');
+  const key = root ? peerKeyOfPeer(root.peerId) : null;
+  return root && typeof root.id === 'number' && key ? { key, id: root.id } : null;
+}
+
+export function commentsUnavailable(err: unknown): never {
   if (isGatewayError(err, 'MESSAGE_NOT_FOUND')) {
     throw new GatewayError('COMMENTS_UNAVAILABLE', 'Comments are disabled for this post, or the post was deleted.', { cause: err });
   }
@@ -120,16 +131,9 @@ export class CommentsService {
     } catch (err) {
       return commentsUnavailable(err);
     }
-    const messages = ((result as { messages?: unknown[] }).messages ?? []) as Array<{
-      className?: string;
-      id?: number;
-      peerId?: unknown;
-      fwdFrom?: { savedFromMsgId?: number };
-    }>;
-    const root = messages.find(m => m?.className === 'Message' && m.fwdFrom?.savedFromMsgId === postId) ?? messages.find(m => m?.className === 'Message');
-    const key = root ? peerKeyOfPeer(root.peerId) : null;
-    const discussion = key ? this.entities.get(accountId, key) : null;
-    if (!root || typeof root.id !== 'number' || !discussion) {
+    const root = discussionRoot(result, postId);
+    const discussion = root ? this.entities.get(accountId, root.key) : null;
+    if (!root || !discussion) {
       throw new GatewayError('COMMENTS_UNAVAILABLE', 'Could not find the discussion thread of this post.');
     }
     return { discussion, rootId: root.id };
