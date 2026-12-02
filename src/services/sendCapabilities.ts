@@ -27,7 +27,7 @@ const KINDS: Record<SendKind, string> = {
     'entities: with "plain" only, an array of {type, offset, length} in UTF-16 units. Types: bold, italic, underline, strike, spoiler, code, pre (language), blockquote (collapsed), text_url (url), mention_name (user_id), custom_emoji (document_id), formatted_date (date, flags). IDs are decimal strings.',
     'link_preview: "off" (default), "auto" (Telegram picks the card; the preview names it) or one https URL. preview_size: "small" or "large". preview_position: "top" or "bottom".',
     'reply_to: message ID in this chat; quote: its exact words to show above the reply. topic: forum topic ID from tg_list_topics.',
-    'silent: true sends without a notification. clear_draft: true clears the draft of this chat.',
+    'silent: true sends without a notification. clear_draft: true clears the draft of this chat. send_as: in a group, a channel to post as (op=capabilities with the chat lists them).',
     'schedule: {"in":"2h"} (units m, h, d, w) or {"at":"YYYY-MM-DDTHH:MM:SSZ"} (no zone means UTC; Unix seconds also work).',
     'verify: "required" (default) reads the delivered message back; "receipt_only" for a chat this profile may write but not read.',
     'idempotency_key: your own key. Without one, an identical request for the same chat within 24 hours returns the earlier result instead of a second message.',
@@ -45,7 +45,7 @@ const KINDS: Record<SendKind, string> = {
     'ttl_seconds: 1 to 60, a self-destructing photo or video in a private chat with a person; it cannot be scheduled.',
     'cover: asset ID of a JPEG or PNG shown for a video before it plays. start_at: the second at which a video starts to play. motion: asset ID of an MP4 or MOV that makes a photo a Live Photo.',
     'Caption: format and entities as in kind=text, up to the account caption limit. A video note and a sticker take no caption. There is no link_preview.',
-    'reply_to, quote, topic, silent, clear_draft, schedule, verify and idempotency_key work as in kind=text.',
+    'reply_to, quote, topic, silent, clear_draft, schedule, verify, idempotency_key and send_as work as in kind=text.',
     'The file reaches Telegram only after tg_confirm, at about 24 MiB per minute; the preview states the time. When that outlasts the call, tg_confirm answers "Confirmed and still running": read the result with op=status and do not confirm again. tg_confirm action=reject stops an upload.',
     'Example: {"op":"prepare","chat":"@channel","content":"**Chart of the week**","request_json":"{\\"media\\":\\"as_1a2b3c4d5e6f\\",\\"spoiler\\":true}"}',
   ].join('\n'),
@@ -55,7 +55,7 @@ const KINDS: Record<SendKind, string> = {
     'Groups Telegram accepts: photos and videos together, or only documents, or only audio files. "as" is photo, video, document or audio. A GIF animation, voice message, video note or sticker goes on its own.',
     'content is the caption of the first item (or give "caption" in that item, not both). One caption in an album of photos and videos shows under the whole album; with several, each shows when its item is opened. Documents and audio show each caption below its file.',
     'caption_above: true puts the caption above an album of photos and videos. format applies to every caption; with "plain" an item takes its own "entities", also for a first caption written in content.',
-    'reply_to, quote, topic, silent, clear_draft, schedule, verify and idempotency_key work as in kind=text. There is no ttl_seconds and no link_preview.',
+    'reply_to, quote, topic, silent, clear_draft, schedule, verify, idempotency_key and send_as work as in kind=text. There is no ttl_seconds and no link_preview.',
     'The result lists message_ids and links in item order. State "partial": Telegram returned IDs for some items only (null for the rest). Check the chat; nothing is resent.',
     'Example: {"op":"prepare","chat":"@channel","content":"**Three charts**","request_json":"{\\"album\\":[\\"as_1a2b3c4d5e6f\\",\\"as_2b3c4d5e6f7a\\",{\\"media\\":\\"as_3c4d5e6f7a8b\\",\\"spoiler\\":true}]}"}',
   ].join('\n'),
@@ -69,7 +69,7 @@ const KINDS: Record<SendKind, string> = {
     'media: a file shown with the poll (photo, video, animation, audio or document): an asset ID of tg-mcp upload (op=capabilities without a kind gives the command), or {"media":"as_...","as":"photo"} with its options. solution_media: the same for the explanation of a quiz. answer_media: one entry per answer: an asset ID or such an object (photo, video, animation or sticker), or null. A poll with files cannot be closed by tg_edit_post or forwarded by this gateway.',
     'open_answers: voters can add answers (needs public_voters; not for a quiz). revoting_disabled: a vote cannot be changed. shuffle: answers in a random order for each voter. hide_results: results hidden until it closes.',
     'In a channel only: subscribers_only (voters subscribed for over 24 hours) and countries (voters from these two-letter codes, for example ["DE","AT"]).',
-    'reply_to, quote, topic, silent, clear_draft, schedule, verify and idempotency_key work as in kind=text. A poll takes no format, entities or link_preview.',
+    'reply_to, quote, topic, silent, clear_draft, schedule, verify, idempotency_key and send_as work as in kind=text. A poll takes no format, entities or link_preview.',
     'Example: {"op":"prepare","chat":"@channel","content":"Which day suits the release?","request_json":"{\\"poll\\":{\\"answers\\":[\\"Monday\\",\\"Wednesday\\",\\"Friday\\"],\\"close_in\\":\\"2d\\"}}"}',
   ].join('\n'),
   forward: [
@@ -78,14 +78,14 @@ const KINDS: Record<SendKind, string> = {
     'as: "forward" (default) keeps the line that names the origin; "copy" sends the same content without it. drop_captions: true, with "copy" only, leaves the captions of attachments out.',
     'An album stays an album when all of its messages are listed; a part of one is refused with the IDs that complete it. The preview shows every message in full, on up to 8 pages; more is refused, so forward long messages a few at a time.',
     'A chat or a message with protected content can be neither forwarded nor copied. The source is read again at confirmation: a message that changed since the preview stops the request.',
-    'topic, silent, schedule, verify and idempotency_key work as in kind=text. A forward takes no reply_to, format, entities or file.',
+    'topic, silent, schedule, verify, idempotency_key and send_as work as in kind=text. A forward takes no reply_to, format, entities or file.',
     'Example: {"op":"prepare","chat":"@channel","request_json":"{\\"forward\\":{\\"from\\":\\"@source\\",\\"ids\\":[120,121]}}"}',
   ].join('\n'),
   parts: [
     'kind=parts: RANGE messages or albums (gateway setting), sent one after another to one chat under one approval. No content. request_json keys:',
     'parts: the parts in the order they are sent (required; it also selects this kind). A part is what request_json is for a text, a media message or an album, with "text" in place of content: {"text":"..."}, {"media":"as_...","text":"its caption"}, {"album":[...],"text":"caption of the first item"}. A poll, contact, location, dice or forward is sent with a request of its own.',
     'In a part, reply_to is a message ID of this chat, or {"part":1} to answer the first message of an earlier part. format, entities, link_preview, quote and the keys of a file stand in the part they apply to.',
-    'Next to parts, for all of them: topic, silent, clear_draft, verify and idempotency_key. There is no schedule.',
+    'Next to parts, for all of them: topic, silent, clear_draft, verify, idempotency_key and send_as. There is no schedule.',
     'After tg_confirm everything is checked and uploaded first, then the parts go out in order. A part that fails stops the ones after it, and so does one that is to be answered and does not read back as approved. tg_confirm action=reject stops the parts not sent yet.',
     'The result lists "parts" with their states and IDs; "namespace":"scheduled" marks a queue entry, not a post. For state "partial" its text says what is in the chat, why the rest is not ("stopped") and what to do (op=resume prepares the unsent rest as approved, for a new approval). Nothing is sent again or taken back.',
     'Example: {"op":"prepare","chat":"@channel","request_json":"{\\"parts\\":[{\\"text\\":\\"**Release 1.2** is out\\"},{\\"media\\":\\"as_1a2b3c4d5e6f\\",\\"text\\":\\"The chart\\",\\"reply_to\\":{\\"part\\":1}}]}"}',
@@ -99,7 +99,7 @@ const KINDS: Record<SendKind, string> = {
   contact: [
     'kind=contact: one message that shares a contact. No content. request_json key "contact" is an object:',
     'phone: the number in international form with its plus sign, such as "+15550100". first_name (required), last_name and vcard (a vCard text, shown in full in the preview) are sent as written.',
-    'reply_to, quote, topic, silent, clear_draft, schedule, verify and idempotency_key work as in kind=text.',
+    'reply_to, quote, topic, silent, clear_draft, schedule, verify, idempotency_key and send_as work as in kind=text.',
     'Example: {"op":"prepare","chat":"@group","request_json":"{\\"contact\\":{\\"phone\\":\\"+15550100\\",\\"first_name\\":\\"Ann\\",\\"last_name\\":\\"Lee\\"}}"}',
   ].join('\n'),
   location: [
@@ -107,12 +107,12 @@ const KINDS: Record<SendKind, string> = {
     'lat, lon: decimal degrees. accuracy: radius in meters, 1 to 1500.',
     'title and address together make it a venue.',
     'live_for: a delay such as "15m" or "8h" (1 minute to 1 day) shows the point as a live location for that long. The gateway never moves it. heading (1 to 360 degrees) and proximity_radius (meters) apply to a live location. A live location cannot be scheduled.',
-    'reply_to, quote, topic, silent, clear_draft, schedule, verify and idempotency_key work as in kind=text.',
+    'reply_to, quote, topic, silent, clear_draft, schedule, verify, idempotency_key and send_as work as in kind=text.',
     'Example: {"op":"prepare","chat":"@group","request_json":"{\\"location\\":{\\"lat\\":52.52,\\"lon\\":13.405,\\"title\\":\\"Office\\",\\"address\\":\\"1 Main Street\\"}}"}',
   ].join('\n'),
   dice: [
     'kind=dice: one message with an animated emoji whose value Telegram rolls when it is sent. No content. request_json key "dice" is the emoji, for example "\u{1F3B2}"; the ones this account may roll are listed with chat.',
-    'The value is not known before sending and is reported in the result as dice_value (a scheduled dice has none yet). reply_to, quote, topic, silent, clear_draft, schedule, verify and idempotency_key work as in kind=text.',
+    'The value is not known before sending and is reported in the result as dice_value (a scheduled dice has none yet). reply_to, quote, topic, silent, clear_draft, schedule, verify, idempotency_key and send_as work as in kind=text.',
     'Example: {"op":"prepare","chat":"@group","request_json":"{\\"dice\\":\\"\u{1F3B2}\\"}"}',
   ].join('\n'),
 };
@@ -144,6 +144,8 @@ export interface DestinationFacts {
   /** null: this kind takes no schedule. */
   minLeadSeconds: number | null;
   newDialogsLeft: number | null;
+  /** Channels Telegram offers the account as senders in this group, named for the preview. */
+  sendAs?: string[];
 }
 
 /** Facts about one destination for the selected account, each with its source. */
@@ -169,6 +171,7 @@ export function destinationReference(facts: DestinationFacts): string {
     ...(facts.dice ? [`Dice this account may roll: ${facts.dice.join(' ')} (Telegram configuration of this account).`] : []),
     ...(facts.minLeadSeconds !== null ? [`Scheduling: from ${facts.minLeadSeconds} seconds ahead (gateway setting) up to 367 days ahead (Telegram).`] : []),
     ...(facts.newDialogsLeft !== null ? [`New dialogs left today for this account: ${facts.newDialogsLeft} (gateway daily limit).`] : []),
+    ...(facts.sendAs?.length ? [`Senders offered here besides the account: ${facts.sendAs.join(', ')} (Telegram). Name one with "send_as" in request_json.`] : []),
     'Spending: 0 Stars. This build never spends Stars.',
   ].join('\n');
 }

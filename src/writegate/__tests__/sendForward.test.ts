@@ -283,6 +283,17 @@ describe('a forward', () => {
     expect((await confirm(await prepare({ ids: [121, 140, 141, 142] }))).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['grouping'] });
   });
 
+  it('forwards a source Telegram edited itself after the preview, and stops on an edit a person made', async () => {
+    // Telegram edits a fresh post of a channel with a discussion group a few seconds after it is published, and hides that edit.
+    const hidden = await prepare({ ids: [120] }, { idempotency_key: 'hidden-edit' });
+    Object.assign(chats.get(SOURCE)!.get(120)!, { editDate: 1_800_000_003, editHide: true });
+    expect((await confirm(hidden)).structured).toMatchObject({ state: 'verified', differences: [] });
+    const shown = await prepare({ ids: [121] }, { idempotency_key: 'shown-edit' });
+    Object.assign(chats.get(SOURCE)!.get(121)!, { editDate: 1_800_000_060 });
+    expect((await confirm(shown)).text).toContain('Message 121 of the source chat changed since the preview. Prepare the request again.');
+    expect(sendStore().get(intentOf(shown))).toMatchObject({ state: 'not_sent' });
+  });
+
   it('refuses a source that is protected, gone, changed or not readable by the profile', async () => {
     // A chat that protects its content: a copy is no way around it.
     put(PROTECTED, 5);

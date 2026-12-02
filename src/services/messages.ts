@@ -7,6 +7,7 @@ import type { AccountIdentity } from '../core/clientPool.js';
 import { peerKeyOfPeer } from '../core/entities.js';
 import { normalizeReactions, type ReactionCount } from '../core/reactions.js';
 import { normalizeButtons, type ButtonDto } from './buttons.js';
+import { shownEditDate } from './editDate.js';
 
 export type AuthorKind = 'user' | 'channel' | 'chat' | 'anonymous';
 
@@ -273,6 +274,7 @@ interface RawMessage {
   fromId?: unknown;
   date?: number;
   editDate?: number;
+  editHide?: boolean;
   message?: string;
   entities?: unknown;
   media?: unknown;
@@ -333,7 +335,7 @@ export function normalizeMessage(raw: unknown, index: EntityIndex, chatKeyFallba
     id: m.id,
     chatKey,
     date: typeof m.date === 'number' ? m.date : 0,
-    editDate: typeof m.editDate === 'number' ? m.editDate : null,
+    editDate: shownEditDate(m),
     text,
     author,
     views: typeof m.views === 'number' ? m.views : null,

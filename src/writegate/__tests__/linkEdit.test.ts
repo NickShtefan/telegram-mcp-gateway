@@ -209,6 +209,44 @@ describe('hidden-link edit contract', () => {
     expect(gw.tg.callsOf('messages.EditMessage')).toHaveLength(0);
   });
 
+  it('edits a post whose comments Telegram opened after the preview, and still stops on another change of them', async () => {
+    // A few seconds after a post of a channel with a discussion group is published, Telegram opens its comments in an edit it hides.
+    const opening = () => ({ editDate: 400, editHide: true, replies: new Api.MessageReplies({ comments: true, replies: 0, repliesPts: 1, channelId: bigInt(600) }) });
+    const first = await prepare();
+    Object.assign(post, opening());
+    expect((await confirm(first)).structured).toMatchObject({ outcome: 'verified', differences: [] });
+    const fresh = () => Object.assign(post, { entities, message: text, replies: undefined, editDate: undefined, editHide: false });
+    // The opening can also land between the edit and its read-back.
+    fresh();
+    const second = await prepare();
+    gw.tg.on('messages.EditMessage', req => { Object.assign(post, { entities: req.entities, message: req.message }, opening()); return {}; });
+    expect((await confirm(second)).structured).toMatchObject({ outcome: 'verified', differences: [] });
+    // A selector read before the opening still names its link.
+    fresh();
+    const selector = ((await client.call('tg_get_message', { link, view: 'edit' })).structured!.links as Array<{ selector: string }>)[0]!.selector;
+    Object.assign(post, opening());
+    expect((await request(client, { selector })).structured?.status).toBe('preview');
+    // Comments that move to another group, or close, are a change.
+    const moved = await prepare();
+    post.replies = new Api.MessageReplies({ comments: true, replies: 0, repliesPts: 1, channelId: bigInt(601) });
+    expect((await confirm(moved)).structured?.outcome).toBe('conflict');
+    const closed = await prepare();
+    post.replies = undefined;
+    expect((await confirm(closed)).structured?.outcome).toBe('conflict');
+    // So is a move after the edit. Telegram carries comments and their group in one flag, so it cannot report comments open
+    // without a group; the rule does not lean on that.
+    const after = (replies: Api.MessageReplies) => { fresh(); gw.tg.on('messages.EditMessage', req => { Object.assign(post, { entities: req.entities, message: req.message, replies }); return {}; }); };
+    post.replies = opening().replies;
+    const movedAfter = await prepare();
+    after(new Api.MessageReplies({ comments: true, replies: 0, repliesPts: 1, channelId: bigInt(601) }));
+    post.replies = opening().replies;
+    expect((await confirm(movedAfter)).structured).toMatchObject({ outcome: 'conflict', differences: ['discussion'] });
+    fresh();
+    const groupless = await prepare();
+    after(new Api.MessageReplies({ comments: true, replies: 0, repliesPts: 1 }));
+    expect((await confirm(groupless)).structured).toMatchObject({ outcome: 'conflict', differences: ['comments'] });
+  });
+
   it('reports a preflight conflict, and precise differences for a changed read-back', async () => {
     const first = await prepare();
     post.editDate = 456;

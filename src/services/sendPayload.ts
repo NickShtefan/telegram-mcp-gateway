@@ -4,6 +4,7 @@
  * to pass Telegram constructors through MCP.
  */
 import { z } from 'zod';
+import { peerKey } from '../core/chatId.js';
 import { sha256Hex } from '../core/crypto.js';
 import { GatewayError } from '../core/errors.js';
 import { cardPositions, type Position, type Size } from './webPreview.js';
@@ -294,6 +295,8 @@ const prepareSchema = z.strictObject({
   clear_draft: z.boolean().optional(),
   // kind=draft: the text goes into the input field of the chat instead of being sent.
   draft: z.literal(true).optional(),
+  // A channel the message is sent as, in a group where Telegram offers it: its @username or numeric ID.
+  send_as: z.union([z.string().min(1).max(64), z.number().int()]).optional(),
   schedule: z.strictObject({ at: z.union([z.string().min(1).max(40), z.number().int().positive()]).optional(), in: z.string().min(2).max(12).optional() }).optional(),
   verify: z.enum(['required', 'receipt_only']).optional(),
   idempotency_key: z.string().min(1).max(96).optional(),
@@ -448,7 +451,7 @@ function checkForward(request: PrepareRequest): PrepareRequest {
 }
 
 /** Keys that hold for every part of a request of several parts: they stand next to "parts", not inside a part. */
-const SHARED_KEYS = ['silent', 'topic', 'clear_draft', 'verify', 'idempotency_key'] as const;
+const SHARED_KEYS = ['silent', 'topic', 'clear_draft', 'verify', 'idempotency_key', 'send_as'] as const;
 /** Keys of one part, for the message about an unknown one. */
 const PART_KEYS = ['text', 'kind', 'format', 'entities', 'link_preview', 'preview_size', 'preview_position', 'reply_to', 'quote', 'quote_occurrence', ...MEDIA_KEYS, 'album'];
 
@@ -690,6 +693,8 @@ export interface TextPlan {
   verify: 'required' | 'receipt_only';
   /** Stars this plan may spend. Structured sends never spend unless a plan says so. */
   max_stars: 0;
+  /** The canonical key of the channel the message is sent as, where Telegram offered it. Present only when the request named one. */
+  send_as?: string;
   /**
    * The request whose unsent rest this plan sends, and the first of its parts that does. `answered` names each part in the chat that the
    * rest answers, by the request that sent it and its number there from 1. Present only in a plan that resumes one.
@@ -930,6 +935,12 @@ export interface StagedFile { sha256: string; bytes: number; filename: string; c
  * the same fingerprint ask for the same thing even when their resolved plans differ, for example
  * because "in 2h" was read at different moments or Telegram now picks another link card.
  */
+/** The sender a request names, spelled the one way every spelling of it is read: without "@", in lower case, a bare channel ID as its key. */
+export function senderSpelling(value: string | number): string {
+  const wanted = String(value).trim().replace(/^@/, '').toLowerCase();
+  return /^\d{1,19}$/.test(wanted) && wanted !== '0' ? peerKey({ kind: 'channel', id: BigInt(wanted) }) : wanted;
+}
+
 export function requestFingerprint(input: { account: string; telegramUserId: string; chat: string; text: string; entities: Span[]; request: PrepareRequest;
   /** The staged file by content: staging the same bytes again is the same request. */
   file?: StagedFile;
@@ -947,6 +958,9 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
     // Present only for a request that quotes, so the fingerprint of every other request is what it was.
     quote: r.quote === undefined ? undefined : { text: r.quote.trim(), occurrence: r.quote_occurrence ?? null },
     clear_draft: r.clear_draft === true, verify: r.verify ?? 'required',
+    // Present only for a request that names a sender, so the fingerprint of every other request is what it was. The spelling is
+    // read the way the sender is looked up: without "@", in any case, and a bare channel ID as its canonical key.
+    send_as: r.send_as === undefined ? undefined : senderSpelling(r.send_as),
     schedule: !r.schedule ? null : r.schedule.in !== undefined ? { in: delaySeconds(r.schedule.in) } : { at: resolveSchedule(r.schedule, 0) },
     media: r.media === undefined ? null : { sha256: input.file?.sha256 ?? null, bytes: input.file?.bytes ?? null, as: r.as ?? null, spoiler: r.spoiler === true,
       caption_above: r.caption_above === true, filename: r.filename ?? input.file?.filename ?? null, mime: r.mime ?? null, title: r.title ?? null,

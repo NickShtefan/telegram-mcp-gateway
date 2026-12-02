@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { shownEditDate } from '../editDate.js';
 import { extractHiddenLinks, indexEntities, normalizeMedia, normalizeMessage, normalizeMessages, totalCount } from '../messages.js';
 
 const response = {
@@ -104,6 +105,16 @@ describe('normalizeMessages', () => {
     expect(normalizeMessage({ className: 'Message', id: 1, date: 5, message: 'hi' }, index, '42')?.chatKey).toBe('42');
     expect(normalizeMessage({ className: 'Message', id: 1, date: 5 }, index)).toBeNull();
     expect(normalizeMessages(null)).toEqual([]);
+  });
+
+  it('shows an edit Telegram hid as no edit', () => {
+    const index = indexEntities(response);
+    const read = (extra: Record<string, unknown>) => normalizeMessage({ className: 'Message', id: 3, peerId: { channelId: 500n }, post: true, date: 5, message: 'hi', ...extra }, index)?.editDate;
+    expect(read({ editDate: 9, editHide: true })).toBeNull();
+    expect(read({ editDate: 9, editHide: false })).toBe(9);
+    expect(read({ editDate: 9 })).toBe(9);
+    expect(read({})).toBeNull();
+    expect(shownEditDate({ editDate: null, editHide: false })).toBeNull();
   });
 
   it('reads usernames from collectible username lists', () => {

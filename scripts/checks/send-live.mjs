@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Owner-side live qualification of structured tg_send. Build the exact candidate before running this script.
 //
-// Uses the isolated live-test profile under ~/.tg-mcp-live/state and its standing consent for one test
-// channel. Every Telegram request is checked against that account, that numeric channel and the exact
-// content of this scenario. Published fixtures stay in the channel; the queue entry is removed again.
+// Uses the isolated live-test profile under ~/.tg-mcp-live/state, its two test accounts and their standing consent
+// for one test channel and the discussion group Telegram links to it. Every Telegram request is checked against that account,
+// those numeric chats and the exact content of this scenario. Published fixtures stay in the channel; the queue entry is removed again.
 // A candidate with a newer database schema upgrades the profile while it runs; the tables it added are
 // dropped afterwards so builds of the previous schema keep working on the same profile.
 // An optional second argument names the sections or single rows to publish, for example "media" or
@@ -21,6 +21,7 @@ import { Api } from 'teleproto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { loadConfig, loadSessionSecret } from '../../dist/core/config.js';
+import { peerKey } from '../../dist/core/chatId.js';
 import { peerKeyOfPeer, toInputChannel, toInputPeer } from '../../dist/core/entities.js';
 import { acquireLock } from '../../dist/core/lock.js';
 import { createLogger } from '../../dist/core/log.js';
@@ -31,7 +32,7 @@ import { MIGRATIONS } from '../../dist/storage/migrations.js';
 import { openStorage } from '../../dist/storage/sqlite.js';
 
 const [sha, only = ''] = process.argv.slice(2);
-const SECTIONS = ['text', 'media', 'album', 'special', 'parts', 'draft', 'forward', 'schedule'];
+const SECTIONS = ['text', 'media', 'album', 'special', 'parts', 'draft', 'forward', 'send_as', 'schedule'];
 const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audio_mp3', 'video_mp4', 'video_cover', 'live_photo', 'video_soundless', 'animation_mp4', 'voice_opus',
   'poll_regular', 'poll_quiz', 'poll_options', 'poll_quiz_multiple', 'poll_hidden', 'poll_described', 'poll_files', 'poll_other_files', 'quiz_file', 'quiz_file_only', 'contact', 'location_venue', 'location_point', 'dice'];
 /** Rows of a section that can also run on their own. */
@@ -43,9 +44,11 @@ const root = join(homedir(), '.tg-mcp-live');
 const state = join(root, 'state');
 const channel = { handle: '@devwip', id: '-1002659288352' };
 const accountId = 'devwip_test';
+/** The Premium test account the owner logged in to this profile; it owns the discussion group and speaks there as the channel or as the group. */
+const premiumId = 'devwip_premium';
 const userId = 'live_owner';
-const scenario = 'send-text-media-album-special-parts-forward-v14';
-const consent = { policy: 'devwip-channel-tests-v2', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
+const scenario = 'send-text-media-album-special-parts-forward-sendas-v15';
+const consent = { policy: 'devwip-channel-tests-v3', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 // A run that only reads the limits keeps the record of the last run that published.
 const receiptPath = join(state, only === 'limits' ? 'send-limits.json' : 'send-result.json');
 const journalPath = join(state, 'send-in-progress.json');
@@ -166,9 +169,15 @@ try {
   storage = openStorage(config.dbPath);
   const actor = storage.accounts.get(accountId);
   check(actor?.status === 'active' && actor.tgUserId && storage.sessions.get(accountId), 'The saved live-test Telegram session is unavailable.');
+  const premium = storage.accounts.get(premiumId);
+  check(premium?.status === 'active' && premium.tgUserId && storage.sessions.get(premiumId), 'The saved Premium live-test Telegram session is unavailable.');
   const granted = JSON.parse(readFileSync(join(state, 'approval.json'), 'utf8'));
-  check(JSON.stringify(granted) === JSON.stringify({ policy: consent.policy, repository: consent.repository, accountId, telegramUserId: actor.tgUserId, channel, scope: consent.scope }),
-    'The standing consent does not match this account and channel.');
+  // The consent names the discussion group as the one Telegram links to the channel: the harness reads which group that is.
+  check(JSON.stringify(granted) === JSON.stringify({ policy: consent.policy, repository: consent.repository, accountId, telegramUserId: actor.tgUserId, channel, discussion: 'linked',
+    premium: { accountId: premiumId, telegramUserId: premium.tgUserId }, scope: consent.scope }), 'The standing consent does not match these accounts, the channel and the discussion group.');
+  /** The account that speaks: the Premium account only inside the rows that need it. */
+  let speaker = accountId;
+  const actorOf = id => (id === premiumId ? premium : actor);
   check(storage.users.get(userId), 'The live-test gateway user is missing. Run the profile setup first.');
   const hadWrites = storage.users.get(userId).managedWrites === true;
   storage.users.update(userId, { managedWrites: true });
@@ -177,9 +186,10 @@ try {
   const tg = runtime.tg;
   const realInvoke = tg.invoke.bind(tg);
   const realIdentity = tg.whoami.bind(tg);
-  tg.whoami = id => { check(id === accountId, 'Account switch refused.'); return realIdentity(id); };
+  tg.whoami = id => { check(id === speaker, 'Account switch refused.'); return realIdentity(id); };
   const reads = new Set(['contacts.ResolveUsername', 'channels.GetMessages', 'channels.GetChannels', 'channels.GetParticipant', 'help.GetConfig', 'help.GetAppConfig', 'users.GetUsers',
-    'messages.GetScheduledMessages', 'messages.GetScheduledHistory', 'messages.GetWebPagePreview', 'messages.GetHistory', 'updates.GetState', 'messages.GetPeerDialogs']);
+    'messages.GetScheduledMessages', 'messages.GetScheduledHistory', 'messages.GetWebPagePreview', 'messages.GetHistory', 'updates.GetState', 'messages.GetPeerDialogs',
+    'channels.GetFullChannel', 'channels.GetSendAs']);
   /** File parts of a media row and the storing of an album file. They are no message; they are allowed only while that row's send is the open step. */
   const parts = new Set(['upload.SaveFilePart', 'upload.SaveBigFilePart', 'messages.UploadMedia']);
   const writes = new Set(['messages.SendMessage', 'messages.SendMedia', 'messages.SendMultiMedia', 'messages.ForwardMessages', 'messages.DeleteScheduledMessages', 'messages.SaveDraft']);
@@ -192,19 +202,25 @@ try {
   /** How Telegram reported the last removal from the queue: which updates, how many entries each names, and how many posts. */
   let removal = null;
   const channelOf = peer => (peer?.className === 'InputPeerChannel' || peer?.className === 'InputChannel' ? String(BigInt(String(peer.channelId)) + 1000000000000n) : '');
+  /** The discussion group of the test channel once Telegram named it: the one other chat of the scenario, written to only in its own section. */
+  let discussion = null;
+  const ours = numeric => numeric === channel.id.slice(1) || (discussion !== null && numeric === discussion.numeric);
   /** The gateway reports a write the guard refused as an outcome it cannot know. The reason is kept and fails the run. */
   const guard = (id, request) => {
-    check(id === accountId, 'Account switch refused.');
+    check(id === speaker, 'Account switch refused.');
     const method = request.className;
     check(reads.has(method) || writes.has(method) || (parts.has(method) && permitted?.upload === true && (method !== 'messages.UploadMedia' || permitted.stores === true)),
       'Method outside the live scenario: ' + method);
     if (method === 'contacts.ResolveUsername') check(request.username?.toLowerCase() === channel.handle.slice(1), 'Only ' + channel.handle + ' may be resolved.');
-    if (request.peer || request.channel) check(channelOf(request.peer ?? request.channel) === channel.id.slice(1), 'Request to another numeric chat refused.');
+    if (request.peer || request.channel) check(ours(channelOf(request.peer ?? request.channel)), 'Request to another numeric chat refused.');
+    // The group is named by Telegram, from the full record of the test channel; its senders are read only for the group.
+    if (method === 'channels.GetFullChannel') check(channelOf(request.channel) === channel.id.slice(1), 'Full record of another chat refused.');
+    if (method === 'channels.GetSendAs') check(discussion !== null && channelOf(request.peer) === discussion.numeric, 'Senders of another chat refused.');
     // A forward names two chats, and a channel lookup a list of them: each has to be the test channel.
     if (method === 'messages.ForwardMessages') check(channelOf(request.fromPeer) === channel.id.slice(1) && channelOf(request.toPeer) === channel.id.slice(1), 'Forward from or to another chat refused.');
     // The draft of a dialog is read only for the test channel.
     if (method === 'messages.GetPeerDialogs') check(request.peers?.length === 1 && channelOf(request.peers[0]?.peer) === channel.id.slice(1), 'Dialog of another chat refused.');
-    if (method === 'channels.GetChannels') check(request.id?.length === 1 && channelOf(request.id[0]) === channel.id.slice(1), 'Lookup of another channel refused.');
+    if (method === 'channels.GetChannels') check(request.id?.length === 1 && ours(channelOf(request.id[0])), 'Lookup of another channel refused.');
     if (method === 'users.GetUsers') check(request.id?.length === 1 && request.id[0].className === 'InputUserSelf', 'Only the own account may be read.');
     if (writes.has(method)) {
       check(permitted && permitted.method === method && permitted.accept(request), 'The write does not match the approved scenario step.');
@@ -218,7 +234,7 @@ try {
       console.error('The harness refused ' + receipt.refused_by_guard.method + ': ' + receipt.refused_by_guard.reason);
       throw error;
     }
-    let answer = realInvoke(id, request, { ...options, expectedTelegramUserId: actor.tgUserId });
+    let answer = realInvoke(id, request, { ...options, expectedTelegramUserId: actorOf(id).tgUserId });
     // The IDs Telegram gave to the messages of each write of the open step, in the order of the writes: a later part has to answer exactly these.
     if (writes.has(request.className)) {
       answer = answer.then(reply => {
@@ -1012,6 +1028,67 @@ try {
   // Delivered files lapse on their own an hour later; this run removes its staging at once.
   for (const id of stagedAssets) await assets.abort(userId, id);
   receipt.rows.push({ row: 'staging_removed', assets: stagedAssets.length });
+
+  if (section('send_as')) {
+  // Messages in the discussion group of the test channel, from the Premium account that owns the group: as the channel, then as the group
+  // itself with the account anonymous. Telegram names the group; the harness does not guess it, and allows no other sender.
+  receipt.stage = 'send_as';
+  speaker = premiumId;
+  await tg.invoke(premiumId, new Api.contacts.ResolveUsername({ username: channel.handle.slice(1) }));
+  const full = await tg.invoke(premiumId, new Api.channels.GetFullChannel({ channel: toInputChannel(storage.entities.get(premiumId, channel.id)) }));
+  const linked = full.fullChat?.linkedChatId;
+  check(linked !== undefined && linked !== null, 'The test channel has no discussion group.');
+  const groupKey = peerKey({ kind: 'channel', id: BigInt(String(linked)) });
+  const group = storage.entities.get(premiumId, groupKey);
+  check(group?.kind === 'channel' && group.meta?.broadcast !== true, 'The discussion group is not known to the account as a group.');
+  discussion = { id: groupKey, numeric: groupKey.slice(1) };
+  const reference = await ok('tg_send', { op: 'capabilities', account: premiumId, chat: discussion.id, request_json: '{"kind":"text"}' });
+  const offers = reference.text.split('\n').find(line => line.startsWith('Senders offered here')) ?? '';
+  const asChannel = channel.handle + ' (channel, ID ' + channel.id + ')';
+  const asGroup = '(this group itself, the account stays anonymous, ID ' + discussion.id + ')';
+  // Other channels of the account may be offered too: the record keeps only whether the two of the scenario are.
+  receipt.rows.push({ row: 'send_as_offered', group: discussion.id, channel_offered: offers.includes(asChannel), group_offered: offers.includes(asGroup),
+    posting: /Posting: [^\n]*/.exec(reference.text)?.[0] ?? null, read_back: /Read-back: [^\n]*/.exec(reference.text)?.[0] ?? null });
+  save(receiptPath, receipt);
+  check(offers.includes(asChannel) && offers.includes(asGroup), 'Telegram does not offer ' + channel.handle + ' and the group itself as senders in the discussion group.');
+  // A sender Telegram does not offer is refused before anything is approved.
+  const stranger = await call('tg_send', { op: 'prepare', account: premiumId, chat: discussion.id, content: tag + ' never sent', request_json: JSON.stringify({ send_as: '@telegram', silent: true }) });
+  check(stranger.error && stranger.text.includes('Telegram does not offer "@telegram" as a sender here.'), 'A sender Telegram does not offer was accepted: ' + stranger.text.slice(0, 300));
+
+  /** Prepare a message in the group as this sender, confirm it under the standing consent and read its author back. */
+  const speakAs = async (row, sendAs, named, expectedSender) => {
+    receipt.stage = row;
+    const content = tag + ' ' + row.replace(/_/g, ' ');
+    const prepared = await ok('tg_send', { op: 'prepare', account: premiumId, chat: discussion.id, content, request_json: JSON.stringify({ send_as: sendAs, silent: true }) });
+    check(prepared.data.operation === 'prepare' && prepared.data.kind === 'text' && prepared.data.approval_id, row + ': the preparation lacks the contract markers or its approval.');
+    const from = prepared.text.split('\n').find(line => line.includes(' From: ')) ?? '';
+    check(from.includes(named + ', written by account ' + premiumId) && from.includes('Telegram ID ' + premium.tgUserId),
+      row + ': the preview does not name the sender and the account: ' + prepared.text.slice(0, 400));
+    console.log(JSON.stringify({ row, intent: prepared.data.intent_id, digest: prepared.data.digest, preview_bytes: Buffer.byteLength(prepared.text), authorization: consent.policy }));
+    save(journalPath, { sha, marker, row, intent_id: prepared.data.intent_id });
+    permit('messages.SendMessage', r => r.message === content && r.silent === true && r.scheduleDate === undefined && channelOf(r.peer) === discussion.numeric && channelOf(r.sendAs) === expectedSender.slice(1));
+    const done = await call('tg_confirm', { approval_id: prepared.data.approval_id });
+    unlinkSync(journalPath);
+    const result = { row, state: done.data.state ?? 'error', message_id: done.data.message_id ?? null, differences: done.data.differences ?? null,
+      ...(done.error ? { error: done.text.replace(/\s+/g, ' ').slice(0, 300) } : {}) };
+    receipt.rows.push(result);
+    save(receiptPath, receipt);
+    check(result.state === 'verified' && result.differences?.length === 0, row + ' was not verified: ' + JSON.stringify(result));
+    // The harness reads the message itself and records how Telegram names its author.
+    const read = await tg.invoke(premiumId, new Api.channels.GetMessages({ channel: toInputChannel(group), id: [new Api.InputMessageID({ id: result.message_id })] }));
+    const delivered = read.messages.find(m => m.className === 'Message' && m.id === result.message_id);
+    const author = delivered?.fromId ? peerKeyOfPeer(delivered.fromId) : null;
+    receipt.rows.push({ row: row + '_read_back', author, in_group: delivered ? peerKeyOfPeer(delivered.peerId) === discussion.id : false, post: delivered?.post === true });
+    save(receiptPath, receipt);
+    check(delivered?.message === content && peerKeyOfPeer(delivered.peerId) === discussion.id && (author === expectedSender || (author === null && expectedSender === discussion.id)),
+      row + ': the delivered message is not from the approved sender: ' + JSON.stringify({ author }));
+  };
+  await room();
+  await speakAs('send_as_channel', channel.handle, asChannel, channel.id);
+  await room();
+  await speakAs('send_as_group', discussion.id, asGroup, discussion.id);
+  speaker = accountId;
+  }
 
   if (section('schedule')) {
   // Row 6: a queue entry a week ahead, read back in the queue and then removed.

@@ -55,8 +55,8 @@ describe('context cost of connecting to the gateway', () => {
     const kind = await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"text"}' });
     expect(index.text).toContain('kind=text: one message.');
     // Each ceiling sits a few percent above the measured size, so a reference that grows is noticed.
-    expect(bytes(index.text)).toBeLessThanOrEqual(3_450);
-    expect(bytes(kind.text)).toBeLessThanOrEqual(2_100);
+    expect(bytes(index.text)).toBeLessThanOrEqual(3_540);
+    expect(bytes(kind.text)).toBeLessThanOrEqual(2_190);
     // The media reference is fetched only by a session that sends a file.
     expect(index.text).not.toContain('kind=media: one message');
     const media = await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"media"}' });
