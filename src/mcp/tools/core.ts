@@ -17,7 +17,7 @@ import { clampCount, clampLimit, describeWindow, parseWindow } from '../args.js'
 import { contentEdit, linkEdit, mediaEdit, previewCard, specialEdit } from './postEdit.js';
 import { decodeCursor, encodeCursor } from '../cursor.js';
 import { compactNumber, formatCard, formatDate, formatMessageList } from '../format.js';
-import { defineTool, type ToolContext, type ToolDef, type ToolImage, type ToolOutput } from '../tool.js';
+import { assertNotDirect, defineTool, isDirectChat, type ToolContext, type ToolDef, type ToolImage, type ToolOutput } from '../tool.js';
 import {
   accountArg,
   chatArg,
@@ -138,6 +138,7 @@ const tgResolve = defineTool({
     const decision = services.scopes.decide(principal.userId, accountId, chat);
     // Profiles are allowed, conversations are not. Owner blocks and service-chat restrictions still apply.
     if (!decision.allowed && (chat.kind !== 'user' || decision.code !== 'private')) throw new GatewayError('ACCESS_DENIED', decision.reason);
+    assertNotDirect(chat);
 
     const card = await services.resolver.card(accountId, chat);
     // Store a participant snapshot for later growth reporting by tg_channel_stats.
@@ -226,7 +227,7 @@ const tgListDialogs = defineTool({
     const wanted = (d: DialogDto): boolean => {
       // Show people only on explicit request and only when the owner granted conversation read access.
       if ((d.chat.kind === 'user') !== (type === 'private')) return false;
-      if (d.chat.meta.forbidden === true || d.chat.meta.member === false) return false;
+      if (d.chat.meta.forbidden === true || d.chat.meta.member === false || isDirectChat(d.chat)) return false;
       if (!scopes.isAllowed(userId, accountId, d.chat)) return false;
       if (type === 'channels' && d.type !== 'channel') return false;
       if (type === 'groups' && d.type === 'channel') return false;
@@ -292,6 +293,8 @@ const directArg = z.string().trim().min(1).max(256).optional()
   .describe('Direct messages of the channel in "chat": "all" for the threads of readers (or your own conversation, as a reader), "@reader" or a user ID for one thread.');
 
 type ReadMode = 'brief' | 'full' | 'compact';
+/** Longer than any message Telegram takes: mode=full shows a direct message whole. */
+const DIRECT_TEXT_CHARS = 16_384;
 
 /**
  * The direct messages of a channel. A reader sees the own conversation with the channel. An account that manages them sees one thread
@@ -306,6 +309,8 @@ async function readDirect(ctx: ToolContext, args: { chat: string; direct: string
   }
   const facts = await ctx.services.direct.of(accountId, channel, 'read');
   const userId = ctx.principal.userId;
+  // A rule on the supergroup itself holds as well.
+  ctx.services.scopes.assertAllowed(userId, accountId, facts.monoforum, 'read');
   const where = `Direct messages of ${chatLabel(channel)}`;
   const price = facts.stars > 0 ? ` (a reader pays ${facts.stars} Stars per message)` : '';
   const all = args.direct.toLowerCase() === ALL_THREADS;
@@ -363,8 +368,9 @@ async function readDirect(ctx: ToolContext, args: { chat: string; direct: string
       title: `${where}${price}, ${reader ? `the thread of ${chatLabel(reader)}` : 'your conversation with the channel'}: ${page.messages.length} messages${describeWindow(window)}`,
       mode,
       envelope: createEnvelope(),
-      // Direct messages have no public links, and are read only here.
+      // Direct messages have no public links, and are read only here: whole, as no other tool reads them.
       linkFor: () => null,
+      maxTextChars: DIRECT_TEXT_CHARS,
       details: 'Read the same thread with mode=full for whole messages.',
       showAuthor: true,
       nextCursor: page.nextOffsetId !== null ? encodeCursor('history', { c: facts.monoforum.peerKey, o: page.nextOffsetId, t: 0, r: thread }) : null,
@@ -535,7 +541,7 @@ const tgSearchMessages = defineTool({
     // conversations and Telegram service chats; expose neither texts nor match counts.
     const visible = page.messages.filter(m => {
       const chat = chatOf(m);
-      return chat !== null && services.scopes.isAllowed(principal.userId, accountId, chat);
+      return chat !== null && !isDirectChat(chat) && services.scopes.isAllowed(principal.userId, accountId, chat);
     });
 
     const where = args.where ?? 'channels';

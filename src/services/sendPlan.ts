@@ -991,6 +991,10 @@ export class SendPlans {
         if (input.replyChat) throw new GatewayError('ACCESS_DENIED', 'This profile cannot read the chat of the answered message, so it cannot answer a message there.');
         if (request.quote !== undefined) invalid('A quote is taken from the answered message itself, and this profile cannot read this chat. Omit "quote".');
         if (about) invalid(`${about} is read from the answered message itself, and this profile cannot read this chat. Omit "${about}".`);
+        // Telegram shows the answered message above the answer: one of another reader's thread would show it to this reader.
+        if (plan.direct?.reader !== undefined) {
+          throw new GatewayError('ACCESS_DENIED', 'This profile may write to this reader but not read the thread, so it cannot check that the answered message stands there. Omit "reply_to".');
+        }
         notes.push(UNCHECKED_TARGET);
       }
       // Telegram shows a message of another chat above the reply to everyone in this one.

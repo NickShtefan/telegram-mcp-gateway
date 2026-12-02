@@ -6,6 +6,7 @@ import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } fr
 import { rawChannel, rawUser } from '../../__tests__/helpers/fakeTg.js';
 import { forwardedMessage } from '../../__tests__/helpers/forwarded.js';
 import { png } from '../../__tests__/helpers/mediaFiles.js';
+import { storedSpecial } from '../../__tests__/helpers/specialMedia.js';
 import { GatewayError } from '../../core/errors.js';
 import { encodeCursor } from '../../mcp/cursor.js';
 import { writePrivateMode } from '../../policy/scopes.js';
@@ -33,8 +34,8 @@ let stars: number;
 let manages: boolean;
 /** The account created the channel, which manages its direct messages without an admin right. */
 let creator: boolean;
-/** Telegram shows the price on the channel; otherwise only its full record carries it. */
-let priceOnChannel: boolean;
+/** Where Telegram shows the price: on the channel, in its full record or on the supergroup of the direct messages. */
+let priceOn: 'channel' | 'full' | 'monoforum';
 /** Readers who have a thread in the direct messages. */
 let threads: Set<number>;
 let chats: Map<number, Map<number, Api.Message>>;
@@ -45,9 +46,10 @@ let alter: (message: Api.Message) => void;
 let duringUpload: () => void;
 
 const channel = () => rawChannel(CHANNEL, { username: 'fixture_channel', title: 'Fixture Channel', broadcastMessagesAllowed: open,
-  ...(linked !== null ? { linkedMonoforumId: BigInt(linked) } : {}), ...(stars > 0 && priceOnChannel ? { sendPaidMessagesStars: BigInt(stars) } : {}),
+  ...(linked !== null ? { linkedMonoforumId: BigInt(linked) } : {}), ...(stars > 0 && priceOn === 'channel' ? { sendPaidMessagesStars: BigInt(stars) } : {}),
   ...(creator ? { creator: true } : {}), ...(manages ? { adminRights: { className: 'ChatAdminRights', postMessages: true, manageDirectMessages: true } } : {}) });
-const mono = (id = MONO) => rawChannel(id, { broadcast: false, megagroup: true, monoforum: true, linkedMonoforumId: BigInt(CHANNEL), title: 'Fixture Channel' });
+const mono = (id = MONO) => rawChannel(id, { broadcast: false, megagroup: true, monoforum: true, linkedMonoforumId: BigInt(CHANNEL), title: 'Fixture Channel',
+  ...(stars > 0 && priceOn === 'monoforum' ? { sendPaidMessagesStars: BigInt(stars) } : {}) });
 const plain = () => rawChannel(PLAIN, { username: 'plain_channel', title: 'Plain' });
 const source = () => rawChannel(SOURCE, { broadcast: false, megagroup: true, username: 'source_group', title: 'Source' });
 const ann = () => rawUser(ANN, { username: 'ann_user', firstName: 'Ann' });
@@ -78,7 +80,7 @@ function stored(req: any, made: Partial<Api.Message> & { id: number }): Api.Mess
 }
 
 function deliver(req: any) {
-  const message = stored(req, { id: nextId++, message: req.message ?? '', entities: req.entities ?? [], ...(req.media ? { media: new Api.MessageMediaPhoto({ photo: new Api.Photo({ id: bigInt(9), accessHash: bigInt(1), fileReference: Buffer.alloc(0), date: 1, sizes: [], dcId: 2 }) }) } : {}) });
+  const message = stored(req, { id: nextId++, message: req.message ?? '', entities: req.entities ?? [], ...(req.media ? { media: storedSpecial(req.media, Math.floor(clock / 1000)) ?? new Api.MessageMediaPhoto({ photo: new Api.Photo({ id: bigInt(9), accessHash: bigInt(1), fileReference: Buffer.alloc(0), date: 1, sizes: [], dcId: 2 }) }) } : {}) });
   return { className: 'Updates', chats: [], users: [], updates: [{ className: 'UpdateMessageID', id: message.id, randomId: req.randomId }, { className: 'UpdateNewChannelMessage', message }] };
 }
 
@@ -102,7 +104,7 @@ beforeEach(async () => {
   stars = 0;
   manages = true;
   creator = false;
-  priceOnChannel = true;
+  priceOn = 'channel';
   threads = new Set([ANN, BOB]);
   chats = new Map([[MONO, new Map()], [SOURCE, new Map()]]);
   nextId = 7000;
@@ -120,7 +122,7 @@ beforeEach(async () => {
   });
   gw.tg.on('channels.GetFullChannel', (req: { channel: { channelId: unknown } }) => {
     const id = Number(String(req.channel.channelId));
-    return { fullChat: { className: 'ChannelFull', id: BigInt(id), ...(stars > 0 ? { sendPaidMessagesStars: BigInt(stars) } : {}) },
+    return { fullChat: { className: 'ChannelFull', id: BigInt(id), ...(stars > 0 && priceOn === 'full' ? { sendPaidMessagesStars: BigInt(stars) } : {}) },
       chats: id === CHANNEL ? [channel(), ...(linked !== null ? [mono(linked)] : [])] : [shown(id)], users: [] };
   });
   gw.tg.on('channels.GetChannels', (req: { id: Array<{ channelId: unknown }> }) => ({ chats: req.id.map(item => shown(Number(String(item.channelId)))), users: [] }));
@@ -134,6 +136,16 @@ beforeEach(async () => {
   gw.tg.on('messages.SendMedia', req => deliver(req));
   gw.tg.on('messages.ForwardMessages', req => forward(req));
   gw.tg.on('upload.SaveFilePart', () => { duringUpload(); return true; });
+  gw.tg.on('messages.UploadMedia', () => new Api.MessageMediaPhoto({ photo: new Api.Photo({ id: bigInt(nextId + 900), accessHash: bigInt(1), fileReference: Buffer.alloc(0), date: 1, sizes: [], dcId: 2 }) }));
+  gw.tg.on('messages.SendMultiMedia', (req: any) => {
+    const updates: unknown[] = [];
+    for (const item of req.multiMedia) {
+      const media = new Api.MessageMediaPhoto({ photo: new Api.Photo({ id: item.media.id.id, accessHash: bigInt(1), fileReference: Buffer.alloc(0), date: 1, sizes: [], dcId: 2 }) });
+      const message = stored(req, { id: nextId++, message: item.message ?? '', entities: item.entities ?? [], groupedId: bigInt(77), media } as never);
+      updates.push({ className: 'UpdateMessageID', id: message.id, randomId: item.randomId }, { className: 'UpdateNewChannelMessage', message });
+    }
+    return { className: 'Updates', chats: [], users: [], updates };
+  });
   gw.tg.on('channels.GetMessages', (req: { channel: { channelId: unknown }; id: Array<{ id: number }> }) => {
     const held = chats.get(Number(String(req.channel.channelId))) ?? new Map();
     return { messages: req.id.flatMap(item => (held.has(item.id) ? [held.get(item.id)!] : [])), chats: [channel(), mono(), source()], users: [ann(), bob()] };
@@ -214,6 +226,15 @@ describe('a reader writes to the direct messages of a channel', () => {
     expect((await prepare('Hello, channel!', { direct: true })).text).toContain('Nothing new was prepared');
   });
 
+  it('forwards into the own conversation', async () => {
+    const reply = await prepare(undefined, { direct: true, forward: { from: '@source_group', ids: [120] } });
+    expect(reply.isError, reply.text).toBe(false);
+    expect((await confirm(reply)).structured).toMatchObject({ state: 'verified', differences: [] });
+    const request = gw.tg.last('messages.ForwardMessages').request as any;
+    expect(chatOf(request.toPeer)).toBe(MONO);
+    expect(request.replyTo).toBeUndefined();
+  });
+
   it('answers a message of the own conversation', async () => {
     store(102, SELF, { message: 'My earlier words.' });
     const reply = await prepare('More words.', { direct: true, reply_to: 102 });
@@ -229,8 +250,10 @@ describe('a reader writes to the direct messages of a channel', () => {
     open = true;
     stars = 10;
     expect(await refusal({ direct: true })).toContain('costs 10 Stars, and this build sends no paid messages');
-    // The full record of the channel carries the price as well.
-    priceOnChannel = false;
+    // The full record of the channel, or the supergroup itself, may carry the price instead.
+    priceOn = 'full';
+    expect(await refusal({ direct: true })).toContain('costs 10 Stars, and this build sends no paid messages');
+    priceOn = 'monoforum';
     expect(await refusal({ direct: true })).toContain('costs 10 Stars, and this build sends no paid messages');
     stars = 0;
     expect(await refusal({ direct: '@ann_user' })).toContain('This account does not manage the direct messages of @fixture_channel');
@@ -316,9 +339,8 @@ describe('an account that manages the direct messages answers a reader', () => {
     const blind = await prepare('Sent without reading.', { direct: '@ann_user', verify: 'receipt_only' });
     expect(blind.isError, blind.text).toBe(false);
     expect((await confirm(blind)).structured).toMatchObject({ state: 'acknowledged_unverified' });
-    // Sending to a reader is no right to read the reader: the answered message is not read.
-    const answer = await prepare('Answered without reading.', { direct: '@ann_user', reply_to: 100, verify: 'receipt_only' });
-    expect(answer.isError, answer.text).toBe(false);
+    // Sending to a reader is no right to read the reader: the answered message is not read, so no message of another thread is answered.
+    expect(await refusal({ direct: '@ann_user', reply_to: 101, verify: 'receipt_only' })).toContain('so it cannot check that the answered message stands there. Omit "reply_to".');
     expect(gw.tg.callsOf('channels.GetMessages')).toHaveLength(0);
     // A deny on the channel closes its direct messages too.
     gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: 'fixture_channel', effect: 'deny' });
@@ -394,6 +416,28 @@ describe('an account that manages the direct messages answers a reader', () => {
     expect((await confirm(rest)).structured).toMatchObject({ state: 'verified' });
     expect(sent().replyTo).toMatchObject({ className: 'InputReplyToMonoForum' });
     expect(String(sent().replyTo.monoforumPeerId.userId)).toBe(String(ANN));
+  });
+
+  it('takes the reader by handle or by ID as the same request', async () => {
+    const first = await prepare('Same answer.', { direct: '@ann_user' });
+    const again = await prepare('Same answer.', { direct: ANN });
+    expect(again.structured?.intent_id).toBe(first.structured?.intent_id);
+    expect(again.text).toContain('Nothing new was prepared');
+    expect((await prepare('Same answer.', { direct: '@bob_user' })).structured?.intent_id).not.toBe(first.structured?.intent_id);
+  });
+
+  it('sends an album and a poll into the thread', async () => {
+    const album = await prepare('Two charts', { direct: '@ann_user', album: [{ media: await stagedPng() }, { media: await stagedPng(49) }] });
+    expect(album.isError, album.text).toBe(false);
+    expect((await confirm(album)).structured).toMatchObject({ state: 'verified' });
+    const sentAlbum = gw.tg.last('messages.SendMultiMedia').request as any;
+    expect(chatOf(sentAlbum.peer)).toBe(MONO);
+    expect(sentAlbum.replyTo).toMatchObject({ className: 'InputReplyToMonoForum' });
+    expect(String(sentAlbum.replyTo.monoforumPeerId.userId)).toBe(String(ANN));
+    const poll = await prepare('Which day suits you?', { direct: '@ann_user', poll: { answers: ['Monday', 'Friday'] } });
+    expect(poll.isError, poll.text).toBe(false);
+    expect((await confirm(poll)).structured).toMatchObject({ state: 'verified', differences: [] });
+    expect(sent('messages.SendMedia').replyTo).toMatchObject({ className: 'InputReplyToMonoForum' });
   });
 
   it('forwards into the thread', async () => {
@@ -516,5 +560,63 @@ describe('reading the direct messages of a channel', () => {
     expect((await read({ direct: 'all' })).isError).toBe(false);
     await read({ direct: 'all' });
     expect((await agent.call('tg_read_history', { chat: key(MONO) })).text).toContain('This chat holds the direct messages of a channel');
+  });
+
+  it('is closed by a deny on the channel or on the supergroup of its direct messages', async () => {
+    gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: 'fixture_channel', effect: 'deny' });
+    expect((await read({ direct: 'all' })).text).toContain('deny list');
+    gw.storage.scopes.remove('user_a', 'agent', 'fixture_channel');
+    gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: key(MONO), effect: 'deny' });
+    expect((await read({ direct: 'all' })).text).toContain('deny list');
+    expect((await read({ direct: '@ann_user' })).text).toContain('deny list');
+    expect(gw.tg.callsOf('messages.GetSavedDialogs')).toHaveLength(0);
+    expect(gw.tg.callsOf('messages.GetSavedHistory')).toHaveLength(0);
+  });
+
+  it('shows a long message whole in mode full', async () => {
+    store(105, ANN, { message: 'x'.repeat(3000) });
+    const page = await read({ direct: '@ann_user', mode: 'full', limit: 1 });
+    expect(page.text).toContain('x'.repeat(3000));
+    expect(page.text).not.toContain('text cut at');
+  });
+});
+
+describe('the supergroup of the direct messages outside its channel', () => {
+  const directs = { accountId: 'agent', peerKey: key(MONO), kind: 'channel' as const, accessHash: '1', username: null, title: 'Fixture Channel' };
+
+  it('is refused by tg_resolve and left out of the dialogs and of search', async () => {
+    gw.storage.entities.put({ ...directs, meta: { megagroup: true, monoforum: true, channel: key(CHANNEL) } });
+    expect((await agent.call('tg_resolve', { ref: key(MONO) })).text).toContain('This chat holds the direct messages of a channel');
+    gw.tg.on('messages.GetDialogs', () => ({ className: 'messages.Dialogs',
+      dialogs: [CHANNEL, MONO].map(id => ({ className: 'Dialog', peer: { className: 'PeerChannel', channelId: BigInt(id) }, topMessage: 100, unreadCount: 0 })),
+      messages: [CHANNEL, MONO].map(id => ({ className: 'Message', id: 100, date: Math.floor(START / 1000) - 60, peerId: { className: 'PeerChannel', channelId: BigInt(id) } })),
+      chats: [channel(), mono()], users: [] }));
+    const dialogs = await agent.call('tg_list_dialogs', {});
+    expect(dialogs.text).toContain(key(CHANNEL));
+    expect(dialogs.text).not.toContain(key(MONO));
+    gw.tg.on('messages.SearchGlobal', () => ({
+      messages: [{ className: 'Message', id: 100, peerId: { className: 'PeerChannel', channelId: BigInt(MONO) }, date: Math.floor(START / 1000) - 60, message: 'refund please' }],
+      chats: [mono()], users: [] }));
+    const found = await agent.call('tg_search_messages', { query: 'refund', where: 'groups' });
+    expect(found.isError, found.text).toBe(false);
+    expect(found.text).not.toContain('refund please');
+  });
+
+  it('is read again when an earlier build cached it, and its index is hidden', async () => {
+    // As a build that did not know the direct messages cached it: a supergroup without the mark.
+    gw.storage.entities.put({ ...directs, meta: { broadcast: false, megagroup: true, forum: false, member: true } });
+    expect((await agent.call('tg_read_history', { chat: key(MONO) })).text).toContain('This chat holds the direct messages of a channel');
+    expect(gw.tg.callsOf('channels.GetChannels')).toHaveLength(1);
+    expect(gw.tg.callsOf('messages.GetHistory')).toHaveLength(0);
+    gw.storage.entities.put({ ...directs, meta: { broadcast: false, megagroup: true, forum: false, member: true } });
+    gw.services.indexStore.saveState({ accountId: 'agent', chatKey: key(MONO), sinceTs: 0, newestId: 100, oldestId: 100, createdBy: 'user_a' });
+    gw.config.toolsets = [...ALL, 'index'];
+    const indexer = await gw.client('user_a', [...ALL, 'index']);
+    try {
+      expect((await indexer.call('tg_index', { action: 'list' })).text).toContain('Indexed chats: 0');
+      expect(gw.tg.callsOf('channels.GetChannels')).toHaveLength(2);
+    } finally {
+      await indexer.close();
+    }
   });
 });

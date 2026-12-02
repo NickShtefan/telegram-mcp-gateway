@@ -57,11 +57,12 @@ export class DirectService {
     // Telegram hands the supergroup over with the channel; the gateway keeps it in the cache of the account as it does every chat.
     const monoforum = this.entities.get(accountId, linked);
     if (!monoforum || monoforum.accessHash === null) throw new GatewayError('UNAVAILABLE', 'Telegram did not show the direct messages of this channel to the account.');
-    // The price stands on the channel; its full record repeats it.
-    const price = own.sendPaidMessagesStars ?? (full.fullChat.className === 'ChannelFull' ? full.fullChat.sendPaidMessagesStars : undefined);
-    const stars = price === undefined || price === null ? 0 : Number(String(price));
-    return { monoforum, open: own.broadcastMessagesAllowed === true, manages: own.creator === true || own.adminRights?.manageDirectMessages === true,
-      stars: Number.isFinite(stars) ? stars : 0 };
+    // The price stands on the channel, its full record or the supergroup itself: the highest one counts.
+    const held = (full.chats as Api.TypeChat[]).find((chat): chat is Api.Channel => chat.className === 'Channel' && channelKey(chat.id) === linked);
+    const prices = [own.sendPaidMessagesStars, full.fullChat.className === 'ChannelFull' ? full.fullChat.sendPaidMessagesStars : undefined, held?.sendPaidMessagesStars]
+      .map(price => (price === undefined || price === null ? 0 : Number(String(price))));
+    const stars = Math.max(...prices.map(price => (Number.isFinite(price) ? price : 0)));
+    return { monoforum, open: own.broadcastMessagesAllowed === true, manages: own.creator === true || own.adminRights?.manageDirectMessages === true, stars };
   }
 
   /** Whether the reader has a thread in these direct messages: an admin answers a reader who wrote, not anyone. */

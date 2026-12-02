@@ -1290,7 +1290,11 @@ try {
     addedRule = readerKey;
   }
   const threads = await ok('tg_read_history', { account: premiumId, chat: channel.handle, direct: 'all' });
-  check(threads.text.includes('id ' + readerKey) && threads.text.includes(tag), 'direct_threads: the thread of the test account is not listed with its question: ' + threads.text.slice(0, 500));
+  // The profile may read no other person: the list shows the test account alone and counts any other reader as hidden. Nothing of it is printed.
+  const lines = threads.text.split('\n');
+  const listed = lines.slice(1, lines.indexOf('')).filter(line => line !== 'No threads.' && !/^\d+ threads hidden/.test(line));
+  check(listed.length === 1 && listed[0].includes('id ' + readerKey) && listed[0].includes(tag),
+    'direct_threads: the list shows another reader, or not the thread of the test account with its question.');
   receipt.rows.push({ row: 'direct_threads', state: 'verified' });
   const thread = 'ID ' + readerKey + ') in ' + where;
   const signed = 'Telegram signs answers in direct messages with the channel';

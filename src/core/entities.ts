@@ -109,8 +109,10 @@ export function entityFromApi(obj: unknown): EntityInfo | null {
               noforwards: e.noforwards === true,
               megagroup: e.megagroup === true,
               forum: e.forum === true,
-              // The supergroup that holds the direct messages of a channel, with the channel. Marked only there.
-              ...(e.monoforum === true ? { monoforum: true, ...(parent !== null && parent > 0n ? { channel: peerKey({ kind: 'channel', id: parent }) } : {}) } : {}),
+              // The supergroup that holds the direct messages of a channel, with the channel. Every full record says whether it is one:
+              // a record cached by a build that did not know them lacks the key and is read again before use.
+              monoforum: e.monoforum === true,
+              ...(e.monoforum === true && parent !== null && parent > 0n ? { channel: peerKey({ kind: 'channel', id: parent }) } : {}),
               member: e.left !== true,
               scam: e.scam === true || e.fake === true,
               verified: e.verified === true,

@@ -13,12 +13,17 @@ import type { GatewayServices } from '../services/index.js';
 import type { EntityRecord } from '../storage/port.js';
 import type { ParsedRef } from '../services/links.js';
 
+/** Whether the chat is the supergroup of the direct messages of a channel. Lists and searches leave it out. */
+export function isDirectChat(chat: Pick<EntityRecord, 'meta'>): boolean {
+  return chat.meta.monoforum === true;
+}
+
 /**
  * The supergroup of the direct messages of a channel is not a chat of its own to the tools: it holds one thread per reader, and each
  * thread is a conversation with a person, read and written under the rights for that person. The tools take the channel with "direct".
  */
 export function assertNotDirect(chat: EntityRecord): void {
-  if (chat.meta.monoforum !== true) return;
+  if (!isDirectChat(chat)) return;
   const channel = typeof chat.meta.channel === 'string' ? ` (the channel is id ${chat.meta.channel})` : '';
   throw new GatewayError('INVALID_ARGUMENT', `This chat holds the direct messages of a channel${channel}. Give the channel as "chat" and add "direct": `
     + 'tg_read_history reads them, tg_send writes there with "direct" in request_json.');
