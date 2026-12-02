@@ -5,7 +5,7 @@ import bigInt from 'big-integer';
 import { writeFileSync } from 'node:fs';
 import { startHttpServer } from '../../transport/http.js';
 import { createMcpServer } from '../../mcp/server.js';
-import { rawChannel, rawMessage } from './fakeTg.js';
+import { rawChannel, rawMessage, rawUser } from './fakeTg.js';
 import { makeTestGateway } from './gateway.js';
 import { GatewayError } from '../../core/errors.js';
 import { storedSpecial } from './specialMedia.js';
@@ -13,7 +13,16 @@ import { forwardedMessage } from './forwarded.js';
 import { cardUrls, httpUrl } from '../../services/webPreview.js';
 
 const gw = makeTestGateway();
-const channel = rawChannel(500, { username: 'fixture_channel' });
+/** The channel takes direct messages, which the account manages: they live in the supergroup 710, one thread per reader. */
+const channel = rawChannel(500, { username: 'fixture_channel', broadcastMessagesAllowed: true, linkedMonoforumId: 710n,
+  adminRights: { className: 'ChatAdminRights', postMessages: true, editMessages: true, manageDirectMessages: true } });
+const directs = rawChannel(710, { broadcast: false, megagroup: true, monoforum: true, linkedMonoforumId: 500n, title: 'Fixture Channel' });
+const reader = rawUser(1300, { username: 'fixture_reader', firstName: 'Reader' });
+const readerPeer = () => new Api.PeerUser({ userId: bigInt(1300) });
+/** The messages of the direct messages: the reader's question. */
+const directPosts = new Map<number, Record<string, unknown>>([[9000, { ...rawMessage(710, 9000, { message: 'Hello! Does release 1.2 export to CSV?' }), fromId: readerPeer(), savedPeerId: readerPeer() }]]);
+// The owner opened the conversation with this reader to the profile.
+gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: 'fixture_reader', effect: 'allow' });
 /**
  * A group where Telegram offers the account the fixture channel as a sender, and the messages written there. It is the discussion group
  * of the channel: post 42 has its copy there, which the comments of the post answer.
@@ -66,12 +75,14 @@ function fixtureCard(url: string, manual = false, forceSmallMedia = false, force
 }
 gw.tg.on('contacts.ResolveUsername', req => {
   if (req.username === 'fixture_group') return { peer: { channelId: 700n }, chats: [group] };
+  if (req.username === 'fixture_reader') return { peer: { className: 'PeerUser', userId: 1300n }, chats: [], users: [reader] };
   if (req.username !== 'fixture_channel') throw new Error('Unknown fixture channel');
   return { peer: { channelId: 500n }, chats: [channel] };
 });
 gw.tg.on('channels.GetMessages', req => {
-  const held: Map<number, unknown> = String(req.channel?.channelId) === '700' ? groupPosts : posts;
-  return { chats: [String(req.channel?.channelId) === '700' ? group : channel],
+  const at = String(req.channel?.channelId);
+  const held: Map<number, unknown> = at === '700' ? groupPosts : at === '710' ? directPosts : posts;
+  return { chats: [at === '700' ? group : at === '710' ? directs : channel], users: [reader],
     messages: req.id.filter((item: { id: number }) => held.has(item.id)).map((item: { id: number }) => held.get(item.id)) };
 });
 gw.tg.on('messages.GetDiscussionMessage', req => {
@@ -81,6 +92,13 @@ gw.tg.on('messages.GetDiscussionMessage', req => {
 gw.tg.on('channels.GetSendAs', () => ({ className: 'channels.SendAsPeers', chats: [channel], users: [],
   peers: [new Api.SendAsPeer({ peer: new Api.PeerUser({ userId: bigInt(1001) }) }), new Api.SendAsPeer({ peer: new Api.PeerChannel({ channelId: bigInt(500) }) })] }));
 gw.tg.on('channels.GetParticipant', () => ({ participant: { className: 'ChannelParticipantCreator' } }));
+gw.tg.on('channels.GetFullChannel', req => ({ fullChat: { className: 'ChannelFull', id: BigInt(String(req.channel?.channelId)) },
+  chats: String(req.channel?.channelId) === '500' ? [channel, directs] : [String(req.channel?.channelId) === '700' ? group : directs], users: [] }));
+const thread = () => ({ className: 'MonoForumDialog', peer: readerPeer(), topMessage: Math.max(...directPosts.keys()), readInboxMaxId: 0, readOutboxMaxId: 0, unreadCount: 1, unreadReactionsCount: 0 });
+gw.tg.on('messages.GetSavedDialogs', () => ({ className: 'messages.SavedDialogs', dialogs: [thread()], messages: [directPosts.get(thread().topMessage)], chats: [directs], users: [reader] }));
+gw.tg.on('messages.GetSavedDialogsByID', req => ({ className: 'messages.SavedDialogs',
+  dialogs: req.ids.some((peer: { userId?: unknown }) => String(peer.userId) === '1300') ? [thread()] : [], messages: [], chats: [directs], users: [reader] }));
+gw.tg.on('messages.GetSavedHistory', () => ({ className: 'messages.Messages', messages: [...directPosts.values()].reverse(), chats: [directs, channel], users: [reader] }));
 gw.tg.on('help.GetConfig', () => ({ messageLengthMax: 4096, captionLengthMax: 1024 }));
 function automaticFixtureCard(message: string, entities: Api.TypeMessageEntity[] = []) {
   const url = cardUrls({ message, entities })[0] ?? (httpUrl(message) ? message : undefined);
@@ -114,6 +132,17 @@ gw.tg.on('messages.SendMessage', req => {
   if (req.message === 'Changelog follows' && !limited) {
     limited = true;
     throw new GatewayError('FLOOD_WAIT', 'Too many requests.', { telegramCode: 'FLOOD_WAIT_5', retryAfter: 5 });
+  }
+  // An answer in the direct messages stands in the thread of its reader and is signed with the channel.
+  if (String(req.peer?.channelId) === '710') {
+    const id = 9000 + directPosts.size;
+    const named = req.replyTo?.monoforumPeerId;
+    const stored = { ...rawMessage(710, id, { out: true, message: req.message, entities: req.entities, silent: req.silent,
+      ...(req.replyTo?.replyToMsgId ? { replyTo: { className: 'MessageReplyHeader', replyToMsgId: req.replyTo.replyToMsgId } } : {}),
+      fromId: named ? new Api.PeerChannel({ channelId: bigInt(500) }) : new Api.PeerUser({ userId: bigInt(1001) }) }),
+      savedPeerId: named ? new Api.PeerUser({ userId: bigInt(String(named.userId)) }) : new Api.PeerUser({ userId: bigInt(1001) }) };
+    directPosts.set(id, stored);
+    return { className: 'Updates', updates: [{ className: 'UpdateMessageID', id, randomId: req.randomId }, { className: 'UpdateNewChannelMessage', message: stored }] };
   }
   // In the group the author is the account, or the channel the request names.
   if (String(req.peer?.channelId) === '700') {
@@ -194,7 +223,7 @@ gw.tg.on('messages.SendMedia', req => {
   return { className: 'UpdateShortSentMessage', id };
 });
 // A forward within the fixture channel: each source post becomes a new post that names its origin, unless it is a copy.
-gw.tg.on('channels.GetChannels', req => ({ chats: [String(req.id?.[0]?.channelId) === '700' ? group : channel], users: [] }));
+gw.tg.on('channels.GetChannels', req => ({ chats: [String(req.id?.[0]?.channelId) === '700' ? group : String(req.id?.[0]?.channelId) === '710' ? directs : channel], users: [] }));
 gw.tg.on('messages.ForwardMessages', req => {
   const updates: unknown[] = [];
   // The posts of one album of the source form one new album.

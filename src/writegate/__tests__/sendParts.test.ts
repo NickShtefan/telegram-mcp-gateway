@@ -1551,7 +1551,7 @@ describe('what a request of several parts costs', () => {
   it('serves its reference on demand, with the limits of a text and of a file, and keeps the catalog as it was', async () => {
     const reference = await agent.call('tg_send', { op: 'capabilities', chat: '@fixture_channel', request_json: json({ kind: 'parts' }) });
     expect(reference.text).toContain('In a part, reply_to is a message ID of this chat, or {"part":1} to answer the first message of an earlier part.');
-    expect(reference.text).toContain('Next to parts, for all of them: topic or comment_on, silent, clear_draft, verify, idempotency_key and send_as. There is no schedule.');
+    expect(reference.text).toContain('Next to parts, for all of them: topic, comment_on or direct, silent, clear_draft, verify, idempotency_key and send_as. There is no schedule.');
     expect(reference.text).toContain('"namespace":"scheduled" marks a queue entry, not a post.');
     expect(reference.text).toContain('(op=resume prepares the unsent rest as approved, for a new approval)');
     expect(reference.text).toContain('Text limit: 4096 characters per message');

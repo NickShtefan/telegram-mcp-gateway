@@ -85,7 +85,7 @@ const KINDS: Record<SendKind, string> = {
     'kind=parts: RANGE messages or albums (gateway setting), sent one after another to one chat under one approval. No content. request_json keys:',
     'parts: the parts in the order they are sent (required; it also selects this kind). A part is what request_json is for a text, a media message or an album, with "text" in place of content: {"text":"..."}, {"media":"as_...","text":"its caption"}, {"album":[...],"text":"caption of the first item"}. A poll, contact, location, dice or forward is sent with a request of its own.',
     'In a part, reply_to is a message ID of this chat, or {"part":1} to answer the first message of an earlier part. format, entities, link_preview, quote and the keys of a file stand in the part they apply to.',
-    'Next to parts, for all of them: topic or comment_on, silent, clear_draft, verify, idempotency_key and send_as. There is no schedule.',
+    'Next to parts, for all of them: topic, comment_on or direct, silent, clear_draft, verify, idempotency_key and send_as. There is no schedule.',
     'After tg_confirm everything is checked and uploaded first, then the parts go out in order. A part that fails stops the ones after it, and so does one that is to be answered and does not read back as approved. tg_confirm action=reject stops the parts not sent yet.',
     'The result lists "parts" with their states and IDs; "namespace":"scheduled" marks a queue entry, not a post. For state "partial" its text says what is in the chat, why the rest is not ("stopped") and what to do (op=resume prepares the unsent rest as approved, for a new approval). Nothing is sent again or taken back.',
     'Example: {"op":"prepare","chat":"@channel","request_json":"{\\"parts\\":[{\\"text\\":\\"**Release 1.2** is out\\"},{\\"media\\":\\"as_1a2b3c4d5e6f\\",\\"text\\":\\"The chart\\",\\"reply_to\\":{\\"part\\":1}}]}"}',
@@ -124,9 +124,10 @@ const ROUTES = [
   'quote: exact words of the answered message, shown above the reply. quote_occurrence: which of several equal places, from 1.',
   'poll_option: N is about answer N of the poll that reply_to names; checklist_item: N about item N of the checklist there. Both count from 1, take no quote, and the preview shows the words.',
   'comment_on: a post ID of the channel in chat. The message goes to the comments of that post, in the discussion group of the channel; reply_to is then a comment there, and without it the message answers the post (poll_option and checklist_item then pick from the post). This profile needs to read the channel and to write to the group; comments count toward the daily limit of replies. With "parts" it stands next to them.',
-  'topic: a forum topic ID from tg_list_topics, not with comment_on. A story takes none of quote, poll_option, checklist_item, topic or comment_on.',
-  'At confirmation, and after the upload of files, the gateway reads again a message of another chat, a quote, an answer, an item, a story and the comments of a post: one that is gone or changed, or a lost right to read, stops the request.',
-  'A forward takes topic only. A draft takes reply_to as a message ID of its chat. A part takes reply_to as a message ID (a comment, with comment_on) or {"part":N}.',
+  'direct, with the channel in chat: true writes to its direct messages as a reader; "@reader" or a user ID answers that reader\'s thread as the channel (an account that manages them; tg_read_history "direct":"all" lists threads), under the profile\'s right to write to that person. reply_to is a message there. No send_as or schedule; paid ones are refused.',
+  'topic: a forum topic ID from tg_list_topics. topic, comment_on and direct exclude each other. A story takes none of them, nor quote, poll_option or checklist_item.',
+  'At confirmation, and after the upload of files, the gateway reads again a message of another chat, a quote, an answer, an item, a story, the comments of a post and direct messages: one that is gone or changed, or a lost right, stops the request.',
+  'A forward takes topic or direct. A draft takes reply_to as a message ID of its chat. A part takes reply_to as a message ID (a comment, with comment_on) or {"part":N}.',
   'Example: {"op":"prepare","chat":"@channel","content":"Thanks!","request_json":"{\\"comment_on\\":120}"}',
 ].join('\n');
 
@@ -162,6 +163,17 @@ export interface DestinationFacts {
   newDialogsLeft: number | null;
   /** Channels Telegram offers the account as senders in this group, named for the preview. */
   sendAs?: string[];
+  /** The direct messages of a broadcast channel, or null when it has none. */
+  direct?: { open: boolean; stars: number; manages: boolean } | null;
+}
+
+/** What the account can do in the direct messages of a channel. */
+function directLine(direct: NonNullable<DestinationFacts['direct']>): string {
+  if (!direct.open) return `Direct messages: closed by the channel${direct.manages ? '; tg_read_history "direct":"all" still reads the threads of readers' : ''} (Telegram).`;
+  const price = direct.stars > 0 ? `a reader pays ${direct.stars} Stars per message` : 'free';
+  return `Direct messages: open, ${price} (Telegram). ${direct.manages
+    ? 'This account manages them: it answers a reader as the channel with "direct":"@reader"; tg_read_history "direct":"all" lists the threads.'
+    : direct.stars > 0 ? 'This account would write there as a reader, which this build does not pay for.' : 'This account writes there as a reader with "direct":true.'}`;
 }
 
 /** Facts about one destination for the selected account, each with its source. */
@@ -189,6 +201,7 @@ export function destinationReference(facts: DestinationFacts): string {
     ...(facts.minLeadSeconds !== null ? [`Scheduling: from ${facts.minLeadSeconds} seconds ahead (gateway setting) up to 367 days ahead (Telegram).`] : []),
     ...(facts.newDialogsLeft !== null ? [`New dialogs left today for this account: ${facts.newDialogsLeft} (gateway daily limit).`] : []),
     ...(facts.sendAs?.length ? [`Senders offered here besides the account: ${facts.sendAs.join(', ')} (Telegram). Name one with "send_as" in request_json.`] : []),
+    ...(facts.direct === null ? ['Direct messages: this channel has none (Telegram).'] : facts.direct ? [directLine(facts.direct)] : []),
     'Spending: 0 Stars. This build never spends Stars.',
   ].join('\n');
 }

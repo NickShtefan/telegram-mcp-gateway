@@ -89,6 +89,25 @@ describe('ScopePolicy', () => {
     expect(storage.scopes.remove('user_a', 'agent', channel.peerKey)).toBe(1);
     expect(scopes.isAllowed('user_a', 'agent', channel)).toBe(true);
   });
+
+  it('closes the direct messages of a channel with the channel, named by its ID or its handle', () => {
+    const directs = { peerKey: '-1000000000510', kind: 'channel' as const, meta: { monoforum: true, channel: channel.peerKey } };
+    expect(scopes.isAllowed('user_a', 'agent', directs)).toBe(true);
+    storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: channel.peerKey, effect: 'deny' });
+    expect(scopes.decide('user_a', 'agent', directs)).toMatchObject({ allowed: false, code: 'deny', reason: 'These are the direct messages of a channel on the deny list set by the owner.' });
+    // Only the owner's rules for this account count.
+    expect(scopes.isAllowed('user_b', 'agent', directs)).toBe(true);
+    storage.scopes.remove('user_a', 'agent', channel.peerKey);
+    storage.entities.put({ accountId: 'agent', peerKey: channel.peerKey, kind: 'channel', accessHash: '1', username: 'News', title: 'News', meta: { broadcast: true } });
+    storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: '@News', effect: 'deny' });
+    expect(scopes.isAllowed('user_a', 'agent', directs)).toBe(false);
+    // A supergroup that is no one's direct messages is not closed with a channel.
+    expect(scopes.isAllowed('user_a', 'agent', { ...directs, meta: { channel: channel.peerKey } })).toBe(true);
+    // An allow rule on the channel opens nothing that is closed.
+    storage.scopes.remove('user_a', 'agent', 'news');
+    storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: channel.peerKey, effect: 'allow' });
+    expect(scopes.isAllowed('user_a', 'agent', directs)).toBe(true);
+  });
 });
 
 describe('private-chat modes', () => {

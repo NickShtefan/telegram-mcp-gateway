@@ -26,8 +26,9 @@ import { allowsCaption, heldMedia, mediaDifferences, named, PART_BYTES, uploaded
 import { forwardDifferences, forwardHint, sourceMessage, type ForwardedMessage, type SourceMessage } from './sendForward.js';
 import { quoteDifferences, quoteHint, sourceDigest } from './sendQuote.js';
 import { discussionRoot } from './comments.js';
+import type { DirectService } from './direct.js';
 import { answeredDigest, protectedAnswer, sameChecklistItem, samePollOption } from './sendRoute.js';
-import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
+import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, type DirectRoute, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
 import { assertOpens, checkSpecial, listedDice, pollFilePlaces, pollFileProblem, specialDifferences, specialHint, specialMedia, storedId, uploadTimeProblem, type PollFileIds, type PollFiles, type SpecialLimits } from './sendSpecial.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
 import type { WriteService } from './write.js';
@@ -38,6 +39,8 @@ export interface SendDeps {
   journal: WriteStore;
   write: WriteService;
   history: HistoryService;
+  /** The direct messages of channels, read afresh at confirmation. */
+  direct: DirectService;
   assets: AssetService;
   /** The approved chat after the current account-grant and scope checks. Never resolves a username. */
   chat(userId: string, accountId: string, chatKey: string, action: ScopeAction): EntityRecord;
@@ -109,9 +112,10 @@ function manualEntities(entities: Api.TypeMessageEntity[] | undefined): Api.Type
   return kept;
 }
 
-type Delivered = Api.Message & { invertMedia?: boolean; silent?: boolean };
+/** A message as Telegram returns it. `savedPeerId`, the reader of a thread of direct messages, is parsed but not in the types of teleproto. */
+type Delivered = Api.Message & { invertMedia?: boolean; silent?: boolean; savedPeerId?: Api.TypePeer };
 /** Where a plan leads besides its chat. A plan of several parts carries only the comments its parts go to. */
-type RouteFields = Partial<Pick<TextPlan, 'reply_chat' | 'reply_source' | 'reply_story' | 'poll_option' | 'checklist_item' | 'thread'>>;
+type RouteFields = Partial<Pick<TextPlan, 'reply_chat' | 'reply_source' | 'reply_story' | 'poll_option' | 'checklist_item' | 'thread' | 'direct'>>;
 /** The route fields of any plan. */
 function routeOf(plan: SendPlan): RouteFields {
   return plan;
@@ -360,6 +364,8 @@ function deliveryDifferences(plan: Pick<SendPlan, 'chat' | 'reply_to' | 'quote' 
     // A comment that answers another comment stands in the thread of the post.
     if (plan.thread && plan.reply_to !== plan.thread.root && reply?.replyToTopId !== plan.thread.root) diff.push('thread');
   }
+  // In the direct messages of a channel, an answer stands in the thread of the reader it was approved for.
+  if (plan.direct?.reader !== undefined && (message.savedPeerId ? peerKeyOfPeer(message.savedPeerId) : null) !== plan.direct.reader) diff.push('direct');
   // A message is in a topic only when Telegram marks the reply header as a forum topic.
   if (plan.topic !== null && (reply?.forumTopic !== true || (reply.replyToTopId ?? reply.replyToMsgId) !== plan.topic)) diff.push('topic');
   // A message approved as no reply answers nothing: neither a message nor a story.
@@ -367,8 +373,10 @@ function deliveryDifferences(plan: Pick<SendPlan, 'chat' | 'reply_to' | 'quote' 
     && (reply?.replyToMsgId !== undefined || (message.replyTo as Api.TypeMessageReplyHeader | undefined)?.className === 'MessageReplyStoryHeader')) diff.push('reply_to');
   // A channel post carries no author. Elsewhere the author is the previewed account, or the channel the plan sends as. A message of a
   // group without an author is the group's own: right only for a plan that speaks as the group itself.
+  // Telegram signs an answer in the thread of a reader with the channel.
   const author = message.fromId ? peerKeyOfPeer(message.fromId) : null;
-  if (message.post !== true && (author !== null ? author !== (plan.send_as ?? plan.telegram_user_id) : plan.send_as !== undefined && plan.send_as !== plan.chat)) diff.push('sender');
+  const speaker = plan.direct?.reader !== undefined ? plan.direct.channel : plan.send_as;
+  if (message.post !== true && (author !== null ? author !== (speaker ?? plan.telegram_user_id) : speaker !== undefined && speaker !== plan.chat)) diff.push('sender');
   if ((message.silent === true) !== plan.silent) diff.push('silent');
   if (namespace === 'scheduled' && message.date !== plan.schedule_at) diff.push('schedule');
   if (namespace === 'published' && plan.schedule_at !== null) diff.push('schedule');
@@ -445,10 +453,14 @@ export class SendService {
     return this.deps.assets.resolve(userId, accountId, [assetId])[0]!;
   }
 
-  /** Whether this profile can read the destination and so verify a delivered message. */
-  canVerify(userId: string, plan: Pick<SendPlan, 'account' | 'chat'>): boolean {
+  /**
+   * Whether this profile can read the destination and so verify a delivered message. In the thread of a reader of the direct messages
+   * of a channel, that is reading a conversation with the reader too.
+   */
+  canVerify(userId: string, plan: Pick<SendPlan, 'account' | 'chat'> & { direct?: DirectRoute }): boolean {
     try {
       this.deps.chat(userId, plan.account, plan.chat, 'read');
+      if (plan.direct?.reader !== undefined) this.deps.chat(userId, plan.account, plan.direct.reader, 'read');
       return true;
     } catch {
       return false;
@@ -473,6 +485,11 @@ export class SendService {
     return this.deps.chat(userId, account, key, 'read');
   }
 
+  /** A chat this profile may write to, from the cache of the account. */
+  writableChat(userId: string, account: string, key: string): EntityRecord {
+    return this.deps.chat(userId, account, key, 'write');
+  }
+
   /** Whether story `id` of the person of this private chat is there for the account. */
   async storyExists(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord, id: number): Promise<boolean> {
     const found = await this.deps.tg.invoke(plan.account, new Api.stories.GetStoriesByID({ peer: toInputPeer(chat), id: [id] }), { expectedTelegramUserId: plan.telegram_user_id });
@@ -486,14 +503,22 @@ export class SendService {
   private routeChats(userId: string, plan: SendPlan): EntityRecord | null {
     const route = routeOf(plan);
     if (route.thread) this.deps.chat(userId, plan.account, route.thread.channel, 'read');
+    // The channel of direct messages is read like the channel of comments; the thread of a reader is written to as a private chat is.
+    if (route.direct) {
+      this.deps.chat(userId, plan.account, route.direct.channel, 'read');
+      if (route.direct.reader !== undefined) this.deps.chat(userId, plan.account, route.direct.reader, 'write');
+    }
     return route.reply_chat === undefined ? null : this.deps.chat(userId, plan.account, route.reply_chat, 'read');
   }
 
   /**
-   * The post still has its comments in the discussion group the plan was approved for, in the same thread. Read again at confirmation:
-   * a channel may link another group, or none, after the preview, and a deleted post takes its thread with it.
+   * The message still goes where the preview showed it. Read again at confirmation and after the upload of files. A post still has its
+   * comments in the discussion group the plan was approved for, in the same thread: a channel may link another group, or none, after the
+   * preview, and a deleted post takes its thread with it. The direct messages of a channel are still open, in the same supergroup, the
+   * account still writes there as it did (as a reader, or as the channel), and the thread of the reader is still there.
    */
-  async assertThread(userId: string, plan: Pick<SendPlan, 'account' | 'telegram_user_id' | 'chat'> & RouteFields): Promise<void> {
+  async assertPlace(userId: string, plan: Pick<SendPlan, 'account' | 'telegram_user_id' | 'chat'> & RouteFields): Promise<void> {
+    if (plan.direct) await this.assertDirect(userId, { ...plan, direct: plan.direct });
     const thread = plan.thread;
     if (!thread) return;
     const channel = this.deps.chat(userId, plan.account, thread.channel, 'read');
@@ -507,6 +532,24 @@ export class SendService {
     const root = discussionRoot(result, thread.post);
     if (!root || root.key !== plan.chat || root.id !== thread.root) {
       throw new GatewayError('EDIT_CONFLICT', `The comments of post ${thread.post} are no longer where the preview showed them: the channel changed its discussion group. Prepare the request again.`);
+    }
+  }
+
+  private async assertDirect(userId: string, plan: Pick<SendPlan, 'account' | 'telegram_user_id' | 'chat'> & { direct: DirectRoute }): Promise<void> {
+    const { direct } = plan;
+    const options = { expectedTelegramUserId: plan.telegram_user_id };
+    const facts = await this.deps.direct.of(plan.account, this.deps.chat(userId, plan.account, direct.channel, 'read'), 'write', options);
+    if (facts.monoforum.peerKey !== plan.chat) {
+      throw new GatewayError('EDIT_CONFLICT', 'The direct messages of this channel are no longer in the chat the preview showed. Prepare the request again.');
+    }
+    if (direct.reader === undefined) {
+      if (facts.manages) throw new GatewayError('EDIT_CONFLICT', 'The account now manages the direct messages of this channel: it would answer as the channel, not write as a reader. Prepare the request again.');
+      if (facts.stars > 0) throw new GatewayError('WRITE_FORBIDDEN', `A message to the direct messages of this channel costs ${facts.stars} Stars now, and this build sends no paid messages. Nothing was sent.`);
+      return;
+    }
+    if (!facts.manages) throw new GatewayError('WRITE_FORBIDDEN', 'The account no longer manages the direct messages of this channel, so it cannot answer a reader there. Nothing was sent.');
+    if (!await this.deps.direct.hasThread(plan.account, facts.monoforum, this.deps.chat(userId, plan.account, direct.reader, 'write'), options)) {
+      throw new GatewayError('MESSAGE_NOT_FOUND', 'The thread of this reader is no longer in the direct messages of the channel. Nothing was sent.');
     }
   }
 
@@ -702,8 +745,8 @@ export class SendService {
     return (await this.deps.write.contentLimits(plan.account, plan.telegram_user_id, false)).length;
   }
 
-  /** A profile that cannot read the chat cannot have its message read back. */
-  private assertVerifiable(userId: string, plan: Pick<SendPlan, 'account' | 'chat' | 'verify'>): void {
+  /** A profile that cannot read the chat cannot have its message read back, nor one that cannot read the reader whose thread it answers. */
+  private assertVerifiable(userId: string, plan: Pick<SendPlan, 'account' | 'chat' | 'verify'> & { direct?: DirectRoute }): void {
     if (plan.verify === 'required' && !this.canVerify(userId, plan)) {
       throw new GatewayError('ACCESS_DENIED', 'This profile may send to this chat but not read it, so the delivered message cannot be read back. '
         + 'Add "verify":"receipt_only" to request_json to send with an acknowledgement only.');
@@ -746,7 +789,7 @@ export class SendService {
     let chat = access();
     // At confirmation the comments of the post are looked up again: once for all parts that go there.
     if (phase === 'submit' && !facts?.thread) {
-      await this.assertThread(userId, { ...plan, ...routeOf(plan) });
+      await this.assertPlace(userId, { ...plan, ...routeOf(plan) });
       if (facts) facts.thread = true;
     }
     if (plan.kind === 'parts') {
@@ -894,7 +937,9 @@ export class SendService {
   private replyTo(plan: Exclude<SendPlan, PartsPlan>, userId: string): Api.TypeInputReplyTo | undefined {
     // The story is one of the person of this private chat.
     if (plan.reply_story !== undefined) return new Api.InputReplyToStory({ peer: toInputPeer(this.deps.chat(userId, plan.account, plan.chat, 'write')), storyId: plan.reply_story });
-    if (plan.reply_to === null) return plan.topic !== null ? new Api.InputReplyToMessage({ replyToMsgId: plan.topic }) : undefined;
+    // In the direct messages of a channel, an answer names the thread of the reader it goes to.
+    const reader = this.directReader(plan, userId);
+    if (plan.reply_to === null) return reader ? new Api.InputReplyToMonoForum({ monoforumPeerId: reader }) : plan.topic !== null ? new Api.InputReplyToMessage({ replyToMsgId: plan.topic }) : undefined;
     const quote = plan.quote;
     const ranges = quote ? this.entities(plan.account, quote.entities) : [];
     // A comment that answers another comment names the thread it stands in; one that answers the post needs no more.
@@ -904,7 +949,13 @@ export class SendService {
       // The quote goes out with the place it has in the answered message: Telegram looks for it there.
       ...(quote ? { quoteText: quote.text, quoteOffset: quote.offset, quoteEntities: ranges.length ? ranges : undefined } : {}),
       ...(plan.poll_option ? { pollOption: Buffer.from(plan.poll_option.option, 'base64') } : {}),
-      ...(plan.checklist_item ? { todoItemId: plan.checklist_item.id } : {}) });
+      ...(plan.checklist_item ? { todoItemId: plan.checklist_item.id } : {}), ...(reader ? { monoforumPeerId: reader } : {}) });
+  }
+
+  /** The reader whose thread of the direct messages of a channel the plan answers, as Telegram takes it, or undefined. */
+  private directReader(plan: Pick<SendPlan, 'account'> & RouteFields, userId: string): Api.TypeInputPeer | undefined {
+    const reader = plan.direct?.reader;
+    return reader === undefined ? undefined : toInputPeer(this.deps.chat(userId, plan.account, reader, 'write'));
   }
 
   /** The configuration of the sending account and the longest quote it allows, in characters. The configuration is handed on to the checks that follow. */
@@ -984,6 +1035,8 @@ export class SendService {
         fromPeer: toInputPeer(source), id: plan.items.map(item => item.id), randomId: steps.map(step => bigInt(step.randomId)), toPeer: toInputPeer(chat),
         silent: plan.silent || undefined, dropAuthor: plan.copy || undefined, dropMediaCaptions: plan.drop_captions || undefined,
         topMsgId: plan.topic ?? undefined, scheduleDate: plan.schedule_at ?? undefined,
+        // A forward into the thread of a reader names that thread.
+        ...(plan.direct?.reader !== undefined ? { replyTo: new Api.InputReplyToMonoForum({ monoforumPeerId: this.directReader(plan, intent.userId)! }) } : {}),
       });
     }
     const attachments = planAttachments(plan);
@@ -1075,8 +1128,9 @@ export class SendService {
     });
   }
 
+  /** The address of a published message. Direct messages of a channel have none. */
   private link(chat: EntityRecord, evidence: { messageId: number | null; namespace: string | null }): string | null {
-    if (evidence.messageId === null || evidence.namespace !== 'published' || chat.kind !== 'channel') return null;
+    if (evidence.messageId === null || evidence.namespace !== 'published' || chat.kind !== 'channel' || chat.meta.monoforum === true) return null;
     return messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: evidence.messageId });
   }
 
@@ -1349,7 +1403,7 @@ export class SendService {
       if (planAttachments(plan).length) await this.assertAnswered(intent.userId, plan);
       // So are the comments of the post and the story the message goes to.
       if (planAttachments(plan).length) {
-        await this.assertThread(intent.userId, { ...plan, ...routeOf(plan) });
+        await this.assertPlace(intent.userId, { ...plan, ...routeOf(plan) });
         await this.assertStory(intent.userId, plan, chat);
       }
       // Last moment to stop: the next line opens the submission.
@@ -1563,7 +1617,7 @@ export class SendService {
       if (files.length) for (const [index, part] of plan.parts.entries()) await inPart(index, () => this.assertQuote(intent.userId, part, quoted));
       if (files.length) await this.assertAnswered(intent.userId, plan);
       // So are the comments of the post the parts go to.
-      if (files.length) await this.assertThread(intent.userId, { ...plan, ...routeOf(plan) });
+      if (files.length) await this.assertPlace(intent.userId, { ...plan, ...routeOf(plan) });
       // Last moment to stop with nothing sent: the next lines open the submission of the first part.
       this.assertNotCancelled(intent.id);
     } catch (err) {

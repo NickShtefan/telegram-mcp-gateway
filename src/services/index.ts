@@ -8,6 +8,7 @@ import { Audit } from '../policy/audit.js';
 import { ScopePolicy } from '../policy/scopes.js';
 import type { Runtime } from '../runtime.js';
 import { CommentsService } from './comments.js';
+import { DirectService } from './direct.js';
 import { DialogsService } from './dialogs.js';
 import { DiscoverService } from './discover.js';
 import { ExportService } from './export.js';
@@ -33,6 +34,8 @@ export interface GatewayServices {
   history: HistoryService;
   search: SearchService;
   comments: CommentsService;
+  /** The direct messages of channels. */
+  direct: DirectService;
   dialogs: DialogsService;
   discover: DiscoverService;
   stats: StatsService;
@@ -66,7 +69,8 @@ export function buildServices(runtime: Runtime, options: BuildOptions = {}): Gat
   jobs.register('export', context => exporter.run(context));
 
   const comments = new CommentsService(tg, storage.entities);
-  const writeGate = buildWriteGate({ runtime, comments, history, now, ownerToolsets: options.ownerToolsets });
+  const direct = new DirectService(tg, storage.entities);
+  const writeGate = buildWriteGate({ runtime, comments, direct, history, now, ownerToolsets: options.ownerToolsets });
   if (!(storage instanceof SqliteStorage)) throw new GatewayError('UNAVAILABLE', 'The gateway needs the SQLite storage.');
   const resolver = new Resolver({ tg, entities: storage.entities, now });
   const snapshots = new SnapshotStore(storage, now);
@@ -83,6 +87,7 @@ export function buildServices(runtime: Runtime, options: BuildOptions = {}): Gat
     history,
     search,
     comments,
+    direct,
     dialogs: new DialogsService(tg, storage.entities),
     discover: new DiscoverService(tg, storage.entities, history),
     stats: new StatsService({ history, resolver, snapshots, now }),

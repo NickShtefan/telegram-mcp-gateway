@@ -23,6 +23,8 @@ export interface HistoryParams {
   minDate?: number;
   maxDate?: number;
   topicId?: number;
+  /** In the supergroup of the direct messages of a channel, the reader whose thread is read. */
+  reader?: EntityRecord;
 }
 
 export interface HistoryPage {
@@ -59,9 +61,12 @@ export class HistoryService {
     const peer = toInputPeer(chat);
 
     const common = { peer, offsetId, offsetDate, addOffset: 0, limit, maxId: 0, minId: 0, hash: bigInt.zero };
-    const result = params.topicId
-      ? await this.tg.invoke(accountId, new Api.messages.GetReplies({ ...common, msgId: params.topicId }), options)
-      : await this.tg.invoke(accountId, new Api.messages.GetHistory(common), options);
+    const { peer: parentPeer, ...from } = common;
+    const result = params.reader
+      ? await this.tg.invoke(accountId, new Api.messages.GetSavedHistory({ ...from, parentPeer, peer: toInputPeer(params.reader) }), options)
+      : params.topicId
+        ? await this.tg.invoke(accountId, new Api.messages.GetReplies({ ...common, msgId: params.topicId }), options)
+        : await this.tg.invoke(accountId, new Api.messages.GetHistory(common), options);
 
     const fetched = rawMessages(result);
     const dtos = normalizeMessages(result, chat.peerKey, await this.selfIn(accountId, chat));

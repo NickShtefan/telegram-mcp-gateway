@@ -17,7 +17,7 @@ import { describeOutcome, INTENT_STATE_TEXT, outcomeError, partIds, type Preview
 import type { EntityRecord } from '../../storage/port.js';
 import type { IntentRecord, IntentState, StepRecord } from '../../writegate/sendStore.js';
 import type { ApprovalRecord } from '../../writegate/store.js';
-import type { ToolContext, ToolOutput } from '../tool.js';
+import { assertNotDirect, type ToolContext, type ToolOutput } from '../tool.js';
 
 export interface SendArgs {
   op: SendOp;
@@ -48,6 +48,7 @@ function destinationLabel(chat: EntityRecord): string {
 async function openReadable(ctx: ToolContext, ref: string, accountId: string, refusal: (messageId: number) => string, destination?: EntityRecord): Promise<EntityRecord> {
   const found = await ctx.services.resolver.resolve(accountId, ref, { refreshUsername: true });
   if (found.chat.peerKey !== destination?.peerKey) ctx.services.scopes.assertAllowed(ctx.principal.userId, accountId, found.chat, 'read');
+  assertNotDirect(found.chat);
   // A link to one message would be read as its chat, and the message it names silently dropped.
   if (found.parsed.messageId !== undefined) invalid(refusal(found.parsed.messageId));
   return found.chat;
@@ -68,6 +69,46 @@ async function openThread(ctx: ToolContext, ref: string, accountId: string, post
   if (channel.kind !== 'channel' || channel.meta.broadcast !== true) invalid('request_json.comment_on is a post of a channel: "chat" names the channel whose post is commented.');
   const { discussion, rootId } = await ctx.services.comments.root(accountId, channel, post);
   return { group: discussion, channel, root: rootId };
+}
+
+/**
+ * The direct messages of the channel in "chat": the channel is read afresh under the read rights of the profile, and the message goes
+ * to the supergroup that holds them. `true` writes there as a reader. A reader named instead is answered in that reader's thread, as
+ * the channel, by an account that manages them; the thread is a conversation with a person and is opened as a private chat is.
+ */
+async function openDirect(ctx: ToolContext, ref: string, accountId: string, written: true | string | number): Promise<{ monoforum: EntityRecord; channel: EntityRecord; reader?: EntityRecord; label: string }> {
+  const channel = await openReadable(ctx, ref, accountId, id => `"chat" is the channel whose direct messages the message goes to, not a link to message ${id}. Give the channel as "chat".`);
+  if (channel.kind !== 'channel' || channel.meta.broadcast !== true) invalid('request_json.direct goes to the direct messages of a channel: "chat" names the channel.');
+  const facts = await ctx.services.direct.of(accountId, channel, 'write');
+  const where = `the direct messages of ${destinationLabel(channel)}`;
+  if (written === true) {
+    if (facts.manages) {
+      invalid(`This account manages ${where}: it answers a reader there, as the channel. Name the reader: {"direct":"@reader"} or the user ID. tg_read_history with "direct":"all" lists the threads of readers.`);
+    }
+    // A reader pays the channel for each message where it asks for Stars; the gateway spends none.
+    if (facts.stars > 0) throw new GatewayError('WRITE_FORBIDDEN', `A message to ${where} costs ${facts.stars} Stars, and this build sends no paid messages.`);
+    return { monoforum: facts.monoforum, channel, label: where };
+  }
+  if (!facts.manages) throw new GatewayError('WRITE_FORBIDDEN', `This account does not manage ${where}: it writes there as a reader, with {"direct":true}.`);
+  const reader = (await ctx.services.resolver.resolve(accountId, String(written), { refreshUsername: true })).chat;
+  if (reader.kind !== 'user') invalid('request_json.direct names a reader of the channel: a person, as "@username" or a user ID.');
+  // The thread of a reader is a conversation with a person: the profile writes there as it may write to that person.
+  ctx.services.scopes.assertAllowed(ctx.principal.userId, accountId, reader, 'write');
+  if (!await ctx.services.direct.hasThread(accountId, facts.monoforum, reader)) {
+    throw new GatewayError('MESSAGE_NOT_FOUND', `${destinationLabel(reader)} has no thread in ${where}: the channel answers a reader who wrote to it.`);
+  }
+  return { monoforum: facts.monoforum, channel, reader, label: `the thread of ${destinationLabel(reader)} in ${where}` };
+}
+
+/** What the account can do in the direct messages of a channel, or null when it has none. A failed reading leaves the line out. */
+async function directFacts(ctx: ToolContext, accountId: string, channel: EntityRecord): Promise<{ open: boolean; stars: number; manages: boolean } | null | undefined> {
+  try {
+    const facts = await ctx.services.direct.of(accountId, channel, 'read');
+    return { open: facts.open, stars: facts.stars, manages: facts.manages };
+  } catch (err) {
+    // The line is a hint, as the senders are: a reading that fails leaves it out, not the reference.
+    return err instanceof GatewayError && err.code === 'NOT_FOUND' ? null : undefined;
+  }
 }
 
 /** Positive markers of this contract, in structuredContent for a caller that asks for it. The first line of every text names them too. */
@@ -233,6 +274,8 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
       // Only senders this profile may write as are offered.
       ...(kind === 'draft' ? {} : { sendAs: send.openSenders(userId, identity, await send.sendAsOptions(identity, chat).catch(() => []))
         .map(option => send.senderLabel(accountId, option.peerKey, chat.peerKey, option.premium)) }),
+      // The direct messages of a channel, for the references that take them.
+      ...(broadcast && (kind === undefined || kind === 'text' || kind === 'routes') ? { direct: await directFacts(ctx, accountId, chat) } : {}),
     }));
     return { accountId, peerKey: chat.peerKey, text: parts.join('\n'), structuredContent: markers('capabilities') };
   }
@@ -244,7 +287,9 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
     const accountId = ctx.account(args.account);
     // A comment goes to the discussion group of the channel: the group is the destination, found from the post before anything else.
     const thread = request.comment_on !== undefined ? await openThread(ctx, args.chat, accountId, request.comment_on) : undefined;
-    const chat = thread?.group ?? (await ctx.openChat(args.chat, accountId, 'write')).chat;
+    // So do the direct messages of a channel: the supergroup that holds them is the destination.
+    const direct = request.direct !== undefined ? await openDirect(ctx, args.chat, accountId, request.direct) : undefined;
+    const chat = thread?.group ?? direct?.monoforum ?? (await ctx.openChat(args.chat, accountId, 'write')).chat;
     // The source of a forward is opened under the read rights of the profile, like any chat it reads.
     // Its handle is looked up afresh, as the destination's is: a name that moved to another chat must not point at the former one.
     const source = request.kind === 'forward' ? await openSource(ctx, String(request.forward!.from), accountId) : undefined;
@@ -252,10 +297,11 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
     const other = request.reply_chat === undefined ? undefined
       : await openReadable(ctx, String(request.reply_chat), accountId, id => `request_json.reply_to.chat is the chat of the answered message, not a link to it. Give the chat there and ${id} as "id".`, chat);
     const replyChat = other && other.peerKey !== chat.peerKey ? other : undefined;
-    const prepared = await sendPlans.prepare({ userId, accountId, chat, destination: destinationLabel(chat), content: args.content, request,
+    const prepared = await sendPlans.prepare({ userId, accountId, chat, destination: direct?.label ?? destinationLabel(chat), content: args.content, request,
       ...(source ? { source: { chat: source, describe: destinationLabel } } : {}),
       ...(replyChat ? { replyChat: { chat: replyChat, label: destinationLabel(replyChat) } } : {}),
-      ...(thread ? { thread: { channel: thread.channel, post: request.comment_on!, root: thread.root, label: destinationLabel(thread.channel) } } : {}) });
+      ...(thread ? { thread: { channel: thread.channel, post: request.comment_on!, root: thread.root, label: destinationLabel(thread.channel) } } : {}),
+      ...(direct ? { direct: { channel: direct.channel, ...(direct.reader ? { reader: direct.reader } : {}) } } : {}) });
     if (prepared.fresh) return pageOutput('prepare', prepared.page);
     const sent = DELIVERED.includes(prepared.intent.state) || prepared.intent.state === 'unknown';
     return intentOutput('prepare', prepared.intent, 'Nothing new was prepared. This request repeats', ctx.now(), sent
