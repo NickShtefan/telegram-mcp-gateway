@@ -31,9 +31,16 @@ const poll = new Api.Poll({id:bigInt(333),creator:true,hash:bigInt.zero,
 posts.set(33,rawMessage(500,33,{post:true,out:true,message:'',media:new Api.MessageMediaPoll({poll,results:new Api.PollResults({totalVoters:1})})}));
 gw.tg.on('messages.GetScheduledHistory',()=>({messages:[queue],chats:[channel]}));
 /** Queue entries created through structured sends. Queue IDs are separate from published IDs. */
-const scheduled = new Map<number, Record<string, unknown>>();
+const scheduled = new Map<number, Record<string, unknown> | null>();
 gw.tg.on('messages.GetScheduledMessages',req=>({messages:[...(req.id.includes(32)?[queue]:[]),
-  ...req.id.flatMap((id: number)=>scheduled.has(id)?[scheduled.get(id)]:[])],chats:[channel]}));
+  ...req.id.flatMap((id: number)=>scheduled.get(id)?[scheduled.get(id)]:[])],chats:[channel]}));
+// A removed entry keeps its place in the map: IDs are counted from its size and are never given out twice. What Telegram answers
+// for an entry that is gone is not known; this double names only what it removed, and never publishes anything instead.
+gw.tg.on('messages.DeleteScheduledMessages',req=>{
+  const named=req.id.filter((id: number)=>scheduled.get(id));
+  for (const id of named) scheduled.set(id,null);
+  return {className:'Updates',chats:[],users:[],updates:named.length?[new Api.UpdateDeleteScheduledMessages({peer:new Api.PeerChannel({channelId:bigInt(500)}),messages:named})]:[]};
+});
 gw.tg.on('updates.GetState',()=>({date:Math.floor(Date.now()/1000)}));
 function fixturePhoto(id: number, spoiler = false) {
   return new Api.MessageMediaPhoto({spoiler,photo:new Api.Photo({ id:bigInt(id),accessHash:bigInt(1),

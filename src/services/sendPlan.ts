@@ -20,6 +20,8 @@ import { allowsCaption, companionSpec, describeMedia, mediaSpec, named, uploadMi
 import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, labelProblem, MAX_TEXT_CONTENT, partError, partsFingerprint, planAttachments, planDigest, planMessages, requestFingerprint, resolveMoment,
   pollContent, resolveSchedule, retainedSince, SEND_CONTRACT, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ContactSpec, type ForwardPlan, type PollAttachmentRequest, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
   type PartPlan, type PartsPlan, type PrepareRequest, type SendPlan, type SpecialPlan, type StagedFile, type TextPlan } from './sendPayload.js';
+import { describeCancellation, type Cancellation } from './sendCancel.js';
+import { bytes, paginate } from './previewPages.js';
 import { breakingCharacters, describeForward, type SourceMessage, type SourceView } from './sendForward.js';
 import { blank, describeSpecial, pollFileAdvice, span, specialTexts, timedFrom } from './sendSpecial.js';
 import { locateQuote, nested, quoteTooLong, type QuoteSource } from './sendQuote.js';
@@ -35,8 +37,8 @@ const FORWARD_PAGES = 8;
 const CONTENT_RETENTION_MS = 7 * 86_400_000;
 /** Compact intent rows one profile may hold; new preparations are refused beyond it. */
 export const INTENT_QUOTA = 5000;
-/** Plans that never reached Telegram: their content may be prepared again. */
-const NEVER_SENT: IntentState[] = ['not_sent', 'rejected', 'expired'];
+/** Plans that never reached Telegram, or whose queue entries were all cancelled: their content may be prepared again. */
+const NEVER_SENT: IntentState[] = ['not_sent', 'rejected', 'expired', 'cancelled'];
 
 export interface PrepareInput {
   userId: string;
@@ -78,6 +80,8 @@ export interface PreviewPage {
 export type PrepareResult = { fresh: true; page: PreviewPage } | { fresh: false; intent: IntentRecord; steps: StepRecord[] };
 
 export interface SendPlansDeps {
+  /** Complete the record of a cancellation from what is known of it already. Contacts nobody. */
+  healCancellation(userId: string, intentId: string): void;
   /** Most parts of one request of several parts, an owner setting; 0 for no limit. */
   partsMax: number;
   send: SendService;
@@ -104,53 +108,6 @@ function hostTime(unix: number): string {
   const abs = Math.abs(offset);
   const zone = `${offset > 0 ? '+' : '-'}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`;
   return `, ${utc(unix + offset * 60)} UTC${zone} on the gateway host`;
-}
-
-function bytes(value: string): number {
-  return Buffer.byteLength(value, 'utf8');
-}
-
-export interface PagePiece {
-  text: string;
-  /** The page ended at a line break that is not part of `text`; otherwise the next page continues the same line. */
-  breakAfter: boolean;
-}
-
-/**
- * Cut a text into pages without losing a character: joining the pieces, with one line break after
- * every piece marked `breakAfter`, gives the text back exactly. A page ends at a line break when it can.
- */
-export function paginate(body: string, firstBudget: number, budget: number): PagePiece[] {
-  const pieces: PagePiece[] = [];
-  let rest = body;
-  for (;;) {
-    const room = pieces.length === 0 ? firstBudget : budget;
-    if (bytes(rest) <= room) { pieces.push({ text: rest, breakAfter: false }); return pieces; }
-    let prefix = '';
-    let used = 0;
-    for (const ch of rest) {
-      const size = bytes(ch);
-      if (used + size > room) break;
-      prefix += ch;
-      used += size;
-    }
-    // Always make progress, even when one character exceeds a tiny budget.
-    if (prefix === '') prefix = String.fromCodePoint(rest.codePointAt(0)!);
-    if (rest[prefix.length] === '\n') {
-      // The page is full exactly at the end of a line.
-      pieces.push({ text: prefix, breakAfter: true });
-      rest = rest.slice(prefix.length + 1);
-      continue;
-    }
-    const lineBreak = prefix.lastIndexOf('\n');
-    if (lineBreak > 0) {
-      pieces.push({ text: rest.slice(0, lineBreak), breakAfter: true });
-      rest = rest.slice(lineBreak + 1);
-    } else {
-      pieces.push({ text: prefix, breakAfter: false });
-      rest = rest.slice(prefix.length);
-    }
-  }
 }
 
 function describeHidden(text: string): string | null {
@@ -902,7 +859,8 @@ export class SendPlans {
 
   // ---------- preview ----------
 
-  private own(intentId: string, userId: string): IntentRecord {
+  /** An intent of this profile, whose account it still holds. */
+  own(intentId: string, userId: string): IntentRecord {
     const intent = this.deps.store.get(intentId);
     // Another profile's intent is indistinguishable from a missing one.
     if (!intent || intent.userId !== userId) throw new GatewayError('NOT_FOUND', `Intent "${intentId}" not found.`);
@@ -1052,6 +1010,7 @@ export class SendPlans {
    */
   async status(userId: string, intentId: string): Promise<{ intent: IntentRecord; steps: StepRecord[] }> {
     const { store } = this.deps;
+    this.deps.healCancellation(userId, this.own(intentId, userId).id);
     let intent = this.expireIfDue(this.own(intentId, userId));
     const finished = intent.state === 'executing' && intent.approvalId ? this.outcomes.get(intent.approvalId) : undefined;
     if (finished) {
@@ -1064,7 +1023,8 @@ export class SendPlans {
     }
     const steps = store.steps(intent.id);
     // What Telegram holds but the gateway has not read back in full is read again: a whole message, or the delivered items of a partial album.
-    const unread = intent.state === 'acknowledged_unverified' || intent.state === 'partial';
+    // Once a cancellation was attempted, its record says what became of each entry: reading the queue back would not.
+    const unread = (intent.state === 'acknowledged_unverified' || intent.state === 'partial') && !intent.result?.cancellation;
     if (unread && intent.plan && steps.some(step => step.messageId !== null && step.namespace)) {
       const plan = intent.plan as unknown as SendPlan;
       const before = intent.state;
@@ -1077,7 +1037,8 @@ export class SendPlans {
         // Differences of an earlier read are replaced by what was observed now.
         const { differences: _differences, read_error: _error, reason: _reason, retry_after: _retry, ...kept } = intent.result ?? {};
         const result = { ...kept, ...outcome.result };
-        if (store.transition(intent.id, [before], outcome.state, result)) {
+        // A cancellation that was recorded while the chat was read is newer than what was read.
+        if (!store.get(intent.id)?.result?.cancellation && store.transition(intent.id, [before], outcome.state, result)) {
           const reports = plan.kind === 'parts' ? outcome.result.parts as PartReport[] : null;
           // A part that matched is noted on its own steps, whatever became of the other parts.
           const matched = reports ? steps.filter(step => step.state === 'acknowledged' && reports[step.step]?.state === 'verified')
@@ -1145,7 +1106,7 @@ export class SendPlans {
 const STATE_TEXT: Record<IntentState, string> = {
   prepared: 'prepared, waiting for the owner', executing: 'being executed', not_sent: 'not sent', rejected: 'rejected', expired: 'expired',
   acknowledged_unverified: 'accepted by Telegram, not verified', verified: 'verified', scheduled_verified: 'scheduled and verified',
-  partial: 'partly delivered', unknown: 'unknown',
+  partial: 'partly delivered', unknown: 'unknown', cancelled: 'cancelled before it was published',
 };
 
 /** The IDs of an accepted part: of its message, of each item of its album, or of the queue entry of a video Telegram is processing. */
@@ -1207,6 +1168,8 @@ function describeParts(state: IntentState, r: Record<string, unknown>): string {
 /** One line for the agent about a settled intent. */
 export function describeOutcome(state: IntentState, result: Record<string, unknown> | null, nowMs: number): string {
   const r = result ?? {};
+  // What was confirmed last is what is true of the queue now: an entry that was cancelled or published is not waiting any more.
+  if (r.cancellation) return `${state}. ${describeCancellation(r.cancellation as Cancellation)}`;
   if (Array.isArray(r.parts) && (state === 'verified' || state === 'acknowledged_unverified' || state === 'partial')) return describeParts(state, r);
   const id = typeof r.message_id === 'number' ? r.message_id : null;
   const link = typeof r.link === 'string' ? ` ${r.link}` : '';

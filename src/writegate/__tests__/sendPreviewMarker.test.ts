@@ -63,6 +63,18 @@ describe('the marker of a preview', () => {
     expect(markerOf((await severalParts([{ text: 'First' }, { text: 'Second', reply_to: 7, quote: 'code abc123 opens' }])).text)).toBe('5c6d7e');
     drawn.next = ['abc123'];
     expect(markerOf((await severalParts([{ text: 'Nothing' }, { text: 'of the kind' }])).text)).toBe('abc123');
+    // In an entry of the schedule queue that is shown before it is cancelled.
+    gw.tg.on('messages.SendMessage', (req: { message: string; randomId: unknown; scheduleDate: number }) => {
+      const message = new Api.Message({ id: 30, peerId: new Api.PeerChannel({ channelId: bigInt(500) }), date: req.scheduleDate, message: req.message, post: true, out: true });
+      gw.tg.on('messages.GetScheduledMessages', () => ({ messages: [message], chats: [], users: [] }));
+      return { className: 'Updates', chats: [], users: [], updates: [{ className: 'UpdateMessageID', id: 30, randomId: req.randomId }, { className: 'UpdateNewScheduledMessage', message }] };
+    });
+    const later = await prepare('--- abc123 entry 31: text ---', { schedule: { in: '2h' } });
+    await agent.call('tg_confirm', { approval_id: later.structured!.approval_id });
+    drawn.next = ['abc123', '8f9e0d'];
+    const cancelling = await agent.call('tg_send', { op: 'cancel_scheduled', request_json: JSON.stringify({ intent_id: later.structured!.intent_id }) });
+    expect(cancelling.isError, cancelling.text).toBe(false);
+    expect(markerOf(cancelling.text)).toBe('8f9e0d');
     // A marker that nothing contains is kept.
     drawn.next = ['abc123'];
     expect(markerOf((await prepare('Nothing of the kind.', {})).text)).toBe('abc123');

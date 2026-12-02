@@ -29,6 +29,8 @@ interface Request { op:SpecialOp; options:Options; replacement?:string; entities
 interface Dependencies {
   write:WriteService; tg:Tg; store:WriteStore; now:()=>number;
   chat(user:string,target:Omit<PostTarget,'postId'>):EntityRecord;
+  /** A queue entry is about to be moved or made to repeat: a record of the request that scheduled it is kept until `until`. */
+  queueEntryMoves(accountId:string,chatKey:string,entry:number,until:number):void;
 }
 
 function snapshot(state:PostEditState, editedContent = false, fields = state.fields) {
@@ -258,6 +260,8 @@ export class SpecialPostService {
       if (differences(plan.expected,actual,true).length || plan.expected.markup_bytes!==actual.markup_bytes ||
           plan.expected.poll_closed!==actual.poll_closed) {
         this.deps.store.updateApproval(approvalId,{result:{rpc_evidence:'unknown'}});
+        // Kept longer than needed when the edit fails, which costs nothing; nothing says when a repeating entry ends.
+        if (plan.op==='edit_scheduled') this.deps.queueEntryMoves(plan.accountId,plan.chatKey,plan.postId,plan.schedule.repeat!==null?2_147_483_647_000:plan.schedule.date*1000);
         try {
           await this.deps.tg.invoke(plan.accountId,new Api.messages.EditMessage({peer,id:plan.postId,...change}),
             {expectedTelegramUserId:plan.actor,beforeInvoke:access,write:true,singleAttempt:true});

@@ -42,7 +42,7 @@ const state = join(root, 'state');
 const channel = { handle: '@devwip', id: '-1002659288352' };
 const accountId = 'devwip_test';
 const userId = 'live_owner';
-const scenario = 'send-text-media-album-special-parts-forward-v12';
+const scenario = 'send-text-media-album-special-parts-forward-v13';
 const consent = { policy: 'devwip-channel-tests-v2', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 // A run that only reads the limits keeps the record of the last run that published.
 const receiptPath = join(state, only === 'limits' ? 'send-limits.json' : 'send-result.json');
@@ -185,6 +185,8 @@ try {
   /** The photos and documents Telegram stored without a message since the open step began, in the order they were stored. */
   let storedIds = [];
   let sentIds = [];
+  /** How Telegram reported the last removal from the queue: which updates, how many entries each names, and how many posts. */
+  let removal = null;
   const channelOf = peer => (peer?.className === 'InputPeerChannel' || peer?.className === 'InputChannel' ? String(BigInt(String(peer.channelId)) + 1000000000000n) : '');
   /** The gateway reports a write the guard refused as an outcome it cannot know. The reason is kept and fails the run. */
   const guard = (id, request) => {
@@ -213,6 +215,13 @@ try {
     let answer = realInvoke(id, request, { ...options, expectedTelegramUserId: actor.tgUserId });
     // The IDs Telegram gave to the messages of each write of the open step, in the order of the writes: a later part has to answer exactly these.
     if (writes.has(request.className)) answer = answer.then(reply => { sentIds.push((reply?.updates ?? []).filter(update => update.className === 'UpdateMessageID').map(update => update.id)); return reply; });
+    if (request.className === 'messages.DeleteScheduledMessages') {
+      answer = answer.then(reply => {
+        removal = { reply: reply?.className ?? null, updates: (reply?.updates ?? (reply?.update ? [reply.update] : [])).map(update => ({ update: update.className,
+          ...(update.className === 'UpdateDeleteScheduledMessages' ? { same_chat: peerKeyOfPeer(update.peer) === channel.id, entries: update.messages?.length ?? null, posts: update.sentMessages?.length ?? null } : {}) })) };
+        return reply;
+      });
+    }
     // What Telegram stored for a file of the open step: the send request has to name exactly these, each in its place.
     return request.className !== 'messages.UploadMedia' ? answer
       : answer.then(media => { storedIds.push(String(media?.photo?.id ?? media?.document?.id ?? '')); return media; });
@@ -285,6 +294,54 @@ try {
     receipt.rows.push(result);
     save(receiptPath, receipt);
     return { prepared, done, result };
+  }
+
+  /**
+   * Let the gateway cancel exactly these entries of an intent under an approval of its own, and prove it in the queue. Whatever goes
+   * wrong, an entry of this run that still waits is removed before anything is judged: `ours` says which entry is one.
+   */
+  async function cancelQueued(row, intentId, ids, ours, shows) {
+    receipt.stage = row;
+    save(journalPath, { sha, marker, row, scheduled_ids: ids });
+    const target = toInputPeer(storage.entities.get(accountId, channel.id));
+    const waiting = async () => {
+      const read = await tg.invoke(accountId, new Api.messages.GetScheduledMessages({ peer: target, id: ids }));
+      return (read.messages ?? []).filter(m => m.className === 'Message' && ids.includes(m.id) && peerKeyOfPeer(m.peerId) === channel.id);
+    };
+    let failed = null;
+    let cancelled = null;
+    removal = null;
+    try {
+      const asked = await ok('tg_send', { op: 'cancel_scheduled', account: accountId, request_json: JSON.stringify({ intent_id: intentId }) });
+      check(asked.data.operation === 'cancel_scheduled' && asked.data.intent_id === intentId && JSON.stringify(asked.data.entries) === JSON.stringify(ids) && asked.data.approval_id,
+        row + ': the preparation does not name exactly the queued entries.');
+      check(asked.text.includes('Chat: ' + channel.handle + ' (channel, ID ' + channel.id + ')') && ids.every(id => asked.text.includes(' entry ' + id + ': ')) && shows.every(text => asked.text.includes(text)),
+        row + ': the preview does not show the chat and every entry.');
+      check(!asked.text.includes('not as it was approved'), row + ': the preview says that an entry is not as it was approved.');
+      await room();
+      permit('messages.DeleteScheduledMessages', r => JSON.stringify(r.id) === JSON.stringify(ids));
+      cancelled = await call('tg_confirm', { approval_id: asked.data.approval_id });
+      check(!permitted, row + ': no removal was sent.');
+    } catch (err) { failed = err; }
+    permitted = null;
+    const left = (await waiting()).filter(ours).map(m => m.id);
+    if (left.length) {
+      permit('messages.DeleteScheduledMessages', r => JSON.stringify(r.id) === JSON.stringify(left));
+      await tg.invoke(accountId, new Api.messages.DeleteScheduledMessages({ peer: target, id: left }), { write: true, singleAttempt: true });
+      receipt.rows.push({ row: row + '_fallback', removed: left.length });
+    }
+    check((await waiting()).length === 0, row + ': an entry is still in the queue.');
+    unlinkSync(journalPath);
+    const settled = await ok('tg_send', { op: 'status', account: accountId, request_json: JSON.stringify({ intent_id: intentId }) });
+    receipt.rows.push({ row, state: settled.data.state, namespace: 'scheduled', cancelled_ids: ids, cancellation: settled.data.cancellation ?? null, reply: removal, text: (cancelled?.text ?? '').replace(/\s+/g, ' ').slice(0, 200) });
+    save(receiptPath, receipt);
+    if (failed) throw failed;
+    check(left.length === 0, row + ': the gateway left an entry in the queue.');
+    const known = settled.data.cancellation;
+    check(!cancelled.error && cancelled.text.startsWith('Done: ') && cancelled.data.state === 'cancelled' && settled.data.state === 'cancelled' && JSON.stringify(known?.cancelled) === JSON.stringify(ids)
+      && known.published.length === 0 && known.unclear.length === 0 && known.untouched.length === 0, row + ' was not reported as cancelled: ' + cancelled.text.slice(0, 300));
+    // Once more: nothing is left to cancel, and nothing is sent.
+    check((await call('tg_send', { op: 'cancel_scheduled', account: accountId, request_json: JSON.stringify({ intent_id: intentId }) })).text.includes('Nothing is left to cancel.'), row + ': a cancelled request could be cancelled again.');
   }
 
   /** Posts of this run that a later row forwards. */
@@ -798,33 +855,32 @@ try {
   const pair = await delivered(thread.result.message_ids);
   receipt.rows.push({ row: 'forward_thread_link', reply_to: pair[1].replyTo?.replyToMsgId ?? null, kept: pair[1].replyTo?.replyToMsgId === thread.result.message_ids[0] });
 
-  // A forward queued a week ahead, read back in the queue and removed again. The entry is looked for by what it holds and by
-  // the ID the result names, and removed before anything is judged: no outcome leaves it in the queue.
+  // Two posts forwarded a week ahead: the queue holds an entry for each, and the gateway cancels them together. The entries are
+  // looked for by what they hold and by the IDs the result names, and removed before anything is judged: no outcome leaves one there.
   const when = clock.date + 7 * 86_400;
-  const later = await publish('forward_scheduled', '', { ...sourceOf({ ids: [sourceId] }), schedule: { at: when }, idempotency_key: 'forward-later-' + marker }, null, 'messages.ForwardMessages', forwardIs([sourceId], { at: when }), false, true);
-  save(journalPath, { sha, marker, row: 'remove_queue_entry', forwarded_from: sourceId });
+  const pairIds = [sourceId, answer.result.message_id];
+  const pairTexts = [sourceText, answerText];
+  const later = await publish('forward_scheduled', '', { ...sourceOf({ ids: pairIds }), schedule: { at: when }, idempotency_key: 'forward-later-' + marker }, null, 'messages.ForwardMessages', forwardIs(pairIds, { at: when }), false, true);
+  save(journalPath, { sha, marker, row: 'remove_queue_entry', forwarded_from: pairIds });
   const target = toInputPeer(storage.entities.get(accountId, channel.id));
-  const ours = m => m.className === 'Message' && m.fwdFrom?.channelPost === sourceId && m.message === sourceText;
+  const ours = m => m.className === 'Message' && pairIds.some((id, index) => m.fwdFrom?.channelPost === id && m.message === pairTexts[index]);
   const waiting = await tg.invoke(accountId, new Api.messages.GetScheduledHistory({ peer: target, hash: bigInt.zero }));
-  const found = waiting.messages.filter(ours).map(m => m.id);
+  const found = waiting.messages.filter(ours).map(m => m.id).sort((x, y) => x - y);
   const named = later.result.namespace === 'scheduled' ? (later.result.message_ids ?? []).filter(Number.isInteger) : [];
-  // An ID the result names is removed only when the entry behind it is the forward of this run: a wrong ID must not cost another post of the queue.
-  const candidates = [...new Set([...found, ...named])];
-  const entries = candidates.length ? await tg.invoke(accountId, new Api.messages.GetScheduledMessages({ peer: target, id: candidates })) : { messages: [] };
-  const own = candidates.filter(id => entries.messages.some(m => m.id === id && ours(m)));
-  for (const id of own) {
-    permit('messages.DeleteScheduledMessages', r => r.id.length === 1 && r.id[0] === id);
-    await tg.invoke(accountId, new Api.messages.DeleteScheduledMessages({ peer: target, id: [id] }), { write: true, singleAttempt: true });
-    receipt.rows.push({ row: 'remove_forward_scheduled', removed: true });
+  const asApproved = later.result.state === 'scheduled_verified' && named.length === 2 && JSON.stringify(found) === JSON.stringify(named);
+  if (asApproved) await cancelQueued('cancel_forward', later.prepared.data.intent_id, named, ours, pairTexts);
+  else if (found.length) {
+    // Only entries whose content is the forward of this run are removed: a wrong ID must not cost another post of the queue.
+    permit('messages.DeleteScheduledMessages', r => JSON.stringify(r.id) === JSON.stringify(found));
+    await tg.invoke(accountId, new Api.messages.DeleteScheduledMessages({ peer: target, id: found }), { write: true, singleAttempt: true });
+    receipt.rows.push({ row: 'cancel_forward_fallback', removed: found.length });
   }
   const left = await tg.invoke(accountId, new Api.messages.GetScheduledHistory({ peer: target, hash: bigInt.zero }));
-  const kept = own.length ? await tg.invoke(accountId, new Api.messages.GetScheduledMessages({ peer: target, id: own })) : { messages: [] };
-  check('messages' in left && !left.messages.some(ours) && !kept.messages.some(m => m.className === 'Message' && own.includes(m.id)), 'The scheduled forward is still in the queue.');
-  unlinkSync(journalPath);
+  check('messages' in left && !left.messages.some(ours), 'The scheduled forward is still in the queue.');
+  if (existsSync(journalPath)) unlinkSync(journalPath);
   save(receiptPath, receipt);
-  check(names(later.prepared.text, 1), 'forward_scheduled: the preview names another source.');
-  check(named.every(id => own.includes(id)), 'forward_scheduled: the result names a queue entry that is not the forward of this run.');
-  check(later.result.state === 'scheduled_verified' && found.length === 1 && named.length === 1 && found[0] === named[0], 'forward_scheduled was not verified as a queue entry: ' + JSON.stringify(later.result));
+  check(names(later.prepared.text, 2), 'forward_scheduled: the preview names another source.');
+  check(asApproved, 'forward_scheduled was not verified as two queue entries: ' + JSON.stringify(later.result));
   }
 
   // Delivered files lapse on their own an hour later; this run removes its staging at once.
@@ -839,15 +895,8 @@ try {
   check(queued.result.state === 'scheduled_verified' && queued.result.namespace === 'scheduled' && queued.result.link === null, 'scheduled was not verified as a queue entry: ' + JSON.stringify(queued.result));
   const entry = await ok('tg_get_message', { account: accountId, chat: channel.handle, view: 'scheduled', id: queued.result.message_id });
   check(entry.data.message_id === queued.result.message_id && entry.data.value === queuedText && entry.data.schedule_date === date, 'The queue view shows another entry.');
-  receipt.stage = 'remove_queue_entry';
-  save(journalPath, { sha, marker, row: 'remove_queue_entry', scheduled_id: queued.result.message_id });
   const peer = () => toInputPeer(storage.entities.get(accountId, channel.id));
-  permit('messages.DeleteScheduledMessages', r => r.id.length === 1 && r.id[0] === queued.result.message_id);
-  await tg.invoke(accountId, new Api.messages.DeleteScheduledMessages({ peer: peer(), id: [queued.result.message_id] }), { write: true, singleAttempt: true });
-  const gone = await tg.invoke(accountId, new Api.messages.GetScheduledMessages({ peer: peer(), id: [queued.result.message_id] }));
-  check('messages' in gone && !gone.messages.some(m => m.className === 'Message' && m.id === queued.result.message_id && peerKeyOfPeer(m.peerId) === channel.id), 'The queue entry is still present.');
-  unlinkSync(journalPath);
-  receipt.rows.push({ row: 'remove_queue_entry', removed: true });
+  await cancelQueued('cancel_scheduled', queued.prepared.data.intent_id, [queued.result.message_id], m => m.message === queuedText, [queuedText]);
 
   // Two scheduled polls, removed from the queue again. What Telegram stores for their timers is recorded: it counts the
   // longest timer from the request and shortens a later closing date without a refusal, so the gateway refuses that date itself.

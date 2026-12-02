@@ -21,9 +21,10 @@ function json<T>(v: unknown, fallback: T): T {
  * is missing or differs. verified / scheduled_verified: the exact message or queue entry was read back.
  * partial: some messages of an album exist and others came back without an ID, or some parts of a request are in the chat and others are not.
  * unknown: the request may or may not have reached Telegram.
+ * cancelled: every entry it had in the schedule queue was removed under an approval of its own.
  */
 export type IntentState = 'prepared' | 'executing' | 'not_sent' | 'acknowledged_unverified' | 'verified'
-  | 'scheduled_verified' | 'partial' | 'unknown' | 'rejected' | 'expired';
+  | 'scheduled_verified' | 'partial' | 'unknown' | 'rejected' | 'expired' | 'cancelled';
 
 /** planned: never submitted. submitting: durable uncertain network boundary. */
 export type StepState = 'planned' | 'submitting' | 'acknowledged' | 'verified' | 'not_sent' | 'unknown';
@@ -143,14 +144,20 @@ export class SendStore {
     return row ? this.mapIntent(row) : null;
   }
 
-  /** Remove a plan that never reached Telegram, so its client key can carry a new preview. */
+  /** Remove a plan that never reached Telegram, or whose queue entries were cancelled, so its client key can carry a new preview. */
   remove(id: string): void {
-    this.db.prepare("DELETE FROM send_intents WHERE id = ? AND state IN ('not_sent', 'rejected', 'expired')").run(id);
+    this.db.prepare("DELETE FROM send_intents WHERE id = ? AND state IN ('not_sent', 'rejected', 'expired', 'cancelled')").run(id);
   }
 
   /** Keep a settled row at least until `ts`: the date of the queue entry it describes. */
-  keepUntil(id: string, ts: number): void {
+  keepUntil(id: string, ts: number | null): void {
     this.db.prepare('UPDATE send_intents SET keep_until = ? WHERE id = ?').run(ts, id);
+  }
+
+  /** A queue entry is being moved to `ts` or made to repeat until then: the row that describes it is kept at least as long. */
+  keepEntryUntil(accountId: string, chatKey: string, entry: number, ts: number): void {
+    this.db.prepare(`UPDATE send_intents SET keep_until = MAX(COALESCE(keep_until, 0), ?) WHERE account_id = ? AND chat_key = ? AND state != 'cancelled'
+      AND id IN (SELECT intent_id FROM send_steps WHERE message_id = ? AND namespace = 'scheduled')`).run(ts, accountId, chatKey, entry);
   }
 
   steps(intentId: string): StepRecord[] {

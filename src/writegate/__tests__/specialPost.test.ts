@@ -71,8 +71,17 @@ describe('scheduled channel entries',()=>{
       ...options({schedule_date:initial+7200,schedule_repeat_period:86400})});
     expect(p.structured,p.text).toMatchObject({op:'edit_scheduled',namespace:'scheduled',before:{value:'Queued text'},after:{value:'Edited text'}});
     expect(gateway.tg.callsOf('messages.EditMessage')).toHaveLength(0);
+    // The request that scheduled this entry: its record has to outlast the series it becomes, for as long as anybody can cancel it.
+    const {sendStore}=gateway.services.writeGate;
+    sendStore.create({id:'in_0123456789ab',userId:'user_a',accountId:'agent',telegramUserId:'1001',chatKey:'-1000000000500',kind:'text',contract:1,digest:'d',requestDigest:'r',
+      idemKey:'k',idemAuto:false,expiresAt:0,plan:{},preview:[],randomIds:[['1']]});
+    sendStore.updateStep('in_0123456789ab',0,0,{state:'verified',messageId:42,namespace:'scheduled'});
+    let before:number|null|undefined;
+    gateway.tg.on('messages.EditMessage',(req:Api.messages.EditMessage)=>{before=sendStore.get('in_0123456789ab')!.keepUntil;return applied(req);});
     const result=await confirm(p.structured?.approval_id);
     expect(result.structured,result.text).toMatchObject({outcome:'verified',namespace:'scheduled',differences:[]});
+    // It is kept before the edit leaves, so that nothing can come between.
+    expect(before).toBe(2_147_483_647_000);
     const req=decoded(gateway.tg.last('messages.EditMessage').request);
     expect(req.scheduleDate).toBe(initial+7200);
     expect(req.scheduleRepeatPeriod).toBe(86400);
