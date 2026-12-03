@@ -195,7 +195,7 @@ Expected local-search IDs in the fixture: 40, 38, 36, 34, 32, 30, 28, 26, 24, 22
 
 ## Connection recovery regression
 
-The connection tests replace every network connection with an in-memory fixture while retaining the pinned teleproto session sender and its actual retry/lifecycle implementation. Short outages recover within the same client. Exhausted background retries request exit code 1, reject reuse of the terminal client, preserve unknown write outcomes and recover only after the old runtime is closed and a fresh runtime starts. MCP status is checked before first connection, during connection/reconnection, after recovery and while restart is required; these status calls do not invoke Telegram.
+The connection tests replace every network connection with an in-memory fixture while retaining the pinned teleproto session sender and its actual retry/lifecycle implementation. Short outages recover within the same client. A write sent once is neither requeued after a reconnect nor sent again when the server reports a new session, while an ordinary read is resent. Exhausted background retries request exit code 1, reject reuse of the terminal client, preserve unknown write outcomes and recover only after the old runtime is closed and a fresh runtime starts. MCP status is checked before first connection, during connection/reconnection, after recovery and while restart is required; these status calls do not invoke Telegram.
 
 For model-client status compatibility, use the synthetic gateway only:
 

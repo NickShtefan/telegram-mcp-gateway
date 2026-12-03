@@ -110,7 +110,8 @@ describe('two-step button press', () => {
     expect(Buffer.from(call.request.data).toString()).toBe('vote:yes');
     expect(call.request.peer.className).toBe('InputPeerChannel');
     expect(String(call.request.peer.channelId)).toBe(String(GROUP));
-    expect(call.options).toMatchObject({ write: true });
+    // Sent once: neither the rate limiter nor the library sends a second press.
+    expect(call.options).toMatchObject({ write: true, singleAttempt: true });
 
     // Repeated confirmation returns the recorded outcome without pressing twice.
     const again = await confirm(approvalIdOf(prepared.text));

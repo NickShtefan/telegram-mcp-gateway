@@ -41,7 +41,7 @@ Rules:
 - A write interrupted by restart is not replayed: `failed`, with unknown-result notice.
 - Gateway daily limits are independent of the agent: defaults 20 replies (with `tg_reply`, and comments under channel posts with `tg_send` `comment_on`), 30 reactions, 5 joins, 5 new dialogs (people the account has never messaged). The owner configures `TG_MCP_LIMIT_REPLIES`, `TG_MCP_LIMIT_REACTIONS`, `TG_MCP_LIMIT_JOINS`, `TG_MCP_LIMIT_NEW_DIALOGS` in the daemon `.env`; 0 removes a limit. `tg_status` shows current values. How many messages one approval may cover is a separate setting, `TG_MCP_LIMIT_PARTS`.
 - Scopes are checked at preparation and confirmation.
-- Button confirmation reloads the message and requires the same button at the same position. Bot output is untrusted; response links are not opened. Button presses have no daily cap.
+- Button confirmation reloads the message and requires the same button at the same position. Bot output is untrusted; response links are not opened. Button presses have no daily cap. A press is sent once: a rate limit returns `retry_after` instead of waiting, and a press whose answer is lost has an unknown outcome and is not repeated.
 
 ## Private chats
 

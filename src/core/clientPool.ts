@@ -10,7 +10,7 @@ import { Logger as GramLogger } from 'teleproto/extensions';
 import { LogLevel as GramLogLevel } from 'teleproto/extensions/Logger';
 import { StringSession } from 'teleproto/sessions';
 import { Raw } from 'teleproto/events';
-// teleproto's network module cannot be the first part of the library to load: the root import above stays first.
+// teleproto's subpath modules (network, extensions) cannot be the first part of the library to load: the root import above stays first.
 import { UpdateConnectionState } from 'teleproto/network';
 import { unseal } from './crypto.js';
 import { classifyError, GatewayError } from './errors.js';
@@ -18,9 +18,9 @@ import { createLogger, type Logger } from './log.js';
 import { DeadlineError, withTimeout } from './time.js';
 import type { Storage } from '../storage/port.js';
 
-// teleproto encrypts through cifrante, which would load a prebuilt native binary for this platform when one is
-// installed. The gateway keeps to its reviewed WebAssembly and JavaScript code, which has no system access;
-// cifrante reads this switch when it first encrypts, after this module is loaded.
+// teleproto takes its message cipher (AES-IGE) from cifrante, which would load a prebuilt native binary for this
+// platform when one is installed. The gateway keeps to the reviewed WebAssembly code, which gets no access to the
+// system. cifrante reads this switch when the first client is constructed, after this module is loaded.
 process.env.CIFRANTE_NATIVE = '0';
 
 export interface ClientParams {

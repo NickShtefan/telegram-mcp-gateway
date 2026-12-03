@@ -104,10 +104,14 @@ async function harness() {
   vi.spyOn(sender, 'addStateToQueue').mockImplementation(state => { queued.push(state); enqueue(state); });
   // Service messages the session queued itself, such as an acknowledgement or a dropped answer.
   const service: RequestState[] = [];
-  const queue = (sender as unknown as { queue: { pushService(state: RequestState): void } }).queue;
+  const queue = (sender as unknown as { queue: { pushService(state: RequestState): void; requeue(states: RequestState[]): void } }).queue;
   const push = queue.pushService.bind(queue);
   vi.spyOn(queue, 'pushService').mockImplementation(state => { service.push(state); push(state); });
-  return { network, client, sender, connect, getMe, destroy, factory, exit, runtime, close, queued, service };
+  // Requests the session put back to be sent again, which never passes addStateToQueue.
+  const requeued: RequestState[] = [];
+  const requeue = queue.requeue.bind(queue);
+  vi.spyOn(queue, 'requeue').mockImplementation(states => { requeued.push(...states); requeue(states); });
+  return { network, client, sender, connect, getMe, destroy, factory, exit, runtime, close, queued, service, requeued };
 }
 
 /** Advances fake time in small steps until the condition holds, so pacing details do not matter. */
@@ -168,7 +172,7 @@ describe('network loss and supervisor recovery', () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
-  it('cancels a sent conditional edit before a successful SDK reconnect requeues pending messages', async () => {
+  it('cancels a sent conditional edit when the connection drops, so the reconnect does not send it again', async () => {
     const h = await harness();
     await h.runtime.pool.getClient(account);
     const edit = h.runtime.tg.invoke(account, new Api.messages.EditMessage({
@@ -185,7 +189,35 @@ describe('network loss and supervisor recovery', () => {
     expect((h.sender as unknown as { queue: { requests: RequestState[] } }).queue.requests).not.toContain(write);
     // Telegram is asked to drop the answer; the edit itself is queued once and never again.
     expect(h.queued.filter(state => state === write)).toHaveLength(1);
+    expect(h.requeued).not.toContain(write);
     expect(h.service.some(state => classOf(state) === 'RpcDropAnswer' && (state.request as { reqMsgId?: unknown }).reqMsgId === write.msgId)).toBe(true);
+  });
+
+  it('ends a write sent once when the server starts a new session, while an ordinary read is sent again', async () => {
+    const h = await harness();
+    await h.runtime.pool.getClient(account);
+    const edit = h.runtime.tg.invoke(account, new Api.messages.EditMessage({
+      peer: new Api.InputPeerSelf(), id: 4, message: 'Synthetic fixture',
+    }), { write: true, singleAttempt: true });
+    const rejected = expect(edit).rejects.toMatchObject({ code: 'UNAVAILABLE', outcomeUnknown: true });
+    await until(() => h.queued.some(state => state.msgId && h.sender.pending.get(state.msgId)));
+    // The first request of the session carries the layer and connection wrappers.
+    const write = sent(h, 'messages.EditMessage');
+    expect(write.request.className).toBe('InvokeWithLayer');
+    // An ordinary request waiting for its answer at the same time, outside the account lane.
+    void h.client.invoke(new Api.help.GetConfig()).catch(() => undefined);
+    await until(() => h.queued.some(state => classOf(state) === 'help.GetConfig' && state.msgId !== undefined && h.sender.pending.get(state.msgId) !== undefined));
+    const read = sent(h, 'help.GetConfig');
+    // The server lost the old session: both requests were sent before the new one began.
+    const firstMsgId = bigInt.max(write.containerId ?? write.msgId!, read.containerId ?? read.msgId!).add(4);
+    (h.sender as unknown as { router: { newSession(created: Api.NewSessionCreated): void } }).router
+      .newSession(new Api.NewSessionCreated({ firstMsgId, uniqueId: bigInt(77), serverSalt: bigInt(5) }));
+    expect(h.requeued).toContain(read);
+    expect(h.requeued).not.toContain(write);
+    await rejected;
+    expect(h.sender.pending.get(write.msgId!)).toBeUndefined();
+    expect(h.queued.filter(state => state === write)).toHaveLength(1);
+    expect(h.exit).not.toHaveBeenCalled();
   });
   it('reports lazy, connecting, connected and reconnecting states without status RPCs', async () => {
     const h = await harness();
@@ -251,6 +283,7 @@ describe('network loss and supervisor recovery', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(h.runtime.tg.laneStatus(account).queued).toBe(1);
     h.network.online = false;
+    const sends = h.network.sends;
     h.sender.reconnect();
     await until(() => h.exit.mock.calls.length > 0);
     await failed;
@@ -259,6 +292,8 @@ describe('network loss and supervisor recovery', () => {
     await vi.advanceTimersByTimeAsync(30_000);
     expect(invoke).toHaveBeenCalledTimes(1);
     expect(h.queued.filter(state => state === wire)).toHaveLength(1);
+    // Nothing reached the network after the loss: the write was not sent a second time.
+    expect(h.network.sends).toBe(sends);
     expect(h.exit).toHaveBeenCalledExactlyOnceWith(1);
   });
 
