@@ -125,8 +125,11 @@ const ADDRESS_TAIL = new Set([...'*_~|.,;:!?)]}\'"']);
 
 /** A run of an address found once: every later position inside it shares its end, its last "/" and its end without closing punctuation. */
 interface AddressRun { from: number; stop: number; end: number; token: number; slash: number }
-/** What the scan of one text learned about its address runs. */
-export interface AddressMemo { web?: AddressRun; path?: AddressRun }
+/**
+ * What the scan of one text learned about its address runs. Inside the "/" segments of a path run, `word` is the last stretch of
+ * path-start characters looked at, from `word[0]` to the first other character `word[1]`.
+ */
+export interface AddressMemo { web?: AddressRun; path?: AddressRun; word?: [number, number] }
 
 /** End of "scheme://" or "www." at i, or -1. */
 function schemeEnd(s: string, i: number): number {
@@ -165,6 +168,17 @@ export function addressAt(s: string, i: number, memo: AddressMemo, rich = false)
     if (web.end > scheme) return web.slash >= i ? { end: web.end, token: web.token } : null;
   }
   let path = memo.path;
+  if (path && i >= path.stop && i < path.end) {
+    // A start inside the "/" segments of a run reaches the same end when its first segment ends at one more "/" of the run.
+    if (!PATH_FIRST.test(s[i]!)) return null;
+    let word = memo.word;
+    if (!word || i < word[0] || i > word[1]) {
+      let stop = i;
+      while (stop < path.end && PATH_FIRST.test(s[stop]!)) stop++;
+      word = memo.word = [i, stop];
+    }
+    return word[1] < path.end && s[word[1]] === '/' ? { end: path.end, token: path.token } : null;
+  }
   if (!path || i < path.from || i >= path.stop) {
     let stop = i;
     while (stop < s.length && PATH_FIRST.test(s[stop]!)) stop++;
@@ -175,6 +189,7 @@ export function addressAt(s: string, i: number, memo: AddressMemo, rich = false)
       while (end < s.length && PATH_CHAR.test(s[end]!)) end++;
     }
     path = memo.path = { from: i, stop, end, token: tokenEnd(s, i, end), slash };
+    memo.word = undefined;
   }
   return path.slash >= 0 && path.stop > i ? { end: path.end, token: path.token } : null;
 }
@@ -200,21 +215,24 @@ const MARKERS: Markers = {
 /** A rich message also marks text: ==marked==. Like __, it never pairs inside a word, so a==b stays as written. */
 const RICH_MARKERS: Markers = { ...MARKERS, '=': { two: 'marked', wordBound: true } };
 
-interface Run { ch: string; length: number; open: boolean; close: boolean; boundBefore: boolean; boundAfter: boolean }
+interface Run { ch: string; at: number; length: number; open: boolean; close: boolean; boundBefore: boolean; boundAfter: boolean }
 type Item = { node: Node } | { run: Run };
 /** Facts about one scanned range that keep repeated failed lookups from rescanning it. */
 interface Scan {
-  unclosedTicks: Set<number>; lastLinkClose: number; lastParenClose: number; address: AddressMemo;
-  /** The "]" that closes each "[" from the first one looked up, and the ")" that closes each "(", found in one pass each. */
+  start: number; unclosedTicks: Set<number>; lastLinkClose: number; lastParenClose: number; address: AddressMemo;
+  /** The "]" that closes each "[" of the range, and the ")" that closes each "(", found in one pass each over the whole range. */
   closes?: Map<number, number>; parens?: Map<number, number>;
 }
 
-/** The "]" that closes the "[" at `open`, skipping escaped characters, or -1. One pass from the first bracket looked up serves every later one. */
+/**
+ * The "]" that closes the "[" at `open`, skipping escaped characters, or -1. One pass from the start of the range serves every bracket:
+ * whether a character is escaped depends only on the backslashes right before it, so this is the bracket a scan from `open` finds.
+ */
 function closeOf(s: string, open: number, end: number, scan: Scan): number {
   if (!scan.closes) {
     scan.closes = new Map();
     const stack: number[] = [];
-    for (let j = open; j < end; j++) {
+    for (let j = scan.start; j < end; j++) {
       if (s[j] === '\\' && j + 1 < end) { j++; continue; }
       if (s[j] === '[') stack.push(j);
       else if (s[j] === ']' && stack.length) scan.closes.set(stack.pop()!, j);
@@ -228,7 +246,7 @@ function parenOf(s: string, open: number, end: number, scan: Scan): number {
   if (!scan.parens) {
     scan.parens = new Map();
     const stack: number[] = [];
-    for (let j = open; j < end; j++) {
+    for (let j = scan.start; j < end; j++) {
       if (s[j] === '\\' && j + 1 < end) { j++; continue; }
       if (s[j] === '\n') stack.length = 0;
       else if (s[j] === '(') stack.push(j);
@@ -330,16 +348,37 @@ function mathSpan(s: string, i: number, end: number): number {
 
 const ANCHOR_AT = /\{#([\p{L}\p{N}_-]{1,64})\}/uy;
 
-/** How deep links, anchors and ~sub~ ^sup^ spans may nest inside each other: far beyond any real text, short of the stack. */
+/** Where `what` last starts and ends inside [start, end), or -1. Unlike lastIndexOf it never looks before `start`. */
+function lastAt(s: string, what: string, start: number, end: number): number {
+  for (let at = end - what.length; at >= start; at--) if (s.startsWith(what, at)) return at;
+  return -1;
+}
+
+/**
+ * How deep links, marks and anchors may nest inside each other: far beyond any real text, short of the stack. A classic message
+ * caps links only, as it always did; a rich message caps all of them, since reading and showing it goes down each level.
+ */
 export const MAX_INLINE_NESTING = 64;
+const tooDeep = `Links and marks are nested more than ${MAX_INLINE_NESTING} levels deep here.`;
+
+/** How many inline nodes of a rich message enclose its deepest text, the node itself included; text and nodes not listed have none. */
+const LEVELS = new WeakMap<Node, number>();
+/** `node` with `children` inside, refused at `at` when that nests deeper than a rich message may. */
+function nested(node: Node, children: Node[], rich: boolean, s: string, at: number): Node {
+  if (!rich) return node;
+  let deepest = 0;
+  for (const child of children) deepest = Math.max(deepest, LEVELS.get(child) ?? 0);
+  if (deepest >= MAX_INLINE_NESTING) fail(tooDeep, s, at);
+  LEVELS.set(node, deepest + 1);
+  return node;
+}
 
 /** Inline Markdown of a classic message, or with `rich` the larger inline set of a rich message. */
 export function markdownInline(s: string, start: number, end: number, rich = false, depth = 0): Node[] {
-  if (depth >= MAX_INLINE_NESTING) fail(`Links and marks are nested more than ${MAX_INLINE_NESTING} levels deep here.`, s, start);
+  if (depth > MAX_INLINE_NESTING) fail(tooDeep, s, start);
   const markers = rich ? RICH_MARKERS : MARKERS;
   const items: Item[] = [];
-  const scan: Scan = { unclosedTicks: new Set(), lastLinkClose: s.lastIndexOf('](', end - 2), lastParenClose: s.lastIndexOf(')', end - 1), address: {} };
-  if (scan.lastLinkClose < start) scan.lastLinkClose = -1;
+  const scan: Scan = { start, unclosedTicks: new Set(), lastLinkClose: lastAt(s, '](', start, end), lastParenClose: lastAt(s, ')', start, end), address: {} };
   let text = '';
   const flush = () => { if (text) { items.push({ node: { type: 'text', value: text } }); text = ''; } };
   let i = start;
@@ -350,7 +389,8 @@ export function markdownInline(s: string, start: number, end: number, rich = fal
       const close = tightSpan(s, i, end, ch);
       if (close > 0) {
         flush();
-        items.push({ node: { type: ch === '~' ? 'sub' : 'sup', children: markdownInline(s, i + 1, close, rich, depth + 1) } });
+        const children = markdownInline(s, i + 1, close, rich, depth + 1);
+        items.push({ node: nested({ type: ch === '~' ? 'sub' : 'sup', children }, children, rich, s, i) });
         i = close + 1;
         continue;
       }
@@ -360,7 +400,7 @@ export function markdownInline(s: string, start: number, end: number, rich = fal
       const close = mathSpan(s, i, end);
       if (close > 0) {
         flush();
-        items.push({ node: { type: 'math', attrs: { source: s.slice(i + 1, close) }, children: [] } });
+        items.push({ node: nested({ type: 'math', attrs: { source: s.slice(i + 1, close) }, children: [] }, [], rich, s, i) });
         i = close + 1;
         continue;
       }
@@ -370,7 +410,7 @@ export function markdownInline(s: string, start: number, end: number, rich = fal
       const anchor = ANCHOR_AT.exec(s);
       if (anchor && i + anchor[0].length <= end) {
         flush();
-        items.push({ node: { type: 'anchor', attrs: { name: anchor[1]! }, children: [] } });
+        items.push({ node: nested({ type: 'anchor', attrs: { name: anchor[1]! }, children: [] }, [], rich, s, i) });
         i += anchor[0].length;
         continue;
       }
@@ -380,7 +420,7 @@ export function markdownInline(s: string, start: number, end: number, rich = fal
       const code = codeSpanEnd(s, i, end, scan);
       if (code && code.content[1] > code.content[0]) {
         flush();
-        items.push({ node: { type: 'code', children: [{ type: 'text', value: s.slice(...code.content) }] } });
+        items.push({ node: nested({ type: 'code', children: [{ type: 'text', value: s.slice(...code.content) }] }, [], rich, s, i) });
         i = code.next;
         continue;
       }
@@ -395,7 +435,7 @@ export function markdownInline(s: string, start: number, end: number, rich = fal
         const label = markdownInline(s, link.label[0], link.label[1], rich, depth + 1);
         if (!hasText(label)) fail('A link needs a visible label between the brackets.', s, i);
         flush();
-        items.push({ node: linkNode(link.url, image, label, s, i, rich) });
+        items.push({ node: nested(linkNode(link.url, image, label, s, i, rich), label, rich, s, i) });
         i = link.next;
         continue;
       }
@@ -403,7 +443,8 @@ export function markdownInline(s: string, start: number, end: number, rich = fal
       const named = rich && !image ? bracketAnchor(s, i, end, scan) : null;
       if (named) {
         flush();
-        items.push({ node: { type: 'anchor', attrs: { name: named.name }, children: markdownInline(s, named.label[0], named.label[1], rich, depth + 1) } });
+        const children = markdownInline(s, named.label[0], named.label[1], rich, depth + 1);
+        items.push({ node: nested({ type: 'anchor', attrs: { name: named.name }, children }, children, rich, s, i) });
         i = named.next;
         continue;
       }
@@ -421,7 +462,7 @@ export function markdownInline(s: string, start: number, end: number, rich = fal
       const usable = length <= 3 && (length >= 2 || markers[ch]!.one !== undefined);
       if (usable) {
         flush();
-        items.push({ run: { ch, length, open: after !== '' && !/\s/.test(after), close: before !== '' && !/\s/.test(before),
+        items.push({ run: { ch, at: i, length, open: after !== '' && !/\s/.test(after), close: before !== '' && !/\s/.test(before),
           boundBefore: !WORD.test(before), boundAfter: !WORD.test(after) } });
         i += length;
         continue;
@@ -460,7 +501,8 @@ export function markdownInline(s: string, start: number, end: number, rich = fal
       opener.length -= use;
       closer.length -= use;
       if (opener.length === 0) out.pop();
-      out.push({ node: { type: use === 2 ? marker.two : marker.one!, children: literal(inner) } });
+      const children = literal(inner);
+      out.push({ node: nested({ type: use === 2 ? marker.two : marker.one!, children }, children, rich, s, opener.at) });
       // Everything above the opener collapsed into one node: floors that pointed there move onto it.
       for (const [key, index] of floors) if (index > found) floors.set(key, out.length - 1);
     }

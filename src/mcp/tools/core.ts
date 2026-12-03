@@ -371,6 +371,8 @@ async function readDirect(ctx: ToolContext, args: { chat: string; direct: string
       // Direct messages have no public links, and are read only here: whole, as no other tool reads them.
       linkFor: () => null,
       maxTextChars: DIRECT_TEXT_CHARS,
+      richWhole: () => true,
+      richElsewhere: () => false,
       details: 'Read the same thread with mode=full for whole messages.',
       showAuthor: true,
       nextCursor: page.nextOffsetId !== null ? encodeCursor('history', { c: facts.monoforum.peerKey, o: page.nextOffsetId, t: 0, r: thread }) : null,
@@ -673,6 +675,8 @@ const tgGetMessage = defineTool({
         maxTextChars: 4096,
         envelope: createEnvelope(),
         richWhole: m => m.id === where.messageId,
+        // The hint above says how reading the target whole went.
+        richElsewhere: m => m.id !== where.messageId,
         linkFor: where.commentOf
           ? m => messageLink({ username: where.commentOf!.chat.username, peerKey: where.commentOf!.chat.peerKey, messageId: where.commentOf!.postId, commentId: m.id })
           : linkBuilder(where.chat, where.topicId),

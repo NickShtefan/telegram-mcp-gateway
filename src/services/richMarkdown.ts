@@ -443,8 +443,13 @@ function words(value: unknown, path: string, optional = false): Inline[] {
 
 function needWords(value: unknown, path: string): Inline[] {
   const text = words(value, path);
-  if (plainText(text).trim() === '' && !text.some(piece => piece.t === 'emoji' || piece.t === 'math')) invalid(`${path} is empty.`);
+  if (plainText(text).trim() === '' && !shows(text)) invalid(`${path} is empty.`);
   return text;
+}
+
+/** Whether a text without words still holds something: a custom emoji, a formula, code or an anchor, at any depth. */
+function shows(text: Inline[]): boolean {
+  return text.some(piece => piece.t === 'emoji' || piece.t === 'math' || piece.t === 'code' || piece.t === 'anchor' || ('c' in piece && shows(piece.c)));
 }
 
 const BLOCK_KEYS: Record<string, string[]> = {
@@ -453,9 +458,10 @@ const BLOCK_KEYS: Record<string, string[]> = {
   table: ['caption', 'bordered', 'striped', 'compact', 'rows'],
 };
 
-function blockList(value: unknown, path: string, depth: number): Block[] {
+/** Blocks of a JSON array. Inside a quote, details or a list item it may be empty, as `>` alone is in Markdown; elsewhere it is not. */
+function blockList(value: unknown, path: string, depth: number, empty = true): Block[] {
   if (!Array.isArray(value)) return invalid(`${path} is an array of blocks.`);
-  if (value.length === 0) invalid(`${path} holds at least one block.`);
+  if (value.length === 0 && !empty) invalid(`${path} holds at least one block.`);
   if (depth >= MAX_BLOCK_NESTING) invalid(`${path}: ${tooDeep}`);
   return value.map((item, index) => jsonBlock(item, `${path}.${index}`, depth + 1));
 }
@@ -465,7 +471,7 @@ function blockList(value: unknown, path: string, depth: number): Block[] {
  * sit when a ::: json directive holds them.
  */
 export function jsonBlocks(value: unknown[], path: string, depth = 0): Block[] {
-  return blockList(value, path, depth);
+  return blockList(value, path, depth, false);
 }
 
 function jsonBlock(value: unknown, path: string, depth: number): Block {
@@ -548,8 +554,11 @@ function tableCell(value: unknown, path: string): Cell {
 /** Characters that always start or end markup in the text of a rich message. */
 const SPECIAL = new Set(['\\', '*', '_', '~', '|', '`', '[', ']', '^', '$']);
 
-/** Plain words written so that the inline Markdown of a rich message reads them back as the same words. */
-function escapeText(value: string): string {
+/**
+ * Plain words written so that the inline Markdown of a rich message reads them back as the same words. `followed` says that markup
+ * comes right after them, which an address at their end would run into.
+ */
+function escapeText(value: string, followed = false): string {
   let out = '';
   const memo: AddressMemo = {};
   for (let i = 0; i < value.length;) {
@@ -558,7 +567,14 @@ function escapeText(value: string): string {
     // marker right after it reads back as that marker.
     if (WORD.test(ch) && !WORD.test(i > 0 ? charBefore(value, i) : '')) {
       const address = addressAt(value, i, memo, true);
-      if (address) { out += value.slice(i, address.token); i = address.token; continue; }
+      if (address) {
+        out += value.slice(i, address.token);
+        i = address.token;
+        // An address that ends the words in punctuation, with a link or a style right after: the punctuation is escaped, so the
+        // address ends before it, as it did when it was read, and does not take in the markup.
+        if (followed && address.end === value.length && i < value.length) { out += `\\${value[i]}`; i++; }
+        continue;
+      }
     }
     const escape = SPECIAL.has(ch) || (ch === '=' && (value[i + 1] === '=' || value[i - 1] === '=')) || (ch === '!' && value[i + 1] === '[')
       || (ch === '{' && value[i + 1] === '#');
@@ -577,33 +593,51 @@ const DATE_LETTER: Record<string, string> = { relative: 'r', shortTime: 't', lon
 
 /** A rich text as inline Markdown of a rich message. */
 export function renderInline(text: Inline[]): string {
-  return canonicalText(text).map(piece => {
-    switch (piece.t) {
-      case 'text': return escapeText(piece.v);
-      case 'code': {
-        const value = plainText(piece.c);
-        const ticks = '`'.repeat(Math.max(0, ...[...value.matchAll(/`+/g)].map(run => run[0].length)) + 1);
-        return `${ticks}${value}${ticks}`;
-      }
-      case 'link': return `[${renderInline(piece.c)}](${escapeUrl(piece.url)})`;
-      case 'email': return `[${renderInline(piece.c)}](mailto:${escapeUrl(piece.email)})`;
-      case 'phone': return `[${renderInline(piece.c)}](tel:${escapeUrl(piece.phone)})`;
-      case 'user': return `[${renderInline(piece.c)}](tg://user?id=${piece.id})`;
-      case 'emoji': return `![${escapeText(piece.alt)}](tg://emoji?id=${piece.id})`;
-      case 'date': {
-        const format = piece.flags.map(flag => DATE_LETTER[flag]).join('');
-        return `![${renderInline(piece.c)}](tg://time?unix=${piece.date}${format ? `&format=${format}` : ''})`;
-      }
-      case 'math': return `$${piece.src}$`;
-      case 'anchor': return piece.c.length ? `[${renderInline(piece.c)}]{#${piece.name}}` : `{#${piece.name}}`;
-      case 'auto': return renderInline(piece.c);
-      case 'other': return piece.c.length ? `[${piece.what}: ${renderInline(piece.c)}]` : `[${piece.what}]`;
-      default: {
-        const mark = WRAP_MARKS[piece.t]!;
-        return `${mark}${renderInline(piece.c)}${mark}`;
-      }
-    }
+  const pieces = canonicalText(text);
+  const shown = pieces.map(piece => (piece.t === 'i' || piece.t === 'text' ? '' : renderPiece(piece)));
+  // Words know what follows them: an italic run starts with a marker; two texts are never neighbours either.
+  pieces.forEach((piece, index) => {
+    if (piece.t !== 'text') return;
+    const next = pieces[index + 1];
+    shown[index] = escapeText(piece.v, next !== undefined && (next.t === 'i' || !/^[\s<>\\]/.test(shown[index + 1]!)));
+  });
+  // Italic beside a star, or around one, is written with underscores: **bold***italic* and **italic** would read as other runs of
+  // stars, **bold**_italic_ and _*italic*_ do not. Two italic runs are never neighbours, as canonicalText joins them.
+  return pieces.map((piece, index) => {
+    if (piece.t !== 'i') return shown[index]!;
+    const inner = renderInline(piece.c);
+    const star = [shown[index - 1]?.at(-1), shown[index + 1]?.[0], inner[0], inner.at(-1)].includes('*');
+    const mark = star ? '_' : '*';
+    return `${mark}${inner}${mark}`;
   }).join('');
+}
+
+function renderPiece(piece: Inline): string {
+  switch (piece.t) {
+    case 'text': return escapeText(piece.v);
+    case 'code': {
+      const value = plainText(piece.c);
+      const ticks = '`'.repeat(Math.max(0, ...[...value.matchAll(/`+/g)].map(run => run[0].length)) + 1);
+      return `${ticks}${value}${ticks}`;
+    }
+    case 'link': return `[${renderInline(piece.c)}](${escapeUrl(piece.url)})`;
+    case 'email': return `[${renderInline(piece.c)}](mailto:${escapeUrl(piece.email)})`;
+    case 'phone': return `[${renderInline(piece.c)}](tel:${escapeUrl(piece.phone)})`;
+    case 'user': return `[${renderInline(piece.c)}](tg://user?id=${piece.id})`;
+    case 'emoji': return `![${escapeText(piece.alt)}](tg://emoji?id=${piece.id})`;
+    case 'date': {
+      const format = piece.flags.map(flag => DATE_LETTER[flag]).join('');
+      return `![${renderInline(piece.c)}](tg://time?unix=${piece.date}${format ? `&format=${format}` : ''})`;
+    }
+    case 'math': return `$${piece.src}$`;
+    case 'anchor': return piece.c.length ? `[${renderInline(piece.c)}]{#${piece.name}}` : `{#${piece.name}}`;
+    case 'auto': return renderInline(piece.c);
+    case 'other': return piece.c.length ? `[${piece.what}: ${renderInline(piece.c)}]` : `[${piece.what}]`;
+    default: {
+      const mark = WRAP_MARKS[piece.t]!;
+      return `${mark}${renderInline(piece.c)}${mark}`;
+    }
+  }
 }
 
 /** The JSON form of a block, as request_json rich.blocks and ::: json take it. */
@@ -661,16 +695,17 @@ function listKind(block: Block): string | null {
 function renderBlocks(blocks: Block[], reading: boolean): string {
   let after: string | null = null;
   return blocks.map(block => {
-    let out = renderBlock(block, reading);
-    const kind = out.startsWith('::: json\n') ? null : listKind(block);
-    // Two lists of one kind in a row would read back as one list: the second is stated in JSON when it can be.
-    if (kind !== null && kind === after && !(reading && containsReadOnly(block))) {
-      out = jsonOf(block, reading);
+    const kind = listKind(block);
+    // Two lists of one kind in a row would read back as one list: the second is stated in JSON when it can be. What a reading
+    // shows but JSON cannot state is marked with "*" or "1)" instead, so the eye still sees two lists.
+    const second = kind !== null && kind === after;
+    if (second && reading && containsReadOnly(block)) {
       after = null;
-    } else {
-      after = kind;
+      return markdownOf(block, reading, true);
     }
-    return out;
+    const out = renderBlock(block, reading);
+    after = out.startsWith('::: json\n') || second ? null : kind;
+    return second && !out.startsWith('::: json\n') ? jsonOf(block, reading) : out;
   }).join('\n\n');
 }
 
@@ -683,7 +718,7 @@ function labelOf(label: string): string {
   return escaped === '' ? '-' : /^[#>+\-:=!{]/.test(escaped) ? `\\${escaped}` : escaped;
 }
 
-function markdownOf(block: Block, reading: boolean): string {
+function markdownOf(block: Block, reading: boolean, second = false): string {
   const inner = (list: Block[]): string => renderBlocks(list, reading);
   switch (block.t) {
     case 'heading': return `${'#'.repeat(block.level)} ${renderInline(block.text)}`;
@@ -699,7 +734,8 @@ function markdownOf(block: Block, reading: boolean): string {
     case 'math': return `$$\n${block.src}\n$$`;
     case 'list':
       return block.items.map((item, index) => {
-        const marker = item.label !== undefined ? labelOf(item.label) : block.ordered === null ? '-' : listLabel(block.start + index, block.ordered);
+        const marker = item.label !== undefined ? labelOf(item.label) : block.ordered === null ? (second ? '*' : '-')
+          : `${listLabel(block.start + index, block.ordered).slice(0, second ? -1 : undefined)}${second ? ')' : ''}`;
         const check = item.checked === undefined ? '' : item.checked ? '[x] ' : '[ ] ';
         let body = inner(item.blocks);
         if (item.checked === undefined && /^\[( |x|X)\]/.test(body)) body = `\\${body}`;
@@ -746,7 +782,11 @@ function jsonOf(block: Block, reading: boolean): string {
   if (!reading) {
     let same = false;
     try { same = stableJson(jsonBlocks([JSON.parse(json) as unknown], 'json')) === stableJson([normalized(block)]); } catch { same = false; }
-    if (!same) invalid(`A ${block.t} block of this message cannot be shown exactly as it would be sent, so it is not prepared. Write it in other words.`);
+    if (!same) {
+      const start = [...json];
+      const shown = start.length > 120 ? `${start.slice(0, 119).join('')}…` : json;
+      invalid(`A ${block.t} block of this message cannot be shown exactly as it would be sent, so it is not prepared: ${shown}. Write it in other words.`);
+    }
   }
   return `::: json\n${json}\n:::`;
 }

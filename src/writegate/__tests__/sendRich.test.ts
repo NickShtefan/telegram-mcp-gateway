@@ -158,6 +158,12 @@ describe('a rich message', () => {
     expect(reply.text).toContain('Result: 1 entry in the Telegram schedule queue');
     expect((await confirm(reply)).structured).toMatchObject({ state: 'scheduled_verified', namespace: 'scheduled', differences: [] });
     expect(sent()).toMatchObject({ scheduleDate: START / 1000 + 3 * 3600, silent: true, replyTo: { replyToMsgId: 50 } });
+
+    // The queue returns a long message in part and has no whole copy to read: only the part is named, not its missing blocks.
+    server = rich => new Api.RichMessage({ part: true, blocks: rich.blocks.slice(0, 1), photos: [], documents: [] });
+    const long = await confirm(await prepare({ kind: 'rich', schedule: { in: '3h' } }, '## Later\n\nThe rest.'));
+    expect(long.structured).toMatchObject({ state: 'acknowledged_unverified', namespace: 'scheduled', differences: ['rich_part'] });
+    expect(callsOf('messages.GetRichMessage')).toHaveLength(0);
   });
 
   it('refuses before approval what does not make one rich message', async () => {
@@ -328,6 +334,9 @@ describe('reading a rich message', () => {
     expect(start.isError, start.text).toBe(false);
     expect(start.text).toContain('[rich, 1 block, 0 media, start only]');
     expect(start.text).toContain('Telegram returned only the start of this rich message; reading it whole failed: Telegram did not answer.');
+    // The message asked for is the one tg_get_message already tried to read whole: the gateway line does not send the reader back to it.
+    expect(start.text).toContain('rich message in the Markdown of tg_send kind=rich; Telegram returned only its start\n');
+    expect(start.text).not.toContain('tg_get_message with chat and id reads it whole');
   });
 
   it('exports a rich message as its Markdown', async () => {

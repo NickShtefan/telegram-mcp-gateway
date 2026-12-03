@@ -302,18 +302,22 @@ export interface RichStats {
 
 /** Columns of a table as a reader sees them: a cell that spans rows keeps its columns taken in the rows below it. */
 function tableColumns(rows: Cell[][]): number {
-  // covered[c]: how many more rows the cell above covers column c.
-  const covered: number[] = [];
+  // The cells still covering columns: their first column, the column after their last one, and the row where they end.
+  // Time depends on the number of cells, not on how many columns or rows they span.
+  let spans: { from: number; to: number; until: number }[] = [];
   let widest = 0;
-  for (const row of rows) {
+  for (const [index, row] of rows.entries()) {
+    spans = spans.filter(span => span.until > index);
+    const above = spans.slice().sort((a, b) => a.from - b.from);
+    let next = 0;
     let column = 0;
     for (const cell of row) {
-      while ((covered[column] ?? 0) > 0) column++;
-      for (let span = 0; span < cell.colspan; span++) covered[column + span] = Math.max(covered[column + span] ?? 0, cell.rowspan);
+      // A cell takes the first column that no cell from a row above still covers.
+      for (; next < above.length && above[next]!.from <= column; next++) column = Math.max(column, above[next]!.to);
+      spans.push({ from: column, to: column + cell.colspan, until: index + cell.rowspan });
       column += cell.colspan;
     }
-    widest = Math.max(widest, column, covered.findLastIndex(rest => rest > 0) + 1);
-    for (let c = 0; c < covered.length; c++) if ((covered[c] ?? 0) > 0) covered[c]!--;
+    for (const span of spans) widest = Math.max(widest, span.to);
   }
   return widest;
 }

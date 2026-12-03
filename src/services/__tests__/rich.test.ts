@@ -140,6 +140,14 @@ describe('rich Markdown', () => {
     expect(parseRichMarkdown('see https://example.org/a\\*b')).toEqual([{ t: 'paragraph', text: [{ t: 'text', v: 'see https://example.org/a*b' }] }]);
     // A classic text keeps the backslash inside the address, as it did.
     expect(compileMarkup('see https://example.org/a\\*b', 'markdown').text).toBe('see https://example.org/a\\*b');
+    // An address that ends its words in punctuation right before a link or a style is shown with that punctuation escaped, so the
+    // address does not take in the markup after it; at the end of a paragraph nothing is escaped.
+    for (const [markdown, shown] of [['Docs: https://example.org/a\\.[more](https://b.org)', 'Docs: https://example.org/a\\.[more](https://b.org)'],
+      ['https://example.org/a\\.**b**', 'https://example.org/a\\.**b**'], ['see https://example.org/a.', 'see https://example.org/a.']]) {
+      const doc = richDocument({ markdown });
+      expect(renderRich(doc), markdown).toBe(shown);
+      expect(stableJson(parseRichMarkdown(shown))).toBe(stableJson(doc.blocks));
+    }
   });
 
   it('names the line and column of a mistake', () => {
@@ -178,15 +186,28 @@ describe('rich Markdown', () => {
     expect(parseRichMarkdown(around(1, inner))).toHaveLength(1);
     expect(problem(() => parseRichMarkdown(around(2, inner)))).toMatch(/^Markup error at line 3, column 1: json\.0(\.blocks\.0)+\.blocks: Blocks are nested more than 64 levels deep here\.$/);
     const links = (levels: number) => '['.repeat(levels) + 'x' + '](https://example.org)'.repeat(levels);
-    expect(parseRichMarkdown(links(63))).toHaveLength(1);
-    expect(problem(() => parseRichMarkdown(links(64)))).toBe('Markup error at line 1, column 65: Links and marks are nested more than 64 levels deep here.');
-    expect(problem(() => compileMarkup(links(64), 'markdown'))).toContain('Links and marks are nested more than 64 levels deep here.');
+    expect(parseRichMarkdown(links(64))).toHaveLength(1);
+    expect(problem(() => parseRichMarkdown(links(65)))).toBe('Markup error at line 1, column 66: Links and marks are nested more than 64 levels deep here.');
+    expect(problem(() => compileMarkup(links(65), 'markdown'))).toContain('Links and marks are nested more than 64 levels deep here.');
+    // Marks nest as deep as links do; the place named is the opening marker of the run that goes too deep.
+    const italic = (levels: number) => '*a '.repeat(levels) + 'a* '.repeat(levels);
+    expect(parseRichMarkdown(italic(64))).toHaveLength(1);
+    expect(problem(() => parseRichMarkdown(italic(65)))).toBe('Markup error at line 1, column 1: Links and marks are nested more than 64 levels deep here.');
+    expect(problem(() => parseRichMarkdown(italic(20000)))).toMatch(/Links and marks are nested more than 64 levels deep here\.$/);
+    const mixed = '[**a '.repeat(33) + 'x' + ' b**](https://example.org)'.repeat(33);
+    expect(problem(() => parseRichMarkdown(mixed))).toMatch(/Links and marks are nested more than 64 levels deep here\.$/);
+    // A classic message caps links only, as it always did: its marks of one kind join into one range.
+    expect(compileMarkup(italic(100), 'markdown').spans).toHaveLength(1);
   });
 
   it('reads the longest inputs in time that grows with their length', () => {
     const n = 131_072;
+    const wide = { blocks: [{ type: 'table', rows: [Array(4000).fill({ text: 'a', colspan: 1000, rowspan: 1000 }), ...Array<string[]>(400).fill(['b'])] }] };
     const inputs = [() => parseRichMarkdown('['.repeat(n)), () => parseRichMarkdown('# a' + ' '.repeat(n) + 'b'), () => parseRichMarkdown('$$' + 'x'.repeat(n)),
-      () => compileMarkup('a.'.repeat(n / 2), 'markdown'), () => compileMarkup('[a](' + '('.repeat(n), 'markdown')];
+      () => compileMarkup('a.'.repeat(n / 2), 'markdown'), () => compileMarkup('[a](' + '('.repeat(n), 'markdown'),
+      // A path that runs past the end of a ~sub~ span, and many small spans after a "](" and a ")".
+      () => parseRichMarkdown('~' + 'a/'.repeat(n / 2 - 2) + 'a~b'), () => renderRich(richDocument({ markdown: '](a) ' + 'H~2~O '.repeat(n / 6 - 1) })),
+      () => richStats(richDocument(wide).blocks)];
     for (const [index, read] of inputs.entries()) {
       const started = performance.now();
       try { read(); } catch { /* a refusal is an answer as well */ }
@@ -221,13 +242,41 @@ describe('rich Markdown', () => {
     expect(stableJson(parseRichMarkdown(renderRich(quoted)))).toBe(stableJson(quoted.blocks));
   });
 
+  it('writes italic beside or around stars with underscores, so it reads back', () => {
+    for (const markdown of ['**bold**_italic_', '_italic_**bold**', '_*twice*_', 'a ***both*** b', '~~s~~ *i*']) {
+      const doc = richDocument({ markdown });
+      expect(stableJson(parseRichMarkdown(renderRich(doc))), markdown).toBe(stableJson(doc.blocks));
+    }
+    expect(renderRich(richDocument({ markdown: '**bold**_italic_ and *plain*' }))).toBe('**bold**_italic_ and *plain*');
+  });
+
+  it('takes in JSON the empty quotes, details and list items and the texts of only an anchor that Markdown takes', () => {
+    const markdown = richDocument({ markdown: '>\n\n::: details | T\n:::\n\n- [ ]\n\n# {#top}' });
+    const json = richDocument({ blocks: [{ type: 'quote', blocks: [] }, { type: 'details', title: 'T', blocks: [] }, { type: 'list', items: [{ blocks: [], checked: false }] },
+      { type: 'heading', level: 1, text: '{#top}' }] });
+    expect(stableJson(json.blocks)).toBe(stableJson(markdown.blocks));
+    // An empty list that follows a list of its kind is stated in JSON, which now reads back.
+    const lists = richDocument({ blocks: [{ type: 'list', items: ['a'] }, { type: 'list', items: [{ blocks: [] }] }] });
+    expect(stableJson(parseRichMarkdown(renderRich(lists)))).toBe(stableJson(lists.blocks));
+    expect(problem(() => richDocument({ blocks: [] }))).toBe('request_json.rich.blocks holds at least one block.');
+    expect(problem(() => parseRichMarkdown('::: json\n[]\n:::'))).toBe('Markup error at line 1, column 1: json holds at least one block.');
+  });
+
   it('refuses a block whose preview would not read back as the block, and reads one as it is', () => {
     const unlabelled: Pick<RichDoc, 'blocks'> = { blocks: [{ t: 'paragraph', text: [{ t: 'link', url: 'https://example.org', c: [] }] }] };
-    expect(problem(() => renderRich(unlabelled))).toBe('A paragraph block of this message cannot be shown exactly as it would be sent, so it is not prepared. Write it in other words.');
+    expect(problem(() => renderRich(unlabelled))).toBe('A paragraph block of this message cannot be shown exactly as it would be sent, so it is not prepared: '
+      + '{"type":"paragraph","text":"[](https://example.org)"}. Write it in other words.');
+    // A long block is named by the start of its JSON.
+    const long: Pick<RichDoc, 'blocks'> = { blocks: [{ t: 'paragraph', text: [{ t: 'link', url: 'https://example.org', c: [] }, { t: 'text', v: ' tail'.repeat(50) }] }] };
+    expect(problem(() => renderRich(long))).toMatch(/so it is not prepared: \{"type":"paragraph","text":"\[\]\(https:\/\/example\.org\)( tail)+ ta…\. Write it in other words\.$/);
     expect(renderRich(unlabelled, true)).toBe('::: json\n{"type":"paragraph","text":"[](https://example.org/)"}\n:::');
   });
 
   it('keeps the inline Markdown of a classic text as it was', () => {
+    // A link inside brackets whose target breaks off at the end of the line is still a link.
+    const inside = compileMarkup('[see [docs](https://example.org) here](x\ny)', 'markdown');
+    expect(inside).toMatchObject({ text: '[see docs here](x\ny)', spans: [{ type: 'text_url', offset: 5, length: 4, url: 'https://example.org' }] });
+    expect(parseRichMarkdown('[a [b](https://x.org) d](e\n)')[0]).toMatchObject({ text: [{ t: 'text', v: '[a ' }, { t: 'link', url: 'https://x.org' }, { t: 'text', v: ' d](e\n)' }] });
     const compiled = compileMarkup('==a== H~2~O x^2^ $5$ {#e}', 'markdown');
     expect(compiled.text).toBe('==a== H~2~O x^2^ $5$ {#e}');
     expect(compiled.spans).toEqual([]);
@@ -320,6 +369,16 @@ describe('what a rich message read back says', () => {
     expect(renderRich(readRich(raw)!.doc, true)).toBe(['2 \\[photo: Invoice paid\\]\u2026 tail', '\\# hash', '\\* star', '- blank', `${'a'.repeat(23)}\u2026 long`].join('\n'));
   });
 
+  it('marks a list that follows a list of its kind and holds what this build does not author with other markers', () => {
+    const list = (ordered: boolean, ...texts: Api.TypeRichText[]) => (ordered
+      ? new Api.PageBlockOrderedList({ items: texts.map((text, index) => new Api.PageListOrderedItemBlocks({ num: String(index + 1), value: index + 1, type: '1', blocks: [paragraph(text)] })) })
+      : new Api.PageBlockList({ items: texts.map(text => new Api.PageListItemBlocks({ blocks: [paragraph(text)] })) }));
+    const image = new Api.TextConcat({ texts: [new Api.TextPlain({ text: 'second ' }), new Api.TextImage({ documentId: bigInt(1), w: 1, h: 1 })] });
+    const raw = new Api.RichMessage({ blocks: [list(false, new Api.TextPlain({ text: 'first' })), list(false, image),
+      list(true, new Api.TextPlain({ text: 'one' })), list(true, image)], photos: [], documents: [] });
+    expect(renderRich(readRich(raw)!.doc, true)).toBe('- first\n\n* second [image]\n\n1. one\n\n1) second [image]');
+  });
+
   it('names links Telegram made by itself only when detection was turned off', () => {
     const sent = richDocument({ markdown: 'see @someone', autolink: false });
     const read = readRich(new Api.RichMessage({ blocks: [paragraph(new Api.TextConcat({ texts: [new Api.TextPlain({ text: 'see ' }),
@@ -339,6 +398,9 @@ describe('the size of a rich message', () => {
     expect(richStats(wide.blocks).columns).toBe(21);
     const spans = richDocument({ blocks: [{ type: 'table', rows: [[{ text: 'A', rowspan: 3, colspan: 2 }, 'b'], ['c'], ['d', 'e']] }] });
     expect(richStats(spans.blocks).columns).toBe(4);
+    // A wide cell that starts in a free column covers a column taken from above as well: the cell below both starts after both.
+    const overlap = richDocument({ blocks: [{ type: 'table', rows: [['a', { text: 'X', rowspan: 3 }], [{ text: 'Y', colspan: 3, rowspan: 2 }], ['z']] }] });
+    expect(richStats(overlap.blocks).columns).toBe(4);
   });
 
   it('counts blocks, list items and table rows, nesting, UTF-16 characters and columns', () => {

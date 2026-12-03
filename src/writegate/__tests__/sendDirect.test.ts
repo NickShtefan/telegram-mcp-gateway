@@ -538,6 +538,18 @@ describe('reading the direct messages of a channel', () => {
     expect((await read({ cursor })).text).toContain('This cursor belongs to another chat or topic.');
   });
 
+  it('shows a long rich message of a thread whole, and where Telegram returned only its start, points nowhere else', async () => {
+    // Only tg_read_history reads direct messages: a pointer to tg_get_message would lead nowhere.
+    const paragraph = (index: number) => new Api.PageBlockParagraph({ text: new Api.TextPlain({ text: `Paragraph ${index}: ${'words '.repeat(100).trim()}` }) });
+    store(105, ANN, { message: '', richMessage: new Api.RichMessage({ part: true, blocks: Array.from({ length: 40 }, (_, index) => paragraph(index + 1)), photos: [], documents: [] }) });
+    const page = await read({ direct: '@ann_user', limit: 1, mode: 'full' });
+    expect(page.isError, page.text).toBe(false);
+    expect(page.text).toContain('Paragraph 40: words');
+    expect(page.text).not.toContain('(text cut');
+    expect(page.text).toContain('rich message in the Markdown of tg_send kind=rich; Telegram returned only its start\n');
+    expect(page.text).not.toContain('tg_get_message');
+  });
+
   it('reads the own conversation of a reader, and refuses a thread of another reader to it', async () => {
     manages = false;
     store(104, SELF, { message: 'I asked a question.' });

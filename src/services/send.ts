@@ -323,9 +323,9 @@ export function planDifferences(plan: SinglePlan, message: Delivered, namespace:
   if (plan.kind === 'rich') {
     // A rich message is its document: the text and entities of a classic message are not part of what was approved.
     const read = readRich(message.richMessage);
-    diff.push(...richDifferences(plan.rich, read?.doc ?? null));
-    // The read-back holds the whole message: a part of it would not show what the rest is.
-    if (read?.part) diff.push('rich_part');
+    const differences = richDifferences(plan.rich, read?.doc ?? null);
+    // The read-back holds the whole message: a part of it does not show the rest, so its blocks are not compared but named rich_part.
+    diff.push(...(read?.part ? [...differences.filter(name => name !== 'rich_content'), 'rich_part'] : differences));
     if (message.media && message.media.className !== 'MessageMediaEmpty') diff.push('media');
     diff.push(...deliveryDifferences(plan, message, namespace));
     return diff;

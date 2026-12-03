@@ -25,6 +25,11 @@ export interface FormatOptions {
   chatLabel?: (message: MessageDto) => string | null;
   /** Whether a rich message is shown whole in full mode, up to RICH_MAX_CHARS. Otherwise its Markdown is cut at maxTextChars, as a text is. */
   richWhole?: (message: MessageDto) => boolean;
+  /**
+   * Whether tg_get_message reads more of a rich message Telegram returned only in part: not for the message it already tried to read
+   * whole, nor in the direct messages of a channel, which only tg_read_history reads. True when omitted.
+   */
+  richElsewhere?: (message: MessageDto) => boolean;
 }
 
 const DEFAULT_MAX_TEXT_CHARS = 1500;
@@ -185,10 +190,10 @@ function formatHiddenLinks(m: MessageDto): string {
 }
 
 /** What the Markdown of a rich message does not say: its direction, and whether Telegram returned all of it. */
-function formatRich(rich: RichDto): string {
+function formatRich(rich: RichDto, elsewhere: boolean): string {
   return [
     `rich message in the Markdown of tg_send kind=rich${rich.rtl ? ', right to left' : ''}`,
-    ...(rich.part ? ['Telegram returned only its start; tg_get_message with chat and id reads it whole'] : []),
+    ...(rich.part ? [`Telegram returned only its start${elsewhere ? '; tg_get_message with chat and id reads it whole' : ''}`] : []),
   ].join('; ');
 }
 
@@ -253,7 +258,7 @@ export function formatMessage(m: MessageDto, options: FormatOptions): string {
     return brief ? `${header}\n${options.envelope.inline(brief, options.briefChars ?? DEFAULT_BRIEF_CHARS)}` : header;
   }
   // Hidden links and buttons appear only in full mode; brief mode keeps two lines.
-  const tail = [checklist ? formatChecklist(checklist) : '', m.rich ? formatRich(m.rich) : '', formatHiddenLinks(m), formatButtons(m)].filter(Boolean).map(line => `\n${line}`).join('');
+  const tail = [checklist ? formatChecklist(checklist) : '', m.rich ? formatRich(m.rich, options.richElsewhere?.(m) ?? true) : '', formatHiddenLinks(m), formatButtons(m)].filter(Boolean).map(line => `\n${line}`).join('');
   const list = checklist ? checklistText(checklist) : '';
   // A rich message is shown as its Markdown: the text Telegram keeps beside it is not what readers see.
   const text = m.rich ? m.rich.markdown : [m.text, list].filter(Boolean).join('\n\n');
