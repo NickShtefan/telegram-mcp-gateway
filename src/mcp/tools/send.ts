@@ -316,7 +316,12 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
     if (args.content !== undefined) invalid('op=checklist takes no content: new items stand in request_json "add".');
     const request = parseChecklistRequest(args.request_json);
     const accountId = ctx.account(args.account);
-    const { chat } = await ctx.openChat(args.chat, accountId, 'write');
+    const { chat, parsed } = await ctx.openChat(args.chat, accountId, 'write');
+    // A link to one message would be read as its chat, and the message it names silently dropped.
+    if (parsed.messageId !== undefined) invalid(`"chat" is the chat of the checklist, not a link to message ${parsed.messageId}. Give the chat as "chat" and the message as request_json "message".`);
+    if (chat.kind === 'channel' && chat.meta.broadcast === true) {
+      invalid('A channel holds no checklist. A checklist under a post stands in the discussion group of the channel: give that group as "chat" and the ID of the message there.');
+    }
     const telegramUserId = (await ctx.services.runtime.tg.whoami(accountId)).tgUserId;
     const link = messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: request.message });
     const prepared = await ctx.services.writeGate.checklists.prepare(userId, { accountId, telegramUserId, chat, request,

@@ -538,11 +538,13 @@ const HINTS: Record<string, string> = {
   ANONYMOUS_OPEN_INVALID: 'Voters cannot add answers to an anonymous poll. Omit open_answers.',
   EMOTICON_INVALID: 'Telegram does not roll this emoji.',
   PHONE_NUMBER_INVALID: 'Telegram does not accept this phone number for a contact.',
-  PREMIUM_ACCOUNT_REQUIRED: 'Only an account with Telegram Premium creates a checklist, marks its items or adds to it.',
 };
 
 export function specialHint(telegramCode: string | undefined, kind: SpecialPlan['kind']): string | undefined {
   // Telegram answers this for any media a chat does not take: the kind of the request says what it was.
   if (telegramCode === 'MEDIA_INVALID') return `Telegram does not accept this ${kind} in this chat.`;
+  if (telegramCode === 'PREMIUM_ACCOUNT_REQUIRED') {
+    return kind === 'checklist' ? 'Only an account with Telegram Premium creates a checklist, marks its items or adds to it.' : `Telegram sends this ${kind} only from an account with Telegram Premium.`;
+  }
   return telegramCode ? HINTS[telegramCode] : undefined;
 }

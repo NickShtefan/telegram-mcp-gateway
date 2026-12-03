@@ -126,7 +126,13 @@ function hostTime(unix: number): string {
   return `, ${utc(unix + offset * 60)} UTC${zone} on the gateway host`;
 }
 
-function describeHidden(text: string): string | null {
+/** Whether a text written as plain would read as markup: a poll and a checklist send it as its characters. */
+export function marked(text: string): boolean {
+  try { return compileMarkup(text, 'markdown').spans.length > 0; } catch { return false; }
+}
+
+/** A note on the invisible characters a text keeps, or null. */
+export function describeHidden(text: string): string | null {
   const counts = new Map<string, number>();
   for (const ch of hidingCharacters(text)) {
     const code = 'U+' + ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0');
@@ -672,7 +678,6 @@ export class SendPlans {
       return value.trim();
     };
     // The texts of a poll and of a checklist are sent as they are written: markup in them would stay visible as characters.
-    const marked = (text: string): boolean => { try { return compileMarkup(text, 'markdown').spans.length > 0; } catch { return false; } };
     if (request.kind === 'checklist') {
       const checklist = request.checklist!;
       const title = trimmed(input.content!, 'the title');

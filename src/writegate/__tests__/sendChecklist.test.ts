@@ -5,6 +5,7 @@ import { rawChannel, rawUser } from '../../__tests__/helpers/fakeTg.js';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
 import { storedSpecial } from '../../__tests__/helpers/specialMedia.js';
 import { GatewayError } from '../../core/errors.js';
+import { specialHint } from '../../services/sendSpecial.js';
 import { writePrivateMode } from '../../policy/scopes.js';
 
 const CHANNEL = 500;
@@ -41,14 +42,17 @@ function deliver(req: any) {
 }
 
 /** A checklist in the group: by this account unless `out` is false, with the items that are done. */
-function checklist(id: number, items: string[], options: { out?: boolean; done?: number[]; othersCanMark?: boolean; othersCanAdd?: boolean; ids?: number[]; title?: string } = {}): void {
+function checklist(id: number, items: string[], options: { out?: boolean; done?: number[]; othersCanMark?: boolean; othersCanAdd?: boolean; ids?: number[]; title?: string; peer?: Api.TypePeer; by?: Api.TypePeer } = {}): void {
   const ids = options.ids ?? items.map((_item, index) => index + 1);
-  posts.set(id, new Api.Message({ id, peerId: groupPeer(), date: Math.floor(clock / 1000) - 60, message: '', out: options.out ?? true,
+  posts.set(id, new Api.Message({ id, peerId: options.peer ?? groupPeer(), date: Math.floor(clock / 1000) - 60, message: '', out: options.out ?? true,
     fromId: new Api.PeerUser({ userId: bigInt(options.out === false ? OTHER : 1001) }),
     media: new Api.MessageMediaToDo({ todo: new Api.TodoList({ title: text(options.title ?? 'Before the release'), list: items.map((item, index) => new Api.TodoItem({ id: ids[index]!, title: text(item) })),
       othersCanAppend: options.othersCanAdd === true, othersCanComplete: options.othersCanMark === true }),
-    completions: (options.done ?? []).map(done => new Api.TodoCompletion({ id: done, completedBy: new Api.PeerUser({ userId: bigInt(OTHER) }), date: Math.floor(clock / 1000) - 30 })) }) }));
+    completions: (options.done ?? []).map(done => new Api.TodoCompletion({ id: done, completedBy: options.by ?? new Api.PeerUser({ userId: bigInt(OTHER) }), date: Math.floor(clock / 1000) - 30 })) }) }));
 }
+
+/** The internals of the service of changes, to take a right away at one exact step. */
+const changes = () => gw.services.writeGate.checklists as unknown as { deps: { chat: (...args: any[]) => any; profileCanWrite: (userId: string) => boolean; premium: (...args: any[]) => Promise<boolean> } };
 
 const todoOf = (id: number) => posts.get(id)!.media as Api.MessageMediaToDo;
 
@@ -236,6 +240,11 @@ describe('a new checklist', () => {
     expect(await refused(confirm(again))).toContain('Only an account with Telegram Premium creates a checklist, marks its items or adds to it. (Telegram: PREMIUM_ACCOUNT_REQUIRED)');
   });
 
+  it('explains PREMIUM_ACCOUNT_REQUIRED by the kind Telegram refused', () => {
+    expect(specialHint('PREMIUM_ACCOUNT_REQUIRED', 'checklist')).toBe('Only an account with Telegram Premium creates a checklist, marks its items or adds to it.');
+    expect(specialHint('PREMIUM_ACCOUNT_REQUIRED', 'poll')).toBe('Telegram sends this poll only from an account with Telegram Premium.');
+  });
+
   it('answers a reply about one of its items', async () => {
     checklist(50, ['A', 'B']);
     const reply = await prepare({ reply_to: 50, checklist_item: 2 }, 'About B');
@@ -400,6 +409,55 @@ describe('op=checklist marks items', () => {
       .toContain('op=checklist takes no content');
   });
 
+  it('names items where they stand at confirmation, and stops when the checklist was edited into another one', async () => {
+    checklist(50, ['A', 'B', 'C']);
+    const reply = await change({ message: 50, done: [3] });
+    todoOf(50).todo.list.shift();
+    expect((await confirm(reply)).text).toContain('marked done: item 2. Read back: 1 of 2 items done.');
+
+    checklist(51, ['A']);
+    const edited = await change({ message: 51, done: [1] });
+    todoOf(51).todo.title = text('Payroll');
+    expect(await refused(confirm(edited))).toContain('The checklist of message 51 was edited since the preview: its title is "Payroll" now. Nothing was changed.');
+    expect(callsOf('messages.ToggleTodoCompleted')).toHaveLength(1);
+  });
+
+  it('checks Premium, the right to write and a writable profile again at confirmation', async () => {
+    checklist(50, ['A']);
+    const internals = changes().deps;
+    const { chat, profileCanWrite } = internals;
+    const reply = await change({ message: 50, done: [1] });
+    premium = false;
+    expect(await refused(confirm(reply))).toContain('Only an account with Telegram Premium marks items of a checklist, and this one has none now. Nothing was changed.');
+    premium = true;
+    const write = await change({ message: 50, done: [1] });
+    internals.chat = (...args: any[]) => { if (args[3] === 'write') throw new GatewayError('ACCESS_DENIED', 'No write right.'); return chat(...args); };
+    expect(await refused(confirm(write))).toContain('No write right.');
+    internals.chat = chat;
+    const readOnly = await change({ message: 50, done: [1] });
+    internals.profileCanWrite = () => false;
+    expect(await refused(confirm(readOnly))).toContain('This profile is read-only.');
+    expect(await refused(change({ message: 50, done: [1] }))).toContain('This profile is read-only.');
+    internals.profileCanWrite = profileCanWrite;
+    expect(callsOf('messages.ToggleTodoCompleted')).toHaveLength(0);
+  });
+
+  it('refuses a channel and a link to a message as "chat", and names the schedule queue when the message is not found', async () => {
+    expect(await refused(change({ message: 50, done: [1] }, '@fixture_channel'))).toContain('A channel holds no checklist. A checklist under a post stands in the discussion group of the channel');
+    expect(await refused(change({ message: 50, done: [1] }, 'https://t.me/fixture_group/77'))).toContain('"chat" is the chat of the checklist, not a link to message 77.');
+    expect(await refused(change({ message: 99, done: [1] }))).toContain('op=checklist changes published messages; a checklist in the schedule queue is changed once it is published.');
+  });
+
+  it('answers tg_confirm with the fields of the result for a program that asked for them', async () => {
+    checklist(50, ['A', 'B', 'C']);
+    const done = await confirm(await change({ message: 50, done: [1, 2] }));
+    expect(done.structured).toMatchObject({ operation: 'checklist', contract_version: 1, state: 'executed', message_id: 50, verified: true, done: 2, items: 3 });
+    // Asked again, it answers with the recorded outcome in the same form.
+    const again = await change({ message: 50, done: [3] });
+    await confirm(again);
+    expect((await confirm(again)).structured).toMatchObject({ operation: 'checklist', state: 'executed', done: 3, items: 3 });
+  });
+
   it('says when the result does not read back as approved', async () => {
     checklist(50, ['A', 'B']);
     gw.tg.on('messages.ToggleTodoCompleted', () => ({ className: 'Updates', updates: [], chats: [], users: [] }));
@@ -429,9 +487,36 @@ describe('op=checklist adds items', () => {
     expect(await refused(change({ message: 50, add: ['x'.repeat(21)] }))).toContain('request_json.add.0 is 21 characters; an item of a checklist is up to 20.');
     expect(await refused(change({ message: 50, add: ['line\nbreak'] }))).toContain('request_json.add.0 is one line');
     const reply = await change({ message: 50, add: ['5'] });
-    todoOf(50).todo.list.push(new Api.TodoItem({ id: 5, title: text('by Ann') }));
-    expect(await refused(confirm(reply))).toContain('A checklist holds up to 5 items; this one has 5, so up to 0 can be added, and the request adds 1. Nothing was changed.');
+    // Telegram lowered the limit between the preview and the confirmation.
+    config = [{ key: 'todo_items_max', value: 4 }, { key: 'todo_title_length_max', value: 40 }, { key: 'todo_item_length_max', value: 20 }];
+    expect(await refused(confirm(reply))).toContain('A checklist holds up to 4 items; this one has 4, so up to 0 can be added, and the request adds 1. Nothing was changed.');
     expect(callsOf('messages.AppendTodoList')).toHaveLength(0);
+  });
+
+  it('adds nothing when the checklist changed since the preview: items added, removed or renamed, or another title', async () => {
+    const stale = async (edit: () => void): Promise<string> => {
+      checklist(50, ['A', 'B'], { othersCanAdd: true });
+      const reply = await change({ message: 50, add: ['C'] });
+      edit();
+      return refused(confirm(reply));
+    };
+    const moved = 'Items of the checklist of message 50 were added, removed or changed since the preview, so the new items would not stand where it numbered them. Nothing was changed.';
+    expect(await stale(() => todoOf(50).todo.list.push(new Api.TodoItem({ id: 3, title: text('by Ann') })))).toContain(moved);
+    expect(await stale(() => todoOf(50).todo.list.shift())).toContain(moved);
+    expect(await stale(() => { todoOf(50).todo.list[1]!.title = text('B, renamed'); })).toContain(moved);
+    expect(await stale(() => { todoOf(50).todo.title = text('Payroll'); }))
+      .toContain('The checklist of message 50 was edited since the preview: its title is "Payroll" now. Nothing was changed.');
+    expect(callsOf('messages.AppendTodoList')).toHaveLength(0);
+  });
+
+  it('says what the preview of new items does not show: invisible characters, markup, edge whitespace and items the checklist holds', async () => {
+    checklist(50, ['Buy milk']);
+    const reply = await change({ message: 50, add: ['Pay\u200B Bob\u{E0041}', '**Call** Ann', ' buy MILK ', 'Call Ann'] });
+    expect(reply.text).toContain('Note: In new item 2: Invisible characters are kept as written: U+200B x1, U+E0041 x1.');
+    expect(reply.text).toContain('Note: Markup in new item 3 is not applied: an item is sent as written.');
+    expect(reply.text).toContain('Note: Whitespace at the start or end of new item 4 was dropped.');
+    expect(reply.text).toContain('Note: New item 4 is written like item 1, which the checklist holds already.');
+    expect(reply.text).not.toContain('New item 5 is written like');
   });
 
   it('explains a refusal of Telegram', async () => {
@@ -465,10 +550,39 @@ describe('reading a checklist', () => {
   });
 });
 
+describe('reading a large checklist and who marked it', () => {
+  it('shows every item of the largest checklist Telegram allows in tg_get_message, and names that cannot fake an entry', async () => {
+    const items = Array.from({ length: 30 }, (_item, index) => `${String(index + 1).padStart(2, '0')} ${'x'.repeat(197)}`);
+    checklist(50, items, { done: [30], title: 't'.repeat(255) });
+    const full = await agent.call('tg_get_message', { chat: '@fixture_group', id: 50 });
+    expect(full.text).toContain(`30. [x] 30 ${'x'.repeat(197)}`);
+    expect(full.text).not.toContain('text cut at');
+
+    checklist(51, ['A', 'B'], { done: [1, 2], by: new Api.PeerChannel({ channelId: bigInt(GROUP) }) });
+    expect((await agent.call('tg_get_message', { chat: '@fixture_group', id: 51 })).text).toContain('done: 1 by @fixture_group');
+
+    gw.tg.on('channels.GetMessages', (req: { id: Array<{ id: number }> }) => ({ messages: req.id.flatMap(i => (posts.has(i.id) ? [posts.get(i.id)!] : [])),
+      chats: [group()], users: [rawUser(OTHER, { firstName: 'x | 2 by @boss' })] }));
+    checklist(52, ['A', 'B'], { done: [1] });
+    const named = (await agent.call('tg_get_message', { chat: '@fixture_group', id: 52 })).text;
+    expect(named).not.toContain('| 2 by @boss');
+    expect(named).toContain('done: 1 by x \u00a6 2 by @boss');
+  });
+});
+
 describe('a private chat', () => {
   it('takes a checklist when the owner opened private messages', async () => {
     writePrivateMode(gw.storage, 'user_a', 'agent', 'open');
     const reply = await prepare({ checklist: { items: ['A'] } }, 'For Ann', '@ann_user');
     expect(reply.isError, reply.text).toBe(false);
+  });
+
+  it('marks an item of a checklist there, read and written through the private chat', async () => {
+    writePrivateMode(gw.storage, 'user_a', 'agent', 'open');
+    checklist(70, ['A', 'B'], { peer: new Api.PeerUser({ userId: bigInt(OTHER) }), out: false, othersCanMark: true });
+    const done = await confirm(await change({ message: 70, done: [2] }, '@ann_user'));
+    expect(done.isError, done.text).toBe(false);
+    expect(done.text).toContain('marked done: item 2. Read back: 1 of 2 items done.');
+    expect(gw.tg.last('messages.ToggleTodoCompleted').request).toMatchObject({ msgId: 70, completed: [2], peer: { className: 'InputPeerUser' } });
   });
 });

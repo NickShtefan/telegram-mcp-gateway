@@ -23,7 +23,7 @@ import { contentEdit, postApprovalResult, linkEdit, locatePost, mediaEdit, previ
 import { formatAuthor, formatDate } from '../format.js';
 import { defineTool, type ToolContext, type ToolDef } from '../tool.js';
 import { accountArg, chatArg, chatLabel, locateMessage, type MessageLocation } from './shared.js';
-import { SEND_CANCEL, SEND_INTENT, sendOps } from '../../services/sendPayload.js';
+import { SEND_CANCEL, SEND_CHECKLIST, SEND_CONTRACT, SEND_INTENT, sendOps } from '../../services/sendPayload.js';
 import { cancelApprovalResult, sendApprovalResult, structuredSend } from './send.js';
 
 const STATE_TEXT: Record<ApprovalRecord['state'], string> = {
@@ -52,6 +52,13 @@ function confirmNote(approval: ApprovalRecord, ctx: ToolContext): string {
     `The request expires at ${formatDate(Math.floor(approval.expiresAt / 1000))} UTC. Do not repeat the write call itself.`,
   );
   return lines.join('\n');
+}
+
+/** The fields of a change of a checklist, for the caller of op=checklist that asked for them with response_format=structured. */
+function checklistFields(before: ApprovalRecord, record: ApprovalRecord): { structuredContent?: Record<string, unknown> } {
+  if (before.kind !== SEND_CHECKLIST || before.payload.structured !== true) return {};
+  const { summary: _summary, ...data } = record.result ?? {};
+  return { structuredContent: { operation: 'checklist', contract_version: SEND_CONTRACT, approval_id: record.id, state: record.state, ...data } };
 }
 
 function outcomeOf(approval: ApprovalRecord): string {
@@ -463,11 +470,11 @@ const tgConfirm = defineTool({
     if (before.state !== 'pending') {
       // Repeated calls return the stored outcome without executing the action again.
       const detail = outcomeOf(before);
-      return { ...audit, text: `Request ${before.id} is already ${STATE_TEXT[before.state]}${detail ? `: ${detail}` : '.'}\nNothing was done by this call.` };
+      return { ...audit, ...checklistFields(before, before), text: `Request ${before.id} is already ${STATE_TEXT[before.state]}${detail ? `: ${detail}` : '.'}\nNothing was done by this call.` };
     }
 
     const after = await approvals.confirm(before.id, userId, args.text);
-    if (after.state === 'executed') return { ...audit, text: `Done: ${outcomeOf(after)}` };
+    if (after.state === 'executed') return { ...audit, ...checklistFields(before, after), text: `Done: ${outcomeOf(after)}` };
     if (after.state === 'failed') {
       const result = after.result ?? {};
       const code = (typeof result.code === 'string' ? result.code : 'TELEGRAM_ERROR') as GatewayErrorCode;

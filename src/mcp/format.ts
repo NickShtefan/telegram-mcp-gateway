@@ -26,6 +26,11 @@ export interface FormatOptions {
 }
 
 const DEFAULT_MAX_TEXT_CHARS = 1500;
+/**
+ * A checklist is shown whole in full mode: its items are what op=checklist names. Telegram bounds it (30 items of 200 characters and a
+ * title of 255 today, about 6,500 characters); this bound only keeps an unexpected one sane.
+ */
+const CHECKLIST_MAX_CHARS = 16_384;
 const DEFAULT_BRIEF_CHARS = 220;
 const COMPACT_SNIPPET_CHARS = 96;
 
@@ -181,7 +186,8 @@ function checklistText(checklist: ChecklistDto): string {
 
 /** What others may do with a checklist and who marked which item when: names come from Telegram and are flattened to one line. */
 function formatChecklist(checklist: ChecklistDto): string {
-  const marked = checklist.items.flatMap((item, index) => (item.done ? [`${index + 1} by ${formatAuthor(item.done.by)} ${formatDate(item.done.date)}`] : []));
+  // A name cannot pass for the next entry of the list: the separator is taken out of it.
+  const marked = checklist.items.flatMap((item, index) => (item.done ? [`${index + 1} by ${formatAuthor(item.done.by).replace(/\|/g, '¦')} ${formatDate(item.done.date)}`] : []));
   return `checklist: ${checklist.othersCanMark ? 'others may' : 'only its author may'} mark items, ${checklist.othersCanAdd ? 'others may' : 'only its author may'} add items`
     + (marked.length ? `; done: ${marked.join(' | ')}` : '');
 }
@@ -229,9 +235,10 @@ export function formatMessage(m: MessageDto, options: FormatOptions): string {
   }
   // Hidden links and buttons appear only in full mode; brief mode keeps two lines.
   const tail = [checklist ? formatChecklist(checklist) : '', formatHiddenLinks(m), formatButtons(m)].filter(Boolean).map(line => `\n${line}`).join('');
-  const text = [m.text, checklist ? checklistText(checklist) : ''].filter(Boolean).join('\n\n');
+  const list = checklist ? checklistText(checklist) : '';
+  const text = [m.text, list].filter(Boolean).join('\n\n');
   if (!text) return header + tail;
-  const max = options.maxTextChars ?? DEFAULT_MAX_TEXT_CHARS;
+  const max = (options.maxTextChars ?? DEFAULT_MAX_TEXT_CHARS) + (list ? Math.min(list.length + 2, CHECKLIST_MAX_CHARS) : 0);
   const cut = text.length > max ? `\n(text cut at ${max} of ${text.length} chars; read it in full with tg_get_message)` : '';
   return `${header}\n${options.envelope.block(text, max)}${cut}${tail}`;
 }

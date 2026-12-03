@@ -205,7 +205,7 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
   const checklists = new ChecklistChanges({ tg: runtime.tg, history: deps.history, approvals,
     chat: (userId, accountId, chatKey, action) => chatOf({ userId }, accountId, chatKey, action),
     premium: (account, telegramUserId) => send.accountPremium({ account, telegram_user_id: telegramUserId }),
-    limits: (accountId, telegramUserId) => write.specialLimits(accountId, telegramUserId) });
+    limits: (accountId, telegramUserId) => write.specialLimits(accountId, telegramUserId), profileCanWrite });
   approvals.register(SEND_CHECKLIST, approval => checklists.execute(approval.userId, approval.payload as unknown as ChecklistChange));
 
   return { store, approvals, write, media, special, sendPlans, send, sendCancel, checklists, sendStore, assets };
