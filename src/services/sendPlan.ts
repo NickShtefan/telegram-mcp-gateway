@@ -41,7 +41,7 @@ const FORWARD_PAGES = 8;
 const CONTENT_RETENTION_MS = 7 * 86_400_000;
 /** Compact intent rows one profile may hold; new preparations are refused beyond it. */
 export const INTENT_QUOTA = 5000;
-/** Bound of the Markdown of a rich message: its texts are bounded by Telegram, and its markup by this. */
+/** Bound of a rich message as written, in Markdown or as JSON blocks: its texts are bounded by Telegram, and its markup by this. */
 const MAX_RICH_CONTENT = 131_072;
 /** Plans that never reached Telegram, or whose queue entries were all cancelled: their content may be prepared again. */
 const NEVER_SENT: IntentState[] = ['not_sent', 'rejected', 'expired', 'cancelled'];
@@ -773,6 +773,8 @@ export class SendPlans {
     if (written && options.blocks) invalid('A rich message is written either in content, as Markdown, or as request_json rich.blocks, not both.');
     if (!written && !options.blocks) invalid('op=prepare with "kind":"rich" needs "content": the message in rich Markdown. Exact blocks go in request_json rich.blocks instead.');
     if (written && content.length > MAX_RICH_CONTENT) invalid(`content is ${content.length} characters; a rich message with its markup fits in ${MAX_RICH_CONTENT}.`);
+    const json = options.blocks ? JSON.stringify(options.blocks).length : 0;
+    if (json > MAX_RICH_CONTENT) invalid(`request_json rich.blocks is ${json} characters as JSON; a rich message with its markup fits in ${MAX_RICH_CONTENT}.`);
     const doc = richDocument({ ...(written ? { markdown: content } : { blocks: options.blocks! }), rtl: options.direction === 'rtl', autolink: options.automatic_detection !== false });
     const texts = richTexts(doc.blocks);
     if (texts.some(text => /\p{Cs}/u.test(text))) invalid('The rich message contains an unpaired UTF-16 surrogate.');

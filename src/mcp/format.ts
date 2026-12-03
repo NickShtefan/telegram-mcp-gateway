@@ -23,6 +23,8 @@ export interface FormatOptions {
   showAuthor?: boolean;
   /** Chat label for results from multiple chats (global search). */
   chatLabel?: (message: MessageDto) => string | null;
+  /** Whether a rich message is shown whole in full mode, up to RICH_MAX_CHARS. Otherwise its Markdown is cut at maxTextChars, as a text is. */
+  richWhole?: (message: MessageDto) => boolean;
 }
 
 const DEFAULT_MAX_TEXT_CHARS = 1500;
@@ -32,8 +34,8 @@ const DEFAULT_MAX_TEXT_CHARS = 1500;
  */
 const CHECKLIST_MAX_CHARS = 16_384;
 /**
- * A rich message is shown whole in full mode, as its Markdown. Telegram bounds its texts (32,768 characters today); this bound leaves room
- * for the markup and keeps an unexpected one sane.
+ * A rich message is shown whole as its Markdown where the reader asked for whole messages (tg_get_message, tg_read_history mode=full).
+ * Telegram bounds its texts (32,768 characters today); this bound leaves room for the markup and keeps an unexpected one sane.
  */
 const RICH_MAX_CHARS = 65_536;
 const DEFAULT_BRIEF_CHARS = 220;
@@ -253,12 +255,15 @@ export function formatMessage(m: MessageDto, options: FormatOptions): string {
   // Hidden links and buttons appear only in full mode; brief mode keeps two lines.
   const tail = [checklist ? formatChecklist(checklist) : '', m.rich ? formatRich(m.rich) : '', formatHiddenLinks(m), formatButtons(m)].filter(Boolean).map(line => `\n${line}`).join('');
   const list = checklist ? checklistText(checklist) : '';
-  // A rich message is shown as its Markdown, whole: the text Telegram keeps beside it is not what readers see.
+  // A rich message is shown as its Markdown: the text Telegram keeps beside it is not what readers see.
   const text = m.rich ? m.rich.markdown : [m.text, list].filter(Boolean).join('\n\n');
   if (!text) return header + tail;
-  const max = m.rich ? Math.max(options.maxTextChars ?? DEFAULT_MAX_TEXT_CHARS, Math.min(text.length, RICH_MAX_CHARS))
-    : (options.maxTextChars ?? DEFAULT_MAX_TEXT_CHARS) + (list ? Math.min(list.length + 2, CHECKLIST_MAX_CHARS) : 0);
-  const cut = text.length > max ? `\n(text cut at ${max} of ${text.length} chars; read it in full with tg_get_message)` : '';
+  const base = options.maxTextChars ?? DEFAULT_MAX_TEXT_CHARS;
+  const whole = m.rich !== undefined && options.richWhole?.(m) === true;
+  const max = whole ? Math.max(base, Math.min(text.length, RICH_MAX_CHARS)) : base + (list ? Math.min(list.length + 2, CHECKLIST_MAX_CHARS) : 0);
+  const cut = text.length <= max ? ''
+    : whole ? `\n(rich message cut at ${max} of ${text.length} chars of Markdown: the gateway shows no more of one message)`
+      : `\n(text cut at ${max} of ${text.length} chars; read it in full with tg_get_message)`;
   return `${header}\n${options.envelope.block(text, max)}${cut}${tail}`;
 }
 

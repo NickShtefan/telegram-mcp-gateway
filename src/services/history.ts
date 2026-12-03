@@ -125,10 +125,19 @@ export class HistoryService {
     return message?.rich && raw ? { raw, message } : null;
   }
 
-  /** A page in which the rich message of `id`, if Telegram returned only its start, is replaced by the whole message. */
-  async withWholeRich(accountId: string, chat: EntityRecord, page: HistoryPage, id: number, options?: TgCallOptions): Promise<HistoryPage> {
+  /**
+   * A page in which the rich message of `id`, if Telegram returned only its start, is replaced by the whole message. When Telegram
+   * refuses that, the page keeps the start and `wholeRichError` says why.
+   */
+  async withWholeRich(accountId: string, chat: EntityRecord, page: HistoryPage, id: number, options?: TgCallOptions): Promise<HistoryPage & { wholeRichError?: string }> {
     if (!page.messages.find(m => m.id === id)?.rich?.part) return page;
-    const whole = await this.richWhole(accountId, chat, id, options);
+    let whole: Awaited<ReturnType<HistoryService['richWhole']>>;
+    try {
+      whole = await this.richWhole(accountId, chat, id, options);
+    } catch (err) {
+      if (!(err instanceof GatewayError)) throw err;
+      return { ...page, wholeRichError: err.message };
+    }
     if (!whole) return page;
     return { ...page, messages: page.messages.map(m => (m.id === id ? whole.message : m)), raw: page.raw.map(m => ((m as RawMessage).id === id ? whole.raw : m)) };
   }

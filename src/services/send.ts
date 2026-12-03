@@ -28,7 +28,7 @@ import { quoteDifferences, quoteHint, sourceDigest } from './sendQuote.js';
 import { discussionRoot } from './comments.js';
 import type { DirectService } from './direct.js';
 import { answeredDigest, protectedAnswer, sameChecklistItem, samePollOption } from './sendRoute.js';
-import { inputRichMessage, readRich, richDifferences, richHint, stableJson, richLimitProblem, richLimits, richStats, type RichLimits } from './richMessage.js';
+import { inputRichMessage, readRich, RICH_VERSION, richDifferences, richHint, stableJson, richLimitProblem, richLimits, richStats, type RichLimits } from './richMessage.js';
 import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, type DirectRoute, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
 import { assertOpens, checkSpecial, listedDice, pollFilePlaces, pollFileProblem, specialDifferences, specialHint, specialMedia, storedId, uploadTimeProblem, type PollFileIds, type PollFiles, type SpecialLimits } from './sendSpecial.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
@@ -1476,6 +1476,8 @@ export class SendService {
    * to post one, the users it mentions and its custom emoji.
    */
   private async assertRich(plan: Extract<SendPlan, { kind: 'rich' }>, app?: Api.help.TypeAppConfig): Promise<void> {
+    // A plan holds the tree of the build that prepared it: one of another build is not read as this one.
+    if (plan.rich.v !== RICH_VERSION) throw new GatewayError('INVALID_ARGUMENT', 'This rich message was prepared by another version of the gateway. Prepare it again.');
     const config = app ?? await this.deps.write.appConfig(plan.account, plan.telegram_user_id);
     const limits = richLimits(config);
     const stats = richStats(plan.rich.blocks);

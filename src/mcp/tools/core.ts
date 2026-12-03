@@ -433,6 +433,7 @@ const tgReadHistory = defineTool({
         envelope: createEnvelope(),
         linkFor: linkBuilder(chat, topicId),
         showAuthor: chat.meta.broadcast !== true,
+        richWhole: () => true,
         nextCursor: page.nextOffsetId !== null ? encodeCursor('history', { c: chat.peerKey, o: page.nextOffsetId, t: topicId ?? 0 }) : null,
         hints,
       }),
@@ -658,6 +659,7 @@ const tgGetMessage = defineTool({
     if (wantContext) hints.push(`The requested message is #${where.messageId}; the rest is context, oldest first.`);
     if (target.groupedId !== null) hints.push('This message is part of an album: tg_get_media with album=true downloads all its photos.');
     if (target.hasComments && target.replies) hints.push(`${target.replies} comments: read them with tg_get_comments.`);
+    if (target.rich?.part) hints.push(`Telegram returned only the start of this rich message${page.wholeRichError ? `; reading it whole failed: ${page.wholeRichError}` : ''}.`);
 
     return {
       accountId: where.accountId,
@@ -670,6 +672,7 @@ const tgGetMessage = defineTool({
         mode: 'full',
         maxTextChars: 4096,
         envelope: createEnvelope(),
+        richWhole: m => m.id === where.messageId,
         linkFor: where.commentOf
           ? m => messageLink({ username: where.commentOf!.chat.username, peerKey: where.commentOf!.chat.peerKey, messageId: where.commentOf!.postId, commentId: m.id })
           : linkBuilder(where.chat, where.topicId),

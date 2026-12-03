@@ -28,6 +28,8 @@ import { createLogger } from '../../dist/core/log.js';
 import { createMcpServer } from '../../dist/mcp/server.js';
 import { createRuntime } from '../../dist/runtime.js';
 import { buildServices } from '../../dist/services/index.js';
+import { richDocument } from '../../dist/services/richMarkdown.js';
+import { inputRichMessage } from '../../dist/services/richMessage.js';
 import { MIGRATIONS } from '../../dist/storage/migrations.js';
 import { openStorage } from '../../dist/storage/sqlite.js';
 
@@ -1565,11 +1567,15 @@ try {
     console.log(JSON.stringify({ row, intent: prepared.data.intent_id, digest: prepared.data.digest, pages: prepared.data.pages, preview_bytes: Buffer.byteLength(preview), authorization: consent.policy }));
     save(journalPath, { sha, marker, row, intent_id: prepared.data.intent_id });
     const target = where === 'group' ? discussion.numeric : channel.id.slice(1);
+    // The message the request must carry: what was written, compiled apart from the run by the build under test. The harness mentions nobody by ID.
+    const options = request.rich ?? {};
+    const written = richDocument({ ...(content === null ? { blocks: options.blocks } : { markdown: content }), rtl: options.direction === 'rtl', autolink: options.automatic_detection !== false });
+    const wanted = inputRichMessage(written, id => { throw new Error('The harness mentions nobody by ID, not ' + id + '.'); });
     let carried = null;
     permit('messages.SendMessage', r => {
       const exact = r.message === '' && r.entities === undefined && r.noWebpage === undefined && r.media === undefined && r.richMessage?.className === 'InputRichMessage'
         && r.silent === true && r.scheduleDate === undefined && r.replyTo === undefined && r.sendAs === undefined && channelOf(r.peer) === target
-        && JSON.stringify(kinds(r.richMessage.blocks)) === JSON.stringify(expected) && accept(r.richMessage);
+        && firstDifference(wanted, r.richMessage, 'request') === null && JSON.stringify(kinds(r.richMessage.blocks)) === JSON.stringify(expected) && accept(r.richMessage);
       if (exact) carried = r.richMessage;
       return exact;
     });

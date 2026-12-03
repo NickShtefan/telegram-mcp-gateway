@@ -425,8 +425,11 @@ function richTitle(blocks: Block[]): string {
 function richOf(raw: unknown): { rich: RichDto } | Record<string, never> {
   const read = readRich(raw);
   if (!read) return {};
-  return { rich: { markdown: renderRich(read.doc, true), blocks: read.doc.blocks.length, media: read.photos + read.documents, title: richTitle(read.doc.blocks),
-    rtl: read.doc.rtl, part: read.part } };
+  const rich = { blocks: read.doc.blocks.length, media: read.photos + read.documents, title: richTitle(read.doc.blocks), rtl: read.doc.rtl, part: read.part } as RichDto;
+  // A brief list shows only the title, so the document is rendered the first time a reader asks for it.
+  let markdown: string | undefined;
+  Object.defineProperty(rich, 'markdown', { enumerable: true, get: () => (markdown ??= renderRich(read.doc, true)) });
+  return { rich };
 }
 
 /** All Telegram response messages in their original order. */

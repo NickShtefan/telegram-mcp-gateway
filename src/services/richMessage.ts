@@ -220,16 +220,28 @@ export function stableJson(value: unknown): string {
     ? Object.fromEntries(Object.entries(inner as Record<string, unknown>).filter(([, item]) => item !== undefined).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : inner));
 }
 
-/** Where a rich message read back differs from the approved document: its content and its direction. */
+/** Whether Telegram linked anything in the blocks by itself: a mention, a hashtag, a web address and the like. */
+function hasDetected(blocks: Block[]): boolean {
+  const detected = (text: Inline[]): boolean => text.some(piece => piece.t === 'auto' || ('c' in piece && detected(piece.c)));
+  let found = false;
+  for (const block of blocks) mapBlockTexts(block, text => { found ||= detected(text); return text; });
+  return found;
+}
+
+/**
+ * Where a rich message read back differs from the approved document: its content (rich_content), its direction, and links Telegram
+ * made by itself when the request turned that off (automatic_detection).
+ */
 export function richDifferences(approved: RichDoc, read: RichDoc | null): string[] {
   if (read === null) return ['rich_content'];
   return [
     ...(stableJson(comparable(read.blocks)) !== stableJson(comparable(approved.blocks)) ? ['rich_content'] : []),
     ...(read.rtl !== approved.rtl ? ['direction'] : []),
+    ...(!approved.autolink && hasDetected(read.blocks) ? ['automatic_detection'] : []),
   ];
 }
 
-/** Every string of an authored document that reaches Telegram: words, glyphs, formulas, code, link targets and anchor names. */
+/** Every string of an authored document that reaches Telegram: words, glyphs, formulas, code, link, mail and phone targets and anchor names. */
 export function richTexts(blocks: Block[]): string[] {
   const out: string[] = [];
   const text = (pieces: Inline[]): void => {
@@ -238,6 +250,8 @@ export function richTexts(blocks: Block[]): string[] {
       else if (piece.t === 'emoji') out.push(piece.alt);
       else if (piece.t === 'math') out.push(piece.src);
       else if (piece.t === 'link') out.push(piece.url);
+      else if (piece.t === 'email') out.push(piece.email);
+      else if (piece.t === 'phone') out.push(piece.phone);
       else if (piece.t === 'anchor') out.push(piece.name);
       if ('c' in piece) text(piece.c);
     }
@@ -278,12 +292,30 @@ export interface RichStats {
   depth: number;
   /** Characters of all texts, formulas and custom emoji glyphs, in UTF-16 code units. */
   length: number;
-  /** Most cells in one row of a table, counting the columns a cell spans. */
+  /** Most columns of one table: the columns its cells span in a row, and those a cell above still covers. */
   columns: number;
   /** IDs of the users the message mentions by ID. */
   users: string[];
   /** The custom emoji it shows, each ID with each glyph written for it once. */
   emoji: Array<{ id: string; alt: string }>;
+}
+
+/** Columns of a table as a reader sees them: a cell that spans rows keeps its columns taken in the rows below it. */
+function tableColumns(rows: Cell[][]): number {
+  // covered[c]: how many more rows the cell above covers column c.
+  const covered: number[] = [];
+  let widest = 0;
+  for (const row of rows) {
+    let column = 0;
+    for (const cell of row) {
+      while ((covered[column] ?? 0) > 0) column++;
+      for (let span = 0; span < cell.colspan; span++) covered[column + span] = Math.max(covered[column + span] ?? 0, cell.rowspan);
+      column += cell.colspan;
+    }
+    widest = Math.max(widest, column, covered.findLastIndex(rest => rest > 0) + 1);
+    for (let c = 0; c < covered.length; c++) if ((covered[c] ?? 0) > 0) covered[c]!--;
+  }
+  return widest;
 }
 
 export function richStats(blocks: Block[]): RichStats {
@@ -316,9 +348,9 @@ export function richStats(blocks: Block[]): RichStats {
         case 'details': text(block.title, depth); walk(block.blocks, depth + 1); break;
         case 'table':
           text(block.caption, depth);
+          stats.columns = Math.max(stats.columns, tableColumns(block.rows));
           for (const row of block.rows) {
             stats.blocks++;
-            stats.columns = Math.max(stats.columns, row.reduce((sum, cell) => sum + cell.colspan, 0));
             for (const cell of row) if (cell.text) text(cell.text, depth + 1);
           }
           break;
@@ -409,9 +441,15 @@ function wirePiece(piece: Inline, users: InputUserOf): Api.TypeRichText {
   }
 }
 
-/** Number of item `value` of a numbered list as Telegram stores it ("3", "c", "iii"): readers see a dot after it. */
+/** Largest number written in Roman numerals: beyond it they would need signs that have no letter. */
+export const MAX_ROMAN = 3999;
+
+/**
+ * Number of item `value` of a numbered list as Telegram stores it ("3", "c", "iii"): readers see a dot after it. Letters count
+ * from 1 and Roman numerals from 1 to 3999; any other number is written in digits, so a number read from a post stays short.
+ */
 export function listNumber(value: number, type: ListType): string {
-  if (type === '1') return String(value);
+  if (type === '1' || !Number.isSafeInteger(value) || value < 1 || ((type === 'i' || type === 'I') && value > MAX_ROMAN)) return String(value);
   if (type === 'a' || type === 'A') {
     let label = '';
     for (let n = value; n > 0; n = Math.floor((n - 1) / 26)) label = String.fromCharCode(97 + ((n - 1) % 26)) + label;

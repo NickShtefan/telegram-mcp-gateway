@@ -1,9 +1,11 @@
+import { readFileSync } from 'node:fs';
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { rawChannel } from '../../__tests__/helpers/fakeTg.js';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
 import { GatewayError } from '../../core/errors.js';
+import { planDigest, type SendPlan } from '../../services/sendPayload.js';
 
 const CHANNEL = 500;
 const ALL = ['core', 'write'];
@@ -171,6 +173,8 @@ describe('a rich message', () => {
     expect(await refused(prepare({ rich: { blocks: [{ type: 'paragraph' }] } }))).toContain('request_json.rich.blocks.0.text is a string.');
     expect(await refused(prepare({ kind: 'rich' }, 'Say [hi](tg://user?id=77)'))).toContain('User 77 is not known to this account. Resolve them with tg_resolve first, then prepare again.');
     expect(await refused(prepare({ rich: { blocks: [{ type: 'paragraph', text: 'a\rb' }] } }))).toContain('The rich message contains carriage returns.');
+    const long = Array.from({ length: 400 }, () => ({ type: 'paragraph', text: 'x'.repeat(320) }));
+    expect(await refused(prepare({ rich: { blocks: long } }))).toContain('request_json rich.blocks is 140401 characters as JSON; a rich message with its markup fits in 131072.');
     expect(callsOf('messages.SendMessage')).toHaveLength(0);
   });
 
@@ -214,6 +218,25 @@ describe('a rich message', () => {
     expect(changed.structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['rich_content'] });
     server = rich => new Api.RichMessage({ rtl: true, blocks: rich.blocks, photos: [], documents: [] });
     expect((await confirm(await prepare({ kind: 'rich' }, '# Turned'))).structured).toMatchObject({ differences: ['direction'] });
+  });
+
+  it('refuses at confirmation a plan whose document is of another version of the tree', async () => {
+    const reply = await prepare({ kind: 'rich' }, '# Old');
+    const id = String(reply.structured!.intent_id);
+    const stored = gw.services.writeGate.sendStore.get(id)!.plan as unknown as Extract<SendPlan, { kind: 'rich' }>;
+    const plan = { ...stored, rich: { ...stored.rich, v: 2 } } as unknown as SendPlan;
+    gw.storage.db.prepare('UPDATE send_intents SET plan = ?, digest = ? WHERE id = ?').run(JSON.stringify(plan), planDigest(plan), id);
+    expect(await refused(confirm(reply))).toContain('This rich message was prepared by another version of the gateway. Prepare it again.');
+    expect(callsOf('messages.SendMessage')).toHaveLength(0);
+  });
+
+  it('names a mention Telegram linked by itself when the request turned detection off', async () => {
+    // Telegram wraps the mention it found: no difference by default, one when the request asked it not to look.
+    server = rich => new Api.RichMessage({ blocks: [rich.blocks[0]!, new Api.PageBlockParagraph({ text: new Api.TextMention({ text: (rich.blocks[1] as Api.PageBlockParagraph).text }) })],
+      photos: [], documents: [] });
+    expect((await confirm(await prepare({ kind: 'rich' }, '# Seen\n\n@someone'))).text).toContain('verified.');
+    const off = await confirm(await prepare({ kind: 'rich', rich: { automatic_detection: false } }, '# Off\n\n@someone'));
+    expect(off.structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['automatic_detection'] });
   });
 });
 
@@ -281,6 +304,39 @@ describe('reading a rich message', () => {
     const full = await agent.call('tg_get_message', { chat: '@fixture_channel', id: 61 });
     expect(full.text).toContain('[rich, 5 blocks, 0 media]');
     expect(full.text).toContain('## More\n\nThe end.');
+  });
+
+  it('cuts a rich message in a batch of ids as a text, shows the one asked for whole, and its start when reading it whole fails', async () => {
+    const long = Array.from({ length: 30 }, (_, index) => `Paragraph ${index + 1}: ${'words '.repeat(30).trim()}`).join('\n\n');
+    stored(62, new Api.RichMessage({ blocks: await blocksOf(`# Long\n\n${long}`), photos: [], documents: [] }));
+    const batch = await agent.call('tg_get_message', { chat: '@fixture_channel', ids: [62] });
+    expect(batch.text).toMatch(/\(text cut at 4096 of \d+ chars; read it in full with tg_get_message\)/);
+    const one = await agent.call('tg_get_message', { chat: '@fixture_channel', id: 62 });
+    expect(one.text).not.toContain('(text cut');
+    expect(one.text).toContain('Paragraph 30: words');
+    gw.tg.on('messages.GetHistory', () => ({ messages: [posts.get(62)!], chats: [channel()], users: [] }));
+    const history = await agent.call('tg_read_history', { chat: '@fixture_channel', limit: 1, mode: 'full' });
+    expect(history.text).not.toContain('(text cut');
+    expect(history.text).toContain('Paragraph 30: words');
+
+    stored(63, new Api.RichMessage({ part: true, blocks: (await blocksOf(POST)).slice(0, 1), photos: [], documents: [] }));
+    gw.tg.on('messages.GetRichMessage', () => { throw new GatewayError('UNAVAILABLE', 'Telegram did not answer.'); });
+    const start = await agent.call('tg_get_message', { chat: '@fixture_channel', id: 63 });
+    expect(start.isError, start.text).toBe(false);
+    expect(start.text).toContain('[rich, 1 block, 0 media, start only]');
+    expect(start.text).toContain('Telegram returned only the start of this rich message; reading it whole failed: Telegram did not answer.');
+  });
+
+  it('exports a rich message as its Markdown', async () => {
+    const blocks = await blocksOf(POST);
+    stored(64, new Api.RichMessage({ blocks, photos: [], documents: [] }));
+    stored(65, new Api.RichMessage({ part: true, blocks: blocks.slice(0, 1), photos: [], documents: [] }));
+    gw.tg.on('messages.GetHistory', () => ({ messages: [posts.get(65)!, posts.get(64)!], chats: [channel()], users: [] }));
+    const reply = await agent.call('tg_export', { chat: '@fixture_channel' });
+    expect(reply.text).toContain('Export finished: 2 rows');
+    const rows = readFileSync(reply.text.match(/^path: (.+)$/m)![1]!, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>);
+    expect(rows.find(row => row.id === 64)).toMatchObject({ media: 'rich', text: '# Release 1.2\n\n- [x] **Faster** sync\n- [ ] Dark theme\n\n| Platform | Size |\n| --- | ---: |\n| macOS | 41 MB |' });
+    expect(rows.find(row => row.id === 65)).toMatchObject({ media: 'rich', text: '# Release 1.2\n\n[start only: tg_get_message reads the whole message]' });
   });
 
   it('shows a rich message in a queue entry it cancels and in the draft it replaces', async () => {
