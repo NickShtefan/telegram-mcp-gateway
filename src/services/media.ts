@@ -1,5 +1,5 @@
 /**
- * Images and media: photos, albums, and video previews. Files go into a
+ * Images and media: photos, albums, video previews, and the files of rich messages. Files go into a
  * shared directory readable by agents; responses contain file paths.
  *
  * Includes data-center migration retries, on-disk caching, size selection,
@@ -12,12 +12,15 @@ import { createLogger, type Logger } from '../core/log.js';
 import type { SharedFiles } from '../core/safeFs.js';
 import { sleep } from '../core/time.js';
 import type { Tg, TgCallOptions } from '../core/tg.js';
-import { normalizeMedia, type MediaKind } from './messages.js';
+import { normalizeMedia, type MediaDto, type MediaKind } from './messages.js';
+import { richFileSources } from './richMessage.js';
 
 export type MediaSize = 'thumb' | 'full';
 
 export interface MediaFile {
   messageId: number;
+  /** The number of a file of a rich message, in the order a reading shows them. */
+  file?: number;
   kind: MediaKind;
   size: MediaSize;
   path: string;
@@ -29,7 +32,13 @@ export interface MediaFile {
 
 export interface MediaSkip {
   messageId: number;
+  file?: number;
   reason: string;
+}
+
+/** Rich messages are downloaded as their files: every file, or only the one numbered `file`. */
+export interface RichPick {
+  file?: number;
 }
 
 export interface MediaResult {
@@ -105,6 +114,34 @@ interface RawMessage {
     photo?: { sizes?: unknown };
     document?: { thumbs?: unknown; mimeType?: string };
   } | null;
+  richMessage?: unknown;
+}
+
+/** One thing a call downloads: the media of a message, or one file of its rich message. */
+interface Target {
+  messageId: number;
+  file?: number;
+  media: MediaDto | null;
+  /** The sizes a preview is chosen from. */
+  sizes: unknown;
+  /** What teleproto downloads: the message, or the photo or document of a rich message. */
+  source: unknown;
+}
+
+/** The media of a message, or with `rich`, the files of its rich message. */
+function targetsOf(raw: RawMessage, messageId: number, rich: RichPick | undefined): Target[] {
+  const files = rich ? richFileSources(raw.richMessage) : null;
+  if (!files) {
+    const media = normalizeMedia(raw.media);
+    return [{ messageId, media, sizes: media?.kind === 'photo' ? raw.media?.photo?.sizes : raw.media?.document?.thumbs, source: raw }];
+  }
+  return files.flatMap((found, index): Target[] => {
+    const file = index + 1;
+    if (rich?.file !== undefined && rich.file !== file) return [];
+    const held = found.held as { className?: string; sizes?: unknown; thumbs?: unknown } | null;
+    const media = held === null ? null : normalizeMedia(held.className === 'Photo' ? { className: 'MessageMediaPhoto', photo: held } : { className: 'MessageMediaDocument', document: held });
+    return [{ messageId, file, media, sizes: held?.className === 'Photo' ? held.sizes : held?.thumbs, source: held }];
+  });
 }
 
 /** On-disk chat name: negative keys use n plus digits, positive keys use u plus digits. */
@@ -135,21 +172,21 @@ export class MediaService {
   /**
    * Downloads media from raw teleproto messages. Previews are the default;
    * full images consume model context and require an explicit request.
+   * With `rich`, a rich message is downloaded as the files it shows, numbered in their order.
    */
-  async download(accountId: string, chatKey: string, rawMessages: unknown[], size: MediaSize, options?: TgCallOptions): Promise<MediaResult> {
+  async download(accountId: string, chatKey: string, rawMessages: unknown[], size: MediaSize, options?: TgCallOptions, rich?: RichPick): Promise<MediaResult> {
     const result: MediaResult = { files: [], skipped: [] };
     // Private message IDs are account-specific, so their caches must be separate; one call writes one chat directory.
     const chatDir = join(this.root, accountId, chatDirName(chatKey));
     // Checked once, before the first Telegram download: a refused directory skips every later fetch of this call.
     // SharedFiles does not remember the refusal, so the next call checks again; each write still re-checks the chain.
     let dirChecked: Promise<void> | undefined;
+    const targets = (rawMessages as RawMessage[]).flatMap(raw => (typeof raw?.id === 'number' ? targetsOf(raw, raw.id, rich) : []));
 
-    for (const raw of rawMessages as RawMessage[]) {
-      const messageId = raw?.id;
-      if (typeof messageId !== 'number') continue;
-      const media = normalizeMedia(raw.media);
+    for (const { messageId, file, media, sizes, source } of targets) {
+      const skip = (reason: string): void => { result.skipped.push({ messageId, ...(file === undefined ? {} : { file }), reason }); };
       if (!media || !media.downloadable) {
-        result.skipped.push({ messageId, reason: media ? `${media.kind} cannot be downloaded` : 'no media' });
+        skip(media ? `${media.kind} cannot be downloaded` : file === undefined ? 'no media' : 'Telegram did not return this file with the message');
         continue;
       }
 
@@ -159,19 +196,15 @@ export class MediaService {
       let mime = 'image/jpeg';
 
       if (size === 'thumb') {
-        const sizes = isPhoto ? raw.media?.photo?.sizes : raw.media?.document?.thumbs;
         const type = pickThumbType(sizes);
         if (!type) {
-          result.skipped.push({ messageId, reason: 'no preview available' });
+          skip(file === undefined ? 'no preview available' : 'no preview available; size=full downloads the file');
           continue;
         }
         thumb = type;
       } else if (!isPhoto) {
         if (media.sizeBytes !== undefined && media.sizeBytes > this.maxFullBytes) {
-          result.skipped.push({
-            messageId,
-            reason: `file is ${Math.round(media.sizeBytes / 1024 / 1024)} MB, over the ${Math.round(this.maxFullBytes / 1024 / 1024)} MB limit; use size=thumb for a preview`,
-          });
+          skip(`file is ${Math.round(media.sizeBytes / 1024 / 1024)} MB, over the ${Math.round(this.maxFullBytes / 1024 / 1024)} MB limit; use size=thumb for a preview`);
           continue;
         }
         mime = media.mime ?? 'application/octet-stream';
@@ -180,33 +213,34 @@ export class MediaService {
         ext = /^\.[a-z0-9]{1,8}$/.test(named) ? named : (MIME_EXT[mime] ?? '.bin');
       }
 
-      const path = join(chatDir, `${messageId}-${thumb ? 'thumb' : 'full'}${ext}`);
+      const path = join(chatDir, `${messageId}-${file === undefined ? '' : `${file}-`}${thumb ? 'thumb' : 'full'}${ext}`);
+      const found = (bytes: number, cached: boolean): MediaFile => ({ messageId, ...(file === undefined ? {} : { file }), kind: media.kind, size: thumb ? 'thumb' : 'full', path, bytes, mime, cached });
       // Only owned regular files count as cache hits; never follow planted symlinks.
       if ((await this.files.isOwnRegularFile(path)) && lstatSync(path).size > 0) {
         const bytes = lstatSync(path).size;
         if (size === 'full' && bytes > this.maxFullBytes) {
-          result.skipped.push({ messageId, reason: this.sizeLimitReason(bytes) });
+          skip(this.sizeLimitReason(bytes));
           continue;
         }
-        result.files.push({ messageId, kind: media.kind, size: thumb ? 'thumb' : 'full', path, bytes, mime, cached: true });
+        result.files.push(found(bytes, true));
         continue;
       }
 
       try {
         await (dirChecked ??= this.files.ensureDir(chatDir).catch((err: Error) => { result.refused = err.message; throw err; }));
-        const buffer = await this.fetch(accountId, raw, thumb, options);
+        const buffer = await this.fetch(accountId, messageId, source, thumb, options);
         if (!buffer || buffer.length === 0) {
-          result.skipped.push({ messageId, reason: 'Telegram returned an empty file' });
+          skip('Telegram returned an empty file');
           continue;
         }
         if (size === 'full' && buffer.length > this.maxFullBytes) {
-          result.skipped.push({ messageId, reason: this.sizeLimitReason(buffer.length) });
+          skip(this.sizeLimitReason(buffer.length));
           continue;
         }
         await this.write(path, buffer);
-        result.files.push({ messageId, kind: media.kind, size: thumb ? 'thumb' : 'full', path, bytes: buffer.length, mime, cached: false });
+        result.files.push(found(buffer.length, false));
       } catch (err) {
-        result.skipped.push({ messageId, reason: (err as Error).message });
+        skip((err as Error).message);
       }
     }
 
@@ -217,13 +251,13 @@ export class MediaService {
     return `file is ${bytes} bytes, over the ${this.maxFullBytes} byte limit; use size=thumb for a preview`;
   }
 
-  private async fetch(accountId: string, raw: RawMessage, thumb: string | undefined, options?: TgCallOptions): Promise<Buffer | null> {
+  private async fetch(accountId: string, messageId: number, source: unknown, thumb: string | undefined, options?: TgCallOptions): Promise<Buffer | null> {
     const attempt = (): Promise<Buffer | null> =>
       this.tg.withClient(
         accountId,
         'downloadMedia',
         async client => {
-          const data = await client.downloadMedia(raw as unknown as Api.Message, thumb ? { thumb: thumb as never } : {});
+          const data = await client.downloadMedia(source as Api.Message, thumb ? { thumb: thumb as never } : {});
           if (!data) return null;
           return Buffer.isBuffer(data) ? data : Buffer.from(data as string, 'binary');
         },
@@ -235,7 +269,7 @@ export class MediaService {
       return await attempt();
     } catch (err) {
       if (!isDcRedirectError(err)) throw err;
-      this.log.warn('file lives in another DC, retrying', { account: accountId, message: raw.id });
+      this.log.warn('file lives in another DC, retrying', { account: accountId, message: messageId });
       await sleep(2_000);
       return attempt();
     }

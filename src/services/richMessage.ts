@@ -972,3 +972,24 @@ export function readRich(raw: unknown): { doc: RichDoc; part: boolean; photos: n
     documents: Array.isArray(rich.documents) ? rich.documents.length : 0,
   };
 }
+
+/** A file a rich message shows, with the photo or document Telegram holds for it: null when the message does not carry that file. */
+export interface RichFileSource { kind: RichFileKind; caption: string; held: Raw | null }
+
+/**
+ * The files of a rich message Telegram returned, in the order a reading shows them, each with the photo or document to download it
+ * from. null when the message holds no rich message.
+ */
+export function richFileSources(raw: unknown): RichFileSource[] | null {
+  const read = readRich(raw);
+  if (!read) return null;
+  const rich = raw as Raw;
+  const byId = (list: unknown, cls: string): Map<string, Raw> => new Map((Array.isArray(list) ? list as Raw[] : [])
+    .filter(item => item?.className === cls).map(item => [String(item.id ?? ''), item]));
+  const photos = byId(rich.photos, 'Photo');
+  const documents = byId(rich.documents, 'Document');
+  return richFiles(read.doc.blocks).map(block => {
+    const [where, id] = [block.media.slice(0, block.media.indexOf(':')), block.media.slice(block.media.indexOf(':') + 1)];
+    return { kind: block.as ?? 'document', caption: plainText(block.caption).trim(), held: (where === 'photo' ? photos : documents).get(id) ?? null };
+  });
+}

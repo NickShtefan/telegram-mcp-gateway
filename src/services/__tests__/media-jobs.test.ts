@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { RPCMessageToError } from 'teleproto/errors';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { FakeTg } from '../../__tests__/helpers/fakeTg.js';
@@ -110,6 +110,44 @@ describe('MediaService', () => {
     expect(full.files[0]).toMatchObject({ messageId: 22, size: 'full', mime: 'video/mp4' });
     expect(full.files[0]!.path.endsWith('22-full.mp4')).toBe(true);
     expect(downloadMedia).toHaveBeenCalledTimes(2);
+  });
+
+  it('downloads a rich message as its files, numbered in the order it shows them, and only the one asked for', async () => {
+    const photo = { className: 'Photo', id: 31n, sizes: photoSizes };
+    const voice = { className: 'Document', id: 32n, mimeType: 'audio/ogg', size: 300n, attributes: [{ className: 'DocumentAttributeAudio', voice: true, duration: 3 }] };
+    const pdf = { className: 'Document', id: 33n, mimeType: 'application/pdf', size: 400n, thumbs: [{ className: 'PhotoSize', type: 'm', w: 240, h: 320 }],
+      attributes: [{ className: 'DocumentAttributeFilename', fileName: 'notes.pdf' }] };
+    const caption = (words: string) => ({ className: 'PageCaption', text: { className: 'TextPlain', text: words }, credit: { className: 'TextEmpty' } });
+    const rich = (id: number) => ({ className: 'Message', id, message: '', richMessage: { className: 'RichMessage', photos: [photo], documents: [voice, pdf], blocks: [
+      { className: 'PageBlockParagraph', text: { className: 'TextPlain', text: 'Files below' } },
+      { className: 'PageBlockSlideshow', items: [{ className: 'PageBlockPhoto', photoId: 31n, caption: caption('Chart') }], caption: caption('') },
+      { className: 'PageBlockAudio', audioId: 32n, caption: caption('') },
+      { className: 'PageBlockDocument', documentId: 33n, caption: caption('Notes') },
+      { className: 'PageBlockPhoto', photoId: 99n, caption: caption('') },
+    ] } });
+    const { media, downloadMedia } = setup();
+    // Without the rich option, a rich message has no media of its own: an export keeps doing what it did.
+    expect((await media.download('agent', '42', [rich(50)], 'thumb')).skipped).toEqual([{ messageId: 50, reason: 'no media' }]);
+
+    const thumbs = await media.download('agent', '42', [rich(50)], 'thumb', undefined, {});
+    expect(thumbs.files.map(f => [f.file, f.kind, basename(f.path)])).toEqual([[1, 'photo', '50-1-thumb.jpg'], [3, 'document', '50-3-thumb.jpg']]);
+    expect(thumbs.skipped).toEqual([
+      { messageId: 50, file: 2, reason: 'no preview available; size=full downloads the file' },
+      { messageId: 50, file: 4, reason: 'Telegram did not return this file with the message' },
+    ]);
+    // teleproto is handed the photo or document itself, not the message, which has no media of its own.
+    expect(downloadMedia.mock.calls.map(call => [(call[0] as { id: bigint }).id, call[1]])).toEqual([[31n, { thumb: 'm' }], [33n, { thumb: 'm' }]]);
+
+    const one = await media.download('agent', '42', [rich(50)], 'full', undefined, { file: 3 });
+    expect(one.skipped).toEqual([]);
+    expect(one.files).toEqual([expect.objectContaining({ messageId: 50, file: 3, kind: 'document', size: 'full', mime: 'application/pdf', cached: false })]);
+    expect(one.files[0]!.path).toBe(join(dir, 'media', 'agent', 'u42', '50-3-full.pdf'));
+    expect(downloadMedia).toHaveBeenCalledTimes(3);
+    expect(downloadMedia.mock.calls[2]![0]).toBe(pdf);
+    // The voice message has no preview, so a model asks for the file itself.
+    const spoken = await media.download('agent', '42', [rich(50)], 'full', undefined, { file: 2 });
+    expect(spoken.files[0]).toMatchObject({ file: 2, kind: 'voice', mime: 'audio/ogg' });
+    expect(spoken.files[0]!.path.endsWith('50-2-full.ogg')).toBe(true);
   });
 
   it.each(['photo', 'unknown document'])('checks actual full-size bytes for %s before saving', async kind => {

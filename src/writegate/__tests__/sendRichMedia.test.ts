@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { rawChannel } from '../../__tests__/helpers/fakeTg.js';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
 import { gif, mp3, mp4, opus, png } from '../../__tests__/helpers/mediaFiles.js';
@@ -239,5 +239,47 @@ describe('a rich message with files', () => {
     expect(reply.isError, reply.text).toBe(false);
     const again = await prepare({ kind: 'rich' }, `![x](${first})`);
     expect(again.structured).toMatchObject({ intent_id: reply.structured!.intent_id });
+  });
+});
+
+describe('the files of a rich message a reader asks for', () => {
+  it('downloads them in the order the message shows them, one by its number, and reads a long message whole first', async () => {
+    const first = await chart('a.png');
+    const second = await chart('b.png');
+    const song = await stage(mp3(100, { id3: 120 }), 'song.mp3');
+    const done = await confirm(await prepare({ kind: 'rich' }, `# Files\n\n::: collage | Two\n![](${first})\n![](${second})\n:::\n\n![Song](${song})`));
+    expect(done.structured).toMatchObject({ state: 'verified' });
+    const id = done.structured!.message_id as number;
+    const downloadMedia = vi.fn(async (_media: unknown, _params?: unknown) => Buffer.from('DATA'));
+    gw.tg.client = { downloadMedia } as never;
+    gw.tg.on('messages.GetHistory', () => ({ messages: [...posts.values()].reverse(), chats: [channel()], users: [] }));
+
+    const read = await agent.call('tg_get_message', { chat: '@fixture_channel', id });
+    expect(read.text).toContain('tg_get_media downloads the files of this rich message; file=N takes the Nth one shown.');
+    const thumbs = await agent.call('tg_get_media', { chat: '@fixture_channel', id });
+    expect(thumbs.isError, thumbs.text).toBe(false);
+    expect(thumbs.text).toContain(`Media of message #${id} in @fixture_channel: 2 file(s) of the 3 its rich message shows`);
+    expect(thumbs.text).toMatch(new RegExp(`#${id} file 1 \\| photo \\| thumb \\| 4 B \\| .*${id}-1-thumb\\.jpg\\n#${id} file 2 \\| photo \\| thumb`));
+    expect(thumbs.text).toContain(`#${id} file 3 skipped: no preview available; size=full downloads the file`);
+    expect(downloadMedia.mock.calls.map(call => (call[0] as Api.Photo).className)).toEqual(['Photo', 'Photo']);
+
+    const full = await agent.call('tg_get_media', { chat: '@fixture_channel', id, file: 3, size: 'full' });
+    expect(full.isError, full.text).toBe(false);
+    expect(full.text).toContain(`Media of message #${id} in @fixture_channel: 1 file(s)\n#${id} file 3 | audio | full | 4 B | `);
+    expect(full.text).toMatch(new RegExp(`${id}-3-full\\.mp3`));
+    expect(downloadMedia.mock.calls[2]![0]).toBeInstanceOf(Api.Document);
+
+    expect(await refused(agent.call('tg_get_media', { chat: '@fixture_channel', id, file: 4 }))).toContain(`Message ${id} shows 3 files: "file" is from 1 to 3.`);
+    posts.set(7, msg({ id: 7, peerId: new Api.PeerChannel({ channelId: bigInt(CHANNEL) }), date: 1, message: 'Plain words', post: true }));
+    expect(await refused(agent.call('tg_get_media', { chat: '@fixture_channel', id: 7, file: 1 }))).toContain('Message 7 is not a rich message: "file" picks a file of a rich message. Omit it.');
+
+    // Telegram returns the start of a long message: its files are numbered in the whole message, read first.
+    const whole = posts.get(id)!;
+    const rich = (whole as unknown as { richMessage: Api.RichMessage }).richMessage;
+    posts.set(id, msg({ ...whole, richMessage: new Api.RichMessage({ ...rich, part: true, blocks: rich.blocks.slice(0, 1), photos: [], documents: [] }) }));
+    gw.tg.on('messages.GetRichMessage', () => ({ messages: [whole], chats: [channel()], users: [] }));
+    const last = await agent.call('tg_get_media', { chat: '@fixture_channel', id, file: 3, size: 'full' });
+    expect(last.text).toContain(`#${id} file 3 | audio | full`);
+    expect(callsOf('messages.GetRichMessage')).toHaveLength(1);
   });
 });
