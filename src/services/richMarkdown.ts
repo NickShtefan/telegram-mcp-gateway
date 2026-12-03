@@ -568,6 +568,9 @@ const ESCAPINGS: readonly Escaping[] = [
 /** The way of words that are not checked, such as those of a block a reading cannot state: the way that reads back most often. */
 let escaping: Escaping = ESCAPINGS[3]!;
 
+/** Whether parentheses in words are escaped too, as in the caption and credit of media: `[photo: caption (credit)]`. */
+let parens = false;
+
 function escaped<T>(mode: Escaping, render: () => T): T {
   const was = escaping;
   escaping = mode;
@@ -618,7 +621,8 @@ function escapeText(value: string, before = '', after = ''): string {
     }
     const previous = i > 0 ? value[i - 1] : outBefore;
     const next = i + 1 < value.length ? value[i + 1] : outAfter;
-    const escape = SPECIAL.has(ch) || (ch === '=' && (next === '=' || previous === '=')) || (ch === '!' && next === '[') || (ch === '{' && next === '#');
+    const escape = SPECIAL.has(ch) || (ch === '=' && (next === '=' || previous === '=')) || (ch === '!' && next === '[') || (ch === '{' && next === '#')
+      || (parens && (ch === '(' || ch === ')'));
     out += escape ? `\\${ch}` : ch;
     i++;
   }
@@ -754,30 +758,89 @@ function listKind(block: Block): string | null {
 }
 
 /**
- * How the blocks inside a block are written: unchecked (`false`), each checked to read back as itself (`true`), or with only those
- * that hold no blocks checked, the lists, quotes and details around them written as they are (`'leaves'`).
+ * Blocks written around their leaves: the lists, quotes and details around them in the way of escaping of the moment, and each
+ * leaf, a block that holds no blocks Markdown can state, checked by itself once. `written` keeps the form of each leaf for every way
+ * the blocks around it are tried in; `markdown` says whether a leaf is written as Markdown, and `unverified` whether the JSON of one
+ * does not read back.
  */
-type Check = boolean | 'leaves';
+interface Leaves { written: Map<Block, string>; markdown: boolean; unverified: boolean }
+
+/** How the blocks inside a block are written: unchecked (`false`), each checked to read back as itself (`true`), or around leaves. */
+type Check = boolean | Leaves;
 
 /** Blocks that hold blocks: when one of them cannot be written whole, it is written around its leaves, each checked by itself. */
 const CONTAINERS = new Set<Block['t']>(['list', 'quote', 'details']);
 
+/** Lists written around their leaves, with the length of the JSON their leaves are shown in: the list of their kind after them may be shown as Markdown instead of them. */
+const aroundLeaves = new WeakMap<Block, number>();
+
+/** How many times a reading has shown JSON that does not read back as its block. */
+let unverifiedJson = 0;
+
+/** Whether Markdown can state a block of this kind at all: a list numbered with letters or Roman numerals has no Markdown form. */
+function statable(block: Block): boolean {
+  return block.t !== 'list' || listKind(block) !== null;
+}
+
 /** Blocks as rich Markdown, each checked as `check` says. */
 function renderBlocks(blocks: Block[], reading: boolean, check: Check): string {
+  const out: string[] = [];
   let after: string | null = null;
-  return blocks.map(block => {
+  blocks.forEach((block, index) => {
     const kind = listKind(block);
     // Two lists of one kind in a row would read back as one list: the second is stated in JSON when it can be. What a reading
     // shows but JSON cannot state is marked with "*" or "1)" instead, so a reader sees two lists; the gateway's own Markdown still
     // reads them as one, which is no preview: a reading is never sent back as it is.
     if (kind !== null && kind === after) {
       after = null;
-      return reading && containsReadOnly(block) ? markdownOf(block, reading, check, true) : jsonOf(block, reading);
+      if (reading && containsReadOnly(block)) {
+        out.push(markdownOf(block, reading, check, true));
+        return;
+      }
+      const inside = check === true ? aroundLeaves.get(blocks[index - 1]!) : undefined;
+      const swapped = inside !== undefined ? swap(blocks[index - 1]!, inside, block, reading) : null;
+      if (swapped) {
+        out[out.length - 1] = swapped[0];
+        out.push(swapped[1]);
+        after = kind;
+        return;
+      }
+      out.push(typeof check === 'object' ? leafOf(block, reading, check, () => jsonOf(block, reading)) : jsonOf(block, reading));
+      return;
     }
-    const out = renderBlock(block, reading, check);
-    after = out.startsWith('::: json\n') ? null : kind;
-    return out;
-  }).join('\n\n');
+    const written = renderBlock(block, reading, check);
+    after = written.startsWith('::: json\n') ? null : kind;
+    out.push(written);
+  });
+  return out.join('\n\n');
+}
+
+/**
+ * A list written around its leaves, `inside` characters of them JSON, and the list of its kind after it, which would be shown as
+ * ::: json: when the first as JSON is shorter than both JSON together, or the second has no JSON that reads back, the first is shown
+ * as JSON and the second as Markdown instead.
+ */
+function swap(first: Block, inside: number, second: Block, reading: boolean): [string, string] | null {
+  const whole = jsonForm(first);
+  if (whole === null) return null;
+  const own = renderBlock(second, reading, true);
+  if (own.startsWith('::: json\n')) return null;
+  const json = jsonForm(second);
+  return json === null || whole.length < inside + json.length ? [whole, own] : null;
+}
+
+/** A leaf written around by blocks tried in several ways: written once, by `make` or else checked by itself. */
+function leafOf(block: Block, reading: boolean, leaves: Leaves, make?: () => string): string {
+  let out = leaves.written.get(block);
+  if (out !== undefined) return out;
+  const before = unverifiedJson;
+  // A line of code or a formula that starts with ::: would end a directive around it: such a block is stated in JSON.
+  const closes = (block.t === 'code' && /^[ \t]*:::/m.test(block.text)) || (block.t === 'math' && /^[ \t]*:::/m.test(block.src));
+  out = make ? make() : closes ? jsonOf(block, reading) : renderBlock(block, reading, true);
+  if (unverifiedJson !== before) leaves.unverified = true;
+  if (!out.startsWith('::: json\n')) leaves.markdown = true;
+  leaves.written.set(block, out);
+  return out;
 }
 
 /** A shown list label read from a post: one short line whose characters read as themselves. */
@@ -830,21 +893,41 @@ function markdownOf(block: Block, reading: boolean, check: Check = false, second
       const wrapped = flags || block.caption.length;
       return columns === 0 ? '' : wrapped ? `::: table${flags ? ` ${flags}` : ''}${block.caption.length ? ` | ${renderInline(block.caption)}` : ''}\n${lines.join('\n')}\n:::` : lines.join('\n');
     }
-    case 'media': return `[${block.what}${block.caption.length ? `: ${wordsOf(block.caption)}` : ''}${block.credit.length ? ` (${wordsOf(block.credit)})` : ''}]${block.items?.length ? `\n${inner(block.items)}` : ''}`;
-    case 'buttons': return `[buttons: ${block.labels.map(wordsOf).join(' | ')}]`;
+    case 'media': {
+      // With a credit in parentheses after the caption, parentheses in either are escaped, so that it is clear where each ends.
+      const credited = block.credit.length > 0;
+      return `[${block.what}${block.caption.length ? `: ${wordsOf(block.caption, credited)}` : ''}${credited ? ` (${wordsOf(block.credit, true)})` : ''}]${block.items?.length ? `\n${inner(block.items)}` : ''}`;
+    }
+    case 'buttons': return `[buttons: ${block.labels.map(label => wordsOf(label)).join(' | ')}]`;
     case 'other': return [`[${block.what}]${block.text.length ? ` ${wordsOf(block.text)}` : ''}`, ...(block.blocks.length ? [inner(block.blocks)] : [])].join('\n');
   }
 }
 
 /**
- * Words a reading shows but cannot check in their place, such as a caption or a button label: written in the first way that reads
- * back as a paragraph of the same words, else in the way of words that are not checked.
+ * Words a reading shows but cannot check in their place, such as a caption or a button label: written as a paragraph of them, in the
+ * first way that reads back as that paragraph, else in the way of words that are not checked. With `bracketed`, parentheses are
+ * escaped too.
  */
-function wordsOf(text: Inline[]): string {
+function wordsOf(text: Inline[], bracketed = false): string {
   const paragraph: Block = { t: 'paragraph', text };
+  const write = (): string => {
+    const was = parens;
+    parens = bracketed;
+    try {
+      return markdownOf(paragraph, true);
+    } finally {
+      parens = was;
+    }
+  };
+  if (holdsReadOnly(text)) return write();
   const expected = expectedOf([paragraph]);
-  const mode = ESCAPINGS.find(way => escaped(way, () => readsAs(markdownOf(paragraph, true), expected)));
-  return mode ? escaped(mode, () => renderInline(text)) : renderInline(text);
+  let last: string | undefined;
+  for (const mode of ESCAPINGS) {
+    const markdown = escaped(mode, write);
+    if (markdown !== last && readsAs(markdown, expected)) return markdown;
+    last = markdown;
+  }
+  return write();
 }
 
 /** Blocks as the parser makes them, to compare a reading of Markdown or JSON with. */
@@ -866,38 +949,46 @@ function readsAs(markdown: string, expected: string): boolean {
  * block whose JSON would not read back as itself is refused, so nothing is approved that its preview misstates.
  */
 function jsonOf(block: Block, reading: boolean): string {
+  const form = jsonForm(block);
+  if (form !== null) return form;
+  const first = JSON.stringify(escaped(ESCAPINGS[0]!, () => blockJson(block)));
+  if (!reading) {
+    const start = [...first];
+    const shown = start.length > 120 ? `${start.slice(0, 119).join('')}\u2026` : first;
+    invalid(`A ${block.t} block of this message cannot be shown exactly as it would be sent, so it is not prepared: ${shown}. Write it in other words.`);
+  }
+  unverifiedJson++;
+  return `::: json\n${first}\n:::`;
+}
+
+/** A block as ::: json in the first way of escaping whose JSON reads back as the block, or null when none does. */
+function jsonForm(block: Block): string | null {
   const expected = expectedOf([block]);
-  let first: string | undefined;
   let last: string | undefined;
   for (const mode of ESCAPINGS) {
     const json = JSON.stringify(escaped(mode, () => blockJson(block)));
-    first ??= json;
     if (json === last) continue;
     last = json;
     let same = false;
     try { same = stableJson(jsonBlocks([JSON.parse(json) as unknown], 'json')) === expected; } catch { same = false; }
     if (same) return `::: json\n${json}\n:::`;
   }
-  if (!reading) {
-    const start = [...first!];
-    const shown = start.length > 120 ? `${start.slice(0, 119).join('')}\u2026` : first!;
-    invalid(`A ${block.t} block of this message cannot be shown exactly as it would be sent, so it is not prepared: ${shown}. Write it in other words.`);
-  }
-  return `::: json\n${first!}\n:::`;
+  return null;
 }
 
 /**
  * One block as rich Markdown, written each way of escaping in turn until one reads back as the block. A list, quote or details that
- * no way writes whole is then written around its leaves, each checked by itself, so that only a leaf Markdown cannot state is shown
- * as ::: json; if that does not read back either, the whole block is. The block is checked once as a whole and each leaf once, so
- * the time stays linear however deep it is. A reading of a block that holds what Markdown cannot state, such as media, is never the
- * same block: the blocks it holds are checked one by one.
+ * no way writes whole is then written around its leaves, each checked by itself, in each way in turn, so that only a leaf Markdown
+ * cannot state is shown as ::: json; if that does not read back either, or every leaf would be JSON, the whole block is. The block
+ * is checked a few times as a whole and each leaf once, so the time stays linear however deep it is. A reading of a block that holds
+ * what Markdown cannot state, such as media, is never the same block: the blocks it holds are checked one by one.
  */
 function renderBlock(block: Block, reading: boolean, check: Check = true): string {
   if (!check) return markdownOf(block, reading);
   if (block.t === 'media' || block.t === 'buttons' || block.t === 'other' || (reading && containsReadOnly(block))) return markdownOf(block, reading, true);
-  const container = CONTAINERS.has(block.t);
-  if (check === 'leaves' && container) return markdownOf(block, reading, 'leaves');
+  const container = CONTAINERS.has(block.t) && statable(block);
+  if (typeof check === 'object') return container ? markdownOf(block, reading, check) : leafOf(block, reading, check);
+  if (!statable(block)) return jsonOf(block, reading);
   const expected = expectedOf([block]);
   let last: string | undefined;
   for (const mode of ESCAPINGS) {
@@ -906,19 +997,35 @@ function renderBlock(block: Block, reading: boolean, check: Check = true): strin
     last = markdown;
   }
   if (container) {
-    const markdown = markdownOf(block, reading, 'leaves');
-    if (markdown !== last && readsAs(markdown, expected)) return markdown;
+    const leaves: Leaves = { written: new Map(), markdown: false, unverified: false };
+    for (const mode of ESCAPINGS) {
+      const markdown = escaped(mode, () => markdownOf(block, reading, leaves));
+      if (leaves.unverified) break;
+      if (markdown === last || !readsAs(markdown, expected)) {
+        last = markdown;
+        continue;
+      }
+      const whole = leaves.markdown ? null : jsonForm(block);
+      if (whole !== null && whole.length <= markdown.length) return whole;
+      if (block.t === 'list') aroundLeaves.set(block, [...leaves.written.values()].reduce((sum, leaf) => sum + (leaf.startsWith('::: json\n') ? leaf.length : 0), 0));
+      return markdown;
+    }
   }
   return jsonOf(block, reading);
 }
 
 const readOnly = new WeakMap<Block, boolean>();
 
+/** Whether words hold what a reading shows but Markdown cannot state. */
+function holdsReadOnly(text: Inline[]): boolean {
+  return text.some(piece => piece.t === 'auto' || piece.t === 'other' || ('c' in piece && holdsReadOnly(piece.c)));
+}
+
 /** Whether a block holds what a reading shows but Markdown cannot state. Each block is looked at once. */
 function containsReadOnly(block: Block): boolean {
   const known = readOnly.get(block);
   if (known !== undefined) return known;
-  const text = (value: Inline[]): boolean => value.some(piece => piece.t === 'auto' || piece.t === 'other' || ('c' in piece && text(piece.c)));
+  const text = holdsReadOnly;
   let found: boolean;
   switch (block.t) {
     case 'heading': case 'paragraph': case 'footer': found = text(block.text); break;

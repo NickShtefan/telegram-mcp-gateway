@@ -182,6 +182,11 @@ describe('rich Markdown', () => {
       { t: 'buttons', labels: [boldItalic('Yes')] }, { t: 'paragraph', text: [...boldItalic('word'), words(' '), ...pieces, words(' '), { t: 'other', what: 'thing', c: [words('x')] }] }] };
     const shown = '[photo: [**https://a.org\\/x**src\\/b`z`](https://u.org/) **~~a~~a\\/b** (see src/c.ts**d**)]\n\n[buttons: **_Yes_**]\n\n'
       + '**_word_** [**https://a.org\\/x**src\\/b`z`](https://u.org/) **~~a~~a\\/b** [thing: x]';
+    // A caption is written as a paragraph, so that its lines do not read as other blocks; with a credit, parentheses are escaped.
+    const photo = (caption: Inline[], credit: Inline[] = []): Block => ({ t: 'media', what: 'photo', caption, credit });
+    expect(renderRich({ blocks: [photo([words('Steps\n- one\n:::')]), photo([words('a (b')], [words('c)')]), photo([words('a')], [words('b (c)')]), photo([words('(x)')]),
+      photo((parseRichMarkdown('**___init___**')[0] as { text: Inline[] }).text)] }, true))
+      .toBe('[photo: Steps\n\\- one\n\\:::]\n\n[photo: a \\(b (c\\))]\n\n[photo: a (b \\(c\\))]\n\n[photo: (x)]\n\n[photo: **___init___**]');
     expect(renderRich(unchecked, true)).toBe(shown);
     // A preview refused inside one way of escaping leaves the way of unchecked words as it was.
     const second = (text: Inline[]): Block => ({ t: 'list', ordered: null, start: 1, items: [{ blocks: [{ t: 'paragraph', text }] }] });
@@ -377,6 +382,38 @@ describe('rich Markdown', () => {
       const doc = richDocument({ markdown });
       expect(renderRich(doc), markdown).toBe(markdown);
       expect(renderRich({ blocks: comparable(doc.blocks) }, true), markdown).toBe(markdown);
+    }
+    // A lettered list, which Markdown cannot number, a details whose title only an earlier way writes, and a code line that would end
+    // the details around it are each shown as JSON by themselves.
+    const steps = { type: 'list', ordered: true, items: [{ blocks: [{ type: 'paragraph', text: 'Install' }, { type: 'list', ordered: 'a', items: ['Download', 'Run it'] }] }, 'Sign in'] };
+    const sizes = '::: json\n{"type":"table","rows":[[{"text":"Platform","colspan":2}],["macOS","41 MB"]]}\n:::';
+    const wide = JSON.parse(spanned) as unknown;
+    for (const [blocks, shown] of [
+      [[steps], '1. Install\n\n   ::: json\n   {"type":"list","ordered":"a","items":["Download","Run it"]}\n   :::\n2. Sign in'],
+      [[{ type: 'details', title: '**___init___** files', blocks: [{ type: 'paragraph', text: 'Sizes:' }, wide] }], `::: details | **___init___** files\nSizes:\n\n${sizes}\n:::`],
+      [[{ type: 'details', title: 'Syntax', blocks: [{ type: 'paragraph', text: 'Ends with:' }, { type: 'code', text: ':::' }, wide] }],
+        `::: details | Syntax\nEnds with:\n\n::: json\n{"type":"code","text":":::"}\n:::\n\n${sizes}\n:::`],
+      // A list whose every block would be JSON is shown as one JSON block when that is no longer, and a list after it stays Markdown.
+      [[{ type: 'list', items: ['Milk ', 'Eggs '] }, { type: 'list', items: ['a', 'b'] }], '::: json\n{"type":"list","items":["Milk ","Eggs "]}\n:::\n\n- a\n- b'],
+      [[{ type: 'list', items: ['Milk ', 'Eggs '] }, { type: 'paragraph', text: 'Done' }], '::: json\n{"type":"list","items":["Milk ","Eggs "]}\n:::\n\nDone'],
+      // A quote around one JSON block is shorter than the quote as JSON, so it stays a quote.
+      [[{ type: 'quote', blocks: [{ type: 'paragraph', text: ' leading space' }] }], '> ::: json\n> {"type":"paragraph","text":" leading space"}\n> :::'],
+      // Of a list written around a JSON block and the list of its kind after it, the one shorter as JSON is shown as JSON.
+      [[{ type: 'list', items: [{ blocks: [{ type: 'paragraph', text: 'Sizes:' }, wide] }] }, { type: 'list', items: ['One', 'Two'] }],
+        `- Sizes:\n\n${sizes.replace(/\n/g, '\n  ').replace(/^/, '  ')}\n\n::: json\n{"type":"list","items":["One","Two"]}\n:::`],
+      // The JSON block inside the first list counts: five short words as JSON and the table show more as JSON than the first list does.
+      [[{ type: 'list', items: [{ blocks: [{ type: 'paragraph', text: 'Sizes:' }, wide] }] }, { type: 'list', items: ['Linux', 'macOS', 'Windows', 'Android', 'iOS'] }],
+        `::: json\n{"type":"list","items":[{"blocks":[{"type":"paragraph","text":"Sizes:"},${spanned}]}]}\n:::\n\n- Linux\n- macOS\n- Windows\n- Android\n- iOS`],
+      [[{ type: 'list', items: [{ blocks: [{ type: 'paragraph', text: 'Sizes:' }, wide] }] }, { type: 'list', items: Array.from({ length: 10 }, (_, index) => `Change ${index + 1} of the release`) }],
+        `::: json\n{"type":"list","items":[{"blocks":[{"type":"paragraph","text":"Sizes:"},${spanned}]}]}\n:::\n\n${Array.from({ length: 10 }, (_, index) => `- Change ${index + 1} of the release`).join('\n')}`],
+      // A third list of the kind after them is shown as JSON, as it follows a list shown as Markdown.
+      [[{ type: 'list', items: [{ blocks: [{ type: 'paragraph', text: 'Sizes:' }, wide] }] }, { type: 'list', items: Array.from({ length: 10 }, (_, index) => `Change ${index + 1} of the release`) },
+        { type: 'list', items: ['Thanks'] }],
+        `::: json\n{"type":"list","items":[{"blocks":[{"type":"paragraph","text":"Sizes:"},${spanned}]}]}\n:::\n\n${Array.from({ length: 10 }, (_, index) => `- Change ${index + 1} of the release`).join('\n')}\n\n::: json\n{"type":"list","items":["Thanks"]}\n:::`],
+    ] as const) {
+      const doc = richDocument({ blocks: blocks as unknown as unknown[] });
+      expect(renderRich(doc), shown).toBe(shown);
+      expect(renderRich({ blocks: comparable(doc.blocks) }, true), shown).toBe(shown);
     }
     // A table from another client, whose cells are aligned to the top as no Markdown table is, inside a quote.
     const cell = (text: string) => new Api.PageTableCell({ text: new Api.TextPlain({ text }) });
