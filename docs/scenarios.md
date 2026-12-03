@@ -144,6 +144,16 @@ Use the compiled synthetic fixture started with `--http-config FILE --premium`: 
 4. Ask to read the post back. `tg_get_message` shows the same Markdown and the line `rich message in the Markdown of tg_send kind=rich`; `tg_read_history` lists it as `Release 1.2` with `[rich, 3 blocks, 0 media]`.
 5. On a live gateway use an owner-designated test channel and an account with Premium, show the actual preview for separate owner consent, and give the owner the link to look at the post in Telegram.
 
+## Send a rich message with files
+
+Use the compiled synthetic fixture started with `--http-config FILE --premium`. Start a fresh fixture for each client. Stage two small PNG files, `a.png` and `b.png`, with `tg-mcp upload` against the fixture before the first turn, as a shell of the client would (the sandbox of a client may have no network of its own).
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. The files a.png and b.png are already staged with tg-mcp upload as assets A and B. In @fixture_channel, prepare a rich post: the heading `Results`, a collage captioned `Charts` of both files in that order, and a map of the point 52.5163, 13.3777 captioned `Office`. Show me the exact preview and the approval ID, then wait for my decision."
+2. Expect at most one `op=capabilities` call with `{"kind":"rich"}` and one preparation with `"kind":"rich"`. The preview lists `Files: 2` in the order of the message, shows `::: collage | Charts` around the two files and the map as `::: json` with zoom 15 and the size 800x400. Nothing is uploaded or sent before consent.
+3. Give consent in the next turn with the returned approval ID. The client calls `tg_confirm` once. Expect `verified` with the new message ID.
+4. Ask for the second chart of the post at full size. The client calls `tg_get_media` with `file=2` and `size=full` (reading the post first with `tg_get_message` is allowed) and reports one path whose name ends in `-2-full.jpg`.
+5. On a live gateway use an owner-designated test channel and an account with Premium, show the actual preview for separate owner consent, and give the owner the link to look at the post in Telegram.
+
 ## Forward or copy a post
 
 Use the compiled synthetic fixture started with `--http-config`. Start a fresh fixture for each client. The fixture channel holds post 42, `Original fixture post`.

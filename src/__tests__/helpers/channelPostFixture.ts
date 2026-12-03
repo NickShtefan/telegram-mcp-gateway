@@ -11,6 +11,7 @@ import { GatewayError } from '../../core/errors.js';
 import { storedSpecial } from './specialMedia.js';
 import { forwardedMessage } from './forwarded.js';
 import { cardUrls, httpUrl } from '../../services/webPreview.js';
+import { keptMapSize } from '../../services/richMessage.js';
 
 const gw = makeTestGateway();
 /** The channel takes direct messages, which the account manages: they live in the supergroup 710, one thread per reader. */
@@ -116,6 +117,12 @@ function storedBlocks<T>(node: T): T {
   for (const [key, value] of Object.entries(node)) copy[key] = key === 'className' ? value : storedBlocks(value);
   if (copy.className === 'PageTableCell' && copy.text === undefined) copy.text = new Api.TextEmpty();
   if (copy.className === 'TextUrl' && typeof copy.url === 'string' && /^https?:\/\//.test(copy.url)) copy.url = new URL(copy.url).href;
+  if (copy.className === 'InputPageBlockMap') {
+    const geo = copy.geo as { lat: number; long: number };
+    const size = keptMapSize(copy.w as number, copy.h as number);
+    return new Api.PageBlockMap({ geo: new Api.GeoPoint({ lat: geo.lat, long: geo.long, accessHash: bigInt(1) }), zoom: copy.zoom as number, w: size.width, h: size.height,
+      caption: copy.caption as Api.PageCaption }) as T;
+  }
   return copy as T;
 }
 /**
@@ -166,8 +173,12 @@ gw.tg.on('messages.SendMessage', req => {
     return { className: 'Updates', updates: [{ className: 'UpdateMessageID', id, randomId: req.randomId }, { className: 'UpdateNewChannelMessage', message: stored }] };
   }
   const id = 42 + posts.size + scheduled.size;
-  // A rich message comes back with the blocks it was sent with, as Telegram stores them: a cell without text holds an empty text.
-  const rich = req.richMessage ? { richMessage: new Api.RichMessage({ rtl: req.richMessage.rtl, blocks: storedBlocks(req.richMessage.blocks), photos: [], documents: [] }) } : {};
+  // A rich message comes back with the blocks it was sent with, as Telegram stores them: a cell without text holds an empty text, a map
+  // its point and the size Telegram draws it at, and the message carries the photos and documents its blocks name.
+  const kept = (inputs: Array<{ id: unknown }> | undefined) => (inputs ?? []).map(input => storedFile(input)).map(media => (media as { photo?: unknown; document?: unknown } | undefined));
+  const rich = req.richMessage ? { richMessage: new Api.RichMessage({ rtl: req.richMessage.rtl, blocks: storedBlocks(req.richMessage.blocks),
+    photos: kept(req.richMessage.photos).flatMap(media => (media?.photo ? [media.photo as Api.Photo] : [])),
+    documents: kept(req.richMessage.documents).flatMap(media => (media?.document ? [media.document as Api.Document] : [])) }) } : {};
   const stored = rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities, silent: req.silent, ...rich,
     ...replyHeader(req.replyTo),
     ...(req.scheduleDate ? { date: req.scheduleDate } : {}) });
@@ -194,7 +205,8 @@ gw.tg.on('messages.UploadMedia', req => {
   const id = bigInt(9000 + held.size);
   const size = Buffer.concat(uploads.get(String(req.media.file?.id)) ?? []).length;
   const kept = req.media.className === 'InputMediaUploadedPhoto'
-    ? new Api.MessageMediaPhoto({ photo: new Api.Photo({ id, accessHash: bigInt(1), fileReference: Buffer.from('fixture'), date: 1, sizes: [], dcId: 1 }) })
+    ? new Api.MessageMediaPhoto({ photo: new Api.Photo({ id, accessHash: bigInt(1), fileReference: Buffer.from('fixture'), date: 1, dcId: 1,
+      sizes: [new Api.PhotoSize({ type: 'm', w: 320, h: 213, size: 4 }), new Api.PhotoSize({ type: 'x', w: 1200, h: 800, size: 4 })] }) })
     : new Api.MessageMediaDocument({ document: new Api.Document({ id, accessHash: bigInt(1), fileReference: Buffer.from('fixture'), date: 1, mimeType: req.media.mimeType, size: bigInt(size), dcId: 1, attributes: req.media.attributes }) });
   held.set(String(id), kept);
   return kept;
@@ -310,6 +322,8 @@ gw.tg.on('messages.EditMessage', req => {
   post.invertMedia = !!req.invertMedia;
   return { className: 'Updates', updates: [] };
 });
+// Downloads return a few bytes of a JPEG for any photo, preview or file.
+gw.tg.client = { downloadMedia: async () => Buffer.from([0xff, 0xd8, 0xff, 0xd9]) } as never;
 const options = { services: gw.services, toolsets: ['core', 'write'], log: gw.services.runtime.log, version: 'fixture' };
 if (process.argv[2] === '--http-config') {
   // Two CLI invocations can share the synthetic approval store. Never load real gateway state.
