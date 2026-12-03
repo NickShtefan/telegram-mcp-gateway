@@ -551,8 +551,8 @@ function jsonBlock(value: unknown, path: string, depth: number): Block {
         : invalid(`${path}.${key} is a number of degrees from -${limit} to ${limit}.`));
       const lat = degrees(block.lat, 'lat', 90);
       const lon = degrees(block.lon, 'lon', 180);
-      const width = integer(block.width, `${path}.width`, 1, MAP_SIDES_MAX, 600);
-      const height = integer(block.height, `${path}.height`, 1, MAP_SIDES_MAX, 300);
+      const width = integer(block.width, `${path}.width`, 1, MAP_SIDES_MAX, 800);
+      const height = integer(block.height, `${path}.height`, 1, MAP_SIDES_MAX, 400);
       if (width + height > MAP_SIDES_MAX) invalid(`${path}: width and height are ${MAP_SIDES_MAX} pixels together at most.`);
       if (width > height * MAP_RATIO_MAX || height > width * MAP_RATIO_MAX) invalid(`${path}: the longer side of a map is at most ${MAP_RATIO_MAX} times the shorter one.`);
       return { t: 'map', lat, lon, zoom: integer(block.zoom, `${path}.zoom`, 0, MAP_ZOOM_MAX, 15), width, height,

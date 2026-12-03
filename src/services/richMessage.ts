@@ -71,6 +71,17 @@ export const MAP_ZOOM_MAX = 24;
 export const MAP_SIDES_MAX = 10_000;
 /** The longer side of a map is at most this many times the shorter one. */
 export const MAP_RATIO_MAX = 20;
+/**
+ * Telegram keeps a map at least this many pixels wide, scaling a narrower one up with its proportions, and at most this many high.
+ * Seen live: 640x320 was kept as 800x400, 100x100 and 300x600 as 800x800, 2000x1000 as 2000x800, 5000x250 as it was.
+ */
+export const MAP_KEPT_SIDE = 800;
+
+/** The size Telegram keeps for a map sent at `width` by `height` pixels. */
+export function keptMapSize(width: number, height: number): { width: number; height: number } {
+  const tall = width < MAP_KEPT_SIDE ? Math.round((height * MAP_KEPT_SIDE) / width) : height;
+  return { width: Math.max(width, MAP_KEPT_SIDE), height: Math.min(tall, MAP_KEPT_SIDE) };
+}
 export type Align = 'left' | 'center' | 'right';
 export type VAlign = 'top' | 'middle' | 'bottom';
 
@@ -292,14 +303,18 @@ export function richDifferences(approved: RichDoc, read: RichDoc | null, part = 
   ];
 }
 
-/** Approved blocks with each map at the point Telegram keeps for it, where that point is within GEO_TOLERANCE_METERS of the approved one. */
+/**
+ * Approved blocks with each map as Telegram keeps it: at the size it draws it, and at the point it keeps, where that point is within
+ * GEO_TOLERANCE_METERS of the approved one.
+ */
 function nearMaps(approved: Block[], read: Block[]): Block[] {
   const kept = richMaps(read);
   let index = 0;
   return mapLeaves(approved, block => {
     if (block.t !== 'map') return block;
     const point = kept[index++];
-    return point && metersBetween(block, point) <= GEO_TOLERANCE_METERS ? { ...block, lat: point.lat, lon: point.lon } : block;
+    const drawn = { ...block, ...keptMapSize(block.width, block.height) };
+    return point && metersBetween(block, point) <= GEO_TOLERANCE_METERS ? { ...drawn, lat: point.lat, lon: point.lon } : drawn;
   });
 }
 
@@ -620,7 +635,7 @@ export function withFiles(blocks: Block[], replace: (block: FileBlock, index: nu
 export type MapBlock = Extract<Block, { t: 'map' }>;
 
 /** The maps of blocks, in the order of their blocks. */
-function richMaps(blocks: Block[]): MapBlock[] {
+export function richMaps(blocks: Block[]): MapBlock[] {
   const out: MapBlock[] = [];
   mapLeaves(blocks, block => { if (block.t === 'map') out.push(block); return block; });
   return out;

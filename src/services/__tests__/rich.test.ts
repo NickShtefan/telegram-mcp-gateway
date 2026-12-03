@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { GatewayError } from '../../core/errors.js';
 import { compileMarkup } from '../sendMarkup.js';
 import { blockJson, parseRichMarkdown, renderRich, richDocument } from '../richMarkdown.js';
-import { canonicalText, comparable, galleryFiles, inputRichMessage, richFiles, listNumber, readRich, richDifferences, richLimitProblem, richLimits, richStats, richTexts, stableJson, type Block, type Inline, type RichDoc } from '../richMessage.js';
+import { canonicalText, comparable, galleryFiles, inputRichMessage, keptMapSize, richFiles, listNumber, readRich, richDifferences, richLimitProblem, richLimits, richStats, richTexts, stableJson, type Block, type Inline, type RichDoc } from '../richMessage.js';
 
 /** Every block of the grammar, as a model writes it. */
 const DOCUMENT = [
@@ -750,7 +750,7 @@ describe('collages, slideshows and maps of a rich message', () => {
   const file = (media: string, caption: Inline[] = [], extra: Partial<Extract<Block, { t: 'file' }>> = {}): Block =>
     ({ t: 'file', media, as: null, caption, credit: [], spoiler: false, ...extra });
   const map = (extra: Partial<Extract<Block, { t: 'map' }>> = {}): Block =>
-    ({ t: 'map', lat: 52.52, lon: 13.405, zoom: 15, width: 600, height: 300, caption: [], credit: [], ...extra });
+    ({ t: 'map', lat: 52.52, lon: 13.405, zoom: 15, width: 800, height: 400, caption: [], credit: [], ...extra });
 
   it('reads a collage and a slideshow of files, and refuses anything else inside', () => {
     expect(parseRichMarkdown(`::: collage | Two **charts**\n![a](${A})\n![](${B} "Bank")\n:::\n\n::: slideshow\n![](${A})\n:::`)).toEqual([
@@ -787,7 +787,7 @@ describe('collages, slideshows and maps of a rich message', () => {
     expect(shown(`::: slideshow\n![](${A})\n::: json\n{"type":"media","media":"${B}","as":"document"}\n:::\n:::`))
       .toBe(`::: slideshow\n![](${A})\n\n::: json\n{"type":"media","media":"${B}","as":"document"}\n:::\n:::`);
     expect(renderRich(richDocument({ blocks: [{ type: 'collage', items: [{ type: 'media', media: A }], credit: 'Me' }, { type: 'map', lat: 1.5, lon: 2, caption: 'Office' }] })))
-      .toBe(`::: json\n{"type":"collage","items":[{"type":"media","media":"${A}"}],"credit":"Me"}\n:::\n\n::: json\n{"type":"map","lat":1.5,"lon":2,"zoom":15,"width":600,"height":300,"caption":"Office"}\n:::`);
+      .toBe(`::: json\n{"type":"collage","items":[{"type":"media","media":"${A}"}],"credit":"Me"}\n:::\n\n::: json\n{"type":"map","lat":1.5,"lon":2,"zoom":15,"width":800,"height":400,"caption":"Office"}\n:::`);
   });
 
   it('sends a gallery around its files and a map by its point', () => {
@@ -809,14 +809,21 @@ describe('collages, slideshows and maps of a rich message', () => {
     const caption = (text = '') => new Api.PageCaption({ text: text ? new Api.TextPlain({ text }) : new Api.TextEmpty(), credit: new Api.TextEmpty() });
     const read = (blocks: Api.TypePageBlock[]) => readRich(new Api.RichMessage({ blocks, photos: [], documents: [] }))!.doc;
     const doc = read([new Api.PageBlockSlideshow({ items: [new Api.PageBlockPhoto({ photoId: bigInt(5), caption: caption('a') })], caption: caption('Trip') }),
-      new Api.PageBlockMap({ geo: new Api.GeoPoint({ lat: 52.520004, long: 13.405006, accessHash: bigInt(1) }), zoom: 15, w: 600, h: 300, caption: caption('Office') })]);
+      new Api.PageBlockMap({ geo: new Api.GeoPoint({ lat: 52.520004, long: 13.405006, accessHash: bigInt(1) }), zoom: 15, w: 800, h: 400, caption: caption('Office') })]);
     expect(doc.blocks).toEqual([{ t: 'gallery', layout: 'slideshow', items: [file('photo:5', words('a'), { as: 'photo' })], caption: words('Trip'), credit: [] },
       map({ lat: 52.520004, lon: 13.405006, caption: words('Office') })]);
-    expect(renderRich(doc, true)).toBe('[slideshow: Trip]\n[photo: a]\n\n::: json\n{"type":"map","lat":52.520004,"lon":13.405006,"zoom":15,"width":600,"height":300,"caption":"Office"}\n:::');
+    expect(renderRich(doc, true)).toBe('[slideshow: Trip]\n[photo: a]\n\n::: json\n{"type":"map","lat":52.520004,"lon":13.405006,"zoom":15,"width":800,"height":400,"caption":"Office"}\n:::');
     expect(read([new Api.PageBlockMap({ geo: new Api.GeoPointEmpty(), zoom: 1, w: 1, h: 1, caption: caption('Gone') })]).blocks).toEqual([{ t: 'media', what: 'map', caption: words('Gone'), credit: [] }]);
     const approved = (lat: number): RichDoc => ({ v: 1, rtl: false, autolink: true, blocks: [map({ lat, caption: words('Office') })] });
-    const delivered = read([new Api.PageBlockMap({ geo: new Api.GeoPoint({ lat: 52.520004, long: 13.405, accessHash: bigInt(1) }), zoom: 15, w: 600, h: 300, caption: caption('Office') })]);
+    const delivered = read([new Api.PageBlockMap({ geo: new Api.GeoPoint({ lat: 52.520004, long: 13.405, accessHash: bigInt(1) }), zoom: 15, w: 800, h: 400, caption: caption('Office') })]);
     expect(richDifferences(approved(52.52), delivered)).toEqual([]);
     expect(richDifferences(approved(52.5201), delivered)).toEqual(['rich_content']);
+    // Telegram draws a map at least 800 pixels wide and at most 800 high: the approved map is compared at that size.
+    expect([[640, 320], [600, 300], [100, 100], [300, 600], [2000, 1000], [5000, 250], [801, 399], [1000, 500]].map(([w, h]) => keptMapSize(w!, h!)))
+      .toEqual([{ width: 800, height: 400 }, { width: 800, height: 400 }, { width: 800, height: 800 }, { width: 800, height: 800 }, { width: 2000, height: 800 },
+        { width: 5000, height: 250 }, { width: 801, height: 399 }, { width: 1000, height: 500 }]);
+    const small: RichDoc = { v: 1, rtl: false, autolink: true, blocks: [map({ width: 640, height: 320, caption: words('Office') })] };
+    expect(richDifferences(small, delivered)).toEqual([]);
+    expect(richDifferences({ ...small, blocks: [map({ width: 640, height: 330, caption: words('Office') })] }, delivered)).toEqual(['rich_content']);
   });
 });

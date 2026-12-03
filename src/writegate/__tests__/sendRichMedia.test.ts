@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { rawChannel } from '../../__tests__/helpers/fakeTg.js';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
 import { gif, mp3, mp4, opus, png } from '../../__tests__/helpers/mediaFiles.js';
+import { keptMapSize } from '../../services/richMessage.js';
 
 const CHANNEL = 500;
 const ALL = ['core', 'write'];
@@ -199,7 +200,8 @@ describe('a rich message with files', () => {
     const markdown = `::: collage | Before and after\n![](${first})\n![](${second})\n![](${clip})\n:::\n\n::: json\n{"type":"map","lat":52.52,"lon":13.405,"caption":"Office"}\n:::`;
     const reply = await prepare({ kind: 'rich' }, markdown);
     expect(reply.isError, reply.text).toBe(false);
-    expect(reply.text).toContain(`\n::: collage | Before and after\n![](${first})\n\n![](${second})\n\n![](${clip})\n:::\n\n::: json\n{"type":"map","lat":52.52,"lon":13.405,"zoom":15,"width":600,"height":300,"caption":"Office"}\n:::\n`);
+    expect(reply.text).toContain(`\n::: collage | Before and after\n![](${first})\n\n![](${second})\n\n![](${clip})\n:::\n\n::: json\n{"type":"map","lat":52.52,"lon":13.405,"zoom":15,"width":800,"height":400,"caption":"Office"}\n:::\n`);
+    expect(reply.text).not.toContain('Note: Map 1');
     expect(reply.text).toMatch(/\n1\. photo, "a\.png".*\n2\. photo, "b\.png".*\n3\. video, "clip\.mp4"/s);
     const done = await confirm(reply);
     expect(done.isError, done.text).toBe(false);
@@ -214,6 +216,13 @@ describe('a rich message with files', () => {
       ? new Api.PageBlockMap({ geo: new Api.GeoPoint({ lat: 52.53, long: 13.405, accessHash: bigInt(3) }), zoom: block.zoom, w: block.w, h: block.h, caption: block.caption }) : block)) });
     const moved = await confirm(await prepare({ kind: 'rich' }, '::: json\n{"type":"map","lat":52.52,"lon":13.405,"caption":"Other"}\n:::'));
     expect(moved.structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['rich_content'] });
+    // Telegram redraws a narrow map at a size of its own: the preview says so, and read-back expects it.
+    server = rich => new Api.RichMessage({ ...rich, blocks: rich.blocks.map(block => (block instanceof Api.InputPageBlockMap
+      ? new Api.PageBlockMap({ geo: new Api.GeoPoint({ lat: block.geo.className === 'InputGeoPoint' ? block.geo.lat : 0, long: block.geo.className === 'InputGeoPoint' ? block.geo.long : 0, accessHash: bigInt(3) }),
+        zoom: block.zoom, ...((size => ({ w: size.width, h: size.height }))(keptMapSize(block.w, block.h))), caption: block.caption }) : block)) });
+    const narrow = await prepare({ rich: { blocks: [{ type: 'map', lat: 1, lon: 2, width: 640, height: 320 }] } });
+    expect(narrow.text).toContain('Note: Map 1: Telegram draws a map at least 800 pixels wide and at most 800 high, so it shows this one at 800x400, not 640x320.');
+    expect((await confirm(narrow)).structured).toMatchObject({ state: 'verified', differences: [] });
   });
 
   it('refuses a file in a collage that is not a photo, video or GIF', async () => {

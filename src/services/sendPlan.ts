@@ -29,7 +29,7 @@ import { locateQuote, nested, quoteTooLong, type QuoteSource } from './sendQuote
 import { answeredDigest, checklistItemOf, pollOptionOf, protectedAnswer, savedPeerOf, shownWords, threadOf, type RouteSource } from './sendRoute.js';
 import { httpUrl, readCard, sameCardUrl, type Size } from './webPreview.js';
 import { renderRich, richDocument } from './richMarkdown.js';
-import { GALLERY_KINDS, galleryFiles, richFiles, richStats, richTexts, type RichDoc, type RichFileKind } from './richMessage.js';
+import { GALLERY_KINDS, galleryFiles, keptMapSize, MAP_KEPT_SIDE, richFiles, richMaps, richStats, richTexts, type RichDoc, type RichFileKind } from './richMessage.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
@@ -791,6 +791,13 @@ export class SendPlans {
     const notes: string[] = [];
     const hidden = describeHidden(texts.join(''));
     if (hidden) notes.push(hidden);
+    // Telegram redraws a map at a size of its own: the preview says so, and read-back expects that size.
+    for (const [index, map] of richMaps(doc.blocks).entries()) {
+      const kept = keptMapSize(map.width, map.height);
+      if (kept.width !== map.width || kept.height !== map.height) {
+        notes.push(`Map ${index + 1}: Telegram draws a map at least ${MAP_KEPT_SIDE} pixels wide and at most ${MAP_KEPT_SIDE} high, so it shows this one at ${kept.width}x${kept.height}, not ${map.width}x${map.height}.`);
+      }
+    }
     return { doc, notes };
   }
 
