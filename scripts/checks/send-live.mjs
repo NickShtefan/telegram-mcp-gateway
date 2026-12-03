@@ -1471,18 +1471,26 @@ try {
 
   if (section('rich')) {
   // Rich messages: one message of blocks, which Telegram takes only from an account with Premium. The test account, which has none, is
-  // refused before anything is approved. The Premium account, which owns the channel, publishes four posts there and one message in the
-  // discussion group. Each request has to carry exactly the blocks written here, and the harness reads every one back from Telegram itself.
+  // refused before anything is approved, in the direct messages of the channel, where it may write as a reader. The Premium account, which
+  // owns the channel, publishes four posts there and one message in the discussion group. Each request has to carry exactly the blocks
+  // written here, and the harness reads every one back from Telegram itself.
   // The rows of the section all run; what failed is judged at its end, so one run shows every way Telegram differs.
   receipt.stage = 'rich';
   const failures = [];
   const expect = (value, message) => { if (!value) failures.push(message); };
   speaker = accountId;
-  const lacking = receipt.rows.find(row => row.row === 'contract')?.premium === false;
-  if (lacking) {
-    const refused = await call('tg_send', { op: 'prepare', account: accountId, chat: channel.handle, content: tag + ' never sent', request_json: '{"kind":"rich","silent":true}' });
+  if (receipt.rows.find(row => row.row === 'contract')?.premium === false) {
+    if (directs === null) {
+      await tg.invoke(accountId, new Api.contacts.ResolveUsername({ username: channel.handle.slice(1) }));
+      const full = await tg.invoke(accountId, new Api.channels.GetFullChannel({ channel: toInputChannel(storage.entities.get(accountId, channel.id)) }));
+      const own = full.chats.find(c => c.className === 'Channel' && peerKey({ kind: 'channel', id: BigInt(String(c.id)) }) === channel.id);
+      check(own?.linkedMonoforumId !== undefined && own.linkedMonoforumId !== null, 'The test channel takes no direct messages.');
+      const directKey = peerKey({ kind: 'channel', id: BigInt(String(own.linkedMonoforumId)) });
+      directs = { id: directKey, numeric: directKey.slice(1) };
+    }
+    const refused = await call('tg_send', { op: 'prepare', account: accountId, chat: channel.handle, content: tag + ' never sent', request_json: '{"kind":"rich","direct":true,"silent":true}' });
     receipt.rows.push({ row: 'rich_without_premium', refused: refused.error, text: refused.text.replace(/\s+/g, ' ').slice(0, 300) });
-    expect(refused.error && refused.text.includes('Only an account with Telegram Premium posts a rich message'), 'rich_without_premium: an account without Premium was not refused.');
+    expect(refused.error && refused.text.includes('Only an account with Telegram Premium posts a rich message'), 'rich_without_premium: an account without Premium was not refused: ' + refused.text.slice(0, 300));
   }
   speaker = premiumId;
   await tg.invoke(premiumId, new Api.contacts.ResolveUsername({ username: channel.handle.slice(1) }));
@@ -1538,11 +1546,20 @@ try {
     await room(premiumId);
     const chat = where === 'group' ? discussion.id : channel.handle;
     const prepared = await ok('tg_send', { op: 'prepare', account: premiumId, chat, ...(content === null ? {} : { content }), request_json: JSON.stringify({ ...request, silent: true }) });
-    check(prepared.data.operation === 'prepare' && prepared.data.kind === 'rich' && prepared.data.approval_id, row + ': the preparation lacks the contract markers or its approval.');
+    check(prepared.data.operation === 'prepare' && prepared.data.kind === 'rich', row + ': the preparation lacks the contract markers.');
+    // A long message has a preview of several pages: the approval comes with the last of them, as a model reads them.
+    let preview = prepared.text;
+    let approval = prepared.data.approval_id;
+    for (let page = 1; !approval && page < (prepared.data.pages ?? 1); page++) {
+      const next = await ok('tg_send', { op: 'preview', request_json: JSON.stringify({ intent_id: prepared.data.intent_id, page, digest: prepared.data.digest }) });
+      preview += '\n' + next.text;
+      approval = next.data.approval_id;
+    }
+    check(approval, row + ': no approval after every page of the preview.');
     const to = prepared.text.split('\n').find(line => line.includes('To: ')) ?? '';
     check(to.includes('ID ' + (where === 'group' ? discussion.id : channel.id) + ')') && prepared.text.includes('Telegram ID ' + premium.tgUserId)
-      && ['Rich message: ', 'Message in rich Markdown', ...shows].every(text => prepared.text.includes(text)), row + ': the preview does not show the message and where it goes: ' + prepared.text.slice(0, 800));
-    console.log(JSON.stringify({ row, intent: prepared.data.intent_id, digest: prepared.data.digest, preview_bytes: Buffer.byteLength(prepared.text), authorization: consent.policy }));
+      && ['Rich message: ', 'Message in rich Markdown', ...shows].every(text => preview.includes(text)), row + ': the preview does not show the message and where it goes: ' + prepared.text.slice(0, 800));
+    console.log(JSON.stringify({ row, intent: prepared.data.intent_id, digest: prepared.data.digest, pages: prepared.data.pages, preview_bytes: Buffer.byteLength(preview), authorization: consent.policy }));
     save(journalPath, { sha, marker, row, intent_id: prepared.data.intent_id });
     const target = where === 'group' ? discussion.numeric : channel.id.slice(1);
     let carried = null;
@@ -1553,7 +1570,7 @@ try {
       if (exact) carried = r.richMessage;
       return exact;
     });
-    const done = await call('tg_confirm', { approval_id: prepared.data.approval_id });
+    const done = await call('tg_confirm', { approval_id: approval });
     permitted = null;
     unlinkSync(journalPath);
     const id = done.data.message_id ?? null;
@@ -1603,7 +1620,7 @@ try {
   const filler = 'Each paragraph of this post repeats plain words so the message grows long without saying anything new. ';
   const long = ['# Long rich message ' + marker, '', ...Array.from({ length: 40 }, (_, index) => 'Paragraph ' + (index + 1) + '. ' + filler.repeat(4).trim() + '\n'),
     ...Array.from({ length: 200 }, (_, index) => '- item ' + (index + 1))].join('\n');
-  await richRow('rich_long', 'channel', long, { kind: 'rich' }, ['Heading1', ...Array(40).fill('Paragraph'), 'List'], rich => rich.blocks[41].items.length === 200, [], [marker, '- item 200']);
+  await richRow('rich_long', 'channel', long, { kind: 'rich' }, ['Heading1', ...Array(40).fill('Paragraph'), 'List'], rich => rich.blocks[41].items.length === 200, ['- item 200'], [marker, '- item 200']);
 
   await richRow('rich_group', 'group', '## In the group ' + marker + '\n\n- one\n- two', { kind: 'rich' }, ['Heading2', 'List'], () => true, [], [marker, '- two']);
 

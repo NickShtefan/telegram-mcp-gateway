@@ -61,7 +61,7 @@ export interface ListItem {
 }
 
 export interface Cell {
-  /** null: an invisible cell. */
+  /** null: an empty cell. Telegram keeps it as an empty text, so the two compare equal. */
   text: Inline[] | null;
   header: boolean;
   align: Align;
@@ -191,7 +191,7 @@ function mapBlockTexts(block: Block, map: (text: Inline[]) => Inline[]): Block {
     case 'quote': return { ...block, blocks: blocks(block.blocks), credit: map(block.credit) };
     case 'pullquote': return { ...block, text: map(block.text), credit: map(block.credit) };
     case 'details': return { ...block, title: map(block.title), blocks: blocks(block.blocks) };
-    case 'table': return { ...block, caption: map(block.caption), rows: block.rows.map(row => row.map(cell => ({ ...cell, text: cell.text === null ? null : map(cell.text) }))) };
+    case 'table': return { ...block, caption: map(block.caption), rows: block.rows.map(row => row.map(cell => ({ ...cell, text: map(cell.text ?? []) }))) };
     case 'media': return { ...block, caption: map(block.caption), credit: map(block.credit), ...(block.items ? { items: blocks(block.items) } : {}) };
     case 'buttons': return { ...block, labels: block.labels.map(map) };
     case 'other': return { ...block, text: map(block.text), blocks: blocks(block.blocks) };
@@ -199,7 +199,7 @@ function mapBlockTexts(block: Block, map: (text: Inline[]) => Inline[]): Block {
   }
 }
 
-/** The blocks of a document as they are compared: canonical texts, without what Telegram detected by itself. */
+/** The blocks of a document as they are compared: canonical texts, without what Telegram detected by itself, an empty cell as an empty text. */
 export function comparable(blocks: Block[]): Block[] {
   return blocks.map(block => mapBlockTexts(block, withoutDetected));
 }
@@ -399,19 +399,24 @@ function wirePiece(piece: Inline, users: InputUserOf): Api.TypeRichText {
   }
 }
 
-/** Label Telegram shows for item `value` of a numbered list, as TDLib writes it. */
-export function listLabel(value: number, type: ListType): string {
-  if (type === '1') return `${value}.`;
+/** Number of item `value` of a numbered list as Telegram stores it ("3", "c", "iii"): readers see a dot after it. */
+export function listNumber(value: number, type: ListType): string {
+  if (type === '1') return String(value);
   if (type === 'a' || type === 'A') {
     let label = '';
     for (let n = value; n > 0; n = Math.floor((n - 1) / 26)) label = String.fromCharCode(97 + ((n - 1) % 26)) + label;
-    return `${type === 'A' ? label.toUpperCase() : label}.`;
+    return type === 'A' ? label.toUpperCase() : label;
   }
   const numerals: Array<[number, string]> = [[1000, 'M'], [900, 'CM'], [500, 'D'], [400, 'CD'], [100, 'C'], [90, 'XC'], [50, 'L'], [40, 'XL'], [10, 'X'], [9, 'IX'], [5, 'V'], [4, 'IV'], [1, 'I']];
   let label = '';
   let n = value;
   for (const [amount, numeral] of numerals) while (n >= amount) { label += numeral; n -= amount; }
-  return `${type === 'i' ? label.toLowerCase() : label}.`;
+  return type === 'i' ? label.toLowerCase() : label;
+}
+
+/** Label readers see for item `value` of a numbered list: its number and a dot. */
+export function listLabel(value: number, type: ListType): string {
+  return `${listNumber(value, type)}.`;
 }
 
 function wireBlocks(blocks: Block[], users: InputUserOf): Api.TypePageBlock[] {
@@ -438,7 +443,7 @@ function wireBlock(block: Block, users: InputUserOf): Api.TypePageBlock {
           checkbox: item.checked !== undefined || undefined, checked: item.checked === true || undefined, blocks: wireBlocks(item.blocks, users) })) });
       }
       return new Api.PageBlockOrderedList({ start: 0, items: block.items.map((item, index) => new Api.PageListOrderedItemBlocks({
-        checkbox: item.checked !== undefined || undefined, checked: item.checked === true || undefined, num: listLabel(block.start + index, block.ordered!),
+        checkbox: item.checked !== undefined || undefined, checked: item.checked === true || undefined, num: listNumber(block.start + index, block.ordered!),
         blocks: wireBlocks(item.blocks, users), value: block.start + index, type: block.ordered! })) });
     case 'quote': return new Api.PageBlockBlockquoteBlocks({ collapsed: block.collapsed || undefined, blocks: wireBlocks(block.blocks, users), caption: text(block.credit) });
     case 'pullquote': return new Api.PageBlockPullquote({ text: text(block.text), caption: text(block.credit) });
@@ -561,8 +566,8 @@ function readBlock(raw: unknown): Block {
       const first = items[0]?.value;
       const start = typeof first === 'number' ? first : typeof node.start === 'number' && node.start > 0 ? node.start : 1;
       return { t: 'list', ordered, start, items: items.map((item, index) => {
-        // A label that is not the number the item counts to is kept: it is what readers see.
-        const label = typeof item.num === 'string' && item.num !== listLabel(start + index, ordered) ? { label: item.num } : {};
+        // Telegram stores the number without its dot. A label that is not the number the item counts to is kept: it is what readers see.
+        const label = typeof item.num === 'string' && ![listNumber(start + index, ordered), listLabel(start + index, ordered)].includes(item.num) ? { label: item.num } : {};
         return { blocks: itemBlocks(item), ...(item.checkbox ? { checked: item.checked === true } : {}), ...label };
       }) };
     }

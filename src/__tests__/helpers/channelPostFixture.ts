@@ -105,6 +105,15 @@ function automaticFixtureCard(message: string, entities: Api.TypeMessageEntity[]
   return url ? fixtureCard(url) : new Api.MessageMediaEmpty();
 }
 gw.tg.on('messages.GetWebPagePreview', req => ({ media: automaticFixtureCard(req.message, req.entities) }));
+/** Blocks of a rich message as Telegram stores them: a table cell sent without text comes back with an empty text, as the live channel showed. */
+function storedBlocks<T>(node: T): T {
+  if (Array.isArray(node)) return node.map(storedBlocks) as T;
+  if (!node || typeof node !== 'object' || !('className' in node)) return node;
+  const copy = Object.create(Object.getPrototypeOf(node)) as Record<string, unknown>;
+  for (const [key, value] of Object.entries(node)) copy[key] = key === 'className' ? value : storedBlocks(value);
+  if (copy.className === 'PageTableCell' && copy.text === undefined) copy.text = new Api.TextEmpty();
+  return copy as T;
+}
 /**
  * The reply header Telegram stores for a request. A quote comes back only when the answered post holds the quoted words at the place
  * the request names: Telegram refuses any other quote.
@@ -153,8 +162,8 @@ gw.tg.on('messages.SendMessage', req => {
     return { className: 'Updates', updates: [{ className: 'UpdateMessageID', id, randomId: req.randomId }, { className: 'UpdateNewChannelMessage', message: stored }] };
   }
   const id = 42 + posts.size + scheduled.size;
-  // A rich message comes back with the blocks it was sent with.
-  const rich = req.richMessage ? { richMessage: new Api.RichMessage({ rtl: req.richMessage.rtl, blocks: req.richMessage.blocks, photos: [], documents: [] }) } : {};
+  // A rich message comes back with the blocks it was sent with, as Telegram stores them: a cell without text holds an empty text.
+  const rich = req.richMessage ? { richMessage: new Api.RichMessage({ rtl: req.richMessage.rtl, blocks: storedBlocks(req.richMessage.blocks), photos: [], documents: [] }) } : {};
   const stored = rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities, silent: req.silent, ...rich,
     ...replyHeader(req.replyTo),
     ...(req.scheduleDate ? { date: req.scheduleDate } : {}) });

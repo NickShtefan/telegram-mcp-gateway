@@ -174,7 +174,7 @@ describe('rich messages on the wire', () => {
     expect(ordered.start).toBe(0);
     expect(ordered.items.map(item => [item.className, (item as Api.PageListOrderedItemBlocks).num, (item as Api.PageListOrderedItemBlocks).value,
       (item as Api.PageListOrderedItemBlocks).type, (item as Api.PageListOrderedItemBlocks).checkbox ?? false, (item as Api.PageListOrderedItemBlocks).checked ?? false]))
-      .toEqual([['PageListOrderedItemBlocks', '3.', 3, '1', false, false], ['PageListOrderedItemBlocks', '4.', 4, '1', true, true]]);
+      .toEqual([['PageListOrderedItemBlocks', '3', 3, '1', false, false], ['PageListOrderedItemBlocks', '4', 4, '1', true, true]]);
     const pieces = ((wire.blocks[2] as Api.PageBlockParagraph).text as Api.TextConcat).texts;
     expect(pieces[0]).toMatchObject({ className: 'TextUrl', url: '#%D1%8F%D1%89%D0%B8%D0%BA' });
     expect(pieces[2]).toMatchObject({ className: 'TextMentionName' });
@@ -199,6 +199,26 @@ describe('rich messages on the wire', () => {
     expect(richDifferences(doc, null)).toEqual(['rich_content']);
     expect(readRich(echoed(doc, { part: true }))!.part).toBe(true);
     expect(readRich({ className: 'Other' })).toBeNull();
+  });
+
+  it('takes the forms the live channel stored for what it was sent as the same document', () => {
+    // Telegram stores a list number without its dot, a cell without text as an empty text, and wraps a hashtag it detects.
+    const doc = richDocument({ blocks: [{ type: 'list', ordered: 'a', start: 2, items: ['x', 'y'] }, { type: 'table', rows: [['a', null]] },
+      { type: 'paragraph', text: 'see #release' }] });
+    const item = (num: string, value: number, text: string) => new Api.PageListOrderedItemBlocks({ num, value, type: 'a',
+      blocks: [new Api.PageBlockParagraph({ text: new Api.TextPlain({ text }) })] });
+    const stored = (first: string) => new Api.RichMessage({ photos: [], documents: [], blocks: [
+      new Api.PageBlockOrderedList({ start: 0, items: [item(first, 2, 'x'), item('c', 3, 'y')] }),
+      new Api.PageBlockTable({ title: new Api.TextEmpty(), rows: [new Api.PageTableRow({ cells: [
+        new Api.PageTableCell({ valignMiddle: true, text: new Api.TextPlain({ text: 'a' }) }), new Api.PageTableCell({ valignMiddle: true, text: new Api.TextEmpty() })] })] }),
+      new Api.PageBlockParagraph({ text: new Api.TextConcat({ texts: [new Api.TextPlain({ text: 'see ' }), new Api.TextHashtag({ text: new Api.TextPlain({ text: '#release' }) })] }) }),
+    ] });
+    expect(richDifferences(doc, readRich(stored('b'))!.doc)).toEqual([]);
+    expect(richDifferences(doc, readRich(stored('b.'))!.doc)).toEqual([]);
+    // A label that is not the number is what readers see: it is kept, and it differs.
+    const labelled = readRich(stored('*'))!.doc;
+    expect(richDifferences(doc, labelled)).toEqual(['rich_content']);
+    expect(renderRich(labelled, true)).toContain('::: json');
   });
 
   it('reads the forms Telegram may return and shows what this build does not author', () => {
