@@ -1250,8 +1250,9 @@ try {
     const media = (await groupMessage(id))?.media;
     if (media?.className !== 'MessageMediaToDo') return null;
     const completions = media.completions ?? [];
+    // The account writes in the group it owns as an anonymous admin: Telegram then names the group as the one who marked an item.
     return { title: media.todo.title.text, items: media.todo.list.map(item => item.id + ':' + item.title.text), done: completions.map(c => c.id).sort((a, b) => a - b),
-      by_owner: completions.every(c => peerKeyOfPeer(c.completedBy) === owner), others_can_mark: media.todo.othersCanComplete === true, others_can_add: media.todo.othersCanAppend === true };
+      by_owner: completions.every(c => [owner, discussion.id].includes(peerKeyOfPeer(c.completedBy))), others_can_mark: media.todo.othersCanComplete === true, others_can_add: media.todo.othersCanAppend === true };
   };
   const title = tag + ' checklist';
   const items = ['First step', 'Second step', 'Third step'];
