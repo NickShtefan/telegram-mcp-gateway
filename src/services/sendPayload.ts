@@ -9,7 +9,7 @@ import { sha256Hex } from '../core/crypto.js';
 import { GatewayError } from '../core/errors.js';
 import { cardPositions, type Position, type Size } from './webPreview.js';
 import type { Span } from './postEntities.js';
-import type { RichDoc } from './richMessage.js';
+import { withFiles, type RichDoc } from './richMessage.js';
 
 export const SEND_CONTRACT = 1;
 /** Approval kind of a structured send. Its payload carries identifiers only, never content. */
@@ -502,7 +502,8 @@ function checkRich(request: PrepareRequest): PrepareRequest {
     .find(key => request[key] !== undefined);
   if (stray) {
     invalid(`request_json.${stray} does not apply to "kind":"rich". ${stray === 'format' || stray === 'entities' ? 'A rich message is written in its own Markdown in content, or as request_json rich.blocks.'
-      : stray === 'link_preview' || stray === 'preview_size' || stray === 'preview_position' ? 'A rich message carries no link card.' : 'This build sends rich messages without files.'}`);
+      : stray === 'link_preview' || stray === 'preview_size' || stray === 'preview_position' ? 'A rich message carries no link card.'
+        : 'A rich message names its files in its blocks: ![caption](as_...) on a line of its own, or {"type":"media","media":"as_..."} in rich.blocks.'}`);
   }
   return request;
 }
@@ -975,8 +976,16 @@ export interface LocationSpec {
   heading: number | null;
   proximity_radius: number | null;
 }
-/** A rich message: its document as it is sent. It has no text and no entities of a classic message. */
-export interface RichPlan extends Omit<TextPlan, 'kind' | 'link_preview'> { kind: 'rich'; rich: RichDoc }
+/**
+ * A rich message: its document as it is sent. It has no text and no entities of a classic message. `files` are the files its blocks
+ * name, in the order of their blocks, each as approved: the key is present only when the message has files.
+ */
+export interface RichPlan extends Omit<TextPlan, 'kind' | 'link_preview'> { kind: 'rich'; rich: RichDoc; files?: MediaSpec[] }
+
+/** A rich document with each of its files named by its content instead of the handle it was staged under. */
+export function richContent(doc: RichDoc, files: ReadonlyArray<{ sha256: string }>): RichDoc {
+  return { ...doc, blocks: withFiles(doc.blocks, (block, index) => ({ ...block, media: `sha256:${files[index]?.sha256 ?? ''}` })) };
+}
 
 /** One message without text of its own: its content is the poll, checklist, contact, location or dice. */
 type SpecialBase = Omit<TextPlan, 'kind' | 'link_preview'>;
@@ -1071,6 +1080,7 @@ export function planAttachments(plan: SendPlan): MediaSpec[] {
   if (plan.kind === 'media') return withCompanions(plan.media);
   if (plan.kind === 'album') return plan.items.flatMap(item => withCompanions(item.media));
   if (plan.kind === 'poll') return [plan.poll.media, plan.poll.solution_media, ...(plan.poll.answer_media ?? [])].filter((file): file is MediaSpec => !!file);
+  if (plan.kind === 'rich') return plan.files ?? [];
   return [];
 }
 
@@ -1107,6 +1117,7 @@ function planContent(plan: SendPlan): unknown {
   if (plan.kind === 'media') return { ...plan, media: content(plan.media) };
   if (plan.kind === 'album') return { ...plan, items: plan.items.map(item => ({ ...item, media: content(item.media) })) };
   if (plan.kind === 'parts') return { ...plan, parts: plan.parts.map(planContent) };
+  if (plan.kind === 'rich' && plan.files) return { ...plan, rich: richContent(plan.rich, plan.files), files: plan.files.map(content) };
   return plan;
 }
 
@@ -1134,8 +1145,10 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
   album?: Array<{ file: StagedFile; text: string; entities: Span[] }>;
   /** The poll, checklist, contact, location or dice in its approved form: two spellings of one message are one request. */
   special?: PollSpec | ChecklistSpec | ContactSpec | LocationSpec | string;
-  /** The document of a rich message: Markdown and JSON that compile to one document are one request. */
+  /** The document of a rich message: Markdown and JSON that compile to one document are one request. Its files are named by their content. */
   rich?: RichDoc;
+  /** The staged files of a rich message by content, in the order of their blocks. */
+  richFiles?: StagedFile[];
   /** The source chat by its numeric key and the messages in the order of that chat. */
   forward?: { source: string; ids: number[]; copy: boolean; drop_captions: boolean };
   /** The chat of the answered message by its canonical key, when it is another chat than the destination. */
@@ -1167,8 +1180,8 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
     special: input.special,
     // Present only for a forward, for the same reason.
     forward: input.forward,
-    // Present only for a rich message, for the same reason.
-    rich: input.rich,
+    // Present only for a rich message, for the same reason, and its files only when it has some.
+    rich: input.rich, rich_files: input.richFiles?.length ? input.richFiles : undefined,
     album: !r.album ? null : { caption_above: r.caption_above === true, items: r.album.map((item, index) => {
       const staged = input.album?.[index];
       return { sha256: staged?.file.sha256 ?? null, bytes: staged?.file.bytes ?? null, text: staged?.text ?? '', entities: staged?.entities ?? [], as: item.as ?? null,

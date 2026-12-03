@@ -1,12 +1,13 @@
 /**
  * The two ways a model writes a rich message, and the one way the gateway shows it.
  *
- * Markdown: headings, paragraphs, lists with checkboxes and nesting, quotes, fenced code, $$ formulas $$, dividers, {#anchors} and
- * pipe tables, plus short directives for what Markdown has no syntax for:
+ * Markdown: headings, paragraphs, lists with checkboxes and nesting, quotes, fenced code, $$ formulas $$, dividers, {#anchors},
+ * pipe tables and files on lines of their own, ![caption](as_... "credit"), plus short directives for what Markdown has no syntax for:
  *
  *   ::: details open | Title        ::: quote collapsed | Credit     ::: pullquote | Credit
  *   ::: footer                      ::: table bordered striped compact | Caption
- *   ::: json                        (exact blocks as JSON, the same form as request_json rich.blocks)
+ *   ::: collage | Caption           ::: slideshow | Caption          (files on lines of their own inside)
+ *   ::: json                        (exact blocks as JSON, the same form as request_json rich.blocks; a map is written here)
  *
  * Each directive ends at a line holding only ":::". JSON: blocks with a "type", whose texts are inline Markdown strings.
  *
@@ -14,8 +15,8 @@
  * and checks that each rendered block reads back as the same block: a block Markdown cannot express is shown as ::: json.
  */
 import { GatewayError } from '../core/errors.js';
-import { addressAt, ANCHOR_NAME, charBefore, markdownInline, MarkupError, PATH_CHAR, PUNCTUATION, WORD, type AddressMemo } from './sendMarkup.js';
-import { canonicalText, comparable, inlineOf, listLabel, MAX_BLOCK_NESTING, MAX_ROMAN, plainText, RICH_VERSION, stableJson, type Align, type Block, type Cell, type Inline, type ListItem, type ListType, type RichDoc, type VAlign } from './richMessage.js';
+import { addressAt, ANCHOR_NAME, charBefore, fileLine, markdownInline, MarkupError, PATH_CHAR, PUNCTUATION, WORD, type AddressMemo } from './sendMarkup.js';
+import { ASSET_ID, canonicalText, comparable, inlineOf, listLabel, MAP_RATIO_MAX, MAP_SIDES_MAX, MAP_ZOOM_MAX, MAX_BLOCK_NESTING, MAX_ROMAN, plainText, RICH_FILE_KINDS, RICH_VERSION, stableJson, type Align, type Block, type Cell, type FileBlock, type GalleryLayout, type Inline, type ListItem, type ListType, type RichDoc, type RichFileKind, type VAlign } from './richMessage.js';
 
 const invalid = (message: string): never => { throw new GatewayError('INVALID_ARGUMENT', message); };
 
@@ -78,6 +79,8 @@ class Parser {
       }
       const anchor = ANCHOR_LINE.exec(line.text);
       if (anchor) { out.push({ t: 'anchor', name: anchor[1]! }); n++; continue; }
+      const file = this.file(line);
+      if (file) { out.push(file); n++; continue; }
       // A paragraph runs to a blank line or to a line that starts another block.
       const body: Line[] = [];
       while (n < lines.length && lines[n]!.text.trim() !== '' && (body.length === 0 || !this.interrupts(lines, n))) {
@@ -95,7 +98,15 @@ class Parser {
   private interrupts(lines: Line[], n: number): boolean {
     const text = lines[n]!.text;
     return FENCE.test(text) || mathLine(text) !== null || MATH_FENCE.test(text) || DIRECTIVE.test(text) || /^ {0,3}>/.test(text) || /^ {0,3}#{1,6}(?:[ \t]|$)/.test(text)
-      || DIVIDER.test(text) || ANCHOR_LINE.test(text) || /^ {0,3}(?:[-*+]|1[.)])[ \t]+\S/.test(text) || this.tableAt(lines, n);
+      || DIVIDER.test(text) || ANCHOR_LINE.test(text) || /^ {0,3}(?:[-*+]|1[.)])[ \t]+\S/.test(text) || this.tableAt(lines, n) || (FILE_START.test(text) && fileLine(text) !== null);
+  }
+
+  /** A line that is one staged file: ![caption](as_...), with a credit in quotes after the ID if it has one. */
+  private file(line: Line): FileBlock | null {
+    const found = FILE_START.test(line.text) ? fileLine(line.text) : null;
+    if (!found) return null;
+    const words = ([from, to]: [number, number]): Inline[] => (to > from ? this.inline([{ text: line.text.slice(from, to), at: line.at + from }]) : []);
+    return { t: 'file', media: found.asset, as: null, caption: words(found.caption), credit: found.credit ? words(found.credit) : [], spoiler: false };
   }
 
   private fence(lines: Line[], n: number): { blocks: Block[]; next: number } | null {
@@ -182,6 +193,14 @@ class Parser {
         const table = blocks[0] as Extract<Block, { t: 'table' }>;
         return { blocks: [{ ...table, caption: words(), bordered: flags.includes('bordered'), striped: flags.includes('striped'), compact: flags.includes('compact') }], next };
       }
+      case 'collage': case 'slideshow': {
+        allow([]);
+        const items = this.blocks(inner);
+        if (items.length === 0 || items.some(item => item.t !== 'file')) {
+          this.fail(`::: ${name} holds files only, each ![caption](as_...) on a line of its own, or {"type":"media",...} in ::: json.`, line.at);
+        }
+        return { blocks: [{ t: 'gallery', layout: name as GalleryLayout, items, caption: words(), credit: [] }], next };
+      }
       case 'json': {
         allow([]);
         let value: unknown;
@@ -195,7 +214,7 @@ class Parser {
         }
       }
       default:
-        return this.fail(`Unknown directive ::: ${name}. Known: details, quote, pullquote, footer, table, json.`, line.at);
+        return this.fail(`Unknown directive ::: ${name}. Known: details, quote, pullquote, footer, table, collage, slideshow, json.`, line.at);
     }
   }
 
@@ -307,6 +326,8 @@ const MATH_FENCE = /^ {0,3}\$\$[ \t]*$/;
 const DIRECTIVE = /^ {0,3}:{3,}[ \t]*([A-Za-z][\w-]*)(.*)$/;
 const DIVIDER = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
 const ANCHOR_LINE = /^ {0,3}\{#([\p{L}\p{N}_-]{1,64})\}[ \t]*$/u;
+/** How a line that may be a file starts: the line is a file only when all of it is one, which fileLine finds out. */
+const FILE_START = /^[ \t]*!\[/;
 /** A list item: indentation, marker, the spaces after it and its text. */
 const ITEM = /^( {0,3})([-*+]|\d{1,9}[.)])(?:([ \t]+)(?=\S)|[ \t]*$)/;
 const DELIMITER_ROW = /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
@@ -449,7 +470,8 @@ function shows(text: Inline[]): boolean {
 const BLOCK_KEYS: Record<string, string[]> = {
   heading: ['level', 'text'], paragraph: ['text'], code: ['text', 'language'], math: ['source'], footer: ['text'], divider: [], anchor: ['name'],
   list: ['ordered', 'start', 'items'], quote: ['blocks', 'credit', 'collapsed'], pullquote: ['text', 'credit'], details: ['title', 'open', 'blocks'],
-  table: ['caption', 'bordered', 'striped', 'compact', 'rows'],
+  table: ['caption', 'bordered', 'striped', 'compact', 'rows'], media: ['media', 'as', 'caption', 'credit', 'spoiler'],
+  collage: ['items', 'caption', 'credit'], slideshow: ['items', 'caption', 'credit'], map: ['lat', 'lon', 'zoom', 'width', 'height', 'caption', 'credit'],
 };
 
 /** Blocks of a JSON array. Inside a quote, details or a list item it may be empty, as `>` alone is in Markdown; elsewhere it is not. */
@@ -510,6 +532,32 @@ function jsonBlock(value: unknown, path: string, depth: number): Block {
     case 'quote': return { t: 'quote', blocks: blockList(block.blocks, `${path}.blocks`, depth), credit: words(block.credit, `${path}.credit`, true), collapsed: flag(block.collapsed, `${path}.collapsed`) };
     case 'pullquote': return { t: 'pullquote', text: needWords(block.text, `${path}.text`), credit: words(block.credit, `${path}.credit`, true) };
     case 'details': return { t: 'details', title: needWords(block.title, `${path}.title`), open: flag(block.open, `${path}.open`), blocks: blockList(block.blocks, `${path}.blocks`, depth) };
+    case 'media': {
+      const media = string(block.media, `${path}.media`);
+      if (!ASSET_ID.test(media)) invalid(`${path}.media is the ID of a staged file, such as as_1a2b3c4d5e6f, printed by tg-mcp upload.`);
+      const as = block.as === undefined ? null : typeof block.as === 'string' && (RICH_FILE_KINDS as readonly string[]).includes(block.as) ? block.as as RichFileKind
+        : invalid(`${path}.as is one of ${RICH_FILE_KINDS.join(', ')}; without it the file is shown as what it holds.`);
+      return { t: 'file', media, as, caption: words(block.caption, `${path}.caption`, true), credit: words(block.credit, `${path}.credit`, true), spoiler: flag(block.spoiler, `${path}.spoiler`) };
+    }
+    case 'collage': case 'slideshow': {
+      if (!Array.isArray(block.items) || block.items.length === 0) invalid(`${path}.items is an array of at least one file: {"type":"media","media":"as_..."}.`);
+      const items = blockList(block.items, `${path}.items`, depth);
+      const stray = items.findIndex(item => item.t !== 'file');
+      if (stray >= 0) invalid(`${path}.items.${stray} is a file: {"type":"media","media":"as_..."}. A ${type} holds files only.`);
+      return { t: 'gallery', layout: type, items, caption: words(block.caption, `${path}.caption`, true), credit: words(block.credit, `${path}.credit`, true) };
+    }
+    case 'map': {
+      const degrees = (value: unknown, key: string, limit: number): number => (typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= limit ? value
+        : invalid(`${path}.${key} is a number of degrees from -${limit} to ${limit}.`));
+      const lat = degrees(block.lat, 'lat', 90);
+      const lon = degrees(block.lon, 'lon', 180);
+      const width = integer(block.width, `${path}.width`, 1, MAP_SIDES_MAX, 600);
+      const height = integer(block.height, `${path}.height`, 1, MAP_SIDES_MAX, 300);
+      if (width + height > MAP_SIDES_MAX) invalid(`${path}: width and height are ${MAP_SIDES_MAX} pixels together at most.`);
+      if (width > height * MAP_RATIO_MAX || height > width * MAP_RATIO_MAX) invalid(`${path}: the longer side of a map is at most ${MAP_RATIO_MAX} times the shorter one.`);
+      return { t: 'map', lat, lon, zoom: integer(block.zoom, `${path}.zoom`, 0, MAP_ZOOM_MAX, 15), width, height,
+        caption: words(block.caption, `${path}.caption`, true), credit: words(block.credit, `${path}.credit`, true) };
+    }
     default: {
       if (!Array.isArray(block.rows) || block.rows.length === 0) invalid(`${path}.rows is an array of at least one row.`);
       const rows = (block.rows as unknown[]).map((row, r) => {
@@ -735,6 +783,12 @@ export function blockJson(block: Block): Json {
         // A cell without options is written as its words, or as null when it is empty.
         return Object.keys(options).length ? { text, ...options } : text;
       })) };
+    case 'file': return { type: 'media', media: block.media, ...(block.as ? { as: block.as } : {}), ...(block.caption.length ? { caption: words(block.caption) } : {}),
+      ...(block.credit.length ? { credit: words(block.credit) } : {}), ...(block.spoiler ? { spoiler: true } : {}) };
+    case 'gallery': return { type: block.layout, items: block.items.map(blockJson), ...(block.caption.length ? { caption: words(block.caption) } : {}),
+      ...(block.credit.length ? { credit: words(block.credit) } : {}) };
+    case 'map': return { type: 'map', lat: block.lat, lon: block.lon, zoom: block.zoom, width: block.width, height: block.height,
+      ...(block.caption.length ? { caption: words(block.caption) } : {}), ...(block.credit.length ? { credit: words(block.credit) } : {}) };
     default: return { type: block.t };
   }
 }
@@ -769,7 +823,7 @@ interface Leaves { written: Map<Block, string>; markdown: boolean; unverified: b
 type Check = boolean | Leaves;
 
 /** Blocks that hold blocks: when one of them cannot be written whole, it is written around its leaves, each checked by itself. */
-const CONTAINERS = new Set<Block['t']>(['list', 'quote', 'details']);
+const CONTAINERS = new Set<Block['t']>(['list', 'quote', 'details', 'gallery']);
 
 /** Lists written around their leaves, with the length of the JSON their leaves are shown in: the list of their kind after them may be shown as Markdown instead of them. */
 const aroundLeaves = new WeakMap<Block, number>();
@@ -777,9 +831,14 @@ const aroundLeaves = new WeakMap<Block, number>();
 /** How many times a reading has shown JSON that does not read back as its block. */
 let unverifiedJson = 0;
 
-/** Whether Markdown can state a block of this kind at all: a list numbered with letters or Roman numerals has no Markdown form. */
+/**
+ * Whether Markdown can state a block of this kind at all: a list numbered with letters or Roman numerals has no Markdown form, nor
+ * has a file with a presentation of its own or behind a spoiler, a collage or slideshow with a credit, or a map.
+ */
 function statable(block: Block): boolean {
-  return block.t !== 'list' || listKind(block) !== null;
+  if (block.t === 'file') return block.as === null && !block.spoiler;
+  if (block.t === 'gallery') return block.credit.length === 0;
+  return block.t !== 'map' && (block.t !== 'list' || listKind(block) !== null);
 }
 
 /** Blocks as rich Markdown, each checked as `check` says. */
@@ -893,13 +952,55 @@ function markdownOf(block: Block, reading: boolean, check: Check = false, second
       const wrapped = flags || block.caption.length;
       return columns === 0 ? '' : wrapped ? `::: table${flags ? ` ${flags}` : ''}${block.caption.length ? ` | ${renderInline(block.caption)}` : ''}\n${lines.join('\n')}\n:::` : lines.join('\n');
     }
-    case 'media': {
-      // With a credit in parentheses after the caption, parentheses in either are escaped, so that it is clear where each ends.
-      const credited = block.credit.length > 0;
-      return `[${block.what}${block.caption.length ? `: ${wordsOf(block.caption, credited)}` : ''}${credited ? ` (${wordsOf(block.credit, true)})` : ''}]${block.items?.length ? `\n${inner(block.items)}` : ''}`;
+    case 'media': return `${shownMedia(block.what, block.caption, block.credit)}${block.items?.length ? `\n${inner(block.items)}` : ''}`;
+    case 'gallery':
+      // A gallery a message holds is shown by what it is, with its files inside; a gallery of staged files is written as it is sent.
+      if (reading && containsReadOnly(block)) return `${shownMedia(block.layout, block.caption, block.credit)}\n${inner(block.items)}`;
+      return `::: ${block.layout}${block.caption.length ? ` | ${renderInline(block.caption)}` : ''}\n${inner(block.items)}\n:::`;
+    case 'map': return shownMedia(`map: ${block.lat.toFixed(6)}, ${block.lon.toFixed(6)}, zoom ${block.zoom}, ${block.width}x${block.height}`, block.caption, block.credit);
+    case 'file': {
+      // A file a message holds is shown by what it is: only a staged file is sent.
+      if (!ASSET_ID.test(block.media)) return shownMedia(`${block.spoiler ? 'hidden ' : ''}${FILE_WORDS[block.as ?? 'document']}`, block.caption, block.credit);
+      // The credit is written in quotes. Its parentheses are escaped unless they pair up: one left open, or a closing one alone, would
+      // take the place of the parenthesis that closes the file.
+      const plain = block.credit.length ? renderInline(block.credit, '"', '"') : '';
+      const credit = plain === '' ? '' : ` "${paired(plain) ? plain : withParens(() => renderInline(block.credit, '"', '"'))}"`;
+      return `![${renderInline(block.caption, '[', ']')}](${block.media}${credit})`;
     }
     case 'buttons': return `[buttons: ${block.labels.map(label => wordsOf(label)).join(' | ')}]`;
     case 'other': return [`[${block.what}]${block.text.length ? ` ${wordsOf(block.text)}` : ''}`, ...(block.blocks.length ? [inner(block.blocks)] : [])].join('\n');
+  }
+}
+
+/** What a reading calls a file of each presentation. */
+const FILE_WORDS: Record<RichFileKind, string> = { photo: 'photo', video: 'video', animation: 'GIF', audio: 'audio', voice: 'voice message', document: 'file' };
+
+/** Media a reading shows by what it is, with its caption and its credit: `[photo: caption (credit)]`. */
+function shownMedia(what: string, caption: Inline[], credit: Inline[]): string {
+  // With a credit in parentheses after the caption, parentheses in either are escaped, so that it is clear where each ends.
+  const credited = credit.length > 0;
+  return `[${what}${caption.length ? `: ${wordsOf(caption, credited)}` : ''}${credited ? ` (${wordsOf(credit, true)})` : ''}]`;
+}
+
+/** Whether every parenthesis of written words that is not escaped closes or is closed by another. */
+function paired(written: string): boolean {
+  let open = 0;
+  for (let i = 0; i < written.length; i++) {
+    if (written[i] === '\\') i++;
+    else if (written[i] === '(') open++;
+    else if (written[i] === ')' && --open < 0) return false;
+  }
+  return open === 0;
+}
+
+/** Words written with their parentheses escaped. */
+function withParens(render: () => string): string {
+  const was = parens;
+  parens = true;
+  try {
+    return render();
+  } finally {
+    parens = was;
   }
 }
 
@@ -1034,6 +1135,9 @@ function containsReadOnly(block: Block): boolean {
     case 'pullquote': found = text(block.text) || text(block.credit); break;
     case 'details': found = text(block.title) || block.blocks.some(containsReadOnly); break;
     case 'table': found = text(block.caption) || block.rows.some(row => row.some(cell => cell.text !== null && text(cell.text))); break;
+    case 'file': found = !ASSET_ID.test(block.media) || text(block.caption) || text(block.credit); break;
+    case 'gallery': found = text(block.caption) || text(block.credit) || block.items.some(containsReadOnly); break;
+    case 'map': found = text(block.caption) || text(block.credit); break;
     default: found = block.t === 'media' || block.t === 'buttons' || block.t === 'other';
   }
   readOnly.set(block, found);

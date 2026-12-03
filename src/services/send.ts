@@ -28,7 +28,7 @@ import { quoteDifferences, quoteHint, sourceDigest } from './sendQuote.js';
 import { discussionRoot } from './comments.js';
 import type { DirectService } from './direct.js';
 import { answeredDigest, protectedAnswer, sameChecklistItem, samePollOption } from './sendRoute.js';
-import { inputRichMessage, readRich, RICH_VERSION, richDifferences, richHint, stableJson, richLimitProblem, richLimits, richStats, type RichLimits } from './richMessage.js';
+import { inputRichMessage, readRich, RICH_VERSION, richDifferences, richHint, stableJson, richLimitProblem, richLimits, richStats, withFiles, type HeldRichFile, type RichFileKind, type RichLimits } from './richMessage.js';
 import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, type DirectRoute, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
 import { assertOpens, checkSpecial, listedDice, pollFilePlaces, pollFileProblem, specialDifferences, specialHint, specialMedia, storedId, uploadTimeProblem, type PollFileIds, type PollFiles, type SpecialLimits } from './sendSpecial.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
@@ -310,7 +310,7 @@ function itemPlan(plan: AlbumPlan, index: number): MediaPlan {
  * What the gateway journals on a step before its message is sent, besides the progress of the upload: the photos and documents
  * Telegram stored for the files of a poll, and for the cover of a video or the moving part of a Live Photo.
  */
-interface StepNotes { poll_files?: PollFileIds; companions?: StoredCompanions }
+interface StepNotes { poll_files?: PollFileIds; companions?: StoredCompanions; rich_files?: Array<string | null> }
 
 /** Rights a group can take from a member, as Telegram names them in the banned rights of a chat. */
 type GroupRight = 'sendPolls' | 'sendPhotos' | 'sendVideos' | 'sendGifs' | 'sendAudios' | 'sendDocs' | 'sendStickers';
@@ -323,8 +323,12 @@ export function planDifferences(plan: SinglePlan, message: Delivered, namespace:
   if (plan.kind === 'rich') {
     // A rich message is its document: the text and entities of a classic message are not part of what was approved.
     const read = readRich(message.richMessage);
+    // A file is compared as what it was approved as, and by the photo or document Telegram stored for it before the message was sent.
+    const files = plan.files ?? [];
+    const approved = files.length === 0 ? plan.rich : { ...plan.rich, blocks: withFiles(plan.rich.blocks, (block, index) => ({
+      ...block, media: kept?.rich_files?.[index] ?? block.media, as: files[index]!.as as RichFileKind })) };
     // The read-back holds the whole message; of a part, the blocks it holds whole are compared, and rich_part names the rest.
-    diff.push(...richDifferences(plan.rich, read?.doc ?? null, read?.part === true));
+    diff.push(...richDifferences(approved, read?.doc ?? null, read?.part === true));
     if (message.media && message.media.className !== 'MessageMediaEmpty') diff.push('media');
     diff.push(...deliveryDifferences(plan, message, namespace));
     return diff;
@@ -836,6 +840,19 @@ export class SendService {
       if (phase === 'submit') await this.assertSource(userId, plan, chat);
     } else if (plan.kind === 'rich') {
       await this.assertRich(plan, app ?? facts?.app);
+      if (plan.files?.length) {
+        // The staged bytes must still be the approved ones, and still held for this profile and account.
+        const staged = this.deps.assets.resolve(userId, plan.account, plan.files.map(file => file.asset));
+        const limits = facts?.media ?? await this.deps.write.mediaLimits(plan.account, plan.telegram_user_id, app ?? facts?.app);
+        if (facts) Object.assign(facts, { media: limits, app: limits.app });
+        for (const [index, file] of plan.files.entries()) {
+          const where = `File ${index + 1} of the message (${file.asset})`;
+          if (staged[index]!.sha256 !== file.sha256 || staged[index]!.bytes !== file.bytes) throw new GatewayError('EDIT_CONFLICT', `${where}: the staged file is not the approved one. Prepare the request again.`);
+          if (Math.ceil(file.bytes / PART_BYTES) > limits.parts) {
+            throw new GatewayError('INVALID_ARGUMENT', `${where} has ${file.bytes} bytes; this account may upload up to ${limits.parts * PART_BYTES} bytes${limits.premium ? '' : ' (Telegram Premium doubles that)'}.`);
+          }
+        }
+      }
     } else if (plan.kind !== 'media' && plan.kind !== 'album') {
       const places = plan.kind === 'poll' ? pollFilePlaces(plan.poll) : [];
       // The description of a poll is the text of a message that carries media: Telegram bounds it like a caption, and the files by the
@@ -1017,11 +1034,12 @@ export class SendService {
     }
   }
 
-  private request(userId: string, plan: SinglePlan, chat: EntityRecord, randomId: string, file?: Api.TypeInputFile, pollFiles?: PollFiles, companions?: HeldCompanions): Api.messages.SendMessage | Api.messages.SendMedia {
+  private request(userId: string, plan: SinglePlan, chat: EntityRecord, randomId: string, file?: Api.TypeInputFile, pollFiles?: PollFiles, companions?: HeldCompanions,
+    richFiles: HeldRichFile[] = []): Api.messages.SendMessage | Api.messages.SendMedia {
     if (!['text', 'rich', 'media', 'poll', 'checklist', 'contact', 'location', 'dice'].includes(plan.kind)) throw new GatewayError('INVALID_ARGUMENT', `A plan of kind ${plan.kind} is not sent as a message.`);
     if (plan.kind === 'rich') {
       return new Api.messages.SendMessage({ peer: toInputPeer(chat), message: '', randomId: bigInt(randomId), silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined,
-        replyTo: this.replyTo(plan, userId), scheduleDate: plan.schedule_at ?? undefined, richMessage: inputRichMessage(plan.rich, id => this.richUser(plan.account, id)) });
+        replyTo: this.replyTo(plan, userId), scheduleDate: plan.schedule_at ?? undefined, richMessage: inputRichMessage(plan.rich, id => this.richUser(plan.account, id), richFiles) });
     }
     const entities = this.entities(plan.account, plan.entities);
     const common = {
@@ -1133,6 +1151,19 @@ export class SendService {
       }
       journal(0, { poll_files: ids });
       return this.request(intent.userId, plan, chat, steps[0]!.randomId, undefined, files);
+    }
+    if (plan.kind === 'rich') {
+      // The files of a rich message are stored first, in the order of their blocks: the message names each by the photo or document Telegram made of it.
+      const held: HeldRichFile[] = [];
+      const ids: Array<string | null> = [];
+      for (const [index, file] of attachments.entries()) {
+        const kept = await hold(file, `File ${index + 1} of the message (${file.asset})`);
+        const input = kept.input as Api.InputMediaPhoto | Api.InputMediaDocument;
+        held.push({ as: file.as as RichFileKind, held: input.id as Api.InputPhoto | Api.InputDocument });
+        ids.push(kept.id);
+      }
+      journal(0, { rich_files: ids });
+      return this.request(intent.userId, plan, chat, steps[0]!.randomId, undefined, undefined, undefined, held);
     }
     if (plan.kind !== 'album') throw new GatewayError('UNAVAILABLE', 'This kind of message takes no file.');
     const held: Api.TypeInputMedia[] = [];

@@ -11,6 +11,7 @@
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
 import { GatewayError } from '../core/errors.js';
+import { GEO_TOLERANCE_METERS, metersBetween } from './geo.js';
 import { MAX_INLINE_NESTING, type Node } from './sendMarkup.js';
 import type { Span } from './postEntities.js';
 
@@ -55,6 +56,21 @@ export type Inline =
   | { t: 'other'; what: string; c: Inline[] };
 
 export type ListType = '1' | 'a' | 'A' | 'i' | 'I';
+/** What a file of a rich message is shown as. */
+export const RICH_FILE_KINDS = ['photo', 'video', 'animation', 'audio', 'voice', 'document'] as const;
+export type RichFileKind = typeof RICH_FILE_KINDS[number];
+/** A staged file as a request names it: the ID tg-mcp upload printed. */
+export const ASSET_ID = /^as_[0-9a-f]{12}$/;
+/** How a gallery shows its files: side by side in a collage, or one at a time in a slideshow. */
+export const GALLERY_LAYOUTS = ['collage', 'slideshow'] as const;
+export type GalleryLayout = typeof GALLERY_LAYOUTS[number];
+/** What a collage or a slideshow shows: photos, videos and GIFs. */
+export const GALLERY_KINDS: readonly RichFileKind[] = ['photo', 'video', 'animation'];
+/** Zoom of a map, and the most pixels its two sides take together, as TDLib checks them. */
+export const MAP_ZOOM_MAX = 24;
+export const MAP_SIDES_MAX = 10_000;
+/** The longer side of a map is at most this many times the shorter one. */
+export const MAP_RATIO_MAX = 20;
 export type Align = 'left' | 'center' | 'right';
 export type VAlign = 'top' | 'middle' | 'bottom';
 
@@ -90,7 +106,17 @@ export type Block =
   | { t: 'pullquote'; text: Inline[]; credit: Inline[] }
   | { t: 'details'; title: Inline[]; open: boolean; blocks: Block[] }
   | { t: 'table'; caption: Inline[]; bordered: boolean; striped: boolean; compact: boolean; rows: Cell[][] }
-  /** Read only: a photo, a video, a file and the like, with its caption. */
+  /**
+   * A photo, video, animation, audio file, voice message or document with its caption. `media` is the staged file a request names
+   * (as_...), or the photo or document a message holds ("photo:ID", "document:ID"). `as` is null where the request leaves the
+   * presentation to the content of the file.
+   */
+  | { t: 'file'; media: string; as: RichFileKind | null; caption: Inline[]; credit: Inline[]; spoiler: boolean }
+  /** A collage or a slideshow of files, with its caption. */
+  | { t: 'gallery'; layout: GalleryLayout; items: Block[]; caption: Inline[]; credit: Inline[] }
+  /** A map around a point (degrees), at a zoom of 0 to 24, drawn `width` by `height` pixels, with its caption. */
+  | { t: 'map'; lat: number; lon: number; zoom: number; width: number; height: number; caption: Inline[]; credit: Inline[] }
+  /** Read only: an embedded page, an embedded post and the like, with its caption. */
   | { t: 'media'; what: string; caption: Inline[]; credit: Inline[]; items?: Block[] }
   /** Read only: a row of buttons, by their labels. */
   | { t: 'buttons'; labels: Inline[][] }
@@ -215,6 +241,8 @@ function mapBlockTexts(block: Block, map: (text: Inline[]) => Inline[]): Block {
     case 'pullquote': return { ...block, text: map(block.text), credit: map(block.credit) };
     case 'details': return { ...block, title: map(block.title), blocks: blocks(block.blocks) };
     case 'table': return { ...block, caption: map(block.caption), rows: block.rows.map(row => row.map(cell => ({ ...cell, text: map(cell.text ?? []) }))) };
+    case 'file': case 'map': return { ...block, caption: map(block.caption), credit: map(block.credit) };
+    case 'gallery': return { ...block, items: blocks(block.items), caption: map(block.caption), credit: map(block.credit) };
     case 'media': return { ...block, caption: map(block.caption), credit: map(block.credit), ...(block.items ? { items: blocks(block.items) } : {}) };
     case 'buttons': return { ...block, labels: block.labels.map(map) };
     case 'other': return { ...block, text: map(block.text), blocks: blocks(block.blocks) };
@@ -253,7 +281,7 @@ function hasDetected(blocks: Block[]): boolean {
 export function richDifferences(approved: RichDoc, read: RichDoc | null, part = false): string[] {
   if (read === null) return ['rich_content'];
   const whole = part ? read.blocks.slice(0, -1) : read.blocks;
-  const expected = part ? approved.blocks.slice(0, whole.length) : approved.blocks;
+  const expected = nearMaps(part ? approved.blocks.slice(0, whole.length) : approved.blocks, whole);
   // A part with more blocks than were approved differs already.
   const same = !(part && read.blocks.length > approved.blocks.length) && stableJson(comparable(whole)) === stableJson(comparable(expected));
   return [
@@ -262,6 +290,17 @@ export function richDifferences(approved: RichDoc, read: RichDoc | null, part = 
     ...(!approved.autolink && hasDetected(read.blocks) ? ['automatic_detection'] : []),
     ...(part ? ['rich_part'] : []),
   ];
+}
+
+/** Approved blocks with each map at the point Telegram keeps for it, where that point is within GEO_TOLERANCE_METERS of the approved one. */
+function nearMaps(approved: Block[], read: Block[]): Block[] {
+  const kept = richMaps(read);
+  let index = 0;
+  return mapLeaves(approved, block => {
+    if (block.t !== 'map') return block;
+    const point = kept[index++];
+    return point && metersBetween(block, point) <= GEO_TOLERANCE_METERS ? { ...block, lat: point.lat, lon: point.lon } : block;
+  });
 }
 
 /** Every string of an authored document that reaches Telegram: words, glyphs, formulas, code, link, mail and phone targets and anchor names. */
@@ -291,6 +330,8 @@ export function richTexts(blocks: Block[]): string[] {
         case 'pullquote': text(block.text); text(block.credit); break;
         case 'details': text(block.title); walk(block.blocks); break;
         case 'table': text(block.caption); for (const row of block.rows) for (const cell of row) if (cell.text) text(cell.text); break;
+        case 'file': case 'map': text(block.caption); text(block.credit); break;
+        case 'gallery': walk(block.items); text(block.caption); text(block.credit); break;
         default: break;
       }
     }
@@ -317,6 +358,8 @@ export interface RichStats {
   length: number;
   /** Most columns of one table: the columns its cells span in a row, and those a cell above still covers. */
   columns: number;
+  /** Photos, videos, audio files and documents. */
+  media: number;
   /** IDs of the users the message mentions by ID. */
   users: string[];
   /** The custom emoji it shows, each ID with each glyph written for it once. */
@@ -355,7 +398,7 @@ function tableColumns(rows: Cell[][]): number {
 }
 
 export function richStats(blocks: Block[]): RichStats {
-  const stats: RichStats = { blocks: 0, depth: 0, length: 0, columns: 0, users: [], emoji: [] };
+  const stats: RichStats = { blocks: 0, depth: 0, length: 0, columns: 0, media: 0, users: [], emoji: [] };
   const users = new Set<string>();
   const emoji = new Map<string, { id: string; alt: string }>();
   const text = (pieces: Inline[], depth: number): void => {
@@ -390,6 +433,9 @@ export function richStats(blocks: Block[]): RichStats {
             for (const cell of row) if (cell.text) text(cell.text, depth + 1);
           }
           break;
+        case 'file': stats.media++; text(block.caption, depth); text(block.credit, depth); break;
+        case 'gallery': walk(block.items, depth + 1); text(block.caption, depth); text(block.credit, depth); break;
+        case 'map': text(block.caption, depth); text(block.credit, depth); break;
         default: break;
       }
     }
@@ -435,6 +481,8 @@ export function richLimitProblem(stats: RichStats, limits: RichLimits): string |
     [stats.blocks, known(limits.blocks, 'rich_message_max_blocks'), 'blocks, list items and table rows'],
     [stats.depth, known(limits.depth, 'rich_message_max_depth'), 'levels of nested blocks and styles'],
     [stats.columns, known(limits.columns, 'rich_message_max_table_cols'), 'columns in one table'],
+    // A message without files is not held to a number of files the configuration may not give.
+    ...(stats.media > 0 ? [[stats.media, known(limits.media, 'rich_message_max_media'), 'photos, videos, audio files and documents'] as [number, number, string]] : []),
   ];
   const over = checks.find(([value, limit]) => value > limit);
   return over ? `The rich message has ${over[0]} ${over[2]}; this account's limit is ${over[1]} (Telegram configuration).` : null;
@@ -503,11 +551,89 @@ export function listLabel(value: number, type: ListType): string {
   return `${listNumber(value, type)}.`;
 }
 
-function wireBlocks(blocks: Block[], users: InputUserOf): Api.TypePageBlock[] {
-  return blocks.map(block => wireBlock(block, users));
+export type FileBlock = Extract<Block, { t: 'file' }>;
+
+/** A file of a rich message as Telegram holds it after its upload, with what it is shown as. */
+export interface HeldRichFile { as: RichFileKind; held: Api.InputPhoto | Api.InputDocument }
+
+/** What the blocks of a request are written with: the users it mentions by ID and the block of each of its files. */
+interface Wire { users: InputUserOf; file: (block: FileBlock) => Api.TypePageBlock }
+
+/** The blocks that hold blocks, with those blocks: lists by their items, quotes, details, and collages and slideshows by their items. */
+function innerBlocks(block: Block): Block[][] {
+  switch (block.t) {
+    case 'list': return block.items.map(item => item.blocks);
+    case 'quote': case 'details': return [block.blocks];
+    case 'gallery': return [block.items];
+    case 'media': return block.items ? [block.items] : [];
+    case 'other': return [block.blocks];
+    default: return [];
+  }
 }
 
-function wireBlock(block: Block, users: InputUserOf): Api.TypePageBlock {
+/** The files of a document in the order its request names them: the order of their blocks, read from the top, inner blocks first. */
+export function richFiles(blocks: Block[]): FileBlock[] {
+  const out: FileBlock[] = [];
+  const walk = (list: Block[]): void => {
+    for (const block of list) {
+      if (block.t === 'file') out.push(block);
+      for (const inner of innerBlocks(block)) walk(inner);
+    }
+  };
+  walk(blocks);
+  return out;
+}
+
+/** The collage or slideshow each file of a gallery stands in. */
+export function galleryFiles(blocks: Block[]): Map<FileBlock, GalleryLayout> {
+  const out = new Map<FileBlock, GalleryLayout>();
+  const walk = (list: Block[]): void => {
+    for (const block of list) {
+      if (block.t === 'gallery') for (const item of block.items) if (item.t === 'file') out.set(item, block.layout);
+      for (const inner of innerBlocks(block)) walk(inner);
+    }
+  };
+  walk(blocks);
+  return out;
+}
+
+/** The blocks with each block that holds no blocks replaced, read from the top, inner blocks first. */
+function mapLeaves(blocks: Block[], replace: (block: Block) => Block): Block[] {
+  const map = (list: Block[]): Block[] => list.map((block): Block => {
+    switch (block.t) {
+      case 'list': return { ...block, items: block.items.map(item => ({ ...item, blocks: map(item.blocks) })) };
+      case 'quote': case 'details': case 'other': return { ...block, blocks: map(block.blocks) };
+      case 'gallery': return { ...block, items: map(block.items) };
+      case 'media': return block.items ? { ...block, items: map(block.items) } : block;
+      default: return replace(block);
+    }
+  });
+  return map(blocks);
+}
+
+/** The blocks with each file replaced, in the order richFiles lists them. */
+export function withFiles(blocks: Block[], replace: (block: FileBlock, index: number) => FileBlock): Block[] {
+  let index = 0;
+  return mapLeaves(blocks, block => (block.t === 'file' ? replace(block, index++) : block));
+}
+
+export type MapBlock = Extract<Block, { t: 'map' }>;
+
+/** The maps of blocks, in the order of their blocks. */
+function richMaps(blocks: Block[]): MapBlock[] {
+  const out: MapBlock[] = [];
+  mapLeaves(blocks, block => { if (block.t === 'map') out.push(block); return block; });
+  return out;
+}
+
+
+
+function wireBlocks(blocks: Block[], wire: Wire): Api.TypePageBlock[] {
+  return blocks.map(block => wireBlock(block, wire));
+}
+
+function wireBlock(block: Block, wire: Wire): Api.TypePageBlock {
+  const { users } = wire;
   const text = (value: Inline[]): Api.TypeRichText => wireText(value, users);
   switch (block.t) {
     case 'heading': {
@@ -524,14 +650,14 @@ function wireBlock(block: Block, users: InputUserOf): Api.TypePageBlock {
       // As TDLib sends them: every item holds blocks, and an item of a numbered list carries its label, value and numbering.
       if (block.ordered === null) {
         return new Api.PageBlockList({ items: block.items.map(item => new Api.PageListItemBlocks({
-          checkbox: item.checked !== undefined || undefined, checked: item.checked === true || undefined, blocks: wireBlocks(item.blocks, users) })) });
+          checkbox: item.checked !== undefined || undefined, checked: item.checked === true || undefined, blocks: wireBlocks(item.blocks, wire) })) });
       }
       return new Api.PageBlockOrderedList({ start: 0, items: block.items.map((item, index) => new Api.PageListOrderedItemBlocks({
         checkbox: item.checked !== undefined || undefined, checked: item.checked === true || undefined, num: listNumber(block.start + index, block.ordered!),
-        blocks: wireBlocks(item.blocks, users), value: block.start + index, type: block.ordered! })) });
-    case 'quote': return new Api.PageBlockBlockquoteBlocks({ collapsed: block.collapsed || undefined, blocks: wireBlocks(block.blocks, users), caption: text(block.credit) });
+        blocks: wireBlocks(item.blocks, wire), value: block.start + index, type: block.ordered! })) });
+    case 'quote': return new Api.PageBlockBlockquoteBlocks({ collapsed: block.collapsed || undefined, blocks: wireBlocks(block.blocks, wire), caption: text(block.credit) });
     case 'pullquote': return new Api.PageBlockPullquote({ text: text(block.text), caption: text(block.credit) });
-    case 'details': return new Api.PageBlockDetails({ open: block.open || undefined, blocks: wireBlocks(block.blocks, users), title: text(block.title) });
+    case 'details': return new Api.PageBlockDetails({ open: block.open || undefined, blocks: wireBlocks(block.blocks, wire), title: text(block.title) });
     case 'table':
       return new Api.PageBlockTable({ bordered: block.bordered || undefined, striped: block.striped || undefined, compact: block.compact || undefined, title: text(block.caption),
         rows: block.rows.map(row => new Api.PageTableRow({ cells: row.map(cell => new Api.PageTableCell({
@@ -539,20 +665,57 @@ function wireBlock(block: Block, users: InputUserOf): Api.TypePageBlock {
           valignMiddle: cell.valign === 'middle' || undefined, valignBottom: cell.valign === 'bottom' || undefined,
           text: cell.text === null ? undefined : text(cell.text), colspan: cell.colspan !== 1 ? cell.colspan : undefined, rowspan: cell.rowspan !== 1 ? cell.rowspan : undefined,
         })) })) });
+    case 'file': return wire.file(block);
+    case 'gallery': {
+      const Gallery = block.layout === 'collage' ? Api.PageBlockCollage : Api.PageBlockSlideshow;
+      return new Gallery({ items: wireBlocks(block.items, wire), caption: new Api.PageCaption({ text: text(block.caption), credit: text(block.credit) }) });
+    }
+    case 'map':
+      return new Api.InputPageBlockMap({ geo: new Api.InputGeoPoint({ lat: block.lat, long: block.lon }), zoom: block.zoom, w: block.width, h: block.height,
+        caption: new Api.PageCaption({ text: text(block.caption), credit: text(block.credit) }) });
     default: return invalid(`A rich message of this build does not send ${block.t} blocks.`);
   }
 }
 
-/** The request form of a document. Users mentioned by ID are named by `users`, which throws for a user the account does not know. */
-export function inputRichMessage(doc: RichDoc, users: InputUserOf): Api.InputRichMessage {
+/** The block of a file Telegram holds, as TDLib writes it: a GIF animation is a video that plays by itself in a loop. */
+function fileBlock(block: FileBlock, file: HeldRichFile, users: InputUserOf): Api.TypePageBlock {
+  const caption = new Api.PageCaption({ text: wireText(block.caption, users), credit: wireText(block.credit, users) });
+  const spoiler = block.spoiler || undefined;
+  const id = file.held.id;
+  switch (file.as) {
+    case 'photo': return new Api.PageBlockPhoto({ spoiler, photoId: id, caption });
+    case 'video': return new Api.PageBlockVideo({ spoiler, videoId: id, caption });
+    case 'animation': return new Api.PageBlockVideo({ autoplay: true, loop: true, spoiler, videoId: id, caption });
+    case 'audio': case 'voice': return new Api.PageBlockAudio({ audioId: id, caption });
+    case 'document': return new Api.PageBlockDocument({ documentId: id, caption });
+  }
+}
+
+/**
+ * The request form of a document. Users mentioned by ID are named by `users`, which throws for a user the account does not know.
+ * `files` are the files of the document as Telegram holds them after their upload, in the order richFiles lists them: the request
+ * names each photo and document once, in the order of their blocks.
+ */
+export function inputRichMessage(doc: RichDoc, users: InputUserOf, files: HeldRichFile[] = []): Api.InputRichMessage {
   const mentioned = new Map<string, Api.TypeInputUser>();
   const collect: InputUserOf = id => {
     const user = mentioned.get(id) ?? users(id);
     mentioned.set(id, user);
     return user;
   };
-  const blocks = wireBlocks(doc.blocks, collect);
-  return new Api.InputRichMessage({ rtl: doc.rtl || undefined, noautolink: !doc.autolink || undefined, blocks, users: mentioned.size ? [...mentioned.values()] : undefined });
+  const photos: Api.InputPhoto[] = [];
+  const documents: Api.InputDocument[] = [];
+  let next = 0;
+  const file = (block: FileBlock): Api.TypePageBlock => {
+    const held = files[next++];
+    if (!held) throw new GatewayError('UNAVAILABLE', 'A file of the rich message was not uploaded. Nothing was sent.');
+    if (held.held instanceof Api.InputPhoto) photos.push(held.held); else documents.push(held.held);
+    return fileBlock(block, held, collect);
+  };
+  const blocks = wireBlocks(doc.blocks, { users: collect, file });
+  if (next !== files.length) throw new GatewayError('UNAVAILABLE', 'The uploaded files are not the files of the rich message. Nothing was sent.');
+  return new Api.InputRichMessage({ rtl: doc.rtl || undefined, noautolink: !doc.autolink || undefined, blocks, photos: photos.length ? photos : undefined,
+    documents: documents.length ? documents : undefined, users: mentioned.size ? [...mentioned.values()] : undefined });
 }
 
 // ---------- from the wire ----------
@@ -661,10 +824,34 @@ export function readText(raw: unknown, level = 0): Inline[] {
 const HEADINGS: Record<string, 1 | 2 | 3 | 4 | 5 | 6> = {
   PageBlockHeading1: 1, PageBlockHeading2: 2, PageBlockHeading3: 3, PageBlockHeading4: 4, PageBlockHeading5: 5, PageBlockHeading6: 6,
 };
-const MEDIA_BLOCKS: Record<string, string> = {
-  PageBlockPhoto: 'photo', PageBlockVideo: 'video', PageBlockAudio: 'audio', PageBlockDocument: 'file', PageBlockMap: 'map', InputPageBlockMap: 'map',
-  PageBlockEmbed: 'embedded page', PageBlockEmbedPost: 'embedded post', PageBlockCollage: 'collage', PageBlockSlideshow: 'slideshow',
-};
+const MEDIA_BLOCKS: Record<string, string> = { PageBlockEmbed: 'embedded page', PageBlockEmbedPost: 'embedded post' };
+const GALLERY_BLOCKS: Record<string, GalleryLayout> = { PageBlockCollage: 'collage', PageBlockSlideshow: 'slideshow' };
+/** What each document of a rich message is, by its ID: Telegram names a document of a block by its ID only. */
+type DocumentKinds = ReadonlyMap<string, RichFileKind>;
+
+/** What a document Telegram returned is, by its attributes: a GIF animation, a voice message, music, a video or a file. */
+function documentKind(raw: Raw): RichFileKind {
+  const attributes = (Array.isArray(raw.attributes) ? raw.attributes : []) as Raw[];
+  const named = (cls: string): Raw | undefined => attributes.find(attribute => attribute?.className === cls);
+  if (named('DocumentAttributeAnimated')) return 'animation';
+  const audio = named('DocumentAttributeAudio');
+  if (audio) return audio.voice === true ? 'voice' : 'audio';
+  return named('DocumentAttributeVideo') ? 'video' : 'document';
+}
+
+/** A file block Telegram returned, named by the photo or document it shows. */
+function readFile(node: Raw, cls: string, kinds: DocumentKinds): Block {
+  const caption = readCaption(node.caption);
+  if (cls === 'PageBlockPhoto') return { t: 'file', media: `photo:${String(node.photoId ?? '')}`, as: 'photo', ...caption, spoiler: node.spoiler === true };
+  const id = String((cls === 'PageBlockVideo' ? node.videoId : cls === 'PageBlockAudio' ? node.audioId : node.documentId) ?? '');
+  const kind = kinds.get(id);
+  // A video block shows a video or, playing by itself in a loop, a GIF animation; an audio block music or a voice message.
+  const as: RichFileKind = cls === 'PageBlockDocument' ? 'document'
+    : cls === 'PageBlockVideo' ? (kind === 'animation' || kind === 'video' ? kind : node.autoplay === true && node.loop === true ? 'animation' : 'video')
+      : kind === 'voice' ? 'voice' : 'audio';
+  return { t: 'file', media: `document:${id}`, as, ...caption, spoiler: cls === 'PageBlockVideo' && node.spoiler === true };
+}
+const FILE_BLOCKS = new Set(['PageBlockPhoto', 'PageBlockVideo', 'PageBlockAudio', 'PageBlockDocument']);
 const LIST_TYPES = new Set<string>(['1', 'a', 'A', 'i', 'I']);
 
 function readCaption(raw: unknown): { caption: Inline[]; credit: Inline[] } {
@@ -676,28 +863,37 @@ function readCaption(raw: unknown): { caption: Inline[]; credit: Inline[] } {
  * An item Telegram returned with a text in place of blocks holds one paragraph: the same item as the gateway sends it, nested as
  * deep as its blocks would be.
  */
-function itemBlocks(item: Raw, depth: number): Block[] {
-  if (Array.isArray(item.blocks)) return readBlocks(item.blocks, depth);
-  return [readBlock({ className: 'PageBlockParagraph', text: item.text }, depth)];
+function itemBlocks(item: Raw, depth: number, kinds: DocumentKinds): Block[] {
+  if (Array.isArray(item.blocks)) return readBlocks(item.blocks, depth, kinds);
+  return [readBlock({ className: 'PageBlockParagraph', text: item.text }, depth, kinds)];
 }
 
 /**
  * Blocks Telegram returned, as the gateway reads them. Unknown forms are kept as what they are, never dropped. `depth` counts the
  * quotes, lists and the like around them: blocks nested deeper than a message of the gateway can be are read as their plain words.
  */
-export function readBlocks(raw: unknown, depth = 0): Block[] {
-  return (Array.isArray(raw) ? raw : []).map(block => readBlock(block, depth));
+export function readBlocks(raw: unknown, depth = 0, kinds: DocumentKinds = new Map()): Block[] {
+  return (Array.isArray(raw) ? raw : []).map(block => readBlock(block, depth, kinds));
 }
 
-function readBlock(raw: unknown, depth: number): Block {
+function readBlock(raw: unknown, depth: number, kinds: DocumentKinds): Block {
   const node = (raw ?? {}) as Raw;
   const cls = node.className ?? 'unknown';
   if (depth >= MAX_BLOCK_NESTING) {
     const words = rawWords(node);
     return { t: 'other', what: 'blocks nested too deep', text: words === '' ? [] : [{ t: 'text', v: words }], blocks: [] };
   }
-  const inner = (list: unknown): Block[] => readBlocks(list, depth + 1);
+  const inner = (list: unknown): Block[] => readBlocks(list, depth + 1, kinds);
   if (Object.hasOwn(HEADINGS, cls)) return { t: 'heading', level: HEADINGS[cls]!, text: readText(node.text) };
+  if (FILE_BLOCKS.has(cls)) return readFile(node, cls, kinds);
+  if (Object.hasOwn(GALLERY_BLOCKS, cls)) return { t: 'gallery', layout: GALLERY_BLOCKS[cls]!, items: inner(node.items), ...readCaption(node.caption) };
+  if (cls === 'PageBlockMap' || cls === 'InputPageBlockMap') {
+    const geo = (node.geo ?? {}) as Raw;
+    const number = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
+    // A map without a point is read as what it is, by its caption.
+    if (geo.className !== 'GeoPoint' && geo.className !== 'InputGeoPoint') return { t: 'media', what: 'map', ...readCaption(node.caption) };
+    return { t: 'map', lat: number(geo.lat), lon: number(geo.long), zoom: number(node.zoom), width: number(node.w), height: number(node.h), ...readCaption(node.caption) };
+  }
   if (Object.hasOwn(MEDIA_BLOCKS, cls)) {
     const items = Array.isArray(node.items) ? { items: inner(node.items) } : {};
     return { t: 'media', what: MEDIA_BLOCKS[cls]!, ...readCaption(node.caption), ...items };
@@ -710,7 +906,7 @@ function readBlock(raw: unknown, depth: number): Block {
     case 'PageBlockAnchor': return { t: 'anchor', name: String(node.name ?? '') };
     case 'PageBlockMath': return { t: 'math', src: String(node.source ?? '') };
     case 'PageBlockList':
-      return { t: 'list', ordered: null, start: 1, items: (node.items as Raw[] ?? []).map(item => ({ blocks: itemBlocks(item, depth + 1), ...(item.checkbox ? { checked: item.checked === true } : {}) })) };
+      return { t: 'list', ordered: null, start: 1, items: (node.items as Raw[] ?? []).map(item => ({ blocks: itemBlocks(item, depth + 1, kinds), ...(item.checkbox ? { checked: item.checked === true } : {}) })) };
     case 'PageBlockOrderedList': {
       const items = node.items as Raw[] ?? [];
       const typed = [node.type, ...items.map(item => item.type)].find(type => typeof type === 'string' && LIST_TYPES.has(type)) as ListType | undefined;
@@ -720,7 +916,7 @@ function readBlock(raw: unknown, depth: number): Block {
       return { t: 'list', ordered, start, items: items.map((item, index) => {
         // Telegram stores the number without its dot. A label that is not the number the item counts to is kept: it is what readers see.
         const label = typeof item.num === 'string' && ![listNumber(start + index, ordered), listLabel(start + index, ordered)].includes(item.num) ? { label: item.num } : {};
-        return { blocks: itemBlocks(item, depth + 1), ...(item.checkbox ? { checked: item.checked === true } : {}), ...label };
+        return { blocks: itemBlocks(item, depth + 1, kinds), ...(item.checkbox ? { checked: item.checked === true } : {}), ...label };
       }) };
     }
     case 'PageBlockBlockquote': {
@@ -741,7 +937,7 @@ function readBlock(raw: unknown, depth: number): Block {
     case 'PageBlockButtonRow': return { t: 'buttons', labels: (node.buttons as Raw[] ?? []).map(button => readText(button.text)) };
     case 'PageBlockTitle': case 'PageBlockSubtitle': case 'PageBlockHeader': case 'PageBlockSubheader': case 'PageBlockKicker': case 'PageBlockThinking':
       return { t: 'other', what: cls.replace(/^PageBlock/, '').toLowerCase(), text: readText(node.text), blocks: [] };
-    case 'PageBlockCover': return { t: 'other', what: 'cover', text: [], blocks: [readBlock(node.cover, depth + 1)] };
+    case 'PageBlockCover': return { t: 'other', what: 'cover', text: [], blocks: [readBlock(node.cover, depth + 1, kinds)] };
     default: return { t: 'other', what: cls.replace(/^PageBlock/, '').toLowerCase() || 'unknown', text: [], blocks: [] };
   }
 }
@@ -750,8 +946,12 @@ function readBlock(raw: unknown, depth: number): Block {
 export function readRich(raw: unknown): { doc: RichDoc; part: boolean; photos: number; documents: number } | null {
   const rich = raw as Raw | null | undefined;
   if (rich?.className !== 'RichMessage') return null;
+  const kinds = new Map<string, RichFileKind>();
+  for (const document of Array.isArray(rich.documents) ? rich.documents as Raw[] : []) {
+    if (document?.className === 'Document') kinds.set(String(document.id ?? ''), documentKind(document));
+  }
   return {
-    doc: { v: RICH_VERSION, rtl: rich.rtl === true, autolink: true, blocks: readBlocks(rich.blocks) },
+    doc: { v: RICH_VERSION, rtl: rich.rtl === true, autolink: true, blocks: readBlocks(rich.blocks, 0, kinds) },
     part: rich.part === true,
     photos: Array.isArray(rich.photos) ? rich.photos.length : 0,
     documents: Array.isArray(rich.documents) ? rich.documents.length : 0,
