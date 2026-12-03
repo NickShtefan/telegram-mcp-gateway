@@ -14,8 +14,9 @@ try {
   }
   // Use the exact lockfile for production dependency acquisition, then remove it:
   // runtime application archive roots deliberately exclude build preparation data.
+  // Optional production dependencies are only the prebuilt native cipher binaries, which the gateway never loads.
   writeFileSync(join(output,'package-lock.json'),readFileSync('package-lock.json'),{flag:'wx',mode:0o600});
-  execFileSync(process.execPath,[resolve(values['npm-cli']),'ci','--omit=dev','--ignore-scripts','--no-audit','--no-fund','--cache',join(tmpdir(),'tg-npm-cache')],{cwd:output,stdio:'ignore',timeout:120000});
+  execFileSync(process.execPath,[resolve(values['npm-cli']),'ci','--omit=dev','--omit=optional','--ignore-scripts','--no-audit','--no-fund','--cache',join(tmpdir(),'tg-npm-cache')],{cwd:output,stdio:'ignore',timeout:120000});
   rmSync(join(output,'package-lock.json'));rmSync(join(output,'node_modules','.bin'),{recursive:true,force:true});
   cpSync('dist',join(output,'dist'),{recursive:true,filter:path=>!path.endsWith('.map')&&!path.includes('__tests__')});
   const inspect=directory=>{for(const name of readdirSync(directory)){const path=join(directory,name);const st=lstatSync(path);if(st.isSymbolicLink())throw new Error();if(st.isDirectory())inspect(path);else if(!st.isFile()||st.nlink!==1||st.size>33554432)throw new Error();}};

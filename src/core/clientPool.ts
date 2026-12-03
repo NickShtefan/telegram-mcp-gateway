@@ -10,12 +10,18 @@ import { Logger as GramLogger } from 'teleproto/extensions';
 import { LogLevel as GramLogLevel } from 'teleproto/extensions/Logger';
 import { StringSession } from 'teleproto/sessions';
 import { Raw } from 'teleproto/events';
+// teleproto's subpath modules (network, extensions) cannot be the first part of the library to load: the root import above stays first.
 import { UpdateConnectionState } from 'teleproto/network';
 import { unseal } from './crypto.js';
 import { classifyError, GatewayError } from './errors.js';
 import { createLogger, type Logger } from './log.js';
 import { DeadlineError, withTimeout } from './time.js';
 import type { Storage } from '../storage/port.js';
+
+// teleproto takes its message cipher (AES-IGE) from cifrante, which would load a prebuilt native binary for this
+// platform when one is installed. The gateway keeps to the reviewed WebAssembly code, which gets no access to the
+// system. cifrante reads this switch when the first client is constructed, after this module is loaded.
+process.env.CIFRANTE_NATIVE = '0';
 
 export interface ClientParams {
   session: string;
@@ -46,6 +52,9 @@ class StderrGramLogger extends GramLogger {
 export const defaultClientFactory: ClientFactory = ({ session, apiId, apiHash, log }) =>
   new TelegramClient(new StringSession(session), apiId, apiHash, {
     connectionRetries: 5,
+    // teleproto counts reconnects of an established session separately and retries them without end by
+    // default. The gateway does not recover in process: after these the session is dead and the supervisor restarts it.
+    reconnectRetries: 5,
     // The gateway limiter handles FLOOD_WAIT; teleproto must not sleep silently.
     floodSleepThreshold: 0,
     baseLogger: new StderrGramLogger(log),

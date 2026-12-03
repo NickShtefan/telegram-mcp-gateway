@@ -802,7 +802,8 @@ export class WriteService {
       const reply = (await this.deps.tg.invoke(
         context.accountId,
         new Api.messages.GetBotCallbackAnswer({ peer: toInputPeer(chat), msgId: target.messageId, data: button.data }),
-        { write: true, deadlineMs: PRESS_DEADLINE_MS },
+        // A second press would be a second callback to the bot: the press is sent once, never again.
+        { write: true, singleAttempt: true, deadlineMs: PRESS_DEADLINE_MS },
       )) as { message?: string; alert?: boolean; url?: string } | null;
       return {
         answer: typeof reply?.message === 'string' && reply.message !== '' ? reply.message : null,

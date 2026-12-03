@@ -3,7 +3,7 @@
  * positions, and destinations for URL buttons. Callback bytes are never
  * exposed; the gateway constructs presses from a freshly read message.
  *
- * Layer 229 represents keyboards as ReplyInlineMarkup with KeyboardInlineButtonRow;
+ * Layer 234 represents keyboards as ReplyInlineMarkup with KeyboardInlineButtonRow;
  * button kinds are in the type field (InlineButtonTypeCallback and others).
  */
 import { createHash } from 'node:crypto';

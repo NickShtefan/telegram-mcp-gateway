@@ -6,6 +6,7 @@ import type { Api, TelegramClient } from 'teleproto';
 import type { ClientPool, AccountIdentity } from './clientPool.js';
 import { harvestEntities } from './entities.js';
 import { GatewayError, isGatewayError } from './errors.js';
+import { markSingleAttempt } from './singleAttempt.js';
 import type { AccountLimiter, CallOptions, LaneStatus } from './limiter.js';
 import { createLogger, type Logger } from './log.js';
 import type { EntitiesRepo } from '../storage/port.js';
@@ -20,6 +21,7 @@ async function invokeOnce<R extends Api.AnyRequest>(client: TelegramClient, requ
   const abort = () => stop.abort(new GatewayError('UNAVAILABLE', 'Connection interrupted during the write. Check its status.', { outcomeUnknown: true }));
   const offReconnect = client.onReconnecting(abort);
   const offDisconnect = client.onDisconnect(abort);
+  markSingleAttempt(request);
   try {
     return await client.invoke(request, undefined, { maxRetryCount: 0, abortSignal: stop.signal });
   } catch (err) {

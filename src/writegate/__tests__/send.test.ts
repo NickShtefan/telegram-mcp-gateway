@@ -917,7 +917,7 @@ describe('capabilities on demand', () => {
     const index = await agent.call('tg_send', { op: 'capabilities' });
     expect(index.isError, index.text).toBe(false);
     expect(index.text).toContain('tg_send contract v1');
-    expect(index.text).toContain('teleproto 1.229.1, layer 229');
+    expect(index.text).toContain('teleproto 1.234.0, layer 234');
     expect(index.text).toContain('Kinds in this build: text, media, album, poll, checklist, contact, location, dice, forward, parts, draft (parts: several messages under one approval; draft: into the input field, not sent).');
     expect(index.structured).toEqual({ operation: 'capabilities', contract_version: 1 });
     // One call is enough to write a first post: the index carries the reference of the common kind.

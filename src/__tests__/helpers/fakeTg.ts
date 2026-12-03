@@ -3,7 +3,8 @@
  * by className, records calls, and caches entities from responses
  * per account like the real TgGateway.
  */
-import type { Api, TelegramClient } from 'teleproto';
+import { Api, type TelegramClient } from 'teleproto';
+import bigInt from 'big-integer';
 import type { AccountIdentity } from '../../core/clientPool.js';
 import { GatewayError } from '../../core/errors.js';
 import { harvestEntities } from '../../core/entities.js';
@@ -99,7 +100,8 @@ export function rawMessage(channelId: number, id: number, extra: Record<string, 
   return {
     className: 'Message',
     id,
-    peerId: { className: 'PeerChannel', channelId: BigInt(channelId) },
+    // A real Telegram response carries a peer object; teleproto builds a Message from it.
+    peerId: new Api.PeerChannel({ channelId: bigInt(channelId) }),
     date: 1_790_000_000 + id * 60,
     message: `message ${id}`,
     ...extra,
