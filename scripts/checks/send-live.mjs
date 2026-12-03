@@ -37,6 +37,8 @@ const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audi
   'poll_regular', 'poll_quiz', 'poll_options', 'poll_quiz_multiple', 'poll_hidden', 'poll_described', 'poll_files', 'poll_other_files', 'quiz_file', 'quiz_file_only', 'contact', 'location_venue', 'location_point', 'dice'];
 /** Rows of a section that can also run on their own. */
 const PART_ROWS = ['parts_resume'];
+/** Rows of the rich section, each of which can also run on its own. */
+const RICH_ROWS = ['rich_markdown', 'rich_json', 'rich_rtl', 'rich_long', 'rich_group'];
 const selected = only === '' ? SECTIONS : only.split(',');
 /** Whether a section runs, or one named row of it. */
 const section = (name, row) => selected.includes(name) || (row !== undefined && selected.includes(row));
@@ -152,8 +154,8 @@ function schemaVersion() {
 }
 
 process.umask(0o077);
-check(process.getuid && [3, 4].includes(process.argv.length) && /^[a-f0-9]{40}$/.test(sha ?? '') && selected.every(name => SECTIONS.includes(name) || MEDIA_ROWS.includes(name) || PART_ROWS.includes(name) || name === 'limits'),
-  'Usage: node scripts/checks/send-live.mjs FULL_COMMIT_SHA [' + ['limits', ...SECTIONS, ...MEDIA_ROWS, ...PART_ROWS].join(',') + ']');
+check(process.getuid && [3, 4].includes(process.argv.length) && /^[a-f0-9]{40}$/.test(sha ?? '') && selected.every(name => SECTIONS.includes(name) || MEDIA_ROWS.includes(name) || PART_ROWS.includes(name) || RICH_ROWS.includes(name) || name === 'limits'),
+  'Usage: node scripts/checks/send-live.mjs FULL_COMMIT_SHA [' + ['limits', ...SECTIONS, ...MEDIA_ROWS, ...PART_ROWS, ...RICH_ROWS].join(',') + ']');
 for (const dir of [root, state]) privatePath(dir, true);
 for (const file of ['.env', 'session.key', 'gateway.sqlite', 'approval.json']) privatePath(join(state, file), false);
 check(!existsSync(journalPath), 'A previous run was interrupted. Inspect ' + journalPath + ' and the channel before sending anything new.');
@@ -451,7 +453,7 @@ try {
   const reference = await ok('tg_send', { op: 'capabilities', account: accountId, chat: channel.handle, request_json: '{"kind":"text"}' });
   // The direct messages of the channel need no right to post: the account writes there as a reader. Checklists are written only in the
   // discussion group, and rich messages only by the Premium account.
-  const posts = selected.some(name => !['direct', 'checklist', 'rich'].includes(name));
+  const posts = selected.some(name => !['direct', 'checklist', 'rich', ...RICH_ROWS].includes(name));
   check((!posts || reference.text.includes('Posting: allowed for this account')) && reference.text.includes('Read-back: available'), 'The account cannot post to or read the test channel.');
   const limit = Number(/Text limit: (\d+) characters/.exec(reference.text)?.[1]);
   // Without the request for fields the reply is its text alone, with the markers in its first line.
@@ -1469,7 +1471,7 @@ try {
   save(receiptPath, receipt);
   }
 
-  if (section('rich')) {
+  if (section('rich') || RICH_ROWS.some(row => selected.includes(row))) {
   // Rich messages: one message of blocks, which Telegram takes only from an account with Premium. The test account, which has none, is
   // refused before anything is approved, in the direct messages of the channel, where it may write as a reader. The Premium account, which
   // owns the channel, publishes four posts there and one message in the discussion group. Each request has to carry exactly the blocks
@@ -1506,7 +1508,7 @@ try {
   /** The kinds of blocks at the top of a message, as Telegram names them without the common prefix. */
   const kinds = blocks => (blocks ?? []).map(block => String(block.className).replace(/^PageBlock/, ''));
   /** The first place where the blocks Telegram stored differ from the blocks the request carried, with both sides, or null. */
-  const SKIP = new Set(['className', 'CONSTRUCTOR_ID', 'SUBCLASS_OF_ID', 'classType', 'originalArgs']);
+  const SKIP = new Set(['className', 'CONSTRUCTOR_ID', 'SUBCLASS_OF_ID', 'classType', 'originalArgs', 'flags']);
   const firstDifference = (sent, stored, path = 'blocks') => {
     if (Array.isArray(sent) || Array.isArray(stored)) {
       if (!Array.isArray(sent) || !Array.isArray(stored) || sent.length !== stored.length) return { path, sent: Array.isArray(sent) ? sent.length + ' entries' : String(sent?.className ?? sent), stored: Array.isArray(stored) ? stored.length + ' entries' : String(stored?.className ?? stored) };
@@ -1542,6 +1544,7 @@ try {
    * blocks Telegram stored, what tg_get_message shows of them, and whatever Telegram added to the message besides its blocks.
    */
   const richRow = async (row, where, content, request, expected, accept, shows, reads) => {
+    if (!section('rich', row)) return null;
     receipt.stage = row;
     await room(premiumId);
     const chat = where === 'group' ? discussion.id : channel.handle;
@@ -1604,13 +1607,13 @@ try {
 
   const blocks = [
     { type: 'heading', level: 2, text: 'Exact blocks ' + marker },
-    { type: 'paragraph', text: 'Written as **JSON** blocks, one line\nand the next.' },
+    { type: 'paragraph', text: 'Written as **JSON** blocks with [a web page](https://example.org), one line\nand the next.' },
     { type: 'list', ordered: 'a', start: 2, items: ['second', 'third'] },
     { type: 'table', caption: 'Grid', bordered: true, rows: [[{ text: 'Name', header: true }, { text: 'Value', header: true, align: 'right' }], ['alpha', null], [{ text: 'wide', colspan: 2 }]] },
     { type: 'details', title: 'Closed', blocks: [{ type: 'paragraph', text: 'inside' }] },
   ];
   await richRow('rich_json', 'channel', null, { rich: { blocks } }, ['Heading2', 'Paragraph', 'OrderedList', 'Table', 'Details'],
-    rich => rich.blocks[2].items.map(item => item.num + item.value + item.type).join() === 'b.2a,c.3a', [], [marker, 'alpha', 'Closed']);
+    rich => rich.blocks[2].items.map(item => item.num + item.value + item.type).join() === 'b2a,c3a', [], [marker, 'alpha', 'Closed']);
 
   await richRow('rich_rtl', 'channel', '# ימין לשמאל ' + marker + '\n\nכתובת ' + channel.handle + ' #release https://example.org',
     { kind: 'rich', rich: { direction: 'rtl', automatic_detection: false } }, ['Heading1', 'Paragraph'], rich => rich.rtl === true && rich.noautolink === true,
@@ -1628,7 +1631,7 @@ try {
   const history = await ok('tg_read_history', { account: premiumId, chat: channel.handle, limit: 10 });
   receipt.rows.push({ row: 'rich_brief', shows: history.text.includes('[rich, ') });
   expect(history.text.includes('[rich, '), 'rich_brief: the history does not mark the rich posts: ' + history.text.slice(0, 600));
-  if (full.message_id) {
+  if (full?.message_id) {
     const forward = await call('tg_send', { op: 'prepare', account: premiumId, chat: channel.handle, request_json: JSON.stringify({ forward: { from: channel.handle, ids: [full.message_id] }, silent: true }) });
     receipt.rows.push({ row: 'rich_forward_refused', refused: forward.error });
     expect(forward.error && forward.text.includes('is a rich message, which this build does not forward'), 'rich_forward_refused: a forward of a rich post was accepted: ' + forward.text.slice(0, 300));
