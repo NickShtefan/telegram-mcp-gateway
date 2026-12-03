@@ -159,11 +159,16 @@ describe('a rich message', () => {
     expect((await confirm(reply)).structured).toMatchObject({ state: 'scheduled_verified', namespace: 'scheduled', differences: [] });
     expect(sent()).toMatchObject({ scheduleDate: START / 1000 + 3 * 3600, silent: true, replyTo: { replyToMsgId: 50 } });
 
-    // The queue returns a long message in part and has no whole copy to read: only the part is named, not its missing blocks.
-    server = rich => new Api.RichMessage({ part: true, blocks: rich.blocks.slice(0, 1), photos: [], documents: [] });
-    const long = await confirm(await prepare({ kind: 'rich', schedule: { in: '3h' } }, '## Later\n\nThe rest.'));
+    // The queue returns a long message in part and has no whole copy to read: the blocks it holds whole are compared, the last one,
+    // perhaps cut, and the missing ones are named rich_part.
+    server = rich => new Api.RichMessage({ part: true, blocks: rich.blocks.slice(0, 2), photos: [], documents: [] });
+    const long = await confirm(await prepare({ kind: 'rich', schedule: { in: '3h' } }, '## Later\n\nThe rest.\n\nMore.'));
     expect(long.structured).toMatchObject({ state: 'acknowledged_unverified', namespace: 'scheduled', differences: ['rich_part'] });
     expect(callsOf('messages.GetRichMessage')).toHaveLength(0);
+    // A block of the part other than the one approved is a difference of its own.
+    server = rich => new Api.RichMessage({ part: true, blocks: [new Api.PageBlockParagraph({ text: new Api.TextPlain({ text: 'Changed' }) }), ...rich.blocks.slice(1, 2)], photos: [], documents: [] });
+    const changed = await confirm(await prepare({ kind: 'rich', schedule: { in: '3h' } }, '## Sooner\n\nThe rest.\n\nMore.'));
+    expect(changed.structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['rich_content', 'rich_part'] });
   });
 
   it('refuses before approval what does not make one rich message', async () => {

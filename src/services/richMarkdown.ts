@@ -14,19 +14,13 @@
  * and checks that each rendered block reads back as the same block: a block Markdown cannot express is shown as ::: json.
  */
 import { GatewayError } from '../core/errors.js';
-import { addressAt, ANCHOR_NAME, charBefore, markdownInline, MarkupError, WORD, type AddressMemo } from './sendMarkup.js';
-import { canonicalText, comparable, inlineOf, listLabel, MAX_ROMAN, plainText, RICH_VERSION, stableJson, type Align, type Block, type Cell, type Inline, type ListItem, type ListType, type RichDoc, type VAlign } from './richMessage.js';
+import { addressAt, ANCHOR_NAME, charBefore, markdownInline, MarkupError, PUNCTUATION, WORD, type AddressMemo } from './sendMarkup.js';
+import { canonicalText, comparable, inlineOf, listLabel, MAX_BLOCK_NESTING, MAX_ROMAN, plainText, RICH_VERSION, stableJson, type Align, type Block, type Cell, type Inline, type ListItem, type ListType, type RichDoc, type VAlign } from './richMessage.js';
 
 const invalid = (message: string): never => { throw new GatewayError('INVALID_ARGUMENT', message); };
 
 /** One line of the source: its text and the index of its first character in the whole source. */
 interface Line { text: string; at: number }
-
-/**
- * How deep blocks may nest inside quotes, lists and directives while they are read: far beyond Telegram's own limit, which is checked
- * later with the account's numbers, and short of the stack.
- */
-export const MAX_BLOCK_NESTING = 64;
 
 const tooDeep = `Blocks are nested more than ${MAX_BLOCK_NESTING} levels deep here.`;
 
@@ -555,29 +549,40 @@ function tableCell(value: unknown, path: string): Cell {
 const SPECIAL = new Set(['\\', '*', '_', '~', '|', '`', '[', ']', '^', '$']);
 
 /**
- * Plain words written so that the inline Markdown of a rich message reads them back as the same words. `followed` says that markup
- * comes right after them, which an address at their end would run into.
+ * Plain words written so that the inline Markdown of a rich message reads them back as the same words. `before` and `after` are the
+ * characters of markup written right before and after them, if any.
  */
-function escapeText(value: string, followed = false): string {
+function escapeText(value: string, before = '', after = ''): string {
   let out = '';
   const memo: AddressMemo = {};
+  // Markup right after the words: an address at their end would run into it, as only a space, < or > or a backslash ends one.
+  const followed = after !== '' && !/[\s<>\\]/.test(after);
   for (let i = 0; i < value.length;) {
     const ch = value[i]!;
     // A web address or a path is read as written, markers and all: it is written as it is. A backslash ends it, so the escape of a
     // marker right after it reads back as that marker.
-    if (WORD.test(ch) && !WORD.test(i > 0 ? charBefore(value, i) : '')) {
+    if (WORD.test(ch) && !WORD.test(i > 0 ? charBefore(value, i) : before)) {
       const address = addressAt(value, i, memo, true);
+      if (address && followed && address.end === value.length) {
+        // An address that ends the words, with markup right after: a backslash ends it where it ended when it was read, so it does
+        // not take in the markup. After punctuation that closes it, the first such character is escaped. An address that runs to the
+        // very end is cut before its last punctuation: what comes before is written as words of its own, then that punctuation
+        // escaped, then letters, which neither start an address nor hold markers.
+        let cut = address.token;
+        if (cut === value.length) for (cut--; !PUNCTUATION.test(value[cut]!);) cut--;
+        out += `${cut === address.token ? value.slice(i, cut) : escapeText(value.slice(i, cut), i > 0 ? value[i - 1] : before, '\\')}\\${value[cut]}`;
+        i = cut + 1;
+        continue;
+      }
       if (address) {
         out += value.slice(i, address.token);
         i = address.token;
-        // An address that ends the words in punctuation, with a link or a style right after: the punctuation is escaped, so the
-        // address ends before it, as it did when it was read, and does not take in the markup.
-        if (followed && address.end === value.length && i < value.length) { out += `\\${value[i]}`; i++; }
         continue;
       }
     }
-    const escape = SPECIAL.has(ch) || (ch === '=' && (value[i + 1] === '=' || value[i - 1] === '=')) || (ch === '!' && value[i + 1] === '[')
-      || (ch === '{' && value[i + 1] === '#');
+    const previous = i > 0 ? value[i - 1] : before;
+    const next = i + 1 < value.length ? value[i + 1] : after;
+    const escape = SPECIAL.has(ch) || (ch === '=' && (next === '=' || previous === '=')) || (ch === '!' && next === '[') || (ch === '{' && next === '#');
     out += escape ? `\\${ch}` : ch;
     i++;
   }
@@ -595,11 +600,15 @@ const DATE_LETTER: Record<string, string> = { relative: 'r', shortTime: 't', lon
 export function renderInline(text: Inline[]): string {
   const pieces = canonicalText(text);
   const shown = pieces.map(piece => (piece.t === 'i' || piece.t === 'text' ? '' : renderPiece(piece)));
-  // Words know what follows them: an italic run starts with a marker; two texts are never neighbours either.
+  // Words know the markup around them: an italic run starts and ends with a marker, * or _, and two texts are never neighbours.
+  const edge = (index: number, last: boolean): string => {
+    const piece = pieces[index];
+    if (piece === undefined) return '';
+    if (piece.t === 'i') return '*';
+    return (last ? shown[index]!.at(-1) : shown[index]![0]) ?? '';
+  };
   pieces.forEach((piece, index) => {
-    if (piece.t !== 'text') return;
-    const next = pieces[index + 1];
-    shown[index] = escapeText(piece.v, next !== undefined && (next.t === 'i' || !/^[\s<>\\]/.test(shown[index + 1]!)));
+    if (piece.t === 'text') shown[index] = escapeText(piece.v, edge(index - 1, true), edge(index + 1, false));
   });
   // Italic beside a star, or around one, is written with underscores: **bold***italic* and **italic** would read as other runs of
   // stars, **bold**_italic_ and _*italic*_ do not. Two italic runs are never neighbours, as canonicalText joins them.
@@ -697,7 +706,8 @@ function renderBlocks(blocks: Block[], reading: boolean): string {
   return blocks.map(block => {
     const kind = listKind(block);
     // Two lists of one kind in a row would read back as one list: the second is stated in JSON when it can be. What a reading
-    // shows but JSON cannot state is marked with "*" or "1)" instead, so the eye still sees two lists.
+    // shows but JSON cannot state is marked with "*" or "1)" instead, so a reader sees two lists; the gateway's own Markdown still
+    // reads them as one, which is no preview: a reading is never sent back as it is.
     const second = kind !== null && kind === after;
     if (second && reading && containsReadOnly(block)) {
       after = null;

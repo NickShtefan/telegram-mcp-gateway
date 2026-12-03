@@ -11,11 +11,17 @@
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
 import { GatewayError } from '../core/errors.js';
-import type { Node } from './sendMarkup.js';
+import { MAX_INLINE_NESTING, type Node } from './sendMarkup.js';
 import type { Span } from './postEntities.js';
 
 /** Version of the tree a plan stores. A plan of another version is prepared again. */
 export const RICH_VERSION = 1;
+
+/**
+ * How deep blocks may nest inside quotes, lists and directives: far beyond Telegram's own limit, which is checked later with the
+ * account's numbers, and short of the stack. Blocks Telegram returns nested deeper are read as their plain words.
+ */
+export const MAX_BLOCK_NESTING = 64;
 
 export type DateFlag = NonNullable<Span['flags']>[number];
 export const DATE_FLAGS: readonly DateFlag[] = ['relative', 'shortTime', 'longTime', 'shortDate', 'longDate', 'dayOfWeek'];
@@ -152,30 +158,40 @@ export function inlineOf(nodes: Node[]): Inline[] {
 
 // ---------- canonical form ----------
 
+const isWrap = (t: string): boolean => (WRAPS as readonly string[]).includes(t);
+
 /** The same text written one way: neighbouring words joined, empty words and empty styles dropped. */
 export function canonicalText(text: Inline[]): Inline[] {
   const out: Inline[] = [];
   for (const piece of text) {
-    let next: Inline = piece;
-    if ('c' in piece) {
-      const c = canonicalText(piece.c);
-      // A style around nothing shows nothing; an anchor without words still names its place.
-      if (c.length === 0 && ((WRAPS as readonly string[]).includes(piece.t) || piece.t === 'auto')) continue;
-      next = { ...piece, c } as Inline;
-    }
-    const last = out[out.length - 1];
-    if (next.t === 'text') {
-      if (next.v === '') continue;
-      if (last?.t === 'text') { out[out.length - 1] = { t: 'text', v: last.v + next.v }; continue; }
-    }
-    // Two neighbouring runs of one style are one run: **a****b** and **ab** look the same.
-    if (last && last.t === next.t && (WRAPS as readonly string[]).includes(next.t)) {
-      out[out.length - 1] = { t: next.t, c: canonicalText([...(last as { c: Inline[] }).c, ...(next as { c: Inline[] }).c]) } as Inline;
-      continue;
-    }
-    out.push(next);
+    if (!('c' in piece)) { join(out, piece); continue; }
+    const c = canonicalText(piece.c);
+    // A style around nothing shows nothing; an anchor without words still names its place.
+    if (c.length === 0 && (isWrap(piece.t) || piece.t === 'auto')) continue;
+    join(out, { ...piece, c } as Inline);
   }
   return out;
+}
+
+/**
+ * Puts a canonical piece after a canonical text. Two neighbouring words are one word, and two neighbouring runs of one style are one
+ * run (**a****b** and **ab** look the same): as both runs are canonical already, only the first piece of the second can join the last
+ * piece of the first, so the second run's pieces are moved in after that one, never read again. The runs changed in place are the
+ * ones canonicalText made, never the caller's.
+ */
+function join(out: Inline[], piece: Inline): void {
+  const last = out[out.length - 1];
+  if (piece.t === 'text') {
+    if (piece.v === '') return;
+    if (last?.t === 'text') { out[out.length - 1] = { t: 'text', v: last.v + piece.v }; return; }
+  } else if (last && last.t === piece.t && isWrap(piece.t)) {
+    const into = (last as { c: Inline[] }).c;
+    const from = (piece as { c: Inline[] }).c;
+    if (from.length > 0) join(into, from[0]!);
+    for (let index = 1; index < from.length; index++) into.push(from[index]!);
+    return;
+  }
+  out.push(piece);
 }
 
 /** A web address as the URL standard writes it: Telegram stores "https://example.org" as "https://example.org/". */
@@ -230,14 +246,21 @@ function hasDetected(blocks: Block[]): boolean {
 
 /**
  * Where a rich message read back differs from the approved document: its content (rich_content), its direction, and links Telegram
- * made by itself when the request turned that off (automatic_detection).
+ * made by itself when the request turned that off (automatic_detection). A message read in `part` holds its first blocks, the last of
+ * them perhaps cut: the blocks before that one are compared with the blocks approved at their places, and rich_part names the rest,
+ * which was not compared.
  */
-export function richDifferences(approved: RichDoc, read: RichDoc | null): string[] {
+export function richDifferences(approved: RichDoc, read: RichDoc | null, part = false): string[] {
   if (read === null) return ['rich_content'];
+  const whole = part ? read.blocks.slice(0, -1) : read.blocks;
+  const expected = part ? approved.blocks.slice(0, whole.length) : approved.blocks;
+  // A part with more blocks than were approved differs already.
+  const same = !(part && read.blocks.length > approved.blocks.length) && stableJson(comparable(whole)) === stableJson(comparable(expected));
   return [
-    ...(stableJson(comparable(read.blocks)) !== stableJson(comparable(approved.blocks)) ? ['rich_content'] : []),
+    ...(same ? [] : ['rich_content']),
     ...(read.rtl !== approved.rtl ? ['direction'] : []),
     ...(!approved.autolink && hasDetected(read.blocks) ? ['automatic_detection'] : []),
+    ...(part ? ['rich_part'] : []),
   ];
 }
 
@@ -302,22 +325,31 @@ export interface RichStats {
 
 /** Columns of a table as a reader sees them: a cell that spans rows keeps its columns taken in the rows below it. */
 function tableColumns(rows: Cell[][]): number {
-  // The cells still covering columns: their first column, the column after their last one, and the row where they end.
-  // Time depends on the number of cells, not on how many columns or rows they span.
-  let spans: { from: number; to: number; until: number }[] = [];
+  // The cells of rows above that still cover columns, in the order of their first column: that column, the column after their last
+  // one, and the row where they end. Each row walks them once and merges its own cells in, which are in column order already, so time
+  // grows with the cells and the rows each of them spans (at most 1000), with no sorting.
+  type Span = { from: number; to: number; until: number };
+  let live: Span[] = [];
   let widest = 0;
   for (const [index, row] of rows.entries()) {
-    spans = spans.filter(span => span.until > index);
-    const above = spans.slice().sort((a, b) => a.from - b.from);
+    const placed: Span[] = [];
     let next = 0;
     let column = 0;
     for (const cell of row) {
       // A cell takes the first column that no cell from a row above still covers.
-      for (; next < above.length && above[next]!.from <= column; next++) column = Math.max(column, above[next]!.to);
-      spans.push({ from: column, to: column + cell.colspan, until: index + cell.rowspan });
+      for (; next < live.length && live[next]!.from <= column; next++) column = Math.max(column, live[next]!.to);
+      placed.push({ from: column, to: column + cell.colspan, until: index + cell.rowspan });
       column += cell.colspan;
+      widest = Math.max(widest, column);
     }
-    for (const span of spans) widest = Math.max(widest, span.to);
+    const merged: Span[] = [];
+    let a = 0;
+    let b = 0;
+    while (a < live.length || b < placed.length) {
+      const span = b >= placed.length || (a < live.length && live[a]!.from <= placed[b]!.from) ? live[a++]! : placed[b++]!;
+      if (span.until > index + 1) merged.push(span);
+    }
+    live = merged;
   }
   return widest;
 }
@@ -535,15 +567,72 @@ const WRAP_CLASSES: Record<string, Wrap> = {
 
 type Raw = { className?: string } & Record<string, unknown>;
 
-/** A rich text Telegram returned, as the gateway reads it. Unknown forms are kept as what they are, never dropped. */
-export function readText(raw: unknown): Inline[] {
+/** Fields of texts and blocks that hold texts or blocks, in the order a reader sees them. */
+const WORD_FIELDS = ['title', 'text', 'texts', 'items', 'blocks', 'cover', 'rows', 'cells', 'buttons', 'caption', 'credit'];
+
+/**
+ * The plain words of a text or of blocks Telegram returned, read without recursion: what is nested deeper than the gateway reads is
+ * shown as its words, so that no message can overflow the stack. Blocks, list items and table cells are kept apart by a space.
+ */
+function rawWords(raw: unknown): string {
+  const out: string[] = [];
+  let apart = false;
+  const words = (value: unknown): void => {
+    const text = String(value ?? '');
+    if (text === '') return;
+    if (apart) out.push(' ');
+    apart = false;
+    out.push(text);
+  };
+  const stack: unknown[] = [raw];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (Array.isArray(item)) {
+      for (let index = item.length - 1; index >= 0; index--) stack.push(item[index]);
+      continue;
+    }
+    const node = item as Raw | null | undefined;
+    if (!node || typeof node !== 'object') continue;
+    const cls = String(node.className ?? '');
+    if (cls === 'TextPlain') { words(node.text); continue; }
+    if (cls === 'TextCustomEmoji') { words(node.alt); continue; }
+    if (cls === 'TextMath' || cls === 'PageBlockMath') { words(node.source); continue; }
+    if (cls.startsWith('Page') && out.length > 0) apart = true;
+    for (let index = WORD_FIELDS.length - 1; index >= 0; index--) {
+      const value = node[WORD_FIELDS[index]!];
+      if (value && typeof value === 'object') stack.push(value);
+    }
+  }
+  return out.join('');
+}
+
+/**
+ * A rich text Telegram returned, as the gateway reads it. Unknown forms are kept as what they are, never dropped. `level` counts the
+ * styles, links and the like around it: what is nested deeper than a message of the gateway can be is read as its plain words.
+ */
+export function readText(raw: unknown, level = 0): Inline[] {
   const node = raw as Raw | null | undefined;
   if (!node?.className) return [];
-  const inner = (): Inline[] => readText(node.text);
   const cls = node.className;
   if (cls === 'TextEmpty') return [];
   if (cls === 'TextPlain') return [{ t: 'text', v: String(node.text ?? '') }];
-  if (cls === 'TextConcat') return canonicalText((node.texts as unknown[] ?? []).flatMap(readText));
+  if (cls === 'TextConcat') {
+    // Texts joined inside joined texts are one level: they are read without recursion.
+    const out: Inline[] = [];
+    const stack: unknown[] = [node];
+    while (stack.length > 0) {
+      const item = stack.pop() as Raw | null | undefined;
+      if (item?.className !== 'TextConcat') { out.push(...readText(item, level)); continue; }
+      const texts = Array.isArray(item.texts) ? item.texts as unknown[] : [];
+      for (let index = texts.length - 1; index >= 0; index--) stack.push(texts[index]);
+    }
+    return canonicalText(out);
+  }
+  if (level >= MAX_INLINE_NESTING) {
+    const words = rawWords(node);
+    return words === '' ? [] : [{ t: 'text', v: words }];
+  }
+  const inner = (): Inline[] => readText(node.text, level + 1);
   if (Object.hasOwn(WRAP_CLASSES, cls)) return [{ t: WRAP_CLASSES[cls]!, c: inner() }];
   if (Object.hasOwn(AUTO_CLASSES, cls)) return [{ t: 'auto', kind: AUTO_CLASSES[cls]!, c: inner() }];
   switch (cls) {
@@ -583,23 +672,31 @@ function readCaption(raw: unknown): { caption: Inline[]; credit: Inline[] } {
 }
 
 /** An item Telegram returned with a text in place of blocks holds one paragraph: the same item as the gateway sends it. */
-function itemBlocks(item: Raw): Block[] {
-  if (Array.isArray(item.blocks)) return readBlocks(item.blocks);
+function itemBlocks(item: Raw, depth: number): Block[] {
+  if (Array.isArray(item.blocks)) return readBlocks(item.blocks, depth);
   const text = readText(item.text);
   return [{ t: 'paragraph', text }];
 }
 
-/** Blocks Telegram returned, as the gateway reads them. Unknown forms are kept as what they are, never dropped. */
-export function readBlocks(raw: unknown): Block[] {
-  return (Array.isArray(raw) ? raw : []).map(readBlock);
+/**
+ * Blocks Telegram returned, as the gateway reads them. Unknown forms are kept as what they are, never dropped. `depth` counts the
+ * quotes, lists and the like around them: blocks nested deeper than a message of the gateway can be are read as their plain words.
+ */
+export function readBlocks(raw: unknown, depth = 0): Block[] {
+  return (Array.isArray(raw) ? raw : []).map(block => readBlock(block, depth));
 }
 
-function readBlock(raw: unknown): Block {
+function readBlock(raw: unknown, depth: number): Block {
   const node = (raw ?? {}) as Raw;
   const cls = node.className ?? 'unknown';
+  if (depth >= MAX_BLOCK_NESTING) {
+    const words = rawWords(node);
+    return { t: 'other', what: 'blocks nested too deep', text: words === '' ? [] : [{ t: 'text', v: words }], blocks: [] };
+  }
+  const inner = (list: unknown): Block[] => readBlocks(list, depth + 1);
   if (Object.hasOwn(HEADINGS, cls)) return { t: 'heading', level: HEADINGS[cls]!, text: readText(node.text) };
   if (Object.hasOwn(MEDIA_BLOCKS, cls)) {
-    const items = Array.isArray(node.items) ? { items: readBlocks(node.items) } : {};
+    const items = Array.isArray(node.items) ? { items: inner(node.items) } : {};
     return { t: 'media', what: MEDIA_BLOCKS[cls]!, ...readCaption(node.caption), ...items };
   }
   switch (cls) {
@@ -610,7 +707,7 @@ function readBlock(raw: unknown): Block {
     case 'PageBlockAnchor': return { t: 'anchor', name: String(node.name ?? '') };
     case 'PageBlockMath': return { t: 'math', src: String(node.source ?? '') };
     case 'PageBlockList':
-      return { t: 'list', ordered: null, start: 1, items: (node.items as Raw[] ?? []).map(item => ({ blocks: itemBlocks(item), ...(item.checkbox ? { checked: item.checked === true } : {}) })) };
+      return { t: 'list', ordered: null, start: 1, items: (node.items as Raw[] ?? []).map(item => ({ blocks: itemBlocks(item, depth + 1), ...(item.checkbox ? { checked: item.checked === true } : {}) })) };
     case 'PageBlockOrderedList': {
       const items = node.items as Raw[] ?? [];
       const typed = [node.type, ...items.map(item => item.type)].find(type => typeof type === 'string' && LIST_TYPES.has(type)) as ListType | undefined;
@@ -620,16 +717,16 @@ function readBlock(raw: unknown): Block {
       return { t: 'list', ordered, start, items: items.map((item, index) => {
         // Telegram stores the number without its dot. A label that is not the number the item counts to is kept: it is what readers see.
         const label = typeof item.num === 'string' && ![listNumber(start + index, ordered), listLabel(start + index, ordered)].includes(item.num) ? { label: item.num } : {};
-        return { blocks: itemBlocks(item), ...(item.checkbox ? { checked: item.checked === true } : {}), ...label };
+        return { blocks: itemBlocks(item, depth + 1), ...(item.checkbox ? { checked: item.checked === true } : {}), ...label };
       }) };
     }
     case 'PageBlockBlockquote': {
       const text = readText(node.text);
       return { t: 'quote', blocks: text.length ? [{ t: 'paragraph', text }] : [], credit: readText(node.caption), collapsed: node.collapsed === true };
     }
-    case 'PageBlockBlockquoteBlocks': return { t: 'quote', blocks: readBlocks(node.blocks), credit: readText(node.caption), collapsed: node.collapsed === true };
+    case 'PageBlockBlockquoteBlocks': return { t: 'quote', blocks: inner(node.blocks), credit: readText(node.caption), collapsed: node.collapsed === true };
     case 'PageBlockPullquote': return { t: 'pullquote', text: readText(node.text), credit: readText(node.caption) };
-    case 'PageBlockDetails': return { t: 'details', title: readText(node.title), open: node.open === true, blocks: readBlocks(node.blocks) };
+    case 'PageBlockDetails': return { t: 'details', title: readText(node.title), open: node.open === true, blocks: inner(node.blocks) };
     case 'PageBlockTable':
       return { t: 'table', caption: readText(node.title), bordered: node.bordered === true, striped: node.striped === true, compact: node.compact === true,
         rows: (node.rows as Raw[] ?? []).map(row => (row.cells as Raw[] ?? []).map(cell => ({
@@ -641,7 +738,7 @@ function readBlock(raw: unknown): Block {
     case 'PageBlockButtonRow': return { t: 'buttons', labels: (node.buttons as Raw[] ?? []).map(button => readText(button.text)) };
     case 'PageBlockTitle': case 'PageBlockSubtitle': case 'PageBlockHeader': case 'PageBlockSubheader': case 'PageBlockKicker': case 'PageBlockThinking':
       return { t: 'other', what: cls.replace(/^PageBlock/, '').toLowerCase(), text: readText(node.text), blocks: [] };
-    case 'PageBlockCover': return { t: 'other', what: 'cover', text: [], blocks: [readBlock(node.cover)] };
+    case 'PageBlockCover': return { t: 'other', what: 'cover', text: [], blocks: [readBlock(node.cover, depth + 1)] };
     default: return { t: 'other', what: cls.replace(/^PageBlock/, '').toLowerCase() || 'unknown', text: [], blocks: [] };
   }
 }

@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { GatewayError } from '../../core/errors.js';
 import { compileMarkup } from '../sendMarkup.js';
 import { blockJson, parseRichMarkdown, renderRich, richDocument } from '../richMarkdown.js';
-import { inputRichMessage, listNumber, readRich, richDifferences, richLimitProblem, richLimits, richStats, richTexts, stableJson, type Block, type RichDoc } from '../richMessage.js';
+import { canonicalText, inputRichMessage, listNumber, readRich, richDifferences, richLimitProblem, richLimits, richStats, richTexts, stableJson, type Block, type Inline, type RichDoc } from '../richMessage.js';
 
 /** Every block of the grammar, as a model writes it. */
 const DOCUMENT = [
@@ -136,6 +136,30 @@ describe('rich Markdown', () => {
     }
   });
 
+  it('escapes words by the markup right before and after them', () => {
+    // A ! before a link, = beside ==, { before a # Telegram found, an address that would run into the markup after it, and an
+    // address cut before its last punctuation whose start holds markers.
+    for (const markdown of ['Wow\\![docs](https://b.org)', 'a\\===b==', '==b==\\=c', 'https://e.org/a\\*a^2^', 'https://x.org\\/a[t](https://u.org)', 'https://x.org/a\\.*b*',
+      'a\\~\\~b\\/c~~s~~', '**src/a_b.ts**x', 'see https://x.org/a\\).[t](https://u.org)']) {
+      const doc = richDocument({ markdown });
+      expect(renderRich(doc), markdown).toBe(markdown);
+      expect(stableJson(parseRichMarkdown(markdown))).toBe(stableJson(doc.blocks));
+    }
+    const found = (before: string, kind: 'hashtag' | 'url', words: string, after: Inline[]): RichDoc => ({ v: 1, rtl: false, autolink: true,
+      blocks: [{ t: 'paragraph', text: [{ t: 'text', v: before }, { t: 'auto', kind, c: [{ t: 'text', v: words }] }, ...after] }] });
+    expect(renderRich(found('{', 'hashtag', '#tag', [{ t: 'text', v: '}' }]), true)).toBe('\\{#tag}');
+    expect(renderRich(found('', 'url', 'https://x.org/a', [{ t: 'link', url: 'https://u.org/', c: [{ t: 'text', v: 't' }] }]), true)).toBe('https://x.org\\/a[t](https://u.org/)');
+  });
+
+  it('joins neighbouring runs of one style along their seam, and leaves the text it was given as it was', () => {
+    const run = (t: 'b' | 'i', ...c: Inline[]): Inline => ({ t, c });
+    const words = (v: string): Inline => ({ t: 'text', v });
+    const text = [run('b', run('i', words('a'))), run('b', run('i', words('b')), words('c')), run('b', words('d'))];
+    const given = JSON.stringify(text);
+    expect(canonicalText(text)).toEqual([run('b', run('i', words('ab')), words('cd'))]);
+    expect(JSON.stringify(text)).toBe(given);
+  });
+
   it('ends a web address at a backslash, so a marker after it can be escaped', () => {
     expect(parseRichMarkdown('see https://example.org/a\\*b')).toEqual([{ t: 'paragraph', text: [{ t: 'text', v: 'see https://example.org/a*b' }] }]);
     // A classic text keeps the backslash inside the address, as it did.
@@ -207,7 +231,11 @@ describe('rich Markdown', () => {
       () => compileMarkup('a.'.repeat(n / 2), 'markdown'), () => compileMarkup('[a](' + '('.repeat(n), 'markdown'),
       // A path that runs past the end of a ~sub~ span, and many small spans after a "](" and a ")".
       () => parseRichMarkdown('~' + 'a/'.repeat(n / 2 - 2) + 'a~b'), () => renderRich(richDocument({ markdown: '](a) ' + 'H~2~O '.repeat(n / 6 - 1) })),
-      () => richStats(richDocument(wide).blocks)];
+      () => richStats(richDocument(wide).blocks),
+      // Neighbouring runs of one style that do not join inside: italic runs of words and code, written and read.
+      () => richDocument({ blocks: [{ type: 'paragraph', text: '*a`x`*_b`y`_'.repeat(n / 12) }] }),
+      () => renderRich(readRich(new Api.RichMessage({ blocks: [new Api.PageBlockParagraph({ text: new Api.TextConcat({ texts: Array.from({ length: n / 8 }, () =>
+        new Api.TextItalic({ text: new Api.TextConcat({ texts: [new Api.TextPlain({ text: 'a' }), new Api.TextFixed({ text: new Api.TextPlain({ text: 'x' }) })] }) })) }) })], photos: [], documents: [] }))!.doc, true)];
     for (const [index, read] of inputs.entries()) {
       const started = performance.now();
       try { read(); } catch { /* a refusal is an answer as well */ }
@@ -318,6 +346,13 @@ describe('rich messages on the wire', () => {
     expect(richDifferences(detected, readRich(echoed(richDocument({ markdown: 'Ask @someone else' })))!.doc)).toEqual(['rich_content']);
     expect(richDifferences(doc, readRich(echoed(doc, { rtl: true }))!.doc)).toEqual(['direction']);
     expect(richDifferences(doc, null)).toEqual(['rich_content']);
+    // Of a part, the blocks before its last are compared; a part longer than the document differs already.
+    const three = richDocument({ markdown: '# A\n\nB\n\nC' });
+    const part = (...texts: string[]) => readRich(echoed(richDocument({ markdown: texts.join('\n\n') })))!.doc;
+    expect(richDifferences(three, part('# A', 'B cut'), true)).toEqual(['rich_part']);
+    expect(richDifferences(three, part('# Other', 'B'), true)).toEqual(['rich_content', 'rich_part']);
+    expect(richDifferences(three, part('# A', 'B', 'C', 'D'), true)).toEqual(['rich_content', 'rich_part']);
+    expect(richDifferences(three, part('# A', 'B cut'))).toEqual(['rich_content']);
     expect(readRich(echoed(doc, { part: true }))!.part).toBe(true);
     expect(readRich({ className: 'Other' })).toBeNull();
   });
@@ -342,6 +377,50 @@ describe('rich messages on the wire', () => {
     const labelled = readRich(stored('*'))!.doc;
     expect(richDifferences(doc, labelled)).toEqual(['rich_content']);
     expect(renderRich(labelled, true)).toContain('::: json');
+  });
+
+  it('reads styles and blocks nested deeper than the gateway writes as their words', () => {
+    const styled = (levels: number) => {
+      let text: Api.TypeRichText = new Api.TextPlain({ text: 'x' });
+      for (let level = 0; level < levels; level++) text = level % 2 ? new Api.TextBold({ text }) : new Api.TextItalic({ text });
+      return readRich(new Api.RichMessage({ blocks: [new Api.PageBlockParagraph({ text })], photos: [], documents: [] }))!.doc;
+    };
+    const levels = (doc: RichDoc) => JSON.stringify(doc.blocks).match(/"c":/g)!.length;
+    expect(levels(styled(64))).toBe(64);
+    // The style 64 levels deep holds the words of the styles inside it.
+    const deeper = styled(66);
+    expect(levels(deeper)).toBe(64);
+    expect(JSON.stringify(deeper.blocks)).toContain('{"t":"i","c":[{"t":"text","v":"x"}]}');
+    expect(renderRich(styled(20_000), true)).toMatch(/^::: json\n/);
+    // Texts joined between the styles add no level.
+    let around: Api.TypeRichText = new Api.TextPlain({ text: 'x' });
+    for (let level = 0; level < 64; level++) around = new Api.TextBold({ text: new Api.TextConcat({ texts: [new Api.TextPlain({ text: 'a' }), new Api.TextItalic({ text: around })] }) });
+    expect(levels(readRich(new Api.RichMessage({ blocks: [new Api.PageBlockParagraph({ text: around })], photos: [], documents: [] }))!.doc)).toBe(64);
+    // Texts joined inside joined texts are one level, however many there are.
+    let joined: Api.TypeRichText = new Api.TextPlain({ text: 'x' });
+    for (let level = 0; level < 100_000; level++) joined = new Api.TextConcat({ texts: [new Api.TextPlain({ text: 'a' }), joined] });
+    expect(renderRich(readRich(new Api.RichMessage({ blocks: [new Api.PageBlockParagraph({ text: joined })], photos: [], documents: [] }))!.doc, true)).toBe(`${'a'.repeat(100_000)}x`);
+    const shown = (block: Api.TypePageBlock) => renderRich(readRich(new Api.RichMessage({ blocks: [block], photos: [], documents: [] }))!.doc, true);
+    const lists = (levels: number) => {
+      let block: Api.TypePageBlock = new Api.PageBlockParagraph({ text: new Api.TextBold({ text: new Api.TextPlain({ text: 'x' }) }) });
+      for (let level = 0; level < levels; level++) block = new Api.PageBlockList({ items: [new Api.PageListItemBlocks({ blocks: [block, new Api.PageBlockDivider()] })] });
+      return shown(block);
+    };
+    // Quotes count as lists do, and the words of blocks read flat stay apart by one space.
+    const quotes = (levels: number) => {
+      let block: Api.TypePageBlock = new Api.PageBlockBlockquoteBlocks({ blocks: [
+        new Api.PageBlockParagraph({ text: new Api.TextConcat({ texts: [new Api.TextPlain({ text: 'a' }), new Api.TextBold({ text: new Api.TextPlain({ text: 'b' }) })] }) }),
+        new Api.PageBlockDivider(), new Api.PageBlockParagraph({ text: new Api.TextConcat({ texts: [new Api.TextPlain({ text: 'c' }), new Api.TextPlain({ text: 'd' })] }) })],
+      caption: new Api.TextEmpty() });
+      for (let level = 1; level < levels; level++) block = new Api.PageBlockBlockquoteBlocks({ blocks: [block], caption: new Api.TextEmpty() });
+      return shown(block);
+    };
+    expect(quotes(63)).toMatch(/^(> ){63}a\*\*b\*\*$/m);
+    expect(quotes(65)).toMatch(/^(> ){64}\[blocks nested too deep\] ab cd$/m);
+    expect(lists(63)).toMatch(/- \*\*x\*\*\n\n {126}---\n/);
+    expect(lists(63)).not.toContain('too deep');
+    // Each block 64 levels deep is read as its words: a paragraph, or a list with all the levels below it.
+    for (const shown of [lists(64), lists(20_000)]) expect(shown).toMatch(/- \[blocks nested too deep\] x\n\n {128}\[blocks nested too deep\]\n\n {126}---\n/);
   });
 
   it('reads the forms Telegram may return and shows what this build does not author', () => {
