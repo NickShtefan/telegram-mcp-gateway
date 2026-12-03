@@ -572,7 +572,8 @@ const WORD_FIELDS = ['title', 'text', 'texts', 'items', 'blocks', 'cover', 'rows
 
 /**
  * The plain words of a text or of blocks Telegram returned, read without recursion: what is nested deeper than the gateway reads is
- * shown as its words, so that no message can overflow the stack. Blocks, list items and table cells are kept apart by a space.
+ * shown as its words, so that the gateway's own code never overflows the stack on a message, whatever the library decoded. Blocks,
+ * list items and table cells are kept apart by a space.
  */
 function rawWords(raw: unknown): string {
   const out: string[] = [];
@@ -671,11 +672,13 @@ function readCaption(raw: unknown): { caption: Inline[]; credit: Inline[] } {
   return { caption: readText(caption?.text), credit: readText(caption?.credit) };
 }
 
-/** An item Telegram returned with a text in place of blocks holds one paragraph: the same item as the gateway sends it. */
+/**
+ * An item Telegram returned with a text in place of blocks holds one paragraph: the same item as the gateway sends it, nested as
+ * deep as its blocks would be.
+ */
 function itemBlocks(item: Raw, depth: number): Block[] {
   if (Array.isArray(item.blocks)) return readBlocks(item.blocks, depth);
-  const text = readText(item.text);
-  return [{ t: 'paragraph', text }];
+  return [readBlock({ className: 'PageBlockParagraph', text: item.text }, depth)];
 }
 
 /**

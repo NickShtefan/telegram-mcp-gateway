@@ -14,7 +14,7 @@
  * and checks that each rendered block reads back as the same block: a block Markdown cannot express is shown as ::: json.
  */
 import { GatewayError } from '../core/errors.js';
-import { addressAt, ANCHOR_NAME, charBefore, markdownInline, MarkupError, PUNCTUATION, WORD, type AddressMemo } from './sendMarkup.js';
+import { addressAt, ANCHOR_NAME, charBefore, markdownInline, MarkupError, PATH_CHAR, PUNCTUATION, WORD, type AddressMemo } from './sendMarkup.js';
 import { canonicalText, comparable, inlineOf, listLabel, MAX_BLOCK_NESTING, MAX_ROMAN, plainText, RICH_VERSION, stableJson, type Align, type Block, type Cell, type Inline, type ListItem, type ListType, type RichDoc, type VAlign } from './richMessage.js';
 
 const invalid = (message: string): never => { throw new GatewayError('INVALID_ARGUMENT', message); };
@@ -549,25 +549,58 @@ function tableCell(value: unknown, path: string): Cell {
 const SPECIAL = new Set(['\\', '*', '_', '~', '|', '`', '[', ']', '^', '$']);
 
 /**
+ * How words are written beside markup. Each way reads back as the same words in most texts, and none in all of them, so a block is
+ * written each way in turn until one reads back as itself. Plainly, only what holds markup in the words themselves is escaped, and
+ * the closing punctuation of an address that markup follows. With `near`, the markup of the pieces beside the words counts too, and
+ * an address that would run into it is cut. With `italic`, italic also looks at the markup around its text, such as the stars of
+ * bold, to choose its marker. With `around`, words also look at the markup around their text.
+ */
+interface Escaping { near: boolean; italic: boolean; around: boolean }
+const ESCAPINGS: readonly Escaping[] = [
+  { near: false, italic: false, around: false },
+  { near: true, italic: false, around: false },
+  { near: true, italic: true, around: false },
+  { near: true, italic: true, around: true },
+];
+/** The way of words that are not checked, such as those of a block a reading cannot state. */
+let escaping: Escaping = ESCAPINGS[2]!;
+
+function escaped<T>(mode: Escaping, render: () => T): T {
+  const was = escaping;
+  escaping = mode;
+  try {
+    return render();
+  } finally {
+    escaping = was;
+  }
+}
+
+/**
  * Plain words written so that the inline Markdown of a rich message reads them back as the same words. `before` and `after` are the
  * characters of markup written right before and after them, if any.
  */
 function escapeText(value: string, before = '', after = ''): string {
+  const plain = !escaping.near;
   let out = '';
   const memo: AddressMemo = {};
-  // Markup right after the words: an address at their end would run into it, as only a space, < or > or a backslash ends one.
+  // Markup right after the words: an address at their end would run into it, as only a space, < or > or a backslash ends a web
+  // address. A path runs over path characters only: written plainly, one before other markup is written as it is.
   const followed = after !== '' && !/[\s<>\\]/.test(after);
+  const runs = !plain || after === '/' || PATH_CHAR.test(after);
+  const outBefore = plain ? '' : before;
+  const outAfter = plain ? '' : after;
   for (let i = 0; i < value.length;) {
     const ch = value[i]!;
     // A web address or a path is read as written, markers and all: it is written as it is. A backslash ends it, so the escape of a
     // marker right after it reads back as that marker.
-    if (WORD.test(ch) && !WORD.test(i > 0 ? charBefore(value, i) : before)) {
+    if (WORD.test(ch) && !WORD.test(i > 0 ? charBefore(value, i) : outBefore)) {
       const address = addressAt(value, i, memo, true);
-      if (address && followed && address.end === value.length) {
-        // An address that ends the words, with markup right after: a backslash ends it where it ended when it was read, so it does
-        // not take in the markup. After punctuation that closes it, the first such character is escaped. An address that runs to the
-        // very end is cut before its last punctuation: what comes before is written as words of its own, then that punctuation
-        // escaped, then letters, which neither start an address nor hold markers.
+      if (address && followed && address.end === value.length && (address.web || runs) && (!plain || address.token < value.length)) {
+        // An address that ends the words, with markup right after that it would run into: a backslash ends it where it ended when
+        // it was read. After punctuation that closes it, the first such character is escaped. Unless written plainly, an address
+        // that runs to the very end is cut before its last punctuation: what comes before is written as words of its own, then that
+        // punctuation escaped, then letters, which neither start an address nor hold markers. The cut also ends a path that began
+        // before markup earlier on, as in a~~a/b, where a~~a would run on into a/b.
         let cut = address.token;
         if (cut === value.length) for (cut--; !PUNCTUATION.test(value[cut]!);) cut--;
         out += `${cut === address.token ? value.slice(i, cut) : escapeText(value.slice(i, cut), i > 0 ? value[i - 1] : before, '\\')}\\${value[cut]}`;
@@ -580,8 +613,8 @@ function escapeText(value: string, before = '', after = ''): string {
         continue;
       }
     }
-    const previous = i > 0 ? value[i - 1] : before;
-    const next = i + 1 < value.length ? value[i + 1] : after;
+    const previous = i > 0 ? value[i - 1] : outBefore;
+    const next = i + 1 < value.length ? value[i + 1] : outAfter;
     const escape = SPECIAL.has(ch) || (ch === '=' && (next === '=' || previous === '=')) || (ch === '!' && next === '[') || (ch === '{' && next === '#');
     out += escape ? `\\${ch}` : ch;
     i++;
@@ -596,32 +629,47 @@ function escapeUrl(url: string): string {
 const WRAP_MARKS: Record<string, string> = { b: '**', i: '*', u: '__', s: '~~', spoiler: '||', sub: '~', sup: '^', mark: '==' };
 const DATE_LETTER: Record<string, string> = { relative: 'r', shortTime: 't', longTime: 'T', shortDate: 'd', longDate: 'D', dayOfWeek: 'w' };
 
-/** A rich text as inline Markdown of a rich message. */
-export function renderInline(text: Inline[]): string {
+/**
+ * A rich text as inline Markdown of a rich message. `before` and `after` are the characters of the markup it is written in, such as
+ * the stars of bold around it, if any.
+ */
+export function renderInline(text: Inline[], before = '', after = ''): string {
   const pieces = canonicalText(text);
   const shown = pieces.map(piece => (piece.t === 'i' || piece.t === 'text' ? '' : renderPiece(piece)));
-  // Words know the markup around them: an italic run starts and ends with a marker, * or _, and two texts are never neighbours.
+  // Words know the markup around them. An italic run starts and ends with a marker, * or _, chosen once its neighbours are written:
+  // it stands for _, which a path runs into. Two texts are never neighbours.
   const edge = (index: number, last: boolean): string => {
-    const piece = pieces[index];
-    if (piece === undefined) return '';
-    if (piece.t === 'i') return '*';
+    if (index < 0) return before;
+    if (index >= pieces.length) return after;
+    if (pieces[index]!.t === 'i') return '_';
     return (last ? shown[index]!.at(-1) : shown[index]![0]) ?? '';
   };
+  const around = (index: number, last: boolean): string => (!escaping.around && (index < 0 || index >= pieces.length) ? '' : edge(index, last));
   pieces.forEach((piece, index) => {
-    if (piece.t === 'text') shown[index] = escapeText(piece.v, edge(index - 1, true), edge(index + 1, false));
+    if (piece.t === 'text') shown[index] = escapeText(piece.v, around(index - 1, true), around(index + 1, false));
   });
   // Italic beside a star, or around one, is written with underscores: **bold***italic* and **italic** would read as other runs of
-  // stars, **bold**_italic_ and _*italic*_ do not. Two italic runs are never neighbours, as canonicalText joins them.
+  // stars, **bold**_italic_ and _*italic*_ do not. Only the pieces beside it count, unless italic looks around: then the markup
+  // around the text counts too, and an underscore that is markup beside it, or a letter or a digit, which would not let an underscore
+  // read as italic, keeps the stars. Two italic runs are never neighbours, as canonicalText joins them.
+  const plain = !escaping.italic;
+  const bare = (written: string | undefined, last: boolean): boolean => (last ? written?.at(-1) === '_' && written.at(-2) !== '\\' : written?.[0] === '_');
   return pieces.map((piece, index) => {
     if (piece.t !== 'i') return shown[index]!;
-    const inner = renderInline(piece.c);
-    const star = [shown[index - 1]?.at(-1), shown[index + 1]?.[0], inner[0], inner.at(-1)].includes('*');
-    const mark = star ? '_' : '*';
+    const inner = renderInline(piece.c, '_', '_');
+    const left = plain ? shown[index - 1]?.at(-1) ?? '' : edge(index - 1, true);
+    const right = plain ? shown[index + 1]?.[0] ?? '' : edge(index + 1, false);
+    const star = [left, right, inner[0], inner.at(-1)].includes('*');
+    const underscore = bare(index > 0 ? shown[index - 1] : before, true) || bare(index + 1 < pieces.length ? shown[index + 1] : after, false) || bare(inner, false)
+      || bare(inner, true) || WORD.test(left) || WORD.test(right);
+    const mark = star && (plain || !underscore) ? '_' : '*';
     return `${mark}${inner}${mark}`;
   }).join('');
 }
 
 function renderPiece(piece: Inline): string {
+  // A label is written inside brackets.
+  const label = (c: Inline[]): string => renderInline(c, '[', ']');
   switch (piece.t) {
     case 'text': return escapeText(piece.v);
     case 'code': {
@@ -629,22 +677,22 @@ function renderPiece(piece: Inline): string {
       const ticks = '`'.repeat(Math.max(0, ...[...value.matchAll(/`+/g)].map(run => run[0].length)) + 1);
       return `${ticks}${value}${ticks}`;
     }
-    case 'link': return `[${renderInline(piece.c)}](${escapeUrl(piece.url)})`;
-    case 'email': return `[${renderInline(piece.c)}](mailto:${escapeUrl(piece.email)})`;
-    case 'phone': return `[${renderInline(piece.c)}](tel:${escapeUrl(piece.phone)})`;
-    case 'user': return `[${renderInline(piece.c)}](tg://user?id=${piece.id})`;
-    case 'emoji': return `![${escapeText(piece.alt)}](tg://emoji?id=${piece.id})`;
+    case 'link': return `[${label(piece.c)}](${escapeUrl(piece.url)})`;
+    case 'email': return `[${label(piece.c)}](mailto:${escapeUrl(piece.email)})`;
+    case 'phone': return `[${label(piece.c)}](tel:${escapeUrl(piece.phone)})`;
+    case 'user': return `[${label(piece.c)}](tg://user?id=${piece.id})`;
+    case 'emoji': return `![${escaping.around ? escapeText(piece.alt, '[', ']') : escapeText(piece.alt)}](tg://emoji?id=${piece.id})`;
     case 'date': {
       const format = piece.flags.map(flag => DATE_LETTER[flag]).join('');
-      return `![${renderInline(piece.c)}](tg://time?unix=${piece.date}${format ? `&format=${format}` : ''})`;
+      return `![${label(piece.c)}](tg://time?unix=${piece.date}${format ? `&format=${format}` : ''})`;
     }
     case 'math': return `$${piece.src}$`;
-    case 'anchor': return piece.c.length ? `[${renderInline(piece.c)}]{#${piece.name}}` : `{#${piece.name}}`;
+    case 'anchor': return piece.c.length ? `[${label(piece.c)}]{#${piece.name}}` : `{#${piece.name}}`;
     case 'auto': return renderInline(piece.c);
-    case 'other': return piece.c.length ? `[${piece.what}: ${renderInline(piece.c)}]` : `[${piece.what}]`;
+    case 'other': return piece.c.length ? `[${piece.what}: ${renderInline(piece.c, ' ', ']')}]` : `[${piece.what}]`;
     default: {
       const mark = WRAP_MARKS[piece.t]!;
-      return `${mark}${renderInline(piece.c)}${mark}`;
+      return `${mark}${renderInline(piece.c, mark[0], mark.at(-1))}${mark}`;
     }
   }
 }
@@ -701,21 +749,21 @@ function listKind(block: Block): string | null {
   return block.t !== 'list' ? null : block.ordered === null ? '-' : block.ordered === '1' ? '1' : null;
 }
 
-function renderBlocks(blocks: Block[], reading: boolean): string {
+/** Blocks as rich Markdown; with `check`, each block is checked to read back as itself. */
+function renderBlocks(blocks: Block[], reading: boolean, check: boolean): string {
   let after: string | null = null;
   return blocks.map(block => {
     const kind = listKind(block);
     // Two lists of one kind in a row would read back as one list: the second is stated in JSON when it can be. What a reading
     // shows but JSON cannot state is marked with "*" or "1)" instead, so a reader sees two lists; the gateway's own Markdown still
     // reads them as one, which is no preview: a reading is never sent back as it is.
-    const second = kind !== null && kind === after;
-    if (second && reading && containsReadOnly(block)) {
+    if (kind !== null && kind === after) {
       after = null;
-      return markdownOf(block, reading, true);
+      return reading && containsReadOnly(block) ? markdownOf(block, reading, check, true) : jsonOf(block, reading);
     }
-    const out = renderBlock(block, reading);
-    after = out.startsWith('::: json\n') || second ? null : kind;
-    return second && !out.startsWith('::: json\n') ? jsonOf(block, reading) : out;
+    const out = renderBlock(block, reading, check);
+    after = out.startsWith('::: json\n') ? null : kind;
+    return out;
   }).join('\n\n');
 }
 
@@ -728,8 +776,9 @@ function labelOf(label: string): string {
   return escaped === '' ? '-' : /^[#>+\-:=!{]/.test(escaped) ? `\\${escaped}` : escaped;
 }
 
-function markdownOf(block: Block, reading: boolean, second = false): string {
-  const inner = (list: Block[]): string => renderBlocks(list, reading);
+/** A block as rich Markdown; with `check`, each of the blocks it holds is checked to read back as itself. */
+function markdownOf(block: Block, reading: boolean, check = false, second = false): string {
+  const inner = (list: Block[]): string => renderBlocks(list, reading, check);
   switch (block.t) {
     case 'heading': return `${'#'.repeat(block.level)} ${renderInline(block.text)}`;
     case 'paragraph': return paragraphLines(block.text);
@@ -769,57 +818,87 @@ function markdownOf(block: Block, reading: boolean, second = false): string {
       return columns === 0 ? '' : wrapped ? `::: table${flags ? ` ${flags}` : ''}${block.caption.length ? ` | ${renderInline(block.caption)}` : ''}\n${lines.join('\n')}\n:::` : lines.join('\n');
     }
     case 'media': return `[${block.what}${block.caption.length ? `: ${renderInline(block.caption)}` : ''}${block.credit.length ? ` (${renderInline(block.credit)})` : ''}]${block.items?.length ? `\n${inner(block.items)}` : ''}`;
-    case 'buttons': return `[buttons: ${block.labels.map(renderInline).join(' | ')}]`;
+    case 'buttons': return `[buttons: ${block.labels.map(label => renderInline(label)).join(' | ')}]`;
     case 'other': return [`[${block.what}]${block.text.length ? ` ${renderInline(block.text)}` : ''}`, ...(block.blocks.length ? [inner(block.blocks)] : [])].join('\n');
   }
 }
 
-/** Whether `markdown` reads back as exactly `blocks`. */
-function readsAs(markdown: string, blocks: Block[]): boolean {
+/** Blocks as the parser makes them, to compare a reading of Markdown or JSON with. */
+function expectedOf(blocks: Block[]): string {
+  return stableJson(blocks.map(normalized));
+}
+
+/** Whether `markdown` reads back as the blocks `expected` states. */
+function readsAs(markdown: string, expected: string): boolean {
   try {
-    return stableJson(parseRichMarkdown(markdown)) === stableJson(blocks.map(normalized));
+    return stableJson(parseRichMarkdown(markdown)) === expected;
   } catch {
     return false;
   }
 }
 
 /**
- * A block as ::: json. A preview must show what is sent: a block whose JSON would not read back as itself is refused, so nothing is
- * approved that its preview misstates.
+ * A block as ::: json, written each way of escaping in turn until one reads back as the block. A preview must show what is sent: a
+ * block whose JSON would not read back as itself is refused, so nothing is approved that its preview misstates.
  */
 function jsonOf(block: Block, reading: boolean): string {
-  const json = JSON.stringify(blockJson(block));
-  if (!reading) {
+  const expected = expectedOf([block]);
+  let first: string | undefined;
+  let last: string | undefined;
+  for (const mode of ESCAPINGS) {
+    const json = JSON.stringify(escaped(mode, () => blockJson(block)));
+    first ??= json;
+    if (json === last) continue;
+    last = json;
     let same = false;
-    try { same = stableJson(jsonBlocks([JSON.parse(json) as unknown], 'json')) === stableJson([normalized(block)]); } catch { same = false; }
-    if (!same) {
-      const start = [...json];
-      const shown = start.length > 120 ? `${start.slice(0, 119).join('')}…` : json;
-      invalid(`A ${block.t} block of this message cannot be shown exactly as it would be sent, so it is not prepared: ${shown}. Write it in other words.`);
-    }
+    try { same = stableJson(jsonBlocks([JSON.parse(json) as unknown], 'json')) === expected; } catch { same = false; }
+    if (same) return `::: json\n${json}\n:::`;
   }
-  return `::: json\n${json}\n:::`;
+  if (!reading) {
+    const start = [...first!];
+    const shown = start.length > 120 ? `${start.slice(0, 119).join('')}\u2026` : first!;
+    invalid(`A ${block.t} block of this message cannot be shown exactly as it would be sent, so it is not prepared: ${shown}. Write it in other words.`);
+  }
+  return `::: json\n${first!}\n:::`;
 }
 
-/** One block as rich Markdown; a block that would not read back as itself is shown as ::: json. */
-function renderBlock(block: Block, reading: boolean): string {
-  if (block.t === 'media' || block.t === 'buttons' || block.t === 'other') return markdownOf(block, reading);
-  const markdown = markdownOf(block, reading);
-  if (reading && containsReadOnly(block)) return markdown;
-  return readsAs(markdown, [block]) ? markdown : jsonOf(block, reading);
+/**
+ * One block as rich Markdown, written each way of escaping in turn until one reads back as the block; else as ::: json. The block is
+ * checked once as a whole, so the time stays linear however deep it is. A reading of a block that holds what Markdown cannot state,
+ * such as media, is never the same block: the blocks it holds are checked one by one.
+ */
+function renderBlock(block: Block, reading: boolean, check = true): string {
+  if (!check) return markdownOf(block, reading);
+  if (block.t === 'media' || block.t === 'buttons' || block.t === 'other' || (reading && containsReadOnly(block))) return markdownOf(block, reading, true);
+  const expected = expectedOf([block]);
+  let last: string | undefined;
+  for (const mode of ESCAPINGS) {
+    const markdown = escaped(mode, () => markdownOf(block, reading));
+    if (markdown !== last && readsAs(markdown, expected)) return markdown;
+    last = markdown;
+  }
+  return jsonOf(block, reading);
 }
 
+const readOnly = new WeakMap<Block, boolean>();
+
+/** Whether a block holds what a reading shows but Markdown cannot state. Each block is looked at once. */
 function containsReadOnly(block: Block): boolean {
+  const known = readOnly.get(block);
+  if (known !== undefined) return known;
   const text = (value: Inline[]): boolean => value.some(piece => piece.t === 'auto' || piece.t === 'other' || ('c' in piece && text(piece.c)));
+  let found: boolean;
   switch (block.t) {
-    case 'heading': case 'paragraph': case 'footer': return text(block.text);
-    case 'list': return block.items.some(item => item.label !== undefined || item.blocks.some(containsReadOnly));
-    case 'quote': return text(block.credit) || block.blocks.some(containsReadOnly);
-    case 'pullquote': return text(block.text) || text(block.credit);
-    case 'details': return text(block.title) || block.blocks.some(containsReadOnly);
-    case 'table': return text(block.caption) || block.rows.some(row => row.some(cell => cell.text !== null && text(cell.text)));
-    default: return block.t === 'media' || block.t === 'buttons' || block.t === 'other';
+    case 'heading': case 'paragraph': case 'footer': found = text(block.text); break;
+    case 'list': found = block.items.some(item => item.label !== undefined || item.blocks.some(containsReadOnly)); break;
+    case 'quote': found = text(block.credit) || block.blocks.some(containsReadOnly); break;
+    case 'pullquote': found = text(block.text) || text(block.credit); break;
+    case 'details': found = text(block.title) || block.blocks.some(containsReadOnly); break;
+    case 'table': found = text(block.caption) || block.rows.some(row => row.some(cell => cell.text !== null && text(cell.text))); break;
+    default: found = block.t === 'media' || block.t === 'buttons' || block.t === 'other';
   }
+  readOnly.set(block, found);
+  return found;
 }
 
 /** A block with canonical texts, as the parser makes it. */
@@ -834,9 +913,9 @@ function normalized(block: Block): Block {
  */
 export function renderRich(doc: Pick<RichDoc, 'blocks'>, reading = false): string {
   // What Telegram detected by itself (mentions, hashtags, addresses) is shown as the plain words it found it in: it is linked again when sent.
-  if (reading) return renderBlocks(comparable(doc.blocks), true);
-  const markdown = renderBlocks(doc.blocks, false);
-  return readsAs(markdown, doc.blocks) ? markdown : `::: json\n[${doc.blocks.map(block => jsonOf(block, false).slice(9, -4)).join(',\n')}]\n:::`;
+  if (reading) return renderBlocks(comparable(doc.blocks), true, true);
+  const markdown = renderBlocks(doc.blocks, false, true);
+  return readsAs(markdown, expectedOf(doc.blocks)) ? markdown : `::: json\n[${doc.blocks.map(block => jsonOf(block, false).slice(9, -4)).join(',\n')}]\n:::`;
 }
 
 /** A rich document from Markdown or from JSON blocks, with its options. */

@@ -119,7 +119,7 @@ export const WORD = /[\p{L}\p{N}]/u;
 const ADDRESS_STOP = /[\s<>]/;
 const SCHEME_CHAR = /[a-z0-9+.-]/i;
 const PATH_FIRST = /[a-z0-9._~-]/i;
-const PATH_CHAR = /[a-z0-9._~%@+-]/i;
+export const PATH_CHAR = /[a-z0-9._~%@+-]/i;
 /** Punctuation that ends a sentence or closes markup around an address rather than belonging to it. */
 const ADDRESS_TAIL = new Set([...'*_~|.,;:!?)]}\'"']);
 
@@ -151,10 +151,11 @@ function tokenEnd(s: string, from: number, end: number): number {
 /**
  * A web address, a bare domain with a path, or a file path starting at i. Markers inside such a token are part of it:
  * https://example.org/__init__.py and src/__tests__/a.ts must arrive unchanged. `end` is where the match ends and `token` where the
- * address ends without closing punctuation; null when no address with a "/" starts at i. In a rich message a backslash ends an address,
- * so an escaped marker after one reads as escaped. Calls at increasing positions of one text with one memo take linear time in all.
+ * address ends without closing punctuation; `web` tells a web address, which runs to a space, from a path, which runs over path
+ * characters only; null when no address with a "/" starts at i. In a rich message a backslash ends an address, so an escaped marker
+ * after one reads as escaped. Calls at increasing positions of one text with one memo take linear time in all.
  */
-export function addressAt(s: string, i: number, memo: AddressMemo, rich = false): { end: number; token: number } | null {
+export function addressAt(s: string, i: number, memo: AddressMemo, rich = false): { end: number; token: number; web: boolean } | null {
   const scheme = schemeEnd(s, i);
   if (scheme > 0) {
     let web = memo.web;
@@ -165,7 +166,7 @@ export function addressAt(s: string, i: number, memo: AddressMemo, rich = false)
       web = memo.web = { from: i, stop: end, end, token: tokenEnd(s, i, end), slash };
     }
     // A scheme with nothing after it is no address; one with words after it is, though only one with a "/" is taken as written.
-    if (web.end > scheme) return web.slash >= i ? { end: web.end, token: web.token } : null;
+    if (web.end > scheme) return web.slash >= i ? { end: web.end, token: web.token, web: true } : null;
   }
   let path = memo.path;
   if (path && i >= path.stop && i < path.end) {
@@ -177,7 +178,7 @@ export function addressAt(s: string, i: number, memo: AddressMemo, rich = false)
       while (stop < path.end && PATH_FIRST.test(s[stop]!)) stop++;
       word = memo.word = [i, stop];
     }
-    return word[1] < path.end && s[word[1]] === '/' ? { end: path.end, token: path.token } : null;
+    return word[1] < path.end && s[word[1]] === '/' ? { end: path.end, token: path.token, web: false } : null;
   }
   if (!path || i < path.from || i >= path.stop) {
     let stop = i;
@@ -191,7 +192,7 @@ export function addressAt(s: string, i: number, memo: AddressMemo, rich = false)
     path = memo.path = { from: i, stop, end, token: tokenEnd(s, i, end), slash };
     memo.word = undefined;
   }
-  return path.slash >= 0 && path.stop > i ? { end: path.end, token: path.token } : null;
+  return path.slash >= 0 && path.stop > i ? { end: path.end, token: path.token, web: false } : null;
 }
 
 export function charBefore(s: string, i: number): string {
