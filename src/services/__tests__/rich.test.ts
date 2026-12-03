@@ -160,7 +160,7 @@ describe('rich Markdown', () => {
     // italic beside underline; a bracket after an address in a label is escaped by the bracket that ends the label. An address cut
     // before markup keeps italic as the pieces beside it choose, and a path that began before markup, a~~a/b, is cut too.
     for (const markdown of ['src/a_b~~!~~', '***a*!**', '__a__*\\**', '__a/b__*\\**', '[https://x.org/a\\[](https://u.org/)', 'https://x.org\\/a**-*b***', '**~~a~~a\\/b**',
-      'Docs: https://example.org/a\\.[more](https://b.org) and src/c.ts**d**']) {
+      'Docs: https://example.org/a\\.[more](https://b.org) and src/c.ts**d**', '**___init___**', '***__!__**[word](#top)__init__*']) {
       expect(renderRich(richDocument({ markdown })), markdown).toBe(markdown);
     }
     // The character right before an italic run is the last one written before it.
@@ -172,10 +172,22 @@ describe('rich Markdown', () => {
     expect(renderRich({ blocks: [{ t: 'paragraph', text: [{ t: 'mark', c: [words('https://x.org/a.')] }] }] }, true)).toBe('==https://x.org/a\\.==');
     expect(renderRich({ blocks: [{ t: 'quote', blocks: [{ t: 'paragraph', text: [words(' a')] }, { t: 'media', what: 'photo', caption: [], credit: [] }], credit: [], collapsed: false }] }, true))
       .toBe('> ::: json\n> {"type":"paragraph","text":" a"}\n> :::\n>\n> [photo]');
-    // Words a reading does not check, such as a caption or a button label, are written in the way that keeps italic inside bold.
+    // Words a reading cannot check in their place, such as a caption or a button label, are written in the first way that reads back
+    // as a paragraph of them; words beside what Markdown cannot state, in the way that reads back most often.
     const boldItalic = (v: string): Inline[] => [{ t: 'b', c: [{ t: 'i', c: [words(v)] }] }];
-    expect(renderRich({ blocks: [{ t: 'media', what: 'photo', caption: boldItalic('word'), credit: [] }, { t: 'buttons', labels: [boldItalic('Yes')] }] }, true))
-      .toBe('[photo: **_word_**]\n\n[buttons: **_Yes_**]');
+    const caption = parseRichMarkdown('[**https://a.org/x**src/b`z`](https://u.org) **~~a~~a\\/b**')[0]!;
+    const pieces = caption.t === 'paragraph' ? caption.text : [];
+    const path = parseRichMarkdown('see src/c.ts**d**')[0]!;
+    const unchecked: Pick<RichDoc, 'blocks'> = { blocks: [{ t: 'media', what: 'photo', caption: pieces, credit: path.t === 'paragraph' ? path.text : [] },
+      { t: 'buttons', labels: [boldItalic('Yes')] }, { t: 'paragraph', text: [...boldItalic('word'), words(' '), ...pieces, words(' '), { t: 'other', what: 'thing', c: [words('x')] }] }] };
+    const shown = '[photo: [**https://a.org\\/x**src\\/b`z`](https://u.org/) **~~a~~a\\/b** (see src/c.ts**d**)]\n\n[buttons: **_Yes_**]\n\n'
+      + '**_word_** [**https://a.org\\/x**src\\/b`z`](https://u.org/) **~~a~~a\\/b** [thing: x]';
+    expect(renderRich(unchecked, true)).toBe(shown);
+    // A preview refused inside one way of escaping leaves the way of unchecked words as it was.
+    const second = (text: Inline[]): Block => ({ t: 'list', ordered: null, start: 1, items: [{ blocks: [{ t: 'paragraph', text }] }] });
+    const refused = { blocks: [{ t: 'quote', credit: [], collapsed: false, blocks: [second([words('a')]), second([words('A'), { t: 'i', c: [words('x')] }, { t: 'b', c: [words('y')] }])] }] } satisfies Pick<RichDoc, 'blocks'>;
+    expect(() => renderRich(refused)).toThrow(/cannot be shown exactly/);
+    expect(renderRich(unchecked, true)).toBe(shown);
   });
 
   it('joins neighbouring runs of one style along their seam, and leaves the text it was given as it was', () => {
@@ -231,6 +243,16 @@ describe('rich Markdown', () => {
     for (let level = 1; level < 64; level++) nested = { type: 'quote', blocks: [nested] };
     expect(richDocument({ blocks: [nested] }).blocks).toHaveLength(1);
     expect(problem(() => richDocument({ blocks: [{ type: 'details', title: 't', blocks: [nested] }] }))).toMatch(/^request_json\.rich\.blocks\.0(\.blocks\.0)+\.blocks: Blocks are nested more than 64 levels deep here\.$/);
+    // A list item of words holds its paragraph as deep as an item of blocks would.
+    const lists = (levels: number, item: unknown) => {
+      let list: unknown = { type: 'list', items: [item] };
+      for (let level = 1; level < levels; level++) list = { type: 'list', items: [{ blocks: [list] }] };
+      return () => richDocument({ blocks: [list] });
+    };
+    for (const item of ['x', { text: 'x' }, { blocks: [{ type: 'paragraph', text: 'x' }] }]) {
+      expect(lists(63, item)().blocks).toHaveLength(1);
+      expect(problem(lists(64, item))).toMatch(/^request_json\.rich\.blocks\.0(\.items\.0\.blocks\.0)+\.items\.0(\.blocks)?: Blocks are nested more than 64 levels deep here\.$/);
+    }
     // ::: json counts the levels around it.
     const around = (levels: number, json: unknown) => '::: quote\n'.repeat(levels) + `::: json\n${JSON.stringify(json)}\n:::\n` + ':::\n'.repeat(levels);
     const inner = (nested as { blocks: unknown[] }).blocks[0];
@@ -268,6 +290,13 @@ describe('rich Markdown', () => {
         let block: Api.TypePageBlock = new Api.PageBlockParagraph({ text: new Api.TextPlain({ text: Array<string>(16_000).fill('a').join('\n') }) });
         for (let level = 0; level < 63; level++) block = new Api.PageBlockList({ items: [new Api.PageListItemBlocks({ blocks: [block] })] });
         return renderRich(readRich(new Api.RichMessage({ blocks: [block], photos: [], documents: [] }))!.doc, true);
+      },
+      // The same with a paragraph of 8,000 lines that every way of escaping writes differently and none reads back: each way, then
+      // the leaves, then JSON, each once for the whole post.
+      () => {
+        let block: Block = parseRichMarkdown(`**_https://x.org/a_* \\=***\na~~x.org\\/q~~\n${Array<string>(8_000).fill('a').join('\n')}`)[0]!;
+        for (let level = 0; level < 63; level++) block = { t: 'list', ordered: null, start: 1, items: [{ blocks: [block] }] };
+        return renderRich({ blocks: [block] }, true);
       }];
     for (const [index, read] of inputs.entries()) {
       const started = performance.now();
@@ -341,6 +370,20 @@ describe('rich Markdown', () => {
     // A block is checked as a whole: one that holds such a block is shown as JSON with it.
     const quoted: Pick<RichDoc, 'blocks'> = { blocks: [{ t: 'quote', blocks: [{ t: 'paragraph', text: [{ t: 'text', v: 'a' }] }, ...unlabelled.blocks], credit: [], collapsed: false }] };
     expect(renderRich(quoted, true)).toBe('::: json\n{"type":"quote","blocks":[{"type":"paragraph","text":"a"},{"type":"paragraph","text":"[](https://example.org/)"}]}\n:::');
+    // Inside a list, quote or details, only the block Markdown cannot state is shown as JSON, in a preview and in a reading.
+    const spanned = '{"type":"table","rows":[[{"text":"Platform","colspan":2}],["macOS","41 MB"]]}';
+    for (const markdown of [`## Release notes\n\n- Faster sync\n- New table:\n\n  ::: json\n  ${spanned}\n  :::\n- Dark theme`,
+      `::: details | More\nSizes:\n\n> ::: json\n> ${spanned}\n> :::\n>\n> Approximate.\n:::`]) {
+      const doc = richDocument({ markdown });
+      expect(renderRich(doc), markdown).toBe(markdown);
+      expect(renderRich({ blocks: comparable(doc.blocks) }, true), markdown).toBe(markdown);
+    }
+    // A table from another client, whose cells are aligned to the top as no Markdown table is, inside a quote.
+    const cell = (text: string) => new Api.PageTableCell({ text: new Api.TextPlain({ text }) });
+    const table = new Api.PageBlockTable({ title: new Api.TextEmpty(), rows: [new Api.PageTableRow({ cells: [cell('Plan'), cell('Price')] })] });
+    const plans = new Api.PageBlockBlockquoteBlocks({ caption: new Api.TextEmpty(), blocks: [new Api.PageBlockParagraph({ text: new Api.TextPlain({ text: 'Our plans:' }) }), table] });
+    expect(renderRich(readRich(new Api.RichMessage({ blocks: [plans], photos: [], documents: [] }))!.doc, true))
+      .toBe('> Our plans:\n>\n> ::: json\n> {"type":"table","rows":[[{"text":"Plan","valign":"top"},{"text":"Price","valign":"top"}]]}\n> :::');
   });
 
   it('keeps the inline Markdown of a classic text as it was', () => {
@@ -465,13 +508,17 @@ describe('rich messages on the wire', () => {
     // Each block 64 levels deep is read as its words: a paragraph, or a list with all the levels below it.
     for (const shown of [lists(64), lists(20_000)]) expect(shown).toMatch(/- \[blocks nested too deep\] x\n\n {128}\[blocks nested too deep\]\n\n {126}---\n/);
     // An item of words in place of blocks is read as deep as its paragraph would be.
-    const items = (levels: number) => {
-      let block: Api.TypePageBlock = new Api.PageBlockList({ items: [new Api.PageListItemText({ text: new Api.TextPlain({ text: 'deep words' }) })] });
+    const items = (levels: number, ordered: boolean) => {
+      const text = new Api.TextPlain({ text: 'deep words' });
+      let block: Api.TypePageBlock = ordered ? new Api.PageBlockOrderedList({ items: [new Api.PageListOrderedItemText({ num: '1', text })] })
+        : new Api.PageBlockList({ items: [new Api.PageListItemText({ text })] });
       for (let level = 1; level < levels; level++) block = new Api.PageBlockList({ items: [new Api.PageListItemBlocks({ blocks: [block] })] });
       return readRich(new Api.RichMessage({ blocks: [block], photos: [], documents: [] }))!.doc;
     };
-    expect(JSON.stringify(items(63).blocks)).toContain('{"t":"paragraph","text":[{"t":"text","v":"deep words"}]}');
-    expect(JSON.stringify(items(64).blocks)).toContain('{"t":"other","what":"blocks nested too deep","text":[{"t":"text","v":"deep words"}],"blocks":[]}');
+    for (const ordered of [false, true]) {
+      expect(JSON.stringify(items(63, ordered).blocks)).toContain('{"t":"paragraph","text":[{"t":"text","v":"deep words"}]}');
+      expect(JSON.stringify(items(64, ordered).blocks)).toContain('{"t":"other","what":"blocks nested too deep","text":[{"t":"text","v":"deep words"}],"blocks":[]}');
+    }
   });
 
   it('reads the forms Telegram may return and shows what this build does not author', () => {

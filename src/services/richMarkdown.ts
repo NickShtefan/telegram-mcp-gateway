@@ -523,6 +523,8 @@ function jsonBlock(value: unknown, path: string, depth: number): Block {
 }
 
 function listItem(value: unknown, path: string, depth: number): ListItem {
+  // An item of words holds one paragraph, as deep as the blocks of an item of blocks.
+  if (depth >= MAX_BLOCK_NESTING) invalid(`${path}: ${tooDeep}`);
   if (typeof value === 'string') return { blocks: [{ t: 'paragraph', text: needWords(value, path) }] };
   const item = object(value, path);
   keys(item, path, ['text', 'blocks', 'checked']);
@@ -553,7 +555,8 @@ const SPECIAL = new Set(['\\', '*', '_', '~', '|', '`', '[', ']', '^', '$']);
  * written each way in turn until one reads back as itself. Plainly, only what holds markup in the words themselves is escaped, and
  * the closing punctuation of an address that markup follows. With `near`, the markup of the pieces beside the words counts too, and
  * an address that would run into it is cut. With `italic`, italic also looks at the markup around its text, such as the stars of
- * bold, to choose its marker. With `around`, words also look at the markup around their text.
+ * bold, to choose its marker. With `around`, words also look at the markup around their text, and an underscore that is markup at
+ * the edge of an italic's own text keeps its stars.
  */
 interface Escaping { near: boolean; italic: boolean; around: boolean }
 const ESCAPINGS: readonly Escaping[] = [
@@ -562,8 +565,8 @@ const ESCAPINGS: readonly Escaping[] = [
   { near: true, italic: true, around: false },
   { near: true, italic: true, around: true },
 ];
-/** The way of words that are not checked, such as those of a block a reading cannot state. */
-let escaping: Escaping = ESCAPINGS[2]!;
+/** The way of words that are not checked, such as those of a block a reading cannot state: the way that reads back most often. */
+let escaping: Escaping = ESCAPINGS[3]!;
 
 function escaped<T>(mode: Escaping, render: () => T): T {
   const was = escaping;
@@ -651,7 +654,8 @@ export function renderInline(text: Inline[], before = '', after = ''): string {
   // Italic beside a star, or around one, is written with underscores: **bold***italic* and **italic** would read as other runs of
   // stars, **bold**_italic_ and _*italic*_ do not. Only the pieces beside it count, unless italic looks around: then the markup
   // around the text counts too, and an underscore that is markup beside it, or a letter or a digit, which would not let an underscore
-  // read as italic, keeps the stars. Two italic runs are never neighbours, as canonicalText joins them.
+  // read as italic, keeps the stars; with `around`, so does one at the edge of its own text. Two italic runs are never neighbours, as
+  // canonicalText joins them.
   const plain = !escaping.italic;
   const bare = (written: string | undefined, last: boolean): boolean => (last ? written?.at(-1) === '_' && written.at(-2) !== '\\' : written?.[0] === '_');
   return pieces.map((piece, index) => {
@@ -660,8 +664,8 @@ export function renderInline(text: Inline[], before = '', after = ''): string {
     const left = plain ? shown[index - 1]?.at(-1) ?? '' : edge(index - 1, true);
     const right = plain ? shown[index + 1]?.[0] ?? '' : edge(index + 1, false);
     const star = [left, right, inner[0], inner.at(-1)].includes('*');
-    const underscore = bare(index > 0 ? shown[index - 1] : before, true) || bare(index + 1 < pieces.length ? shown[index + 1] : after, false) || bare(inner, false)
-      || bare(inner, true) || WORD.test(left) || WORD.test(right);
+    const underscore = bare(index > 0 ? shown[index - 1] : before, true) || bare(index + 1 < pieces.length ? shown[index + 1] : after, false) || WORD.test(left) || WORD.test(right)
+      || (escaping.around && (bare(inner, false) || bare(inner, true)));
     const mark = star && (plain || !underscore) ? '_' : '*';
     return `${mark}${inner}${mark}`;
   }).join('');
@@ -749,8 +753,17 @@ function listKind(block: Block): string | null {
   return block.t !== 'list' ? null : block.ordered === null ? '-' : block.ordered === '1' ? '1' : null;
 }
 
-/** Blocks as rich Markdown; with `check`, each block is checked to read back as itself. */
-function renderBlocks(blocks: Block[], reading: boolean, check: boolean): string {
+/**
+ * How the blocks inside a block are written: unchecked (`false`), each checked to read back as itself (`true`), or with only those
+ * that hold no blocks checked, the lists, quotes and details around them written as they are (`'leaves'`).
+ */
+type Check = boolean | 'leaves';
+
+/** Blocks that hold blocks: when one of them cannot be written whole, it is written around its leaves, each checked by itself. */
+const CONTAINERS = new Set<Block['t']>(['list', 'quote', 'details']);
+
+/** Blocks as rich Markdown, each checked as `check` says. */
+function renderBlocks(blocks: Block[], reading: boolean, check: Check): string {
   let after: string | null = null;
   return blocks.map(block => {
     const kind = listKind(block);
@@ -776,8 +789,8 @@ function labelOf(label: string): string {
   return escaped === '' ? '-' : /^[#>+\-:=!{]/.test(escaped) ? `\\${escaped}` : escaped;
 }
 
-/** A block as rich Markdown; with `check`, each of the blocks it holds is checked to read back as itself. */
-function markdownOf(block: Block, reading: boolean, check = false, second = false): string {
+/** A block as rich Markdown, with the blocks it holds checked as `check` says. */
+function markdownOf(block: Block, reading: boolean, check: Check = false, second = false): string {
   const inner = (list: Block[]): string => renderBlocks(list, reading, check);
   switch (block.t) {
     case 'heading': return `${'#'.repeat(block.level)} ${renderInline(block.text)}`;
@@ -817,10 +830,21 @@ function markdownOf(block: Block, reading: boolean, check = false, second = fals
       const wrapped = flags || block.caption.length;
       return columns === 0 ? '' : wrapped ? `::: table${flags ? ` ${flags}` : ''}${block.caption.length ? ` | ${renderInline(block.caption)}` : ''}\n${lines.join('\n')}\n:::` : lines.join('\n');
     }
-    case 'media': return `[${block.what}${block.caption.length ? `: ${renderInline(block.caption)}` : ''}${block.credit.length ? ` (${renderInline(block.credit)})` : ''}]${block.items?.length ? `\n${inner(block.items)}` : ''}`;
-    case 'buttons': return `[buttons: ${block.labels.map(label => renderInline(label)).join(' | ')}]`;
-    case 'other': return [`[${block.what}]${block.text.length ? ` ${renderInline(block.text)}` : ''}`, ...(block.blocks.length ? [inner(block.blocks)] : [])].join('\n');
+    case 'media': return `[${block.what}${block.caption.length ? `: ${wordsOf(block.caption)}` : ''}${block.credit.length ? ` (${wordsOf(block.credit)})` : ''}]${block.items?.length ? `\n${inner(block.items)}` : ''}`;
+    case 'buttons': return `[buttons: ${block.labels.map(wordsOf).join(' | ')}]`;
+    case 'other': return [`[${block.what}]${block.text.length ? ` ${wordsOf(block.text)}` : ''}`, ...(block.blocks.length ? [inner(block.blocks)] : [])].join('\n');
   }
+}
+
+/**
+ * Words a reading shows but cannot check in their place, such as a caption or a button label: written in the first way that reads
+ * back as a paragraph of the same words, else in the way of words that are not checked.
+ */
+function wordsOf(text: Inline[]): string {
+  const paragraph: Block = { t: 'paragraph', text };
+  const expected = expectedOf([paragraph]);
+  const mode = ESCAPINGS.find(way => escaped(way, () => readsAs(markdownOf(paragraph, true), expected)));
+  return mode ? escaped(mode, () => renderInline(text)) : renderInline(text);
 }
 
 /** Blocks as the parser makes them, to compare a reading of Markdown or JSON with. */
@@ -863,19 +887,27 @@ function jsonOf(block: Block, reading: boolean): string {
 }
 
 /**
- * One block as rich Markdown, written each way of escaping in turn until one reads back as the block; else as ::: json. The block is
- * checked once as a whole, so the time stays linear however deep it is. A reading of a block that holds what Markdown cannot state,
- * such as media, is never the same block: the blocks it holds are checked one by one.
+ * One block as rich Markdown, written each way of escaping in turn until one reads back as the block. A list, quote or details that
+ * no way writes whole is then written around its leaves, each checked by itself, so that only a leaf Markdown cannot state is shown
+ * as ::: json; if that does not read back either, the whole block is. The block is checked once as a whole and each leaf once, so
+ * the time stays linear however deep it is. A reading of a block that holds what Markdown cannot state, such as media, is never the
+ * same block: the blocks it holds are checked one by one.
  */
-function renderBlock(block: Block, reading: boolean, check = true): string {
+function renderBlock(block: Block, reading: boolean, check: Check = true): string {
   if (!check) return markdownOf(block, reading);
   if (block.t === 'media' || block.t === 'buttons' || block.t === 'other' || (reading && containsReadOnly(block))) return markdownOf(block, reading, true);
+  const container = CONTAINERS.has(block.t);
+  if (check === 'leaves' && container) return markdownOf(block, reading, 'leaves');
   const expected = expectedOf([block]);
   let last: string | undefined;
   for (const mode of ESCAPINGS) {
     const markdown = escaped(mode, () => markdownOf(block, reading));
     if (markdown !== last && readsAs(markdown, expected)) return markdown;
     last = markdown;
+  }
+  if (container) {
+    const markdown = markdownOf(block, reading, 'leaves');
+    if (markdown !== last && readsAs(markdown, expected)) return markdown;
   }
   return jsonOf(block, reading);
 }
