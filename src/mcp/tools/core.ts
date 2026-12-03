@@ -876,17 +876,17 @@ const tgExport = defineTool({
 const tgGetMedia = defineTool({
   name: 'tg_get_media',
   toolset: 'core',
-  title: 'Download photos and previews',
+  title: 'Download media',
   description:
-    'Downloads the photo, the whole album, a video preview, or the files of a rich message to a file and returns the path. size=thumb (default, about 320 px) is cheap to look at; ask size=full only when details matter. inline=true also returns small previews as images in the answer.',
+    'Downloads the photo, album, video preview or rich-message files of a message; returns paths. size=thumb (default, about 320 px) is cheap to look at; ask size=full only when details matter.',
   input: {
     link: z.string().optional().describe('t.me link to the message.'),
     chat: z.string().optional().describe('Chat, when "link" is not given.'),
     id: z.number().int().positive().max(2_147_483_647).optional().describe('Message id, when "link" is not given.'),
-    album: z.boolean().optional().describe('Download every item of the album the message belongs to. Default true.'),
-    file: z.number().int().positive().max(1000).optional().describe('A rich message: only its file of this number, counted in the order the message shows its files. Default every file.'),
+    album: z.boolean().optional().describe('Every item of the album of the message. Default true.'),
+    file: z.number().int().positive().max(999).optional().describe('Only the Nth file of a rich message, in reading order.'),
     size: z.enum(['thumb', 'full']).optional().describe('thumb (default) or full.'),
-    inline: z.boolean().optional().describe('Return previews as images in the answer (thumb only, up to 4). Default false.'),
+    inline: z.boolean().optional().describe('Also return up to 4 thumb previews as images.'),
     account: accountArg,
   },
   readOnly: true,
