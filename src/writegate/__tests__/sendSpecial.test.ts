@@ -463,7 +463,7 @@ describe('a poll', () => {
     expect((await agent.call('tg_send', { op: 'capabilities', chat: '@ann_user', request_json: '{"kind":"poll"}' })).text).not.toContain('Polls:');
     const reply = await prepare({ poll: { answers }, verify: 'receipt_only' }, 'Refused by Telegram?', '@ann_user');
     gw.tg.on('messages.SendMedia', () => { throw new GatewayError('TELEGRAM_ERROR', 'Telegram refused: MEDIA_INVALID', { telegramCode: 'MEDIA_INVALID' }); });
-    expect((await confirm(reply)).text).toContain('Nothing was sent: Telegram does not accept this poll, contact, location or dice in this chat. (Telegram: MEDIA_INVALID)');
+    expect((await confirm(reply)).text).toContain('Nothing was sent: Telegram does not accept this poll in this chat. (Telegram: MEDIA_INVALID)');
     expect(sendStore().get(intentOf(reply))).toMatchObject({ state: 'not_sent' });
   });
 
@@ -660,7 +660,7 @@ describe('a contact, a location and a dice', () => {
     const failing = await prepare({ location: { lat: 1, lon: 2 } }, undefined, '@fixture_group');
     const refused = await confirm(failing);
     expect(sendStore().get(intentOf(failing))).toMatchObject({ state: 'not_sent' });
-    expect(refused.text).toContain('Nothing was sent: Telegram does not accept this poll, contact, location or dice in this chat. (Telegram: MEDIA_INVALID)');
+    expect(refused.text).toContain('Nothing was sent: Telegram does not accept this location in this chat. (Telegram: MEDIA_INVALID)');
     expect(callsOf('help.GetAppConfig')).toHaveLength(1);
   });
 
@@ -728,7 +728,8 @@ describe('a contact, a location and a dice', () => {
       [{ poll: { answers: ['Yes', 'No'] } }, 'Three?', 'POLL_OPTION_DUPLICATE', 'Telegram found two equal answers in the poll.'],
       [{ poll: { answers: ['Yes', 'No'] } }, 'Four?', 'ANONYMOUS_OPEN_INVALID', 'Voters cannot add answers to an anonymous poll. Omit open_answers.'],
       [{ contact: { phone: '+15550109', first_name: 'Ann' } }, undefined, 'PHONE_NUMBER_INVALID', 'Telegram does not accept this phone number for a contact.'],
-      [{ location: { lat: 3, lon: 4 } }, undefined, 'MEDIA_INVALID', 'Telegram does not accept this poll, contact, location or dice in this chat.'],
+      [{ location: { lat: 3, lon: 4 } }, undefined, 'MEDIA_INVALID', 'Telegram does not accept this location in this chat.'],
+      [{ dice: DIE }, undefined, 'MEDIA_INVALID', 'Telegram does not accept this dice in this chat.'],
     ];
     gw.tg.on('help.GetAppConfig', () => ({ className: 'help.AppConfig', hash: 0, config: { className: 'JsonObject', value: [] } }));
     for (const [request, content, code, meaning] of cases) {

@@ -7,6 +7,7 @@ import { rawChannel, rawUser } from '../../__tests__/helpers/fakeTg.js';
 import { GatewayError } from '../../core/errors.js';
 import { writePrivateMode } from '../../policy/scopes.js';
 import { png } from '../../__tests__/helpers/mediaFiles.js';
+import { storedSpecial } from '../../__tests__/helpers/specialMedia.js';
 
 const CHANNEL = 500;
 const GROUP = 600;
@@ -195,6 +196,20 @@ describe('request keys of the routes', () => {
 });
 
 describe('a comment on a channel post', () => {
+  it('can be a checklist, from an account with Premium, sent to the discussion group under the post', async () => {
+    gw.tg.on('users.GetUsers', () => [{ className: 'User', id: bigInt(1001), premium: true }]);
+    gw.tg.on('messages.SendMedia', req => { alter = message => { message.media = storedSpecial(req.media, 1)!; }; return deliver(req); });
+    const reply = await prepare('Before the release', { checklist: { items: ['Freeze', 'Tag'] }, comment_on: POST });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain(`To: @fixture_group (supergroup, ID ${key(GROUP)}).`);
+    const done = await confirm(reply);
+    expect(done.structured, done.text).toMatchObject({ state: 'verified', differences: [] });
+    const request = gw.tg.last('messages.SendMedia').request as { peer: { channelId: unknown }; media: { className: string }; replyTo: any };
+    expect(chatOf(request.peer as never)).toBe(GROUP);
+    expect(request.media.className).toBe('InputMediaTodo');
+    expect(request.replyTo).toMatchObject({ className: 'InputReplyToMessage', replyToMsgId: ROOT });
+  });
+
   it('goes to the discussion group, answers the copy of the post there and reads back in its thread', async () => {
     const reply = await prepare('Nice post!', { comment_on: POST });
     expect(reply.isError, reply.text).toBe(false);

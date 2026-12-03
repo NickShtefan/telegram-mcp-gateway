@@ -32,7 +32,7 @@ import { MIGRATIONS } from '../../dist/storage/migrations.js';
 import { openStorage } from '../../dist/storage/sqlite.js';
 
 const [sha, only = ''] = process.argv.slice(2);
-const SECTIONS = ['text', 'media', 'album', 'special', 'parts', 'draft', 'forward', 'send_as', 'routes', 'direct', 'schedule'];
+const SECTIONS = ['text', 'media', 'album', 'special', 'parts', 'draft', 'forward', 'send_as', 'routes', 'checklist', 'direct', 'schedule'];
 const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audio_mp3', 'video_mp4', 'video_cover', 'live_photo', 'video_soundless', 'animation_mp4', 'voice_opus',
   'poll_regular', 'poll_quiz', 'poll_options', 'poll_quiz_multiple', 'poll_hidden', 'poll_described', 'poll_files', 'poll_other_files', 'quiz_file', 'quiz_file_only', 'contact', 'location_venue', 'location_point', 'dice'];
 /** Rows of a section that can also run on their own. */
@@ -47,7 +47,7 @@ const accountId = 'devwip_test';
 /** The Premium test account the owner logged in to this profile; it owns the discussion group and speaks there as the channel or as the group. */
 const premiumId = 'devwip_premium';
 const userId = 'live_owner';
-const scenario = 'send-text-media-album-special-parts-forward-sendas-routes-direct-v17';
+const scenario = 'send-text-media-album-special-parts-forward-sendas-routes-checklist-direct-v18';
 const consent = { policy: 'devwip-channel-tests-v3', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 // A run that only reads the limits keeps the record of the last run that published.
 const receiptPath = join(state, only === 'limits' ? 'send-limits.json' : 'send-result.json');
@@ -194,7 +194,8 @@ try {
     'channels.GetFullChannel', 'channels.GetSendAs', 'messages.GetDiscussionMessage', 'messages.GetReplies', 'messages.GetSavedDialogs', 'messages.GetSavedDialogsByID', 'messages.GetSavedHistory']);
   /** File parts of a media row and the storing of an album file. They are no message; they are allowed only while that row's send is the open step. */
   const parts = new Set(['upload.SaveFilePart', 'upload.SaveBigFilePart', 'messages.UploadMedia']);
-  const writes = new Set(['messages.SendMessage', 'messages.SendMedia', 'messages.SendMultiMedia', 'messages.ForwardMessages', 'messages.DeleteScheduledMessages', 'messages.SaveDraft']);
+  const writes = new Set(['messages.SendMessage', 'messages.SendMedia', 'messages.SendMultiMedia', 'messages.ForwardMessages', 'messages.DeleteScheduledMessages', 'messages.SaveDraft',
+    'messages.ToggleTodoCompleted', 'messages.AppendTodoList']);
   let permitted = null;
   /** The photos and documents Telegram stored without a message since the open step began, in the order they were stored. */
   let storedIds = [];
@@ -324,6 +325,43 @@ try {
     return group;
   };
 
+  /** A message of the discussion group as Telegram returns it to the Premium account that owns the group. */
+  const groupMessage = async id => {
+    const read = await tg.invoke(premiumId, new Api.channels.GetMessages({ channel: toInputChannel(storage.entities.get(premiumId, discussion.id)), id: [new Api.InputMessageID({ id })] }));
+    return read.messages.find(m => m.className === 'Message' && m.id === id && peerKeyOfPeer(m.peerId) === discussion.id);
+  };
+
+  /** Prepare a message of the Premium account in the group, check its preview, confirm it under the standing consent and read it back. */
+  const routed = async (row, chat, content, request, shows, accept) => {
+    receipt.stage = row;
+    await room(premiumId);
+    const prepared = await ok('tg_send', { op: 'prepare', account: premiumId, chat, content, request_json: JSON.stringify({ ...request, silent: true }) });
+    check(prepared.data.operation === 'prepare' && prepared.data.kind === 'text' && prepared.data.approval_id, row + ': the preparation lacks the contract markers or its approval.');
+    const to = prepared.text.split('\n').find(line => line.includes('To: ')) ?? '';
+    check(to.includes('ID ' + discussion.id + ')') && prepared.text.includes('Telegram ID ' + premium.tgUserId) && shows.every(text => prepared.text.includes(text)),
+      row + ': the preview does not show where the message goes: ' + prepared.text.slice(0, 600));
+    console.log(JSON.stringify({ row, intent: prepared.data.intent_id, digest: prepared.data.digest, preview_bytes: Buffer.byteLength(prepared.text), authorization: consent.policy }));
+    save(journalPath, { sha, marker, row, intent_id: prepared.data.intent_id });
+    permit('messages.SendMessage', r => r.message === content && r.silent === true && r.scheduleDate === undefined && channelOf(r.peer) === discussion.numeric && r.sendAs === undefined
+      && r.replyTo?.className === 'InputReplyToMessage' && accept(r.replyTo));
+    const done = await call('tg_confirm', { approval_id: prepared.data.approval_id });
+    unlinkSync(journalPath);
+    const result = { row, state: done.data.state ?? 'error', message_id: done.data.message_id ?? null, differences: done.data.differences ?? null,
+      ...(done.error ? { error: done.text.replace(/\s+/g, ' ').slice(0, 300) } : {}) };
+    receipt.rows.push(result);
+    save(receiptPath, receipt);
+    check(result.state === 'verified' && result.differences?.length === 0, row + ' was not verified: ' + JSON.stringify(result));
+    // How Telegram stores the reply: where it leads, in which thread, and what it shows of the answered message.
+    const delivered = await groupMessage(result.message_id);
+    check(delivered?.message === content, row + ': the delivered message is not in the discussion group.');
+    const header = delivered.replyTo?.className === 'MessageReplyHeader' ? delivered.replyTo : null;
+    receipt.rows.push({ row: row + '_read_back', reply_to: header?.replyToMsgId ?? null, top: header?.replyToTopId ?? null, peer: header?.replyToPeerId ? peerKeyOfPeer(header.replyToPeerId) : null,
+      quote: header?.quote === true, quote_offset: header?.quoteOffset ?? null, reply_from: Boolean(header?.replyFrom), reply_media: Boolean(header?.replyMedia), todo_item: header?.todoItemId ?? null,
+      replies_counted: delivered.replies?.replies ?? null });
+    save(receiptPath, receipt);
+    return { prepared, result, header };
+  };
+
   const clock = await tg.invoke(accountId, new Api.updates.GetState());
   check(Number.isSafeInteger(clock.date) && Math.abs(clock.date - Date.now() / 1000) < 180, 'Telegram time and the local clock differ.');
   const marker = randomBytes(6).toString('hex');
@@ -411,8 +449,9 @@ try {
   // Row 0: reference and refusals that must not reach Telegram writes.
   receipt.stage = 'contract';
   const reference = await ok('tg_send', { op: 'capabilities', account: accountId, chat: channel.handle, request_json: '{"kind":"text"}' });
-  // The direct messages of the channel need no right to post: the account writes there as a reader.
-  const posts = selected.some(name => name !== 'direct');
+  // The direct messages of the channel need no right to post: the account writes there as a reader. Checklists are written only in the
+  // discussion group, by the Premium account.
+  const posts = selected.some(name => !['direct', 'checklist'].includes(name));
   check((!posts || reference.text.includes('Posting: allowed for this account')) && reference.text.includes('Read-back: available'), 'The account cannot post to or read the test channel.');
   const limit = Number(/Text limit: (\d+) characters/.exec(reference.text)?.[1]);
   // Without the request for fields the reply is its text alone, with the markers in its first line.
@@ -1117,8 +1156,8 @@ try {
 
   if (section('routes')) {
   // Replies that lead elsewhere than the chat's own last message: a reply about one answer of a poll, a comment under a post of the
-  // test channel, a comment that answers that comment, a reply in the discussion group to the post in the channel with a quote of
-  // it, and a reply about one item of a checklist the owner made in the group. The harness reads where Telegram put each one itself.
+  // test channel, a comment that answers that comment, and a reply in the discussion group to the post in the channel with a quote
+  // of it. A reply about an item of a checklist is part of the checklist section. The harness reads where Telegram put each one itself.
   receipt.stage = 'routes';
   const postText = tag + ' post with comments';
   const post = await publish('routes_post', postText, { silent: true }, postText);
@@ -1152,43 +1191,12 @@ try {
 
   // The rest is written in the discussion group by the Premium account that owns it.
   speaker = premiumId;
-  const group = await linkDiscussion();
+  await linkDiscussion();
   const thread = await tg.invoke(premiumId, new Api.messages.GetDiscussionMessage({ peer: toInputPeer(storage.entities.get(premiumId, channel.id)), msgId: postId }));
   const root = (thread.messages ?? []).filter(m => m.className === 'Message' && peerKeyOfPeer(m.peerId) === discussion.id).map(m => m.id).sort((a, b) => a - b)[0];
   check(Number.isInteger(root), 'Telegram names no copy of the post in the discussion group.');
   const nobody = reply => [reply.replyToPeerId, reply.quoteText, reply.pollOption, reply.todoItemId, reply.monoforumPeerId].every(value => value === undefined);
 
-  /** Prepare a message of the Premium account in the group, check its preview, confirm it under the standing consent and read it back. */
-  const routed = async (row, chat, content, request, shows, accept) => {
-    receipt.stage = row;
-    await room(premiumId);
-    const prepared = await ok('tg_send', { op: 'prepare', account: premiumId, chat, content, request_json: JSON.stringify({ ...request, silent: true }) });
-    check(prepared.data.operation === 'prepare' && prepared.data.kind === 'text' && prepared.data.approval_id, row + ': the preparation lacks the contract markers or its approval.');
-    const to = prepared.text.split('\n').find(line => line.includes('To: ')) ?? '';
-    check(to.includes('ID ' + discussion.id + ')') && prepared.text.includes('Telegram ID ' + premium.tgUserId) && shows.every(text => prepared.text.includes(text)),
-      row + ': the preview does not show where the message goes: ' + prepared.text.slice(0, 600));
-    console.log(JSON.stringify({ row, intent: prepared.data.intent_id, digest: prepared.data.digest, preview_bytes: Buffer.byteLength(prepared.text), authorization: consent.policy }));
-    save(journalPath, { sha, marker, row, intent_id: prepared.data.intent_id });
-    permit('messages.SendMessage', r => r.message === content && r.silent === true && r.scheduleDate === undefined && channelOf(r.peer) === discussion.numeric && r.sendAs === undefined
-      && r.replyTo?.className === 'InputReplyToMessage' && accept(r.replyTo));
-    const done = await call('tg_confirm', { approval_id: prepared.data.approval_id });
-    unlinkSync(journalPath);
-    const result = { row, state: done.data.state ?? 'error', message_id: done.data.message_id ?? null, differences: done.data.differences ?? null,
-      ...(done.error ? { error: done.text.replace(/\s+/g, ' ').slice(0, 300) } : {}) };
-    receipt.rows.push(result);
-    save(receiptPath, receipt);
-    check(result.state === 'verified' && result.differences?.length === 0, row + ' was not verified: ' + JSON.stringify(result));
-    // How Telegram stores the reply: where it leads, in which thread, and what it shows of the answered message.
-    const read = await tg.invoke(premiumId, new Api.channels.GetMessages({ channel: toInputChannel(group), id: [new Api.InputMessageID({ id: result.message_id })] }));
-    const delivered = read.messages.find(m => m.className === 'Message' && m.id === result.message_id && peerKeyOfPeer(m.peerId) === discussion.id);
-    check(delivered?.message === content, row + ': the delivered message is not in the discussion group.');
-    const header = delivered.replyTo?.className === 'MessageReplyHeader' ? delivered.replyTo : null;
-    receipt.rows.push({ row: row + '_read_back', reply_to: header?.replyToMsgId ?? null, top: header?.replyToTopId ?? null, peer: header?.replyToPeerId ? peerKeyOfPeer(header.replyToPeerId) : null,
-      quote: header?.quote === true, quote_offset: header?.quoteOffset ?? null, reply_from: Boolean(header?.replyFrom), reply_media: Boolean(header?.replyMedia), todo_item: header?.todoItemId ?? null,
-      replies_counted: delivered.replies?.replies ?? null });
-    save(receiptPath, receipt);
-    return { prepared, result, header };
-  };
 
   const onPost = 'comment on post ' + postId + ' of ' + channel.handle + ' (channel, ID ' + channel.id + ')';
   const commentText = tag + ' comment under the post';
@@ -1215,19 +1223,158 @@ try {
   check(elsewhere.header?.replyToMsgId === postId && elsewhere.header.replyToPeerId && peerKeyOfPeer(elsewhere.header.replyToPeerId) === channel.id && elsewhere.header.quote === true,
     'routes_other_chat: Telegram does not show the reply to the post of the channel with its quote.');
 
-  // A reply about the first item of a checklist the owner made in the group by hand: the gateway makes no checklists.
-  const owner = peerKey({ kind: 'user', id: BigInt(String(premium.tgUserId)) });
-  const history = await tg.invoke(premiumId, new Api.messages.GetHistory({ peer: toInputPeer(group), offsetId: 0, offsetDate: 0, addOffset: 0, limit: 100, maxId: 0, minId: 0, hash: bigInt.zero }));
-  const checklist = (history.messages ?? []).find(m => m.className === 'Message' && m.media?.className === 'MessageMediaToDo' && m.media.todo?.list?.length > 0
-    && (!m.fromId || [owner, discussion.id].includes(peerKeyOfPeer(m.fromId))));
-  if (!checklist) receipt.rows.push({ row: 'routes_checklist_item', skipped: 'no checklist of the owner among the last 100 messages of the discussion group' });
-  else {
-    const first = checklist.media.todo.list[0];
-    const itemText = tag + ' about the first item';
-    const item = await routed('routes_checklist_item', discussion.id, itemText, { reply_to: checklist.id, checklist_item: 1 }, ['reply to message ' + checklist.id + ', about item 1 of its checklist, '],
-      reply => reply.replyToMsgId === checklist.id && reply.todoItemId === first.id && [reply.topMsgId, reply.replyToPeerId, reply.quoteText, reply.pollOption, reply.monoforumPeerId].every(value => value === undefined));
-    check(item.header?.replyToMsgId === checklist.id && item.header.todoItemId === first.id, 'routes_checklist_item: Telegram does not show the reply about that item.');
+  speaker = accountId;
   }
+
+  if (section('checklist')) {
+  // A checklist in the discussion group of the test channel, from the Premium account that owns the group: Telegram takes none in a
+  // channel, and only an account with Premium creates one. It is created, two items are marked done, one of them is marked not done
+  // again, an item is added, and a message replies about one item. A scheduled checklist is queued and removed again. The harness reads
+  // each state from Telegram itself.
+  receipt.stage = 'checklist';
+  speaker = premiumId;
+  await linkDiscussion();
+  const owner = peerKey({ kind: 'user', id: BigInt(String(premium.tgUserId)) });
+  const reference = await ok('tg_send', { op: 'capabilities', account: premiumId, chat: discussion.id, request_json: '{"kind":"checklist"}' });
+  const limits = /Checklist limits: [^\n]*/.exec(reference.text)?.[0] ?? null;
+  receipt.rows.push({ row: 'checklist_reference', creates: reference.text.includes('Checklists: this account has Telegram Premium and creates them (Telegram).'), limits });
+  save(receiptPath, receipt);
+  check(receipt.rows.at(-1).creates && /up to \d+ items, a title of up to \d+ and items of up to \d+ characters/.test(limits ?? ''),
+    'The reference does not state that the Premium account creates checklists in the group, with its limits: ' + reference.text.slice(0, 600));
+  // In the channel itself a checklist is refused before anything is approved.
+  const inChannel = await call('tg_send', { op: 'prepare', account: premiumId, chat: channel.handle, content: tag + ' never sent', request_json: JSON.stringify({ checklist: { items: ['One'] }, silent: true }) });
+  check(inChannel.error && inChannel.text.includes('Telegram takes no checklist in a channel.'), 'A checklist for the channel was accepted: ' + inChannel.text.slice(0, 300));
+
+  /** The checklist of a message of the group as Telegram returns it: items with their IDs, the items done and who marked them. */
+  const todoOf = async id => {
+    const media = (await groupMessage(id))?.media;
+    if (media?.className !== 'MessageMediaToDo') return null;
+    const completions = media.completions ?? [];
+    // The account writes in the group it owns as an anonymous admin: Telegram then names the group as the one who marked an item.
+    return { title: media.todo.title.text, items: media.todo.list.map(item => item.id + ':' + item.title.text), done: completions.map(c => c.id).sort((a, b) => a - b),
+      by_owner: completions.every(c => [owner, discussion.id].includes(peerKeyOfPeer(c.completedBy))), others_can_mark: media.todo.othersCanComplete === true, others_can_add: media.todo.othersCanAppend === true };
+  };
+  const title = tag + ' checklist';
+  const items = ['First step', 'Second step', 'Third step'];
+  /** A request that sends exactly this checklist with plain titles, items numbered from 1, and only others_can_mark set. */
+  const todoIs = r => {
+    const todo = r.media?.className === 'InputMediaTodo' ? r.media.todo : null;
+    return todo !== null && r.message === '' && todo.title.text === title && (todo.title.entities ?? []).length === 0 && todo.list.length === items.length
+      && todo.list.every((item, index) => item.id === index + 1 && item.title.text === items[index] && (item.title.entities ?? []).length === 0)
+      && todo.othersCanComplete === true && !todo.othersCanAppend;
+  };
+
+  receipt.stage = 'checklist_create';
+  await room(premiumId);
+  const prepared = await ok('tg_send', { op: 'prepare', account: premiumId, chat: discussion.id, content: title, request_json: JSON.stringify({ checklist: { items, others_can_mark: true }, silent: true }) });
+  check(prepared.data.operation === 'prepare' && prepared.data.kind === 'checklist' && prepared.data.approval_id, 'checklist_create: the preparation lacks the contract markers or its approval.');
+  check(prepared.text.includes('ID ' + discussion.id + ')') && prepared.text.includes('Telegram ID ' + premium.tgUserId)
+    && prepared.text.includes('Checklist: others may mark items, others may not add items.') && prepared.text.includes('Items, 3: 1. "First step"  2. "Second step"  3. "Third step"'),
+    'checklist_create: the preview does not show the checklist, its rights and its destination: ' + prepared.text.slice(0, 600));
+  console.log(JSON.stringify({ row: 'checklist_create', intent: prepared.data.intent_id, digest: prepared.data.digest, preview_bytes: Buffer.byteLength(prepared.text), authorization: consent.policy }));
+  save(journalPath, { sha, marker, row: 'checklist_create', intent_id: prepared.data.intent_id });
+  permit('messages.SendMedia', r => r.silent === true && r.scheduleDate === undefined && channelOf(r.peer) === discussion.numeric && r.sendAs === undefined && r.replyTo === undefined && todoIs(r));
+  const created = await call('tg_confirm', { approval_id: prepared.data.approval_id });
+  unlinkSync(journalPath);
+  const listId = created.data.message_id ?? null;
+  receipt.rows.push({ row: 'checklist_create', state: created.data.state ?? 'error', message_id: listId, differences: created.data.differences ?? null,
+    ...(created.error ? { error: created.text.replace(/\s+/g, ' ').slice(0, 300) } : {}) });
+  save(receiptPath, receipt);
+  check(created.data.state === 'verified' && created.data.differences?.length === 0, 'checklist_create was not verified: ' + JSON.stringify(receipt.rows.at(-1)));
+  const fresh = await todoOf(listId);
+  receipt.rows.push({ row: 'checklist_create_read_back', ...fresh });
+  save(receiptPath, receipt);
+  check(fresh?.title === title && JSON.stringify(fresh.items) === JSON.stringify(['1:First step', '2:Second step', '3:Third step']) && fresh.done.length === 0 && fresh.others_can_mark && !fresh.others_can_add,
+    'checklist_create: Telegram does not hold the approved checklist.');
+
+  /** Prepare a change of the checklist, check its preview, confirm it under the standing consent and read the checklist back. */
+  const change = async (row, request, shows, method, accept, expected) => {
+    receipt.stage = row;
+    await room(premiumId);
+    const asked = await ok('tg_send', { op: 'checklist', account: premiumId, chat: discussion.id, request_json: JSON.stringify({ message: listId, ...request }) });
+    check(asked.data.operation === 'checklist' && asked.data.message_id === listId && asked.data.approval_id && shows.every(text => asked.text.includes(text)),
+      row + ': the preview does not show the change: ' + asked.text.slice(0, 600));
+    console.log(JSON.stringify({ row, preview_bytes: Buffer.byteLength(asked.text), authorization: consent.policy }));
+    permit(method, r => r.msgId === listId && channelOf(r.peer) === discussion.numeric && accept(r));
+    const done = await call('tg_confirm', { approval_id: asked.data.approval_id });
+    const sent = permitted === null;
+    permitted = null;
+    const after = await todoOf(listId);
+    receipt.rows.push({ row, sent, result: done.text.replace(/\s+/g, ' ').slice(0, 300), ...(done.error ? { error: true } : {}), items: after?.items ?? null, done: after?.done ?? null, by_owner: after?.by_owner ?? null });
+    save(receiptPath, receipt);
+    check(sent && !done.error && done.text.startsWith('Done: ') && done.text.includes(expected.result), row + ' was not reported as done: ' + done.text.slice(0, 300));
+    check(JSON.stringify(after?.items) === JSON.stringify(expected.items) && JSON.stringify(after.done) === JSON.stringify(expected.done) && after.by_owner, row + ': Telegram does not hold the approved state.');
+  };
+  const intro = 'the checklist "' + title + '" in message ' + listId;
+  await change('checklist_mark_done', { done: [1, 3] }, ['Mark items of ' + intro, 'it has 3 items, 0 done; others may mark items and only its author may add items.', 'Mark done: 1. "First step"  3. "Third step"'],
+    'messages.ToggleTodoCompleted', r => JSON.stringify(r.completed) === '[1,3]' && (r.incompleted ?? []).length === 0,
+    { result: 'marked done: item 1 and 3. Read back: 2 of 3 items done.', items: ['1:First step', '2:Second step', '3:Third step'], done: [1, 3] });
+  // Marking an item that is done already is refused before anything is approved.
+  const again = await call('tg_send', { op: 'checklist', account: premiumId, chat: discussion.id, request_json: JSON.stringify({ message: listId, done: [1] }) });
+  check(again.error && again.text.includes('Item 1 is done already.'), 'An item that is done already could be marked again: ' + again.text.slice(0, 300));
+  await change('checklist_mark_undone', { undone: [3] }, ['Mark items of ' + intro, 'it has 3 items, 2 done;', 'Mark not done: 3. "Third step"'],
+    'messages.ToggleTodoCompleted', r => (r.completed ?? []).length === 0 && JSON.stringify(r.incompleted) === '[3]',
+    { result: 'marked not done: item 3. Read back: 1 of 3 items done.', items: ['1:First step', '2:Second step', '3:Third step'], done: [1] });
+  await change('checklist_add', { add: ['Fourth step'] }, ['Add items to ' + intro, 'New items, as they are written, numbered as they will stand: 4. "Fourth step"'],
+    'messages.AppendTodoList', r => r.list?.length === 1 && r.list[0].id === 4 && r.list[0].title.text === 'Fourth step' && (r.list[0].title.entities ?? []).length === 0,
+    { result: '1 item added as item 4. Read back: 4 items, 1 done.', items: ['1:First step', '2:Second step', '3:Third step', '4:Fourth step'], done: [1] });
+
+  // How a model reads it: in full with who marked what, and in a list as its title and a count.
+  receipt.stage = 'checklist_read';
+  const full = await ok('tg_get_message', { account: premiumId, chat: discussion.id, id: listId });
+  const brief = await ok('tg_read_history', { account: premiumId, chat: discussion.id, limit: 10 });
+  receipt.rows.push({ row: 'checklist_read', full_bytes: Buffer.byteLength(full.text), full_items: ['1. [x] First step', '2. [ ] Second step', '3. [ ] Third step', '4. [ ] Fourth step'].every(line => full.text.includes(line)),
+    marked_by: /checklist: others may mark items, only its author may add items; done: 1 by /.test(full.text), brief: brief.text.includes('[checklist, 1 of 4 done]') && brief.text.includes(title) });
+  save(receiptPath, receipt);
+  check(receipt.rows.at(-1).full_items && receipt.rows.at(-1).marked_by && receipt.rows.at(-1).brief, 'The checklist does not read as it stands: ' + JSON.stringify(receipt.rows.at(-1)));
+
+  // A reply about the second item.
+  const itemText = tag + ' about the second item';
+  const item = await routed('checklist_item_reply', discussion.id, itemText, { reply_to: listId, checklist_item: 2 }, ['reply to message ' + listId + ', about item 2 of its checklist, "Second step"'],
+    reply => reply.replyToMsgId === listId && reply.todoItemId === 2 && [reply.topMsgId, reply.replyToPeerId, reply.quoteText, reply.pollOption, reply.monoforumPeerId].every(value => value === undefined));
+  check(item.header?.replyToMsgId === listId && item.header.todoItemId === 2, 'checklist_item_reply: Telegram does not show the reply about that item.');
+
+  // A scheduled checklist: verified in the queue, then removed by the gateway under an approval of its own. Whatever goes wrong, an entry
+  // of this run that still waits is removed before anything is judged.
+  receipt.stage = 'checklist_scheduled';
+  const date = clock.date + 7 * 86_400;
+  const queuedTitle = tag + ' scheduled checklist, removed after the check';
+  const groupPeer = () => toInputPeer(storage.entities.get(premiumId, discussion.id));
+  const queuedOf = async () => ((await tg.invoke(premiumId, new Api.messages.GetScheduledHistory({ peer: groupPeer(), hash: bigInt.zero }))).messages ?? [])
+    .filter(m => m.className === 'Message' && m.media?.className === 'MessageMediaToDo' && m.media.todo.title.text === queuedTitle).map(m => m.id);
+  save(journalPath, { sha, marker, row: 'checklist_scheduled', title: queuedTitle });
+  let failed = null;
+  try {
+    await room(premiumId);
+    const queued = await ok('tg_send', { op: 'prepare', account: premiumId, chat: discussion.id, content: queuedTitle, request_json: JSON.stringify({ checklist: { items: ['Later'] }, silent: true, schedule: { at: date } }) });
+    check(queued.data.kind === 'checklist' && queued.data.approval_id, 'checklist_scheduled: the preparation lacks its approval.');
+    permit('messages.SendMedia', r => r.scheduleDate === date && r.silent === true && channelOf(r.peer) === discussion.numeric && r.media?.className === 'InputMediaTodo' && r.media.todo.title.text === queuedTitle
+      && r.media.todo.list.length === 1 && r.media.todo.list[0].id === 1 && r.media.todo.list[0].title.text === 'Later');
+    const sent = await call('tg_confirm', { approval_id: queued.data.approval_id });
+    receipt.rows.push({ row: 'checklist_scheduled', state: sent.data.state ?? 'error', namespace: sent.data.namespace ?? null, message_id: sent.data.message_id ?? null, differences: sent.data.differences ?? null });
+    save(receiptPath, receipt);
+    check(sent.data.state === 'scheduled_verified' && sent.data.namespace === 'scheduled' && sent.data.differences?.length === 0, 'checklist_scheduled was not verified in the queue: ' + JSON.stringify(receipt.rows.at(-1)));
+    const asked = await ok('tg_send', { op: 'cancel_scheduled', account: premiumId, request_json: JSON.stringify({ intent_id: queued.data.intent_id }) });
+    check(JSON.stringify(asked.data.entries) === JSON.stringify([sent.data.message_id]) && asked.data.approval_id, 'checklist_scheduled: the cancellation does not name the queued entry.');
+    await room(premiumId);
+    permit('messages.DeleteScheduledMessages', r => channelOf(r.peer) === discussion.numeric && JSON.stringify(r.id) === JSON.stringify([sent.data.message_id]));
+    const cancelled = await call('tg_confirm', { approval_id: asked.data.approval_id });
+    receipt.rows.push({ row: 'checklist_scheduled_cancel', state: cancelled.data.state ?? 'error', text: cancelled.text.replace(/\s+/g, ' ').slice(0, 200) });
+    save(receiptPath, receipt);
+    check(!cancelled.error && cancelled.data.state === 'cancelled', 'checklist_scheduled was not cancelled: ' + cancelled.text.slice(0, 300));
+  } catch (error) { failed = error; }
+  permitted = null;
+  const left = await queuedOf();
+  if (left.length) {
+    permit('messages.DeleteScheduledMessages', r => channelOf(r.peer) === discussion.numeric && JSON.stringify(r.id) === JSON.stringify(left));
+    await tg.invoke(premiumId, new Api.messages.DeleteScheduledMessages({ peer: groupPeer(), id: left }), { write: true, singleAttempt: true });
+    receipt.rows.push({ row: 'checklist_scheduled_fallback', removed: left.length });
+    save(receiptPath, receipt);
+  }
+  check((await queuedOf()).length === 0, 'checklist_scheduled: an entry is still in the queue.');
+  unlinkSync(journalPath);
+  if (failed) throw failed;
+  check(left.length === 0, 'checklist_scheduled: the gateway left an entry in the queue.');
   speaker = accountId;
   }
 

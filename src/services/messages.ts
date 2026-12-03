@@ -29,6 +29,7 @@ export type MediaKind =
   | 'document'
   | 'webpage'
   | 'poll'
+  | 'checklist'
   | 'geo'
   | 'contact'
   | 'other';
@@ -46,6 +47,18 @@ export interface MediaDto {
   title?: string;
   /** Whether tg_get_media can download this media. */
   downloadable: boolean;
+  /** The checklist of a message that holds one. */
+  checklist?: ChecklistDto;
+}
+
+/** One item of a checklist: its ID, its title, and who marked it done and when, or null while it is not done. */
+export interface ChecklistItemDto { id: number; title: string; done: { by: AuthorDto; date: number } | null }
+export interface ChecklistDto {
+  title: string;
+  othersCanMark: boolean;
+  othersCanAdd: boolean;
+  /** In the order Telegram shows them; their places from 1 name them in op=checklist and checklist_item. */
+  items: ChecklistItemDto[];
 }
 
 export interface HiddenLinkDto {
@@ -191,12 +204,29 @@ interface RawAttribute {
 
 interface RawMedia {
   className?: string;
+  todo?: { title?: { text?: string }; list?: Array<{ id?: number; title?: { text?: string } }>; othersCanAppend?: boolean; othersCanComplete?: boolean } | null;
+  completions?: Array<{ id?: number; completedBy?: unknown; date?: number }> | null;
   photo?: { className?: string; sizes?: Array<{ w?: number; h?: number }> } | null;
   document?: { className?: string; mimeType?: string; size?: unknown; attributes?: RawAttribute[] } | null;
   webpage?: { className?: string; url?: string; title?: string; siteName?: string } | null;
 }
 
-export function normalizeMedia(media: unknown): MediaDto | null {
+/** The checklist of a message, with who marked its items: `index` names them from the users and chats of the same response. */
+function normalizeChecklist(m: RawMedia, index: EntityIndex): ChecklistDto {
+  const completions = new Map((m.completions ?? []).flatMap(c => (typeof c?.id === 'number' ? [[c.id, c] as const] : [])));
+  return {
+    title: m.todo?.title?.text ?? '',
+    othersCanMark: m.todo?.othersCanComplete === true,
+    othersCanAdd: m.todo?.othersCanAppend === true,
+    items: (m.todo?.list ?? []).flatMap(item => {
+      if (typeof item?.id !== 'number') return [];
+      const done = completions.get(item.id);
+      return [{ id: item.id, title: item.title?.text ?? '', done: done ? { by: authorFromPeer(done.completedBy ?? null, index), date: typeof done.date === 'number' ? done.date : 0 } : null }];
+    }),
+  };
+}
+
+export function normalizeMedia(media: unknown, index: EntityIndex = { users: new Map(), chats: new Map() }): MediaDto | null {
   const m = media as RawMedia | null;
   if (!m || typeof m !== 'object' || !m.className || m.className === 'MessageMediaEmpty') return null;
 
@@ -241,6 +271,7 @@ export function normalizeMedia(media: unknown): MediaDto | null {
   }
 
   if (m.className === 'MessageMediaPoll') return { kind: 'poll', downloadable: false };
+  if (m.className === 'MessageMediaToDo') return { kind: 'checklist', downloadable: false, checklist: normalizeChecklist(m, index) };
   if (m.className === 'MessageMediaGeo' || m.className === 'MessageMediaGeoLive' || m.className === 'MessageMediaVenue') {
     return { kind: 'geo', downloadable: false };
   }
@@ -343,7 +374,7 @@ export function normalizeMessage(raw: unknown, index: EntityIndex, chatKeyFallba
     replies: typeof m.replies?.replies === 'number' ? m.replies.replies : null,
     hasComments: m.replies?.comments === true,
     reactions: normalizeReactions(m.reactions),
-    media: normalizeMedia(m.media),
+    media: normalizeMedia(m.media, index),
     groupedId: m.groupedId !== undefined && m.groupedId !== null ? String(m.groupedId) : null,
     replyToId: m.replyTo?.replyToMsgId ?? null,
     topicId,

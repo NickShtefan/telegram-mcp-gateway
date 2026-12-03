@@ -15,9 +15,11 @@ export const SEND_CONTRACT = 1;
 export const SEND_INTENT = 'send_intent';
 /** Approval kind of a cancellation. It carries the queue entries the owner was shown, each with a digest of what was shown. */
 export const SEND_CANCEL = 'send_cancel';
-export const sendOps = ['prepare', 'preview', 'status', 'resume', 'cancel_scheduled', 'capabilities', 'upload_status', 'upload_abort'] as const;
+/** Approval kind of marking or adding items of an existing checklist. It carries the items the owner was shown, by ID and title. */
+export const SEND_CHECKLIST = 'send_checklist';
+export const sendOps = ['prepare', 'preview', 'status', 'resume', 'cancel_scheduled', 'checklist', 'capabilities', 'upload_status', 'upload_abort'] as const;
 export type SendOp = typeof sendOps[number];
-export const sendKinds = ['text', 'media', 'album', 'poll', 'contact', 'location', 'dice', 'forward', 'parts', 'draft'] as const;
+export const sendKinds = ['text', 'media', 'album', 'poll', 'checklist', 'contact', 'location', 'dice', 'forward', 'parts', 'draft'] as const;
 export type SendKind = typeof sendKinds[number];
 /** How one attachment is presented in Telegram. `document` delivers the original file. */
 export const mediaPresentations = ['photo', 'video', 'animation', 'document', 'audio', 'voice', 'video_note', 'sticker'] as const;
@@ -249,6 +251,15 @@ const pollSchema = z.strictObject({
   close_in: z.string().min(2).max(12).optional(),
   close_at: moment.optional(),
 });
+/**
+ * A checklist. Its title is the content of the request. The bounds here only keep a request sane: the limits that hold are the
+ * ones Telegram's configuration gives the account, checked when the request is prepared.
+ */
+const checklistSchema = z.strictObject({
+  items: z.array(z.string().min(1).max(1024)).min(1, 'a checklist has at least 1 item').max(100),
+  others_can_add: z.boolean().optional(),
+  others_can_mark: z.boolean().optional(),
+});
 const contactSchema = z.strictObject({
   phone: z.string().regex(/^\+[0-9][0-9 ()-]{3,30}$/, 'expected a phone number in international form with its plus sign, such as "+15550100"')
     .refine(value => { const digits = value.replace(/\D/g, '').length; return digits >= 5 && digits <= 15; }, 'expected a phone number of 5 to 15 digits, such as "+15550100"'),
@@ -278,6 +289,7 @@ const forwardSchema = z.strictObject({
 
 NESTED_KEYS.forward = Object.keys(forwardSchema.shape);
 NESTED_KEYS.poll = Object.keys(pollSchema.shape);
+NESTED_KEYS.checklist = Object.keys(checklistSchema.shape);
 NESTED_KEYS.contact = Object.keys(contactSchema.shape);
 NESTED_KEYS.location = Object.keys(locationSchema.shape);
 
@@ -322,6 +334,7 @@ const prepareSchema = z.strictObject({
   album: z.array(albumItemSchema).min(ALBUM_MIN, `an album has ${ALBUM_MIN} to ${ALBUM_MAX} items`).max(ALBUM_MAX, `an album has ${ALBUM_MIN} to ${ALBUM_MAX} items`).optional(),
   // kinds without a file: each key selects its kind
   poll: pollSchema.optional(),
+  checklist: checklistSchema.optional(),
   contact: contactSchema.optional(),
   location: locationSchema.optional(),
   dice: z.string().min(1).max(16).optional(),
@@ -347,7 +360,7 @@ export interface PartRequest { text?: string; reply_part?: number; request: Prep
 export type MediaOptions = Pick<PrepareRequest, 'spoiler' | 'caption_above' | 'filename' | 'mime' | 'title' | 'performer' | 'width' | 'height' | 'duration' | 'ttl_seconds' | 'cover' | 'motion' | 'start_at'> & { as?: MediaPresentation };
 const MEDIA_KEYS = ['media', 'as', 'spoiler', 'caption_above', 'filename', 'mime', 'title', 'performer', 'width', 'height', 'duration', 'ttl_seconds', ...COMPANION_KEYS] as const;
 /** Kinds that carry no file and no text of their own: a key of the same name holds what they send. */
-export const specialKinds = ['poll', 'contact', 'location', 'dice'] as const;
+export const specialKinds = ['poll', 'checklist', 'contact', 'location', 'dice'] as const;
 export type SpecialKind = typeof specialKinds[number];
 /** Keys that describe one file: in an album they belong to an item, not to the request. */
 const ITEM_KEYS = ['media', 'as', 'spoiler', 'filename', 'mime', 'title', 'performer', 'width', 'height', 'duration', ...COMPANION_KEYS] as const;
@@ -376,10 +389,10 @@ function checkNames(what: string, value: { filename?: string; title?: string; pe
   }
 }
 
-/** Rules of a poll, contact, location or dice that need no network. */
+/** Rules of a poll, checklist, contact, location or dice that need no network. */
 function checkSpecial(request: PrepareRequest, kind: SpecialKind): PrepareRequest {
   if (request[kind] === undefined) {
-    const examples: Record<SpecialKind, string> = { poll: '{"answers":["Yes","No"]}', contact: '{"phone":"+15550100","first_name":"Ann"}', location: '{"lat":52.52,"lon":13.405}', dice: '"🎲"' };
+    const examples: Record<SpecialKind, string> = { poll: '{"answers":["Yes","No"]}', checklist: '{"items":["Book the room","Send the agenda"]}', contact: '{"phone":"+15550100","first_name":"Ann"}', location: '{"lat":52.52,"lon":13.405}', dice: '"🎲"' };
     invalid(`"kind":"${kind}" needs "${kind}", for example ${examples[kind]}.`);
   }
   const stray = [...MEDIA_KEYS, 'album' as const, 'format' as const, 'entities' as const, 'link_preview' as const, 'preview_size' as const, 'preview_position' as const]
@@ -425,6 +438,15 @@ function checkSpecial(request: PrepareRequest, kind: SpecialKind): PrepareReques
     if (twice) invalid(`request_json.poll names asset ${twice} twice. A staged file is attached once; for the same picture in two places, stage a copy of it under another name.`);
 
     if (poll.countries && new Set(poll.countries).size !== poll.countries.length) invalid('request_json.poll.countries names a country twice.');
+  }
+  const checklist = request.checklist;
+  if (checklist) {
+    for (const [index, item] of checklist.items.entries()) {
+      const problem = labelProblem(item);
+      if (item.trim() === '' || problem) invalid(`request_json.checklist.items.${index} is ${problem ?? 'one line of text'}.`);
+    }
+    // Telegram refuses a checklist there (MEDIA_INVALID), also from an account with Premium.
+    if (request.direct !== undefined) invalid('Telegram takes no checklist in the direct messages of a channel. Send it to a group or a private chat.');
   }
   if (request.contact && request.contact.first_name.trim() === '') invalid('request_json.contact.first_name is a name, not blank space.');
   const location = request.location;
@@ -685,6 +707,33 @@ export function parseLookupRequest(json: string | undefined): LookupRequest {
   return check(lookupSchema, parseObject(json), 'request_json');
 }
 
+/** Places of items of a checklist, counted from 1 as tg_get_message numbers them. */
+const itemPlaces = z.array(z.number().int().min(1).max(1000)).min(1).max(100);
+/** What op=checklist does to a checklist that exists: marks items done or not done, or adds items at its end. */
+const checklistOpSchema = z.strictObject({
+  message: messageId,
+  done: itemPlaces.optional(),
+  undone: itemPlaces.optional(),
+  add: z.array(z.string().min(1).max(1024)).min(1).max(100).optional(),
+});
+export type ChecklistOpRequest = z.infer<typeof checklistOpSchema>;
+
+/** A request of op=checklist: one action, on places that are named once. */
+export function parseChecklistRequest(json: string | undefined): ChecklistOpRequest {
+  const request = check(checklistOpSchema, parseObject(json), 'request_json');
+  const marks = request.done !== undefined || request.undone !== undefined;
+  if (marks && request.add !== undefined) invalid('request_json marks items and adds items: one request does one of them. Send two requests.');
+  if (!marks && request.add === undefined) invalid('op=checklist needs "done", "undone" or "add", for example {"message":211,"done":[1,3]} or {"message":211,"add":["Call Ann"]}.');
+  const places = [...request.done ?? [], ...request.undone ?? []];
+  const twice = places.find((place, index) => places.indexOf(place) !== index);
+  if (twice !== undefined) invalid(`request_json names item ${twice} twice. Each item is named once, in "done" or in "undone".`);
+  for (const [index, item] of (request.add ?? []).entries()) {
+    const problem = labelProblem(item);
+    if (item.trim() === '' || problem) invalid(`request_json.add.${index} is ${problem ?? 'one line of text'}.`);
+  }
+  return request;
+}
+
 const assetSchema = z.strictObject({ asset_id: z.string().regex(/^as_[0-9a-f]{12}$/, 'expected an asset ID such as as_1a2b3c4d5e6f').optional() });
 /** `asset_id` of one staged file. Without it, upload_status lists every staged file of the profile. */
 export function parseAssetRequest(json: string | undefined): { asset_id?: string } {
@@ -881,6 +930,8 @@ export interface PollSpec {
   /** One entry per answer: its file, or null. */
   answer_media?: Array<MediaSpec | null>;
 }
+/** A checklist as it is sent: its title and items as written, and what others may do with it. Telegram numbers the items 1 to n. */
+export interface ChecklistSpec { title: string; items: string[]; others_can_add: boolean; others_can_mark: boolean }
 export interface ContactSpec { phone: string; first_name: string; last_name: string; vcard: string }
 export interface LocationSpec {
   lat: number;
@@ -893,13 +944,14 @@ export interface LocationSpec {
   heading: number | null;
   proximity_radius: number | null;
 }
-/** One message without text of its own: its content is the poll, contact, location or dice. */
+/** One message without text of its own: its content is the poll, checklist, contact, location or dice. */
 type SpecialBase = Omit<TextPlan, 'kind' | 'link_preview'>;
 export interface PollPlan extends SpecialBase { kind: 'poll'; poll: PollSpec }
+export interface ChecklistPlan extends SpecialBase { kind: 'checklist'; checklist: ChecklistSpec }
 export interface ContactPlan extends SpecialBase { kind: 'contact'; contact: ContactSpec }
 export interface LocationPlan extends SpecialBase { kind: 'location'; location: LocationSpec }
 export interface DicePlan extends SpecialBase { kind: 'dice'; dice: string }
-export type SpecialPlan = PollPlan | ContactPlan | LocationPlan | DicePlan;
+export type SpecialPlan = PollPlan | ChecklistPlan | ContactPlan | LocationPlan | DicePlan;
 /** One message of the source chat as it stood when the plan was approved, and what its forward or copy carries. */
 export interface ForwardItem {
   id: number;
@@ -1046,8 +1098,8 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
   file?: StagedFile;
   /** The items of an album in order, each with its file by content and its compiled caption. */
   album?: Array<{ file: StagedFile; text: string; entities: Span[] }>;
-  /** The poll, contact, location or dice in its approved form: two spellings of one message are one request. */
-  special?: PollSpec | ContactSpec | LocationSpec | string;
+  /** The poll, checklist, contact, location or dice in its approved form: two spellings of one message are one request. */
+  special?: PollSpec | ChecklistSpec | ContactSpec | LocationSpec | string;
   /** The source chat by its numeric key and the messages in the order of that chat. */
   forward?: { source: string; ids: number[]; copy: boolean; drop_captions: boolean };
   /** The chat of the answered message by its canonical key, when it is another chat than the destination. */
@@ -1075,7 +1127,7 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
       performer: r.performer ?? null, width: r.width ?? null, height: r.height ?? null, duration: r.duration ?? null, ttl_seconds: r.ttl_seconds ?? null,
       // Present only when the request names them, so the fingerprint of every other request is what it was.
       cover: input.file?.cover, motion: input.file?.motion, start_at: r.start_at },
-    // Present only for a poll, contact, location or dice, so the fingerprint of every other request is what it was.
+    // Present only for a poll, checklist, contact, location or dice, so the fingerprint of every other request is what it was.
     special: input.special,
     // Present only for a forward, for the same reason.
     forward: input.forward,

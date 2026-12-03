@@ -472,7 +472,7 @@ describe('what can go wrong on the way', () => {
 describe('the album reference', () => {
   it('is served on demand and names the limits of the account', async () => {
     const index = await agent.call('tg_send', { op: 'capabilities' });
-    expect(index.text).toContain('Kinds in this build: text, media, album, poll, contact, location, dice, forward, parts, draft (parts: several messages under one approval; draft: into the input field, not sent).');
+    expect(index.text).toContain('Kinds in this build: text, media, album, poll, checklist, contact, location, dice, forward, parts, draft (parts: several messages under one approval; draft: into the input field, not sent).');
     expect(index.text).not.toContain('kind=album:');
     const reference = await agent.call('tg_send', { op: 'capabilities', chat: '@fixture_channel', request_json: '{"kind":"album"}' });
     expect(reference.text).toContain('kind=album: 2 to 10 staged files as one grouped post.');

@@ -22,7 +22,8 @@ import { SqliteStorage } from '../storage/sqlite.js';
 import { DEFAULT_PARTS_MAX, DEFAULT_SCHEDULE_LEAD_SECONDS } from '../core/config.js';
 import { SendService } from '../services/send.js';
 import { SendCancel, type CancelPlan } from '../services/sendCancel.js';
-import { SEND_CANCEL, SEND_INTENT } from '../services/sendPayload.js';
+import { SEND_CANCEL, SEND_CHECKLIST, SEND_INTENT } from '../services/sendPayload.js';
+import { ChecklistChanges, type ChecklistChange } from '../services/checklist.js';
 import { SendPlans } from '../services/sendPlan.js';
 import { join } from 'node:path';
 import { AssetService } from '../services/assets.js';
@@ -40,6 +41,8 @@ export interface WriteGate {
   /** Structured publishing: immutable intents, their previews and delivery journal. */
   sendPlans: SendPlans;
   sendCancel: SendCancel;
+  /** Marking and adding items of a checklist that exists. */
+  checklists: ChecklistChanges;
   send: SendService;
   sendStore: SendStore;
   /** Files staged by clients for publishing. */
@@ -199,6 +202,11 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     own: (userId, intentId) => sendPlans.own(intentId, userId),
     chat: (userId, accountId, chatKey, action) => chatOf({ userId }, accountId, chatKey, action), accountLabel });
   approvals.register(SEND_CANCEL, approval => sendCancel.execute(approval.id, approval.userId, approval.payload as unknown as CancelPlan));
+  const checklists = new ChecklistChanges({ tg: runtime.tg, history: deps.history, approvals,
+    chat: (userId, accountId, chatKey, action) => chatOf({ userId }, accountId, chatKey, action),
+    premium: (account, telegramUserId) => send.accountPremium({ account, telegram_user_id: telegramUserId }),
+    limits: (accountId, telegramUserId) => write.specialLimits(accountId, telegramUserId), profileCanWrite });
+  approvals.register(SEND_CHECKLIST, approval => checklists.execute(approval.userId, approval.payload as unknown as ChecklistChange));
 
-  return { store, approvals, write, media, special, sendPlans, send, sendCancel, sendStore, assets };
+  return { store, approvals, write, media, special, sendPlans, send, sendCancel, checklists, sendStore, assets };
 }
