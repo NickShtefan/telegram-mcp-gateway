@@ -10,6 +10,7 @@ import { Logger as GramLogger } from 'teleproto/extensions';
 import { LogLevel as GramLogLevel } from 'teleproto/extensions/Logger';
 import { StringSession } from 'teleproto/sessions';
 import { Raw } from 'teleproto/events';
+// teleproto's network module cannot be the first part of the library to load: the root import above stays first.
 import { UpdateConnectionState } from 'teleproto/network';
 import { unseal } from './crypto.js';
 import { classifyError, GatewayError } from './errors.js';
