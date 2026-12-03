@@ -8,7 +8,7 @@ import { partsRange, SEND_CONTRACT, sendKinds, type SendKind } from './sendPaylo
 import { span } from './sendSpecial.js';
 
 /** Pinned MTProto library and schema layer the request builders were written against. */
-export const SEND_SDK = 'teleproto 1.229.1, layer 229';
+export const SEND_SDK = 'teleproto 1.234.0, layer 234';
 
 const INDEX = [
   `tg_send contract v${SEND_CONTRACT} (gateway ${RELEASE_VERSION}; ${SEND_SDK}). Nothing reaches Telegram before tg_confirm.`,

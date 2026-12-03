@@ -30,7 +30,7 @@ Ordered from highest impact to lower impact.
 
 ## Medium
 
-**Single-maintainer MTProto library.** GramJS is archived; the gateway uses teleproto. A malicious library update could steal a session. Mitigation: exact version pin, lock-file integrity hash, `--ignore-scripts` installation. Version 1.229.1 was checked for absence of installation scripts and unrelated network addresses. Updates require deliberate review and verification.
+**Single-maintainer MTProto library.** GramJS is archived; the gateway uses teleproto. A malicious library update could steal a session. Mitigation: exact version pin, lock-file integrity hash, `--ignore-scripts` installation. Version 1.234.0 was checked for absence of installation scripts and unrelated network addresses; its one new address, a documentation site, appears only in message text. It encrypts through cifrante, which loads a prebuilt native binary for the platform when one is installed. The gateway switches that off before the first connection and keeps to the WebAssembly and JavaScript code, which has no system access; release builds omit the binaries, which are optional dependencies. Updates require deliberate review and verification.
 
 **Incomplete search.** `messages.searchGlobal` searches account-member chats, not all Telegram. `channels.searchPosts` supports public hashtags. Telegram-wide full-text post search has Premium/quota restrictions and is not used by this gateway.
 
@@ -58,7 +58,7 @@ Ordered from highest impact to lower impact.
 
 **Missed posts.** The gateway does not watch channels. Agents should compare post IDs to the last read ID rather than rely on time, so schedule gaps do not lose posts.
 
-**Hung MTProto requests.** Network failures can leave calls unresolved indefinitely, blocking an account queue for days without deadlines. Every gateway call is time-bounded; hangs exit/restart the process. Treat teleproto behavior as inherited from GramJS until proven otherwise.
+**Hung MTProto requests.** Network failures can leave calls unresolved indefinitely, blocking an account queue for days without deadlines. Every gateway call is time-bounded; hangs exit/restart the process. teleproto 1.232 replaced the GramJS network core; its reconnects are bounded (five for an established session) and covered by the connection regression tests, which run the real sender over an in-memory connection.
 
 **Paid actions.** Premium users may require Stars for stranger messages (`ALLOW_PAYMENT_REQUIRED`); public-post search above quota can also cost Stars. The gateway pays nothing and returns `PAYMENT_REQUIRED`, asking the agent to consult the owner.
 

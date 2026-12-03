@@ -4,9 +4,7 @@ import { join } from 'node:path';
 import { Api } from 'teleproto';
 import bigInt from 'big-integer';
 import { AuthKey } from 'teleproto/crypto/AuthKey';
-import { MTProtoSender } from 'teleproto/network';
-import type { RequestState } from 'teleproto/network/RequestState';
-import { _handleUpdate } from 'teleproto/client/updates';
+import { MTProtoSender, UpdateConnectionState, type RequestState } from 'teleproto/network';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -42,38 +40,47 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-/** Real pinned teleproto state machine, with every socket replaced by memory. */
+/** Real pinned teleproto session state machine, with every socket replaced by memory. */
 async function harness() {
-  const network = { online: true, failures: 0, dials: 0 };
+  const network = { online: true, failures: 0, dials: 0, sends: 0 };
+  // The session talks to its connection only through these members: it dials, writes packets, waits for
+  // packets and closes. Packets are accepted and never answered, so a sent request stays pending.
   class FakeConnection {
-    readonly _ip = 'synthetic.invalid';
-    readonly _port = 443;
-    readonly _dcId = 2;
-    readonly _log = undefined;
+    readonly socket = { lastDataAt: 0 };
     private open = false;
-    readonly socket = { close: async () => { this.open = false; } };
-    constructor(_options: unknown = {}) {}
-    isConnected() { return this.open; }
+    private wake: (() => void) | undefined;
     async connect() {
       network.dials++;
       if (!network.online || network.failures-- > 0) throw new Error('ENETUNREACH: synthetic network outage');
       this.open = true;
     }
-    async disconnect() { this.open = false; }
+    async disconnect() { this.open = false; this.wake?.(); }
+    async send(_data: Buffer) {
+      if (!this.open) throw new Error('ENOTCONN: synthetic connection closed');
+      network.sends++;
+    }
+    recv(): Promise<Buffer> {
+      return new Promise((_resolve, reject) => {
+        if (!this.open) return reject(new Error('ENOTCONN: synthetic connection closed'));
+        this.wake = () => reject(new Error('ECONNRESET: synthetic connection closed'));
+      });
+    }
+    clone() { return new FakeConnection(); }
     toString() { return 'synthetic-network-no-sockets'; }
   }
 
   const client = defaultClientFactory({ session: '', apiId: 12345, apiHash: 'a'.repeat(32), log });
   const key = new AuthKey();
   await key.setKey(Buffer.alloc(256, 7));
+  // The options the client gives its own main session, without the reconnect probe (getMe and a catch-up).
   const sender = new MTProtoSender(key, {
-    logger: client._log, dcId: 2, retries: client._connectionRetries, delay: client._retryDelay,
-    autoReconnect: client._autoReconnect, reconnectRetries: client._reconnectRetries,
-    isMainSender: true, client, updateCallback: _handleUpdate, connectTimeout: client._timeout, securityChecks: true,
+    logger: client._log, dcId: 2, client, isMainSender: true,
+    retries: client._connectionRetries, reconnectRetries: client._reconnectRetries,
+    autoReconnect: client._autoReconnect, connectTimeout: client._timeout, securityChecks: true,
+    updateCallback: (_client, update) => client.updateManager.receive(update),
     lifecycleCallback: event => client._handleConnectionLifecycle(event),
+    nextConnection: () => new FakeConnection() as never,
   });
-  // No I/O loops or real network: retain the actual dial/retry/dead transitions.
-  (sender as unknown as { _startIo: () => void })._startIo = () => undefined;
   client._sender = sender;
   client._connectedDeferred.resolve();
   const connect = vi.spyOn(client, 'connect').mockImplementation(async () => sender.connect(new FakeConnection() as never, false));
@@ -91,7 +98,38 @@ async function harness() {
   let closed = false;
   const close = async () => { if (!closed) { closed = true; await runtime.close(); } };
   cleanups.push(close);
-  return { network, client, sender, connect, getMe, destroy, factory, exit, runtime, close };
+  // Requests the session queued, in order, to find a write on the wire.
+  const queued: RequestState[] = [];
+  const enqueue = sender.addStateToQueue.bind(sender);
+  vi.spyOn(sender, 'addStateToQueue').mockImplementation(state => { queued.push(state); enqueue(state); });
+  // Service messages the session queued itself, such as an acknowledgement or a dropped answer.
+  const service: RequestState[] = [];
+  const queue = (sender as unknown as { queue: { pushService(state: RequestState): void } }).queue;
+  const push = queue.pushService.bind(queue);
+  vi.spyOn(queue, 'pushService').mockImplementation(state => { service.push(state); push(state); });
+  return { network, client, sender, connect, getMe, destroy, factory, exit, runtime, close, queued, service };
+}
+
+/** Advances fake time in small steps until the condition holds, so pacing details do not matter. */
+async function until(condition: () => boolean, limitMs = 120_000): Promise<void> {
+  for (let spent = 0; !condition(); spent += 100) {
+    if (spent >= limitMs) throw new Error('condition not reached in synthetic time');
+    await vi.advanceTimersByTimeAsync(100);
+  }
+}
+
+/** The class of a request, inside the layer and connection wrappers the session adds to its first one. */
+function classOf(state: RequestState): string | undefined {
+  let request = state.request as { className?: string; query?: unknown };
+  while (request.query && typeof request.query === 'object') request = request.query as typeof request;
+  return request.className;
+}
+
+/** The request of this class once the session wrote it and waits for its answer. */
+function sent(h: Awaited<ReturnType<typeof harness>>, className: string): RequestState {
+  const state = h.queued.find(item => classOf(item) === className);
+  if (!state?.msgId || !h.sender.pending.get(state.msgId)) throw new Error(`${className} was not sent`);
+  return state;
 }
 
 async function statusClient(runtime: Runtime) {
@@ -137,18 +175,17 @@ describe('network loss and supervisor recovery', () => {
       peer: new Api.InputPeerSelf(), id: 4, message: 'Synthetic fixture',
     }), { write: true, singleAttempt: true });
     const rejected = expect(edit).rejects.toMatchObject({ outcomeUnknown: true });
-    await vi.advanceTimersByTimeAsync(0);
-    const wire = h.sender as unknown as { _queued: RequestState[]; _pendingState: { set(id: bigInt.BigInteger, state: RequestState): void } };
-    const sent = wire._queued.shift()!;
-    sent.msgId = bigInt.one;
-    wire._pendingState.set(sent.msgId, sent);
+    await until(() => h.queued.some(state => state.msgId && h.sender.pending.get(state.msgId)));
+    const write = sent(h, 'messages.EditMessage');
     h.sender.reconnect();
-    await vi.advanceTimersByTimeAsync(3100);
     await rejected;
-    expect(h.sender.lifecycle).toBe('connected');
-    expect(sent.cancelled).toBe(true);
-    expect(wire._queued).not.toContain(sent);
-    expect(h.sender.hasPendingWork).toBe(false);
+    await until(() => h.sender.lifecycle === 'connected');
+    expect(write.cancelled).toBe(true);
+    expect(h.sender.pending.get(write.msgId!)).toBeUndefined();
+    expect((h.sender as unknown as { queue: { requests: RequestState[] } }).queue.requests).not.toContain(write);
+    // Telegram is asked to drop the answer; the edit itself is queued once and never again.
+    expect(h.queued.filter(state => state === write)).toHaveLength(1);
+    expect(h.service.some(state => classOf(state) === 'RpcDropAnswer' && (state.request as { reqMsgId?: unknown }).reqMsgId === write.msgId)).toBe(true);
   });
   it('reports lazy, connecting, connected and reconnecting states without status RPCs', async () => {
     const h = await harness();
@@ -161,8 +198,9 @@ describe('network loss and supervisor recovery', () => {
     expect(await status()).toContain('session active | connection: connected');
     h.network.failures = 2;
     h.sender.reconnect();
+    await until(() => h.sender.lifecycle === 'reconnecting');
     expect(await status()).toContain('connection: reconnecting');
-    await vi.advanceTimersByTimeAsync(10);
+    await until(() => h.sender.lifecycle === 'connected');
     expect(h.network.dials).toBe(4);
     expect(await status()).toContain('connection: connected');
     expect(h.getMe).toHaveBeenCalledTimes(1);
@@ -176,8 +214,9 @@ describe('network loss and supervisor recovery', () => {
     await h.runtime.pool.getClient(account);
     h.network.online = false;
     h.sender.reconnect();
-    await vi.advanceTimersByTimeAsync(3100);
+    await until(() => h.exit.mock.calls.length > 0);
     expect(h.sender.lifecycle).toBe('dead');
+    // One dial before the loss, then the five reconnect attempts the client factory allows.
     expect(h.network.dials).toBe(6);
     expect(h.exit).toHaveBeenCalledExactlyOnceWith(1);
     expect(await status()).toContain('session active | connection: gateway restart required');
@@ -203,34 +242,31 @@ describe('network loss and supervisor recovery', () => {
     const invoke = vi.spyOn(h.client, 'invoke');
     const write = h.runtime.tg.invoke(account, new Api.messages.SendMessage({ peer: new Api.InputPeerSelf(), message: 'Synthetic fixture', randomId: bigInt.one }), { write: true });
     const failed = expect(write).rejects.toMatchObject({ code: 'UNAVAILABLE', outcomeUnknown: true });
-    await vi.advanceTimersByTimeAsync(0);
+    // The fake transport accepts the write; its reply stays pending.
+    await until(() => h.queued.some(state => state.msgId && h.sender.pending.get(state.msgId)));
     expect(h.sender.hasPendingWork).toBe(true);
-    // Model the fake transport accepting the write, with its reply still pending.
-    const wire = h.sender as unknown as { _queued: RequestState[]; _pendingState: { set(id: bigInt.BigInteger, state: RequestState): void } };
-    const sent = wire._queued.shift()!;
-    sent.msgId = bigInt.one;
-    wire._pendingState.set(sent.msgId, sent);
+    const wire = sent(h, 'messages.SendMessage');
     const queued = h.runtime.tg.invoke(account, new Api.messages.SendMessage({ peer: new Api.InputPeerSelf(), message: 'Never dispatched', randomId: bigInt(2) }), { write: true });
     const notSent = expect(queued).rejects.toMatchObject({ code: 'UNAVAILABLE', outcomeUnknown: false });
     await vi.advanceTimersByTimeAsync(0);
     expect(h.runtime.tg.laneStatus(account).queued).toBe(1);
     h.network.online = false;
     h.sender.reconnect();
-    await vi.advanceTimersByTimeAsync(3100);
+    await until(() => h.exit.mock.calls.length > 0);
     await failed;
     await notSent;
     h.network.online = true;
     await vi.advanceTimersByTimeAsync(30_000);
     expect(invoke).toHaveBeenCalledTimes(1);
+    expect(h.queued.filter(state => state === wire)).toHaveLength(1);
     expect(h.exit).toHaveBeenCalledExactlyOnceWith(1);
   });
 
   it('does not restart during ordinary shutdown or an authorization-key recovery event', async () => {
     const h = await harness();
     await h.runtime.pool.getClient(account);
-    // teleproto also emits broken before attempting an authorization-key reset.
-    const { UpdateConnectionState } = await import('teleproto/network');
-    _handleUpdate(h.client, new UpdateConnectionState(UpdateConnectionState.broken));
+    // teleproto also emits broken before it drops an authorization key the server does not know.
+    h.client.updateManager.receive(new UpdateConnectionState(UpdateConnectionState.broken));
     await vi.advanceTimersByTimeAsync(0);
     expect(h.runtime.pool.connectionState(account)).toBe('connected');
     await h.close();

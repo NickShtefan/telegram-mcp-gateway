@@ -17,6 +17,11 @@ import { createLogger, type Logger } from './log.js';
 import { DeadlineError, withTimeout } from './time.js';
 import type { Storage } from '../storage/port.js';
 
+// teleproto encrypts through cifrante, which would load a prebuilt native binary for this platform when one is
+// installed. The gateway keeps to its reviewed WebAssembly and JavaScript code, which has no system access;
+// cifrante reads this switch when it first encrypts, after this module is loaded.
+process.env.CIFRANTE_NATIVE = '0';
+
 export interface ClientParams {
   session: string;
   apiId: number;
@@ -46,6 +51,9 @@ class StderrGramLogger extends GramLogger {
 export const defaultClientFactory: ClientFactory = ({ session, apiId, apiHash, log }) =>
   new TelegramClient(new StringSession(session), apiId, apiHash, {
     connectionRetries: 5,
+    // teleproto counts reconnects of an established session separately and retries them without end by
+    // default. The gateway does not recover in process: after these the session is dead and the supervisor restarts it.
+    reconnectRetries: 5,
     // The gateway limiter handles FLOOD_WAIT; teleproto must not sleep silently.
     floodSleepThreshold: 0,
     baseLogger: new StderrGramLogger(log),

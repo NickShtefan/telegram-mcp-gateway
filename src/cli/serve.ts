@@ -33,12 +33,6 @@ export interface ServeOptions {
 const AUDIT_KEEP_MS = 90 * 86_400_000;
 const PRUNE_EVERY_MS = 6 * 3_600_000;
 
-/** Known teleproto noise: the update loop throws TIMEOUT outside handlers. */
-function isUpdateLoopNoise(reason: unknown): boolean {
-  const text = reason instanceof Error ? `${reason.message}\n${reason.stack ?? ''}` : String(reason);
-  return /TIMEOUT/.test(text) && /updates\.js|_updateLoop/.test(text);
-}
-
 export async function runServe(options: ServeOptions): Promise<number> {
   const log = options.log ?? createLogger('serve');
   const config: GatewayConfig = {
@@ -63,10 +57,6 @@ export async function runServe(options: ServeOptions): Promise<number> {
   const services = buildServices(runtime, { ownerToolsets: options.ownerToolsets });
 
   const onRejection = (reason: unknown): void => {
-    if (isUpdateLoopNoise(reason)) {
-      log.debug('ignored teleproto update loop timeout');
-      return;
-    }
     log.error('unhandled rejection', { error: reason instanceof Error ? (reason.stack ?? reason.message) : String(reason) });
   };
   process.on('unhandledRejection', onRejection);
