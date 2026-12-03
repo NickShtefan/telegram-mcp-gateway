@@ -28,6 +28,7 @@ import { quoteDifferences, quoteHint, sourceDigest } from './sendQuote.js';
 import { discussionRoot } from './comments.js';
 import type { DirectService } from './direct.js';
 import { answeredDigest, protectedAnswer, sameChecklistItem, samePollOption } from './sendRoute.js';
+import { inputRichMessage, readRich, richDifferences, richHint, stableJson, richLimitProblem, richLimits, richStats, type RichLimits } from './richMessage.js';
 import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, type DirectRoute, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
 import { assertOpens, checkSpecial, listedDice, pollFilePlaces, pollFileProblem, specialDifferences, specialHint, specialMedia, storedId, uploadTimeProblem, type PollFileIds, type PollFiles, type SpecialLimits } from './sendSpecial.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
@@ -246,8 +247,10 @@ export function draftView(draft: unknown): DraftView | null {
   // Telegram returns an absent field of a draft as null, not as a missing key: both mean that the draft has none.
   const found = draft as { className?: string; message?: string | null; entities?: Api.TypeMessageEntity[] | null; noWebpage?: boolean | null; invertMedia?: boolean | null; effect?: unknown;
     replyTo?: { replyToMsgId?: number | null; topMsgId?: number | null; quoteText?: string | null; quoteOffset?: number | null } | null;
-    media?: { className?: string; url?: string | null; webpage?: { url?: string | null } | null } | null } | null | undefined;
-  if (found?.className !== 'DraftMessage' || ((found.message ?? '') === '' && !found.media && !found.replyTo)) return null;
+    media?: { className?: string; url?: string | null; webpage?: { url?: string | null } | null } | null; richMessage?: unknown } | null | undefined;
+  if (found?.className !== 'DraftMessage' || ((found.message ?? '') === '' && !found.media && !found.replyTo && found.richMessage == null)) return null;
+  // A rich draft is named by its size: the draft that replaces it is shown in full, and the digest holds all of it.
+  const rich = found.richMessage == null ? null : readRich(found.richMessage);
   const known: Span[] = [];
   const unknown: string[] = [];
   for (const entity of found.entities ?? []) {
@@ -259,11 +262,12 @@ export function draftView(draft: unknown): DraftView | null {
     ...(reply?.quoteText != null ? [`it quotes ${[...reply.quoteText].length} characters of message ${reply.replyToMsgId ?? 'unknown'}`] : []),
     ...(found.media ? [card ? `a link card for ${card}${found.invertMedia ? ', shown above the text' : ''}` : `an attachment (${found.media.className ?? 'unknown'})`] : []),
     ...(found.effect != null ? ['a message effect'] : []),
+    ...(found.richMessage == null ? [] : [rich ? `a rich message of ${rich.doc.blocks.length} blocks` : 'a rich message this build cannot read']),
   ];
   const view = { text: found.message ?? '', entities: known, reply_to: reply?.replyToMsgId ?? null, no_webpage: found.noWebpage === true, extras, unshown: unknown.length };
   // The kind of an attachment and the address of a card are in extras; the rest of what Telegram returned is added here.
   return { ...view, sha256: sha256Hex(canonicalJson({ ...view, unknown, quote: reply?.quoteText ?? null, quote_offset: reply?.quoteOffset ?? null, top: reply?.topMsgId ?? null,
-    above: found.invertMedia === true, effect: found.effect == null ? null : String(found.effect) })) };
+    above: found.invertMedia === true, effect: found.effect == null ? null : String(found.effect), rich: rich ? stableJson({ doc: rich.doc, part: rich.part }) : found.richMessage == null ? null : 'unreadable' })) };
 }
 
 /** Where a draft read back differs from the plan that wrote it. A plan without text removes the draft. */
@@ -316,6 +320,16 @@ const FILE_RIGHT: Partial<Record<MediaSpec['as'], GroupRight>> = { photo: 'sendP
 /** Names of plan fields the delivered message does not match. Counters, file references and the card's site content are not compared. */
 export function planDifferences(plan: SinglePlan, message: Delivered, namespace: 'published' | 'scheduled', kept: StepNotes | null = null): string[] {
   const diff: string[] = [];
+  if (plan.kind === 'rich') {
+    // A rich message is its document: the text and entities of a classic message are not part of what was approved.
+    const read = readRich(message.richMessage);
+    diff.push(...richDifferences(plan.rich, read?.doc ?? null));
+    // The read-back holds the whole message: a part of it would not show what the rest is.
+    if (read?.part) diff.push('rich_part');
+    if (message.media && message.media.className !== 'MessageMediaEmpty') diff.push('media');
+    diff.push(...deliveryDifferences(plan, message, namespace));
+    return diff;
+  }
   // The text of a poll's message is its description: a difference there is named so.
   if (message.message !== plan.text) diff.push(plan.kind === 'poll' ? 'description' : 'text');
   const manual = manualEntities(message.entities);
@@ -821,6 +835,8 @@ export class SendService {
     } else if (plan.kind === 'forward') {
       // At preparation the plan was made of the source a moment ago; at confirmation the source is read again.
       if (phase === 'submit') await this.assertSource(userId, plan, chat);
+    } else if (plan.kind === 'rich') {
+      await this.assertRich(plan, app ?? facts?.app);
     } else if (plan.kind !== 'media' && plan.kind !== 'album') {
       const places = plan.kind === 'poll' ? pollFilePlaces(plan.poll) : [];
       // The description of a poll is the text of a message that carries media: Telegram bounds it like a caption, and the files by the
@@ -1003,7 +1019,11 @@ export class SendService {
   }
 
   private request(userId: string, plan: SinglePlan, chat: EntityRecord, randomId: string, file?: Api.TypeInputFile, pollFiles?: PollFiles, companions?: HeldCompanions): Api.messages.SendMessage | Api.messages.SendMedia {
-    if (!['text', 'media', 'poll', 'checklist', 'contact', 'location', 'dice'].includes(plan.kind)) throw new GatewayError('INVALID_ARGUMENT', `A plan of kind ${plan.kind} is not sent as a message.`);
+    if (!['text', 'rich', 'media', 'poll', 'checklist', 'contact', 'location', 'dice'].includes(plan.kind)) throw new GatewayError('INVALID_ARGUMENT', `A plan of kind ${plan.kind} is not sent as a message.`);
+    if (plan.kind === 'rich') {
+      return new Api.messages.SendMessage({ peer: toInputPeer(chat), message: '', randomId: bigInt(randomId), silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined,
+        replyTo: this.replyTo(plan, userId), scheduleDate: plan.schedule_at ?? undefined, richMessage: inputRichMessage(plan.rich, id => this.richUser(plan.account, id)) });
+    }
     const entities = this.entities(plan.account, plan.entities);
     const common = {
       peer: toInputPeer(chat), message: plan.text, randomId: bigInt(randomId), entities: entities.length ? entities : undefined,
@@ -1181,6 +1201,11 @@ export class SendService {
         // A plan of several parts reads the chat once for all of them and hands each part what was read.
         const read = fetched ?? (await this.deps.history.byIds(plan.account, chat, delivered, options)).raw as Delivered[];
         messages = read.filter(m => m.className === 'Message' && delivered.includes(m.id));
+        // A long rich message comes back as its start: it is read whole before it is compared.
+        if (plan.kind === 'rich') {
+          messages = await Promise.all(messages.map(async m => (readRich(m.richMessage)?.part
+            ? ((await this.deps.history.richWhole(plan.account, chat, m.id, options))?.raw as Delivered | undefined) ?? m : m)));
+        }
       }
       // Access may have been revoked while the read was in flight: never report content afterwards.
       this.deps.chat(userId, plan.account, plan.chat, 'read');
@@ -1310,7 +1335,7 @@ export class SendService {
     const raw = isGatewayError(err) ? err : new GatewayError('UNAVAILABLE', 'The gateway could not prepare the request (details are in its log). Nothing was sent.');
     // A refusal of a poll, checklist, contact, location or dice whose Telegram code says little is answered with what it means for the request.
     const hint = (plan.kind === 'poll' || plan.kind === 'checklist' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' ? specialHint(raw.telegramCode, plan.kind)
-      : plan.kind === 'forward' ? forwardHint(raw.telegramCode) : undefined) ?? (plan.quote ? quoteHint(raw.telegramCode) : undefined);
+      : plan.kind === 'forward' ? forwardHint(raw.telegramCode) : plan.kind === 'rich' ? richHint(raw.telegramCode) : undefined) ?? (plan.quote ? quoteHint(raw.telegramCode) : undefined);
     const error = hint ? new GatewayError(raw.code, `${hint} (Telegram: ${raw.telegramCode})`, { telegramCode: raw.telegramCode, retryAfter: raw.retryAfter }) : raw;
     this.mark(intent, steps, { state: 'not_sent', evidence: { code: error.code, telegram_code: error.telegramCode ?? null, ...(error.retryAfter !== undefined ? { retry_after: error.retryAfter } : {}),
       ...(err instanceof OwnerStop ? { owner_stop: true } : {}) } });
@@ -1439,6 +1464,47 @@ export class SendService {
   /** The profile may write as this sender: speaking as a channel publishes under its name, so the profile needs the right to write to it. */
   assertWriteAs(userId: string, account: string, key: string): EntityRecord {
     return this.deps.chat(userId, account, key, 'write');
+  }
+
+  /** Limits of rich messages for the account, from its configuration. `app` is a configuration a caller has just read. */
+  async richLimits(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, app?: Api.help.TypeAppConfig): Promise<RichLimits> {
+    return richLimits(app ?? await this.deps.write.appConfig(plan.account, plan.telegram_user_id));
+  }
+
+  /**
+   * What Telegram would refuse in a rich message, said before the approval and again at confirmation: its size, the right of the account
+   * to post one, the users it mentions and its custom emoji.
+   */
+  private async assertRich(plan: Extract<SendPlan, { kind: 'rich' }>, app?: Api.help.TypeAppConfig): Promise<void> {
+    const config = app ?? await this.deps.write.appConfig(plan.account, plan.telegram_user_id);
+    const limits = richLimits(config);
+    const stats = richStats(plan.rich.blocks);
+    const problem = richLimitProblem(stats, limits);
+    if (problem) throw new GatewayError('INVALID_ARGUMENT', problem);
+    // Telegram's configuration says who posts rich messages; "premium" means accounts with Telegram Premium.
+    const premium = limits.posting === 'premium' || stats.emoji.length ? await this.accountPremium(plan) : null;
+    if (limits.posting === 'premium' && !premium) {
+      throw new GatewayError('WRITE_FORBIDDEN', 'Only an account with Telegram Premium posts a rich message, and this one has none now. Send it from an account with Premium, or send a text.');
+    }
+    for (const id of stats.users) this.richUser(plan.account, id);
+    if (stats.emoji.length) {
+      // Each custom emoji is checked as in a text: its document exists, its glyph is the one written, and the account may use it.
+      let text = '';
+      const spans: Span[] = [];
+      for (const { id, alt } of stats.emoji) {
+        spans.push({ type: 'custom_emoji', offset: text.length, length: alt.length, document_id: id });
+        text += alt;
+      }
+      await this.deps.write.checkOutgoingEntities({ accountId: plan.account, telegramUserId: plan.telegram_user_id }, text, spans,
+        { length: Number.MAX_SAFE_INTEGER, premium: premium === true, app: config }, 'rich message');
+    }
+  }
+
+  /** A user a rich message mentions by ID, as the account knows them. */
+  private richUser(account: string, id: string): Api.TypeInputUser {
+    const user = this.deps.mentionUser(account, id);
+    if (!user?.accessHash) throw new GatewayError('INVALID_ARGUMENT', `User ${id} is not known to this account. Resolve them with tg_resolve first, then prepare again.`);
+    return toInputUser(user);
   }
 
   /** Whether the account has Telegram Premium now, as Telegram says. */

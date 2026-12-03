@@ -918,7 +918,7 @@ describe('capabilities on demand', () => {
     expect(index.isError, index.text).toBe(false);
     expect(index.text).toContain('tg_send contract v1');
     expect(index.text).toContain('teleproto 1.234.0, layer 234');
-    expect(index.text).toContain('Kinds in this build: text, media, album, poll, checklist, contact, location, dice, forward, parts, draft (parts: several messages under one approval; draft: into the input field, not sent).');
+    expect(index.text).toContain('Kinds in this build: text, rich, media, album, poll, checklist, contact, location, dice, forward, parts, draft (parts: several messages under one approval; draft: into the input field, not sent).');
     expect(index.structured).toEqual({ operation: 'capabilities', contract_version: 1 });
     // One call is enough to write a first post: the index carries the reference of the common kind.
     expect(index.text).toContain('kind=text: one message.');
@@ -927,7 +927,7 @@ describe('capabilities on demand', () => {
     expect(kind.text).toContain('idempotency_key');
     expect(kind.text).not.toContain('tg_send contract v1');
     expect(gw.tg.calls.length).toBe(before);
-    expect((await agent.call('tg_send', { op: 'capabilities', request_json: '{"kind":"rich"}' })).text).toContain('Kind "rich" is not available in this gateway build. Kinds: text, media, album, poll, checklist, contact, location, dice, forward, parts, draft; reply targets and routes: "routes".');
+    expect((await agent.call('tg_send', { op: 'capabilities', request_json: '{"kind":"html"}' })).text).toContain('Kind "html" is not available in this gateway build. Kinds: text, rich, media, album, poll, checklist, contact, location, dice, forward, parts, draft; reply targets and routes: "routes".');
   });
 
   it('every example in the reference is a valid call', async () => {

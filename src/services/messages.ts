@@ -8,6 +8,8 @@ import { peerKeyOfPeer } from '../core/entities.js';
 import { normalizeReactions, type ReactionCount } from '../core/reactions.js';
 import { normalizeButtons, type ButtonDto } from './buttons.js';
 import { shownEditDate } from './editDate.js';
+import { renderRich } from './richMarkdown.js';
+import { plainText, readRich, type Block } from './richMessage.js';
 
 export type AuthorKind = 'user' | 'channel' | 'chat' | 'anonymous';
 
@@ -61,6 +63,21 @@ export interface ChecklistDto {
   items: ChecklistItemDto[];
 }
 
+/** A rich message: blocks of headings, paragraphs, lists, tables and the like instead of a text. */
+export interface RichDto {
+  /** The document in the rich Markdown of tg_send kind=rich; what this build does not author is named in brackets. */
+  markdown: string;
+  /** Blocks at the top of the document. */
+  blocks: number;
+  /** Photos and files the message holds. */
+  media: number;
+  /** The words of its first heading or paragraph. */
+  title: string;
+  rtl: boolean;
+  /** Telegram returned only the start of a long message: tg_get_message reads it whole. */
+  part: boolean;
+}
+
 export interface HiddenLinkDto {
   /** Visible words containing a hidden link. */
   text: string;
@@ -103,6 +120,8 @@ export interface MessageDto {
   out: boolean;
   /** Inline keyboard rows; empty when absent. */
   buttons: ButtonDto[][];
+  /** The document of a rich message. */
+  rich?: RichDto;
 }
 
 interface RawUser {
@@ -384,7 +403,30 @@ export function normalizeMessage(raw: unknown, index: EntityIndex, chatKeyFallba
     pinned: m.pinned === true,
     out: m.out === true,
     buttons: normalizeButtons(m.replyMarkup),
+    ...richOf((m as { richMessage?: unknown }).richMessage),
   };
+}
+
+/** The first words a rich message shows: its first heading, paragraph or title, searched in order through quotes, lists and the like. */
+function richTitle(blocks: Block[]): string {
+  for (const block of blocks) {
+    const own = block.t === 'heading' || block.t === 'paragraph' || block.t === 'footer' || block.t === 'pullquote' || block.t === 'other' ? block.text
+      : block.t === 'details' ? block.title : null;
+    const words = own ? plainText(own).trim() : '';
+    if (words) return words;
+    const inner = block.t === 'quote' || block.t === 'details' || block.t === 'other' ? block.blocks
+      : block.t === 'list' ? block.items.flatMap(item => item.blocks) : block.t === 'media' ? block.items ?? [] : [];
+    const found = richTitle(inner);
+    if (found) return found;
+  }
+  return '';
+}
+
+function richOf(raw: unknown): { rich: RichDto } | Record<string, never> {
+  const read = readRich(raw);
+  if (!read) return {};
+  return { rich: { markdown: renderRich(read.doc, true), blocks: read.doc.blocks.length, media: read.photos + read.documents, title: richTitle(read.doc.blocks),
+    rtl: read.doc.rtl, part: read.part } };
 }
 
 /** All Telegram response messages in their original order. */

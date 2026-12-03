@@ -466,7 +466,7 @@ describe('a forward', () => {
     expect(await refusal({ ids: [210] })).toContain('Message 210 of the source chat holds content of the kind "game", which this build cannot show for approval, so it does not forward it.');
     put(SOURCE, 211);
     (chats.get(SOURCE)!.get(211) as unknown as { richMessage: unknown }).richMessage = { className: 'RichMessage' };
-    expect(await refusal({ ids: [211] })).toContain('Message 211 of the source chat is a rich message: this build cannot show its content for approval, so it does not forward it.');
+    expect(await refusal({ ids: [211] })).toContain('Message 211 of the source chat is a rich message, which this build does not forward. tg_get_message shows it in the Markdown that tg_send "kind":"rich" sends.');
   });
 
   it('shows what a stranger can write to mislead: overlapping ranges, an explanation with a link, a vCard, fields that are too long', async () => {

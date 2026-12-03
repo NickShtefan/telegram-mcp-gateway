@@ -6,6 +6,7 @@ import { GatewayError } from '../core/errors.js';
 import { RELEASE_VERSION } from '../core/version.js';
 import { partsRange, SEND_CONTRACT, sendKinds, type SendKind } from './sendPayload.js';
 import { span } from './sendSpecial.js';
+import type { RichLimits } from './richMessage.js';
 
 /** Pinned MTProto library and schema layer the request builders were written against. */
 export const SEND_SDK = 'teleproto 1.234.0, layer 234';
@@ -34,6 +35,18 @@ const KINDS: Record<SendKind, string> = {
     'Markdown: **bold** *italic* __underline__ ~~strike~~ ||spoiler|| `code`, fenced ```lang blocks, [label](https://url), [name](tg://user?id=1), ![🙂](tg://emoji?id=1), ![label](tg://time?unix=1790000000&format=wDT). Lines starting with > form a quote; a first line "> [!collapsed]" makes it expandable. A backslash escapes a marker. Line breaks are kept. Web addresses and file paths are never changed. Headings, lists and tables stay literal text. Styles do not apply inside code.',
     'HTML: b, i, u, s, tg-spoiler, a href, code, pre (optionally <pre><code class="language-x">), blockquote (expandable), tg-emoji emoji-id, tg-time unix format, br. Write < > & as &lt; &gt; &amp;.',
     'Example: {"op":"prepare","chat":"@channel","content":"**Release 1.2**\\nNotes: [changelog](https://example.org/log)","request_json":"{\\"silent\\":true}"}',
+  ].join('\n'),
+  rich: [
+    'kind=rich: one message built of blocks: headings, paragraphs, lists, quotes, tables, code, formulas. "kind":"rich" or the key "rich" selects it. content is the message in the Markdown below; or request_json rich.blocks gives the blocks as JSON (one or the other).',
+    'request_json key "rich", optional: direction "ltr" (default) or "rtl"; automatic_detection false stops Telegram from making links of @mentions, #hashtags, $cashtags, /commands, web addresses, emails and phone numbers (default true: write those as plain text and Telegram links them).',
+    'Blocks: # to ###### headings. Paragraphs keep their line breaks. Lists with - * + or 1. markers; "[ ]" or "[x]" after the marker makes a checkbox; indent under an item to nest. > quotes ("> [!collapsed]" as the first line folds one). ``` or ~~~ code with a language. $$ formula $$ on one line, or between $$ lines. --- divider. A line {#name} is an anchor. Pipe tables with a header row; :--, :-: and --: align a column.',
+    'Directives, each closed by a line ":::" and nestable: "::: details | Title" (open before | shows it unfolded), "::: quote | Credit" (collapsed folds it), "::: pullquote | Credit" around one paragraph, "::: footer" around one paragraph, "::: table bordered striped compact | Caption" around one pipe table, "::: json" around one JSON block or an array of them.',
+    'Inline: as in kind=text (**bold** *italic* __underline__ ~~strike~~ ||spoiler|| `code`, links, tg://user, tg://emoji, tg://time), plus ==marked==, ~sub~, ^sup^, $formula$, [words](#name) to an anchor, {#name} or [words]{#name} as an anchor, [mail](mailto:a@example.org), [call](tel:+15550100). A backslash escapes a marker. Images are not taken in this build.',
+    'JSON blocks: {"type":...} with texts as inline Markdown strings. heading {level 1-6, text}, paragraph {text}, code {text, language}, math {source}, footer {text}, divider, anchor {name}, list {ordered: false, true, "1", "a", "A", "i" or "I"; start; items: a text, or {text or blocks, checked}}, quote {blocks, credit, collapsed}, pullquote {text, credit}, details {title, open, blocks}, table {caption, bordered, striped, compact, rows: [[a text, null for an empty cell, or {text, header, align left|center|right, valign top|middle|bottom, colspan, rowspan}]]}.',
+    'Telegram takes a rich message from an account with Premium, within the limits of the account: characters of all texts, blocks (each list item and table row counts), nesting and table columns. With chat they are given here.',
+    'The preview shows the message in this Markdown; a block it cannot state exactly is shown as ::: json. tg_confirm reads the message back and compares every block.',
+    'reply_to, quote, topic, comment_on, direct, silent, clear_draft, schedule, verify, idempotency_key and send_as work as in kind=text. A rich message takes no format, entities, link_preview or file.',
+    'Example: {"op":"prepare","chat":"@channel","content":"# Release 1.2\\n\\n- [x] Faster sync\\n- [ ] Dark theme\\n\\n| Platform | Size |\\n|---|--:|\\n| macOS | 41 MB |","request_json":"{\\"kind\\":\\"rich\\"}"}',
   ].join('\n'),
   media: [
     'kind=media: one message with one attachment. Stage the file first with tg-mcp upload (op=capabilities without a kind gives the command) and use the asset ID it prints; a staged file is kept 24 hours, or 1 hour once its message is delivered. content is the caption (optional). request_json keys:',
@@ -169,6 +182,8 @@ export interface DestinationFacts {
   /** Limits of a checklist, each null when Telegram's configuration does not hold a number for it, and whether the account may create one. */
   checklist?: { items: number | null; title: number | null; item: number | null; premium: boolean; channel: boolean };
   dice?: string[];
+  /** Limits of a rich message, each null when Telegram's configuration does not hold a number for it, and whether the account has Premium. */
+  rich?: { limits: RichLimits; premium: boolean };
   /** null: this kind takes no schedule. */
   minLeadSeconds: number | null;
   newDialogsLeft: number | null;
@@ -185,6 +200,15 @@ function directLine(direct: NonNullable<DestinationFacts['direct']>): string {
   return `Direct messages: open, ${price} (Telegram). ${direct.manages
     ? 'This account manages them: it answers a reader as the channel with "direct":"@reader"; tg_read_history "direct":"all" lists the threads.'
     : direct.stars > 0 ? 'This account would write there as a reader, which this build does not pay for.' : 'This account writes there as a reader with "direct":true.'}`;
+}
+
+/** Who may post a rich message, as Telegram's configuration says, and whether this account may. */
+function richPosting(rich: NonNullable<DestinationFacts['rich']>): string {
+  if (rich.limits.posting === 'premium') {
+    return `Rich messages: ${rich.premium ? 'this account has Telegram Premium and posts them' : 'refused, only an account with Telegram Premium posts one'} (Telegram).`;
+  }
+  return rich.limits.posting === null ? 'Rich messages: Telegram decides when the message is sent; its configuration names no rule.'
+    : `Rich messages: Telegram's configuration names the rule "${rich.limits.posting}", which this build does not know; Telegram decides when the message is sent.`;
 }
 
 /** Facts about one destination for the selected account, each with its source. */
@@ -214,6 +238,9 @@ export function destinationReference(facts: DestinationFacts): string {
       `Checklist limits: up to ${facts.checklist.items ?? 'an unknown number of'} items, a title of up to ${facts.checklist.title ?? 'an unknown number of'} and items of up to ${
         facts.checklist.item ?? 'an unknown number of'} characters (Telegram configuration of this account).`,
     ] : []),
+    ...(facts.rich ? [richPosting(facts.rich),
+      `Rich message limits: up to ${facts.rich.limits.length ?? 'an unknown number of'} characters of text, ${facts.rich.limits.blocks ?? 'an unknown number of'} blocks (each list item and table row counts), `
+        + `nesting ${facts.rich.limits.depth ?? 'of unknown'} deep, ${facts.rich.limits.columns ?? 'an unknown number of'} table columns (Telegram configuration of this account).`] : []),
     ...(facts.dice ? [`Dice this account may roll: ${facts.dice.join(' ')} (Telegram configuration of this account).`] : []),
     ...(facts.minLeadSeconds !== null ? [`Scheduling: from ${facts.minLeadSeconds} seconds ahead (gateway setting) up to 367 days ahead (Telegram).`] : []),
     ...(facts.newDialogsLeft !== null ? [`New dialogs left today for this account: ${facts.newDialogsLeft} (gateway daily limit).`] : []),

@@ -1,0 +1,602 @@
+/**
+ * Rich messages: the gateway's own document tree, what it becomes on the wire and what Telegram returns.
+ *
+ * A rich message is a tree of blocks (headings, paragraphs, lists, quotes, tables...) whose texts are trees of styles. The gateway
+ * compiles the author's Markdown or JSON into this tree locally, so that the approved tree is exactly what is sent: Telegram's own
+ * Markdown and HTML sources of a rich message are for bots only. The tree is versioned; the plan stores it as it is.
+ *
+ * Mentions, hashtags, cashtags, bot commands, card numbers and TON addresses are not written by the sender: with automatic
+ * detection on, Telegram finds them in the text, as it does in a classic message. A link to an anchor is a link to "#name".
+ */
+import bigInt from 'big-integer';
+import { Api } from 'teleproto';
+import { GatewayError } from '../core/errors.js';
+import type { Node } from './sendMarkup.js';
+import type { Span } from './postEntities.js';
+
+/** Version of the tree a plan stores. A plan of another version is prepared again. */
+export const RICH_VERSION = 1;
+
+export type DateFlag = NonNullable<Span['flags']>[number];
+export const DATE_FLAGS: readonly DateFlag[] = ['relative', 'shortTime', 'longTime', 'shortDate', 'longDate', 'dayOfWeek'];
+
+/** Styles that wrap a text and have no attribute. */
+export const WRAPS = ['b', 'i', 'u', 's', 'code', 'spoiler', 'sub', 'sup', 'mark'] as const;
+export type Wrap = typeof WRAPS[number];
+
+/** What Telegram finds in a text by itself when automatic detection is on. */
+export const AUTO_KINDS = ['mention', 'hashtag', 'cashtag', 'bot_command', 'bank_card', 'ton_address', 'url', 'email', 'phone'] as const;
+export type AutoKind = typeof AUTO_KINDS[number];
+
+/** One piece of a rich text. A text is a list of pieces. */
+export type Inline =
+  | { t: 'text'; v: string }
+  | { t: Wrap; c: Inline[] }
+  /** A web or tg link, or "#name": a link to an anchor of the message. */
+  | { t: 'link'; url: string; c: Inline[] }
+  | { t: 'email'; email: string; c: Inline[] }
+  | { t: 'phone'; phone: string; c: Inline[] }
+  /** A mention of a user by their ID, with words of the author's choice. */
+  | { t: 'user'; id: string; c: Inline[] }
+  | { t: 'emoji'; id: string; alt: string }
+  | { t: 'date'; date: number; flags: DateFlag[]; c: Inline[] }
+  | { t: 'math'; src: string }
+  /** A named place of the message, with the words written there, or none. */
+  | { t: 'anchor'; name: string; c: Inline[] }
+  /** Read only: something Telegram detected in the text. */
+  | { t: 'auto'; kind: AutoKind; c: Inline[] }
+  /** Read only: a part of a text this build does not author (an image, a button, a correction). */
+  | { t: 'other'; what: string; c: Inline[] };
+
+export type ListType = '1' | 'a' | 'A' | 'i' | 'I';
+export type Align = 'left' | 'center' | 'right';
+export type VAlign = 'top' | 'middle' | 'bottom';
+
+export interface ListItem {
+  blocks: Block[];
+  /** Whether the item has a checkbox and whether it is ticked; absent for an item without one. */
+  checked?: boolean;
+  /** Read only: the label Telegram stored for an item of a numbered list, when it is not the number it counts to. */
+  label?: string;
+}
+
+export interface Cell {
+  /** null: an invisible cell. */
+  text: Inline[] | null;
+  header: boolean;
+  align: Align;
+  valign: VAlign;
+  colspan: number;
+  rowspan: number;
+}
+
+export type Block =
+  | { t: 'heading'; level: 1 | 2 | 3 | 4 | 5 | 6; text: Inline[] }
+  | { t: 'paragraph'; text: Inline[] }
+  | { t: 'code'; text: string; language: string }
+  | { t: 'footer'; text: Inline[] }
+  | { t: 'divider' }
+  | { t: 'anchor'; name: string }
+  | { t: 'math'; src: string }
+  /** `ordered` is null for a bulleted list. Items of a numbered list count from `start`. */
+  | { t: 'list'; ordered: ListType | null; start: number; items: ListItem[] }
+  | { t: 'quote'; blocks: Block[]; credit: Inline[]; collapsed: boolean }
+  | { t: 'pullquote'; text: Inline[]; credit: Inline[] }
+  | { t: 'details'; title: Inline[]; open: boolean; blocks: Block[] }
+  | { t: 'table'; caption: Inline[]; bordered: boolean; striped: boolean; compact: boolean; rows: Cell[][] }
+  /** Read only: a photo, a video, a file and the like, with its caption. */
+  | { t: 'media'; what: string; caption: Inline[]; credit: Inline[]; items?: Block[] }
+  /** Read only: a row of buttons, by their labels. */
+  | { t: 'buttons'; labels: Inline[][] }
+  /** Read only: a block this build does not author. */
+  | { t: 'other'; what: string; text: Inline[]; blocks: Block[] };
+
+export interface RichDoc {
+  v: typeof RICH_VERSION;
+  /** The message reads from right to left. */
+  rtl: boolean;
+  /** Telegram finds links, mentions, hashtags and the like in the text by itself. */
+  autolink: boolean;
+  blocks: Block[];
+}
+
+const invalid = (message: string): never => { throw new GatewayError('INVALID_ARGUMENT', message); };
+
+// ---------- from the inline Markdown compiler ----------
+
+const NODE_WRAPS: Record<string, Wrap> = {
+  bold: 'b', italic: 'i', underline: 'u', strike: 's', code: 'code', spoiler: 'spoiler', sub: 'sub', sup: 'sup', marked: 'mark',
+};
+
+/** The plain words of a text, without its styles. */
+export function plainText(text: Inline[]): string {
+  return text.map(piece => {
+    switch (piece.t) {
+      case 'text': return piece.v;
+      case 'emoji': return piece.alt;
+      case 'math': return piece.src;
+      default: return 'c' in piece ? plainText(piece.c) : '';
+    }
+  }).join('');
+}
+
+/** The rich text of nodes the inline Markdown compiler made in its rich mode. */
+export function inlineOf(nodes: Node[]): Inline[] {
+  const out: Inline[] = [];
+  for (const node of nodes) {
+    if (node.type === 'text') { out.push({ t: 'text', v: (node as { value: string }).value }); continue; }
+    const { attrs = {}, children } = node as Exclude<Node, { type: 'text' }>;
+    const c = inlineOf(children);
+    const wrap = NODE_WRAPS[node.type];
+    if (wrap) { out.push({ t: wrap, c }); continue; }
+    switch (node.type) {
+      case 'text_url': out.push({ t: 'link', url: attrs.url!, c }); break;
+      case 'anchor_link': out.push({ t: 'link', url: `#${attrs.name!}`, c }); break;
+      case 'email': out.push({ t: 'email', email: attrs.email!, c }); break;
+      case 'phone': out.push({ t: 'phone', phone: attrs.phone!, c }); break;
+      case 'mention_name': out.push({ t: 'user', id: attrs.user_id!, c }); break;
+      case 'custom_emoji': {
+        const alt = plainText(c);
+        if (alt.trim() === '') invalid('Markup error: a custom emoji needs its fallback glyph as the label.');
+        out.push({ t: 'emoji', id: attrs.document_id!, alt });
+        break;
+      }
+      case 'formatted_date': out.push({ t: 'date', date: attrs.date!, flags: [...attrs.flags ?? []], c }); break;
+      case 'math': out.push({ t: 'math', src: attrs.source! }); break;
+      case 'anchor': out.push({ t: 'anchor', name: attrs.name!, c }); break;
+      default: invalid(`Markup error: ${node.type} is not part of a rich message.`);
+    }
+  }
+  return canonicalText(out);
+}
+
+// ---------- canonical form ----------
+
+/** The same text written one way: neighbouring words joined, empty words and empty styles dropped. */
+export function canonicalText(text: Inline[]): Inline[] {
+  const out: Inline[] = [];
+  for (const piece of text) {
+    let next: Inline = piece;
+    if ('c' in piece) {
+      const c = canonicalText(piece.c);
+      // A style around nothing shows nothing; an anchor without words still names its place.
+      if (c.length === 0 && ((WRAPS as readonly string[]).includes(piece.t) || piece.t === 'auto')) continue;
+      next = { ...piece, c } as Inline;
+    }
+    const last = out[out.length - 1];
+    if (next.t === 'text') {
+      if (next.v === '') continue;
+      if (last?.t === 'text') { out[out.length - 1] = { t: 'text', v: last.v + next.v }; continue; }
+    }
+    // Two neighbouring runs of one style are one run: **a****b** and **ab** look the same.
+    if (last && last.t === next.t && (WRAPS as readonly string[]).includes(next.t)) {
+      out[out.length - 1] = { t: next.t, c: canonicalText([...(last as { c: Inline[] }).c, ...(next as { c: Inline[] }).c]) } as Inline;
+      continue;
+    }
+    out.push(next);
+  }
+  return out;
+}
+
+/** A text with what Telegram detected by itself taken back to the words it found it in. */
+function withoutDetected(text: Inline[]): Inline[] {
+  return canonicalText(text.flatMap(piece => (piece.t === 'auto' ? withoutDetected(piece.c) : 'c' in piece ? [{ ...piece, c: withoutDetected(piece.c) } as Inline] : [piece])));
+}
+
+function mapBlockTexts(block: Block, map: (text: Inline[]) => Inline[]): Block {
+  const blocks = (list: Block[]): Block[] => list.map(inner => mapBlockTexts(inner, map));
+  switch (block.t) {
+    case 'heading': case 'paragraph': case 'footer': return { ...block, text: map(block.text) };
+    case 'list': return { ...block, items: block.items.map(item => ({ ...item, blocks: blocks(item.blocks) })) };
+    case 'quote': return { ...block, blocks: blocks(block.blocks), credit: map(block.credit) };
+    case 'pullquote': return { ...block, text: map(block.text), credit: map(block.credit) };
+    case 'details': return { ...block, title: map(block.title), blocks: blocks(block.blocks) };
+    case 'table': return { ...block, caption: map(block.caption), rows: block.rows.map(row => row.map(cell => ({ ...cell, text: cell.text === null ? null : map(cell.text) }))) };
+    case 'media': return { ...block, caption: map(block.caption), credit: map(block.credit), ...(block.items ? { items: blocks(block.items) } : {}) };
+    case 'buttons': return { ...block, labels: block.labels.map(map) };
+    case 'other': return { ...block, text: map(block.text), blocks: blocks(block.blocks) };
+    default: return block;
+  }
+}
+
+/** The blocks of a document as they are compared: canonical texts, without what Telegram detected by itself. */
+export function comparable(blocks: Block[]): Block[] {
+  return blocks.map(block => mapBlockTexts(block, withoutDetected));
+}
+
+/** JSON with the keys of every object in one order: two equal trees give one string. */
+export function stableJson(value: unknown): string {
+  return JSON.stringify(value, (_key, inner: unknown) => (inner && typeof inner === 'object' && !Array.isArray(inner)
+    ? Object.fromEntries(Object.entries(inner as Record<string, unknown>).filter(([, item]) => item !== undefined).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : inner));
+}
+
+/** Where a rich message read back differs from the approved document: its content and its direction. */
+export function richDifferences(approved: RichDoc, read: RichDoc | null): string[] {
+  if (read === null) return ['rich_content'];
+  return [
+    ...(stableJson(comparable(read.blocks)) !== stableJson(comparable(approved.blocks)) ? ['rich_content'] : []),
+    ...(read.rtl !== approved.rtl ? ['direction'] : []),
+  ];
+}
+
+/** Every string of an authored document that reaches Telegram: words, glyphs, formulas, code, link targets and anchor names. */
+export function richTexts(blocks: Block[]): string[] {
+  const out: string[] = [];
+  const text = (pieces: Inline[]): void => {
+    for (const piece of pieces) {
+      if (piece.t === 'text') out.push(piece.v);
+      else if (piece.t === 'emoji') out.push(piece.alt);
+      else if (piece.t === 'math') out.push(piece.src);
+      else if (piece.t === 'link') out.push(piece.url);
+      else if (piece.t === 'anchor') out.push(piece.name);
+      if ('c' in piece) text(piece.c);
+    }
+  };
+  const walk = (list: Block[]): void => {
+    for (const block of list) {
+      switch (block.t) {
+        case 'heading': case 'paragraph': case 'footer': text(block.text); break;
+        case 'code': out.push(block.text); break;
+        case 'math': out.push(block.src); break;
+        case 'anchor': out.push(block.name); break;
+        case 'list': for (const item of block.items) walk(item.blocks); break;
+        case 'quote': walk(block.blocks); text(block.credit); break;
+        case 'pullquote': text(block.text); text(block.credit); break;
+        case 'details': text(block.title); walk(block.blocks); break;
+        case 'table': text(block.caption); for (const row of block.rows) for (const cell of row) if (cell.text) text(cell.text); break;
+        default: break;
+      }
+    }
+  };
+  walk(blocks);
+  return out;
+}
+
+/** What a refusal of a rich message means for the request, when Telegram's code says little. */
+export function richHint(telegramCode: string | undefined): string | undefined {
+  if (telegramCode === 'PREMIUM_ACCOUNT_REQUIRED') return 'Telegram sends a rich message only from an account with Telegram Premium.';
+  if (telegramCode === 'ENTITY_BOUNDS_INVALID' || telegramCode === 'ENTITIES_TOO_LONG') return 'Telegram refused the styles or links of the rich message.';
+  return undefined;
+}
+
+// ---------- size ----------
+
+export interface RichStats {
+  /** Blocks, list items and table rows, as Telegram counts them. */
+  blocks: number;
+  /** Deepest nesting of blocks and styles. */
+  depth: number;
+  /** Characters of all texts, formulas and custom emoji glyphs, in UTF-16 code units. */
+  length: number;
+  /** Most cells in one row of a table, counting the columns a cell spans. */
+  columns: number;
+  /** IDs of the users the message mentions by ID. */
+  users: string[];
+  /** The custom emoji it shows, each ID with each glyph written for it once. */
+  emoji: Array<{ id: string; alt: string }>;
+}
+
+export function richStats(blocks: Block[]): RichStats {
+  const stats: RichStats = { blocks: 0, depth: 0, length: 0, columns: 0, users: [], emoji: [] };
+  const users = new Set<string>();
+  const emoji = new Map<string, { id: string; alt: string }>();
+  const text = (pieces: Inline[], depth: number): void => {
+    for (const piece of pieces) {
+      stats.depth = Math.max(stats.depth, depth + 1);
+      if (piece.t === 'text') stats.length += piece.v.length;
+      else if (piece.t === 'emoji') { stats.length += piece.alt.length; emoji.set(`${piece.id}:${piece.alt}`, { id: piece.id, alt: piece.alt }); }
+      else if (piece.t === 'math') stats.length += piece.src.length;
+      if (piece.t === 'user') users.add(piece.id);
+      if ('c' in piece) text(piece.c, depth + 1);
+    }
+  };
+  const walk = (list: Block[], depth: number): void => {
+    for (const block of list) {
+      stats.blocks++;
+      stats.depth = Math.max(stats.depth, depth);
+      switch (block.t) {
+        case 'heading': case 'paragraph': case 'footer': text(block.text, depth); break;
+        case 'code': stats.length += block.text.length; break;
+        case 'math': stats.length += block.src.length; break;
+        case 'list':
+          for (const item of block.items) { stats.blocks++; walk(item.blocks, depth + 1); }
+          break;
+        case 'quote': walk(block.blocks, depth + 1); text(block.credit, depth); break;
+        case 'pullquote': text(block.text, depth); text(block.credit, depth); break;
+        case 'details': text(block.title, depth); walk(block.blocks, depth + 1); break;
+        case 'table':
+          text(block.caption, depth);
+          for (const row of block.rows) {
+            stats.blocks++;
+            stats.columns = Math.max(stats.columns, row.reduce((sum, cell) => sum + cell.colspan, 0));
+            for (const cell of row) if (cell.text) text(cell.text, depth + 1);
+          }
+          break;
+        default: break;
+      }
+    }
+  };
+  walk(blocks, 1);
+  stats.users = [...users];
+  stats.emoji = [...emoji.values()];
+  return stats;
+}
+
+/** Limits of rich messages from the configuration of the account; null where it holds no number. */
+export interface RichLimits {
+  length: number | null;
+  blocks: number | null;
+  depth: number | null;
+  media: number | null;
+  columns: number | null;
+  /** Who may post rich messages: "premium" for accounts with Telegram Premium, as Telegram's configuration says it. */
+  posting: string | null;
+}
+
+/** Telegram's documented defaults (TDLib) apply to a missing key; a key that holds something else gives null. */
+export function richLimits(app: Api.help.TypeAppConfig): RichLimits {
+  const entries = app.className === 'help.AppConfig' && app.config.className === 'JsonObject' ? app.config.value : [];
+  const limit = (key: string, fallback: number): number | null => {
+    const entry = entries.find(item => item.key === key);
+    if (!entry) return fallback;
+    return entry.value.className === 'JsonNumber' && Number.isSafeInteger(entry.value.value) && entry.value.value > 0 ? entry.value.value : null;
+  };
+  const posting = entries.find(item => item.key === 'rich_message_posting')?.value;
+  return { length: limit('rich_message_length_limit', 32_768), blocks: limit('rich_message_max_blocks', 500), depth: limit('rich_message_max_depth', 16),
+    media: limit('rich_message_max_media', 50), columns: limit('rich_message_max_table_cols', 20), posting: posting?.className === 'JsonString' ? posting.value : null };
+}
+
+/** What makes a document too large for the account, or null. */
+export function richLimitProblem(stats: RichStats, limits: RichLimits): string | null {
+  const known = (value: number | null, key: string): number => {
+    if (value === null) throw new GatewayError('UNAVAILABLE', `Invalid Telegram configuration for ${key}.`);
+    return value;
+  };
+  const checks: Array<[number, number, string]> = [
+    [stats.length, known(limits.length, 'rich_message_length_limit'), 'characters of text (UTF-16 code units, formulas and emoji glyphs included)'],
+    [stats.blocks, known(limits.blocks, 'rich_message_max_blocks'), 'blocks, list items and table rows'],
+    [stats.depth, known(limits.depth, 'rich_message_max_depth'), 'levels of nested blocks and styles'],
+    [stats.columns, known(limits.columns, 'rich_message_max_table_cols'), 'columns in one table'],
+  ];
+  const over = checks.find(([value, limit]) => value > limit);
+  return over ? `The rich message has ${over[0]} ${over[2]}; this account's limit is ${over[1]} (Telegram configuration).` : null;
+}
+
+// ---------- to the wire ----------
+
+/** Where the users a message mentions by ID come from: the entity cache of the sending account. */
+export type InputUserOf = (id: string) => Api.TypeInputUser;
+
+function wireText(text: Inline[], users: InputUserOf): Api.TypeRichText {
+  if (text.length === 0) return new Api.TextEmpty();
+  if (text.length > 1) return new Api.TextConcat({ texts: text.map(piece => wirePiece(piece, users)) });
+  return wirePiece(text[0]!, users);
+}
+
+function wirePiece(piece: Inline, users: InputUserOf): Api.TypeRichText {
+  const inner = (): Api.TypeRichText => wireText((piece as { c: Inline[] }).c, users);
+  switch (piece.t) {
+    case 'text': return new Api.TextPlain({ text: piece.v });
+    case 'b': return new Api.TextBold({ text: inner() });
+    case 'i': return new Api.TextItalic({ text: inner() });
+    case 'u': return new Api.TextUnderline({ text: inner() });
+    case 's': return new Api.TextStrike({ text: inner() });
+    case 'code': return new Api.TextFixed({ text: inner() });
+    case 'spoiler': return new Api.TextSpoiler({ text: inner() });
+    case 'sub': return new Api.TextSubscript({ text: inner() });
+    case 'sup': return new Api.TextSuperscript({ text: inner() });
+    case 'mark': return new Api.TextMarked({ text: inner() });
+    // A link to an anchor names it as TDLib does: "#" and the name, URL-encoded.
+    case 'link': return new Api.TextUrl({ text: inner(), url: piece.url.startsWith('#') ? `#${encodeURIComponent(piece.url.slice(1))}` : piece.url, webpageId: bigInt.zero });
+    case 'email': return new Api.TextEmail({ text: inner(), email: piece.email });
+    case 'phone': return new Api.TextPhone({ text: inner(), phone: piece.phone });
+    case 'user': users(piece.id); return new Api.TextMentionName({ text: inner(), userId: bigInt(piece.id) });
+    case 'emoji': return new Api.TextCustomEmoji({ documentId: bigInt(piece.id), alt: piece.alt });
+    case 'date': return new Api.TextDate({ text: inner(), date: piece.date, ...Object.fromEntries(piece.flags.map(flag => [flag, true])) });
+    case 'math': return new Api.TextMath({ source: piece.src });
+    case 'anchor': return new Api.TextAnchor({ text: inner(), name: piece.name });
+    default: return invalid(`A rich message of this build does not send ${piece.t}.`);
+  }
+}
+
+/** Label Telegram shows for item `value` of a numbered list, as TDLib writes it. */
+export function listLabel(value: number, type: ListType): string {
+  if (type === '1') return `${value}.`;
+  if (type === 'a' || type === 'A') {
+    let label = '';
+    for (let n = value; n > 0; n = Math.floor((n - 1) / 26)) label = String.fromCharCode(97 + ((n - 1) % 26)) + label;
+    return `${type === 'A' ? label.toUpperCase() : label}.`;
+  }
+  const numerals: Array<[number, string]> = [[1000, 'M'], [900, 'CM'], [500, 'D'], [400, 'CD'], [100, 'C'], [90, 'XC'], [50, 'L'], [40, 'XL'], [10, 'X'], [9, 'IX'], [5, 'V'], [4, 'IV'], [1, 'I']];
+  let label = '';
+  let n = value;
+  for (const [amount, numeral] of numerals) while (n >= amount) { label += numeral; n -= amount; }
+  return `${type === 'i' ? label.toLowerCase() : label}.`;
+}
+
+function wireBlocks(blocks: Block[], users: InputUserOf): Api.TypePageBlock[] {
+  return blocks.map(block => wireBlock(block, users));
+}
+
+function wireBlock(block: Block, users: InputUserOf): Api.TypePageBlock {
+  const text = (value: Inline[]): Api.TypeRichText => wireText(value, users);
+  switch (block.t) {
+    case 'heading': {
+      const Heading = [Api.PageBlockHeading1, Api.PageBlockHeading2, Api.PageBlockHeading3, Api.PageBlockHeading4, Api.PageBlockHeading5, Api.PageBlockHeading6][block.level - 1]!;
+      return new Heading({ text: text(block.text) });
+    }
+    case 'paragraph': return new Api.PageBlockParagraph({ text: text(block.text) });
+    case 'code': return new Api.PageBlockPreformatted({ text: block.text === '' ? new Api.TextEmpty() : new Api.TextPlain({ text: block.text }), language: block.language });
+    case 'footer': return new Api.PageBlockFooter({ text: text(block.text) });
+    case 'divider': return new Api.PageBlockDivider();
+    case 'anchor': return new Api.PageBlockAnchor({ name: block.name });
+    case 'math': return new Api.PageBlockMath({ source: block.src });
+    case 'list':
+      // As TDLib sends them: every item holds blocks, and an item of a numbered list carries its label, value and numbering.
+      if (block.ordered === null) {
+        return new Api.PageBlockList({ items: block.items.map(item => new Api.PageListItemBlocks({
+          checkbox: item.checked !== undefined || undefined, checked: item.checked === true || undefined, blocks: wireBlocks(item.blocks, users) })) });
+      }
+      return new Api.PageBlockOrderedList({ start: 0, items: block.items.map((item, index) => new Api.PageListOrderedItemBlocks({
+        checkbox: item.checked !== undefined || undefined, checked: item.checked === true || undefined, num: listLabel(block.start + index, block.ordered!),
+        blocks: wireBlocks(item.blocks, users), value: block.start + index, type: block.ordered! })) });
+    case 'quote': return new Api.PageBlockBlockquoteBlocks({ collapsed: block.collapsed || undefined, blocks: wireBlocks(block.blocks, users), caption: text(block.credit) });
+    case 'pullquote': return new Api.PageBlockPullquote({ text: text(block.text), caption: text(block.credit) });
+    case 'details': return new Api.PageBlockDetails({ open: block.open || undefined, blocks: wireBlocks(block.blocks, users), title: text(block.title) });
+    case 'table':
+      return new Api.PageBlockTable({ bordered: block.bordered || undefined, striped: block.striped || undefined, compact: block.compact || undefined, title: text(block.caption),
+        rows: block.rows.map(row => new Api.PageTableRow({ cells: row.map(cell => new Api.PageTableCell({
+          header: cell.header || undefined, alignCenter: cell.align === 'center' || undefined, alignRight: cell.align === 'right' || undefined,
+          valignMiddle: cell.valign === 'middle' || undefined, valignBottom: cell.valign === 'bottom' || undefined,
+          text: cell.text === null ? undefined : text(cell.text), colspan: cell.colspan !== 1 ? cell.colspan : undefined, rowspan: cell.rowspan !== 1 ? cell.rowspan : undefined,
+        })) })) });
+    default: return invalid(`A rich message of this build does not send ${block.t} blocks.`);
+  }
+}
+
+/** The request form of a document. Users mentioned by ID are named by `users`, which throws for a user the account does not know. */
+export function inputRichMessage(doc: RichDoc, users: InputUserOf): Api.InputRichMessage {
+  const mentioned = new Map<string, Api.TypeInputUser>();
+  const collect: InputUserOf = id => {
+    const user = mentioned.get(id) ?? users(id);
+    mentioned.set(id, user);
+    return user;
+  };
+  const blocks = wireBlocks(doc.blocks, collect);
+  return new Api.InputRichMessage({ rtl: doc.rtl || undefined, noautolink: !doc.autolink || undefined, blocks, users: mentioned.size ? [...mentioned.values()] : undefined });
+}
+
+// ---------- from the wire ----------
+
+const AUTO_CLASSES: Record<string, AutoKind> = {
+  TextMention: 'mention', TextHashtag: 'hashtag', TextCashtag: 'cashtag', TextBotCommand: 'bot_command', TextBankCard: 'bank_card',
+  TextTonAddress: 'ton_address', TextAutoUrl: 'url', TextAutoEmail: 'email', TextAutoPhone: 'phone',
+};
+const WRAP_CLASSES: Record<string, Wrap> = {
+  TextBold: 'b', TextItalic: 'i', TextUnderline: 'u', TextStrike: 's', TextFixed: 'code', TextSpoiler: 'spoiler', TextSubscript: 'sub', TextSuperscript: 'sup', TextMarked: 'mark',
+};
+
+type Raw = { className?: string } & Record<string, unknown>;
+
+/** A rich text Telegram returned, as the gateway reads it. Unknown forms are kept as what they are, never dropped. */
+export function readText(raw: unknown): Inline[] {
+  const node = raw as Raw | null | undefined;
+  if (!node?.className) return [];
+  const inner = (): Inline[] => readText(node.text);
+  const cls = node.className;
+  if (cls === 'TextEmpty') return [];
+  if (cls === 'TextPlain') return [{ t: 'text', v: String(node.text ?? '') }];
+  if (cls === 'TextConcat') return canonicalText((node.texts as unknown[] ?? []).flatMap(readText));
+  if (Object.hasOwn(WRAP_CLASSES, cls)) return [{ t: WRAP_CLASSES[cls]!, c: inner() }];
+  if (Object.hasOwn(AUTO_CLASSES, cls)) return [{ t: 'auto', kind: AUTO_CLASSES[cls]!, c: inner() }];
+  switch (cls) {
+    case 'TextUrl': {
+      const url = String(node.url ?? '');
+      if (!url.startsWith('#')) return [{ t: 'link', url, c: inner() }];
+      let name = url.slice(1);
+      try { name = decodeURIComponent(name); } catch { /* kept as written */ }
+      return [{ t: 'link', url: `#${name}`, c: inner() }];
+    }
+    case 'TextEmail': return [{ t: 'email', email: String(node.email ?? ''), c: inner() }];
+    case 'TextPhone': return [{ t: 'phone', phone: String(node.phone ?? ''), c: inner() }];
+    case 'TextMentionName': return [{ t: 'user', id: String(node.userId ?? ''), c: inner() }];
+    case 'TextCustomEmoji': return [{ t: 'emoji', id: String(node.documentId ?? ''), alt: String(node.alt ?? '') }];
+    case 'TextDate': return [{ t: 'date', date: Number(node.date ?? 0), flags: DATE_FLAGS.filter(flag => node[flag] === true), c: inner() }];
+    case 'TextMath': return [{ t: 'math', src: String(node.source ?? '') }];
+    case 'TextAnchor': return [{ t: 'anchor', name: String(node.name ?? ''), c: inner() }];
+    case 'TextImage': return [{ t: 'other', what: 'image', c: [] }];
+    case 'TextDiff': return [{ t: 'other', what: 'correction', c: inner() }];
+    case 'TextButton': return [{ t: 'other', what: 'button', c: inner() }];
+    default: return [{ t: 'other', what: cls, c: [] }];
+  }
+}
+
+const HEADINGS: Record<string, 1 | 2 | 3 | 4 | 5 | 6> = {
+  PageBlockHeading1: 1, PageBlockHeading2: 2, PageBlockHeading3: 3, PageBlockHeading4: 4, PageBlockHeading5: 5, PageBlockHeading6: 6,
+};
+const MEDIA_BLOCKS: Record<string, string> = {
+  PageBlockPhoto: 'photo', PageBlockVideo: 'video', PageBlockAudio: 'audio', PageBlockDocument: 'file', PageBlockMap: 'map', InputPageBlockMap: 'map',
+  PageBlockEmbed: 'embedded page', PageBlockEmbedPost: 'embedded post', PageBlockCollage: 'collage', PageBlockSlideshow: 'slideshow',
+};
+const LIST_TYPES = new Set<string>(['1', 'a', 'A', 'i', 'I']);
+
+function readCaption(raw: unknown): { caption: Inline[]; credit: Inline[] } {
+  const caption = raw as Raw | undefined;
+  return { caption: readText(caption?.text), credit: readText(caption?.credit) };
+}
+
+/** An item Telegram returned with a text in place of blocks holds one paragraph: the same item as the gateway sends it. */
+function itemBlocks(item: Raw): Block[] {
+  if (Array.isArray(item.blocks)) return readBlocks(item.blocks);
+  const text = readText(item.text);
+  return [{ t: 'paragraph', text }];
+}
+
+/** Blocks Telegram returned, as the gateway reads them. Unknown forms are kept as what they are, never dropped. */
+export function readBlocks(raw: unknown): Block[] {
+  return (Array.isArray(raw) ? raw : []).map(readBlock);
+}
+
+function readBlock(raw: unknown): Block {
+  const node = (raw ?? {}) as Raw;
+  const cls = node.className ?? 'unknown';
+  if (Object.hasOwn(HEADINGS, cls)) return { t: 'heading', level: HEADINGS[cls]!, text: readText(node.text) };
+  if (Object.hasOwn(MEDIA_BLOCKS, cls)) {
+    const items = Array.isArray(node.items) ? { items: readBlocks(node.items) } : {};
+    return { t: 'media', what: MEDIA_BLOCKS[cls]!, ...readCaption(node.caption), ...items };
+  }
+  switch (cls) {
+    case 'PageBlockParagraph': return { t: 'paragraph', text: readText(node.text) };
+    case 'PageBlockPreformatted': return { t: 'code', text: plainText(readText(node.text)), language: String(node.language ?? '') };
+    case 'PageBlockFooter': return { t: 'footer', text: readText(node.text) };
+    case 'PageBlockDivider': return { t: 'divider' };
+    case 'PageBlockAnchor': return { t: 'anchor', name: String(node.name ?? '') };
+    case 'PageBlockMath': return { t: 'math', src: String(node.source ?? '') };
+    case 'PageBlockList':
+      return { t: 'list', ordered: null, start: 1, items: (node.items as Raw[] ?? []).map(item => ({ blocks: itemBlocks(item), ...(item.checkbox ? { checked: item.checked === true } : {}) })) };
+    case 'PageBlockOrderedList': {
+      const items = node.items as Raw[] ?? [];
+      const typed = [node.type, ...items.map(item => item.type)].find(type => typeof type === 'string' && LIST_TYPES.has(type)) as ListType | undefined;
+      const ordered = typed ?? '1';
+      const first = items[0]?.value;
+      const start = typeof first === 'number' ? first : typeof node.start === 'number' && node.start > 0 ? node.start : 1;
+      return { t: 'list', ordered, start, items: items.map((item, index) => {
+        // A label that is not the number the item counts to is kept: it is what readers see.
+        const label = typeof item.num === 'string' && item.num !== listLabel(start + index, ordered) ? { label: item.num } : {};
+        return { blocks: itemBlocks(item), ...(item.checkbox ? { checked: item.checked === true } : {}), ...label };
+      }) };
+    }
+    case 'PageBlockBlockquote': {
+      const text = readText(node.text);
+      return { t: 'quote', blocks: text.length ? [{ t: 'paragraph', text }] : [], credit: readText(node.caption), collapsed: node.collapsed === true };
+    }
+    case 'PageBlockBlockquoteBlocks': return { t: 'quote', blocks: readBlocks(node.blocks), credit: readText(node.caption), collapsed: node.collapsed === true };
+    case 'PageBlockPullquote': return { t: 'pullquote', text: readText(node.text), credit: readText(node.caption) };
+    case 'PageBlockDetails': return { t: 'details', title: readText(node.title), open: node.open === true, blocks: readBlocks(node.blocks) };
+    case 'PageBlockTable':
+      return { t: 'table', caption: readText(node.title), bordered: node.bordered === true, striped: node.striped === true, compact: node.compact === true,
+        rows: (node.rows as Raw[] ?? []).map(row => (row.cells as Raw[] ?? []).map(cell => ({
+          text: cell.text === undefined || cell.text === null ? null : readText(cell.text), header: cell.header === true,
+          align: cell.alignRight === true ? 'right' : cell.alignCenter === true ? 'center' : 'left',
+          valign: cell.valignBottom === true ? 'bottom' : cell.valignMiddle === true ? 'middle' : 'top',
+          colspan: typeof cell.colspan === 'number' && cell.colspan > 0 ? cell.colspan : 1, rowspan: typeof cell.rowspan === 'number' && cell.rowspan > 0 ? cell.rowspan : 1,
+        } satisfies Cell))) };
+    case 'PageBlockButtonRow': return { t: 'buttons', labels: (node.buttons as Raw[] ?? []).map(button => readText(button.text)) };
+    case 'PageBlockTitle': case 'PageBlockSubtitle': case 'PageBlockHeader': case 'PageBlockSubheader': case 'PageBlockKicker': case 'PageBlockThinking':
+      return { t: 'other', what: cls.replace(/^PageBlock/, '').toLowerCase(), text: readText(node.text), blocks: [] };
+    case 'PageBlockCover': return { t: 'other', what: 'cover', text: [], blocks: [readBlock(node.cover)] };
+    default: return { t: 'other', what: cls.replace(/^PageBlock/, '').toLowerCase() || 'unknown', text: [], blocks: [] };
+  }
+}
+
+/** A rich message Telegram returned. `part` is true when the message holds only its first part: messages.getRichMessage returns the rest. */
+export function readRich(raw: unknown): { doc: RichDoc; part: boolean; photos: number; documents: number } | null {
+  const rich = raw as Raw | null | undefined;
+  if (rich?.className !== 'RichMessage') return null;
+  return {
+    doc: { v: RICH_VERSION, rtl: rich.rtl === true, autolink: true, blocks: readBlocks(rich.blocks) },
+    part: rich.part === true,
+    photos: Array.isArray(rich.photos) ? rich.photos.length : 0,
+    documents: Array.isArray(rich.documents) ? rich.documents.length : 0,
+  };
+}

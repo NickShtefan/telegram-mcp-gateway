@@ -32,7 +32,7 @@ import { MIGRATIONS } from '../../dist/storage/migrations.js';
 import { openStorage } from '../../dist/storage/sqlite.js';
 
 const [sha, only = ''] = process.argv.slice(2);
-const SECTIONS = ['text', 'media', 'album', 'special', 'parts', 'draft', 'forward', 'send_as', 'routes', 'checklist', 'direct', 'schedule'];
+const SECTIONS = ['text', 'media', 'album', 'special', 'parts', 'draft', 'forward', 'send_as', 'routes', 'checklist', 'direct', 'rich', 'schedule'];
 const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audio_mp3', 'video_mp4', 'video_cover', 'live_photo', 'video_soundless', 'animation_mp4', 'voice_opus',
   'poll_regular', 'poll_quiz', 'poll_options', 'poll_quiz_multiple', 'poll_hidden', 'poll_described', 'poll_files', 'poll_other_files', 'quiz_file', 'quiz_file_only', 'contact', 'location_venue', 'location_point', 'dice'];
 /** Rows of a section that can also run on their own. */
@@ -47,7 +47,7 @@ const accountId = 'devwip_test';
 /** The Premium test account the owner logged in to this profile; it owns the discussion group and speaks there as the channel or as the group. */
 const premiumId = 'devwip_premium';
 const userId = 'live_owner';
-const scenario = 'send-text-media-album-special-parts-forward-sendas-routes-checklist-direct-v18';
+const scenario = 'send-text-media-album-special-parts-forward-sendas-routes-checklist-direct-rich-v19';
 const consent = { policy: 'devwip-channel-tests-v3', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 // A run that only reads the limits keeps the record of the last run that published.
 const receiptPath = join(state, only === 'limits' ? 'send-limits.json' : 'send-result.json');
@@ -191,7 +191,7 @@ try {
   tg.whoami = id => { check(id === speaker, 'Account switch refused.'); return realIdentity(id); };
   const reads = new Set(['contacts.ResolveUsername', 'channels.GetMessages', 'channels.GetChannels', 'channels.GetParticipant', 'help.GetConfig', 'help.GetAppConfig', 'users.GetUsers',
     'messages.GetScheduledMessages', 'messages.GetScheduledHistory', 'messages.GetWebPagePreview', 'messages.GetHistory', 'updates.GetState', 'messages.GetPeerDialogs',
-    'channels.GetFullChannel', 'channels.GetSendAs', 'messages.GetDiscussionMessage', 'messages.GetReplies', 'messages.GetSavedDialogs', 'messages.GetSavedDialogsByID', 'messages.GetSavedHistory']);
+    'channels.GetFullChannel', 'channels.GetSendAs', 'messages.GetDiscussionMessage', 'messages.GetReplies', 'messages.GetSavedDialogs', 'messages.GetSavedDialogsByID', 'messages.GetSavedHistory', 'messages.GetRichMessage']);
   /** File parts of a media row and the storing of an album file. They are no message; they are allowed only while that row's send is the open step. */
   const parts = new Set(['upload.SaveFilePart', 'upload.SaveBigFilePart', 'messages.UploadMedia']);
   const writes = new Set(['messages.SendMessage', 'messages.SendMedia', 'messages.SendMultiMedia', 'messages.ForwardMessages', 'messages.DeleteScheduledMessages', 'messages.SaveDraft',
@@ -450,8 +450,8 @@ try {
   receipt.stage = 'contract';
   const reference = await ok('tg_send', { op: 'capabilities', account: accountId, chat: channel.handle, request_json: '{"kind":"text"}' });
   // The direct messages of the channel need no right to post: the account writes there as a reader. Checklists are written only in the
-  // discussion group, by the Premium account.
-  const posts = selected.some(name => !['direct', 'checklist'].includes(name));
+  // discussion group, and rich messages only by the Premium account.
+  const posts = selected.some(name => !['direct', 'checklist', 'rich'].includes(name));
   check((!posts || reference.text.includes('Posting: allowed for this account')) && reference.text.includes('Read-back: available'), 'The account cannot post to or read the test channel.');
   const limit = Number(/Text limit: (\d+) characters/.exec(reference.text)?.[1]);
   // Without the request for fields the reply is its text alone, with the markers in its first line.
@@ -1467,6 +1467,158 @@ try {
   check([answerText, replyText].every(text => seen.text.includes(text)), 'direct_reader_sees: the reader does not see the answers: ' + seen.text.slice(0, 600));
   receipt.rows.push({ row: 'direct_reader_sees', state: 'verified' });
   save(receiptPath, receipt);
+  }
+
+  if (section('rich')) {
+  // Rich messages: one message of blocks, which Telegram takes only from an account with Premium. The test account, which has none, is
+  // refused before anything is approved. The Premium account, which owns the channel, publishes four posts there and one message in the
+  // discussion group. Each request has to carry exactly the blocks written here, and the harness reads every one back from Telegram itself.
+  // The rows of the section all run; what failed is judged at its end, so one run shows every way Telegram differs.
+  receipt.stage = 'rich';
+  const failures = [];
+  const expect = (value, message) => { if (!value) failures.push(message); };
+  speaker = accountId;
+  const lacking = receipt.rows.find(row => row.row === 'contract')?.premium === false;
+  if (lacking) {
+    const refused = await call('tg_send', { op: 'prepare', account: accountId, chat: channel.handle, content: tag + ' never sent', request_json: '{"kind":"rich","silent":true}' });
+    receipt.rows.push({ row: 'rich_without_premium', refused: refused.error, text: refused.text.replace(/\s+/g, ' ').slice(0, 300) });
+    expect(refused.error && refused.text.includes('Only an account with Telegram Premium posts a rich message'), 'rich_without_premium: an account without Premium was not refused.');
+  }
+  speaker = premiumId;
+  await tg.invoke(premiumId, new Api.contacts.ResolveUsername({ username: channel.handle.slice(1) }));
+  await linkDiscussion();
+  const reference = await ok('tg_send', { op: 'capabilities', account: premiumId, chat: channel.handle, request_json: '{"kind":"rich"}' });
+  const richLimits = /Rich message limits: [^\n]*/.exec(reference.text)?.[0] ?? null;
+  receipt.rows.push({ row: 'rich_reference', posts: reference.text.includes('Posting: allowed for this account'),
+    premium: reference.text.includes('Rich messages: this account has Telegram Premium and posts them (Telegram).'), limits: richLimits });
+  save(receiptPath, receipt);
+  check(receipt.rows.at(-1).posts && receipt.rows.at(-1).premium && /up to \d+ characters of text, \d+ blocks .* nesting \d+ deep, \d+ table columns/.test(richLimits ?? ''),
+    'The reference does not state that the Premium account posts rich messages in the channel, with its limits: ' + reference.text.slice(0, 600));
+
+  /** The kinds of blocks at the top of a message, as Telegram names them without the common prefix. */
+  const kinds = blocks => (blocks ?? []).map(block => String(block.className).replace(/^PageBlock/, ''));
+  /** The first place where the blocks Telegram stored differ from the blocks the request carried, with both sides, or null. */
+  const SKIP = new Set(['className', 'CONSTRUCTOR_ID', 'SUBCLASS_OF_ID', 'classType', 'originalArgs']);
+  const firstDifference = (sent, stored, path = 'blocks') => {
+    if (Array.isArray(sent) || Array.isArray(stored)) {
+      if (!Array.isArray(sent) || !Array.isArray(stored) || sent.length !== stored.length) return { path, sent: Array.isArray(sent) ? sent.length + ' entries' : String(sent?.className ?? sent), stored: Array.isArray(stored) ? stored.length + ' entries' : String(stored?.className ?? stored) };
+      for (let i = 0; i < sent.length; i++) { const found = firstDifference(sent[i], stored[i], path + '[' + i + ']'); if (found) return found; }
+      return null;
+    }
+    const object = value => value !== null && typeof value === 'object' && typeof value.className === 'string';
+    if (object(sent) || object(stored)) {
+      if (!object(sent) || !object(stored) || sent.className !== stored.className) return { path, sent: String(sent?.className ?? JSON.stringify(sent)), stored: String(stored?.className ?? JSON.stringify(stored)) };
+      for (const key of new Set([...Object.keys(sent), ...Object.keys(stored)])) {
+        if (SKIP.has(key)) continue;
+        const found = firstDifference(sent[key], stored[key], path + '.' + key);
+        if (found) return found;
+      }
+      return null;
+    }
+    const plain = value => (value === false || value === null ? undefined : typeof value === 'object' && value !== undefined ? String(value) : value);
+    return plain(sent) === plain(stored) ? null : { path, sent: JSON.stringify(plain(sent) ?? null)?.slice(0, 80), stored: JSON.stringify(plain(stored) ?? null)?.slice(0, 80) };
+  };
+  /** A message of the channel or the group as Telegram returns it to the Premium account; a part is read whole as well. */
+  const richAt = async (where, id) => {
+    const key = where === 'group' ? discussion.id : channel.id;
+    const message = where === 'group' ? await groupMessage(id)
+      : (await tg.invoke(premiumId, new Api.channels.GetMessages({ channel: toInputChannel(storage.entities.get(premiumId, key)), id: [new Api.InputMessageID({ id })] })))
+        .messages.find(m => m.className === 'Message' && m.id === id && peerKeyOfPeer(m.peerId) === key);
+    if (message?.richMessage?.part !== true) return { message, whole: message?.richMessage ?? null };
+    const read = await tg.invoke(premiumId, new Api.messages.GetRichMessage({ peer: toInputPeer(storage.entities.get(premiumId, key)), id }));
+    return { message, whole: (read.messages ?? []).find(m => m.className === 'Message' && m.id === id)?.richMessage ?? null };
+  };
+
+  /**
+   * Prepare a rich message of the Premium account, check its preview, confirm it under the standing consent, then read it back: the
+   * blocks Telegram stored, what tg_get_message shows of them, and whatever Telegram added to the message besides its blocks.
+   */
+  const richRow = async (row, where, content, request, expected, accept, shows, reads) => {
+    receipt.stage = row;
+    await room(premiumId);
+    const chat = where === 'group' ? discussion.id : channel.handle;
+    const prepared = await ok('tg_send', { op: 'prepare', account: premiumId, chat, ...(content === null ? {} : { content }), request_json: JSON.stringify({ ...request, silent: true }) });
+    check(prepared.data.operation === 'prepare' && prepared.data.kind === 'rich' && prepared.data.approval_id, row + ': the preparation lacks the contract markers or its approval.');
+    const to = prepared.text.split('\n').find(line => line.includes('To: ')) ?? '';
+    check(to.includes('ID ' + (where === 'group' ? discussion.id : channel.id) + ')') && prepared.text.includes('Telegram ID ' + premium.tgUserId)
+      && ['Rich message: ', 'Message in rich Markdown', ...shows].every(text => prepared.text.includes(text)), row + ': the preview does not show the message and where it goes: ' + prepared.text.slice(0, 800));
+    console.log(JSON.stringify({ row, intent: prepared.data.intent_id, digest: prepared.data.digest, preview_bytes: Buffer.byteLength(prepared.text), authorization: consent.policy }));
+    save(journalPath, { sha, marker, row, intent_id: prepared.data.intent_id });
+    const target = where === 'group' ? discussion.numeric : channel.id.slice(1);
+    let carried = null;
+    permit('messages.SendMessage', r => {
+      const exact = r.message === '' && r.entities === undefined && r.noWebpage === undefined && r.media === undefined && r.richMessage?.className === 'InputRichMessage'
+        && r.silent === true && r.scheduleDate === undefined && r.replyTo === undefined && r.sendAs === undefined && channelOf(r.peer) === target
+        && JSON.stringify(kinds(r.richMessage.blocks)) === JSON.stringify(expected) && accept(r.richMessage);
+      if (exact) carried = r.richMessage;
+      return exact;
+    });
+    const done = await call('tg_confirm', { approval_id: prepared.data.approval_id });
+    permitted = null;
+    unlinkSync(journalPath);
+    const id = done.data.message_id ?? null;
+    const result = { row, state: done.data.state ?? 'error', message_id: id, link: done.data.link ?? null, differences: done.data.differences ?? null,
+      ...(done.error ? { error: done.text.replace(/\s+/g, ' ').slice(0, 400) } : {}) };
+    receipt.rows.push(result);
+    save(receiptPath, receipt);
+    expect(result.state === 'verified' && result.differences?.length === 0, row + ' was not verified: ' + JSON.stringify(result));
+    if (id === null) return result;
+    const { message, whole } = await richAt(where, id);
+    const shown = await call('tg_get_message', { account: premiumId, chat, id });
+    // What Telegram keeps besides the blocks, and whether it stored them exactly as sent: what the gateway's own comparison allows for.
+    Object.assign(result, { part: message?.richMessage?.part === true, text_besides: message?.message ?? null, entities: shape(message?.entities), media: message?.media?.className ?? null,
+      top: kinds(whole?.blocks), rtl: whole?.rtl === true, stored_differs: carried && whole ? firstDifference(carried.blocks, whole.blocks) : 'unread', shown_chars: shown.text.length });
+    save(receiptPath, receipt);
+    expect(whole !== null && JSON.stringify(result.top) === JSON.stringify(expected), row + ': Telegram does not hold the blocks of the request: ' + JSON.stringify(result.top));
+    expect(!shown.error && reads.every(text => shown.text.includes(text)), row + ': tg_get_message does not show the message whole: ' + shown.text.slice(0, 600));
+    return result;
+  };
+
+  const intro = 'Intro with **bold**, *italic*, __underline__, ~~strike~~, ||spoiler||, `code`, ==marked==, H~2~O, x^2^, $E=mc^2$ and [the notes](#notes).';
+  const document = ['# Rich message ' + marker, '', intro, 'Second line, ' + channel.handle + ' and #release, mail [us](mailto:a@example.org), [call](tel:+15550100).', '',
+    '## Changes {#changes}', '', '- [x] Faster sync', '- [ ] Dark theme', '  - nested item', '- plain', '', '3. third', '4. fourth', '',
+    '> [!collapsed]', '> A quoted **line**', '>', '> second paragraph', '', '::: quote | Ann Lee', 'Quoted words.', ':::', '', '::: details open | More', 'Hidden text.', ':::', '',
+    '::: pullquote | Credit', 'Big words.', ':::', '', '```ts', 'const x = 1;', '```', '', '$$', '\\int_0^1 x\\,dx', '$$', '', '---', '', '{#notes}', '',
+    '| Platform | Size |', '|:--|--:|', '| macOS | 41 MB |', '| Linux | 38 MB |', '', '::: table bordered striped | Sizes', '| A | B |', '|---|---|', '| 1 | 2 |', ':::', '',
+    '::: json', '{"type":"table","rows":[[{"text":"wide","colspan":2}],["a","b"]]}', ':::', '', '::: footer', 'Fine print.', ':::'].join('\n');
+  const full = await richRow('rich_markdown', 'channel', document, { kind: 'rich' },
+    ['Heading1', 'Paragraph', 'Heading2', 'List', 'OrderedList', 'BlockquoteBlocks', 'BlockquoteBlocks', 'Details', 'Pullquote', 'Preformatted', 'Math', 'Divider', 'Anchor', 'Table', 'Table', 'Table', 'Footer'],
+    rich => rich.rtl === undefined && rich.noautolink === undefined && rich.users === undefined, ['left to right'], [marker, '- [x] Faster sync', '| macOS | 41 MB |', '::: footer']);
+
+  const blocks = [
+    { type: 'heading', level: 2, text: 'Exact blocks ' + marker },
+    { type: 'paragraph', text: 'Written as **JSON** blocks, one line\nand the next.' },
+    { type: 'list', ordered: 'a', start: 2, items: ['second', 'third'] },
+    { type: 'table', caption: 'Grid', bordered: true, rows: [[{ text: 'Name', header: true }, { text: 'Value', header: true, align: 'right' }], ['alpha', null], [{ text: 'wide', colspan: 2 }]] },
+    { type: 'details', title: 'Closed', blocks: [{ type: 'paragraph', text: 'inside' }] },
+  ];
+  await richRow('rich_json', 'channel', null, { rich: { blocks } }, ['Heading2', 'Paragraph', 'OrderedList', 'Table', 'Details'],
+    rich => rich.blocks[2].items.map(item => item.num + item.value + item.type).join() === 'b.2a,c.3a', [], [marker, 'alpha', 'Closed']);
+
+  await richRow('rich_rtl', 'channel', '# ימין לשמאל ' + marker + '\n\nכתובת ' + channel.handle + ' #release https://example.org',
+    { kind: 'rich', rich: { direction: 'rtl', automatic_detection: false } }, ['Heading1', 'Paragraph'], rich => rich.rtl === true && rich.noautolink === true,
+    ['right to left', 'automatic detection off'], [marker, 'https://example.org']);
+
+  // A long message near the limits of the account: Telegram may then return only its start, and the gateway reads it whole.
+  const filler = 'Each paragraph of this post repeats plain words so the message grows long without saying anything new. ';
+  const long = ['# Long rich message ' + marker, '', ...Array.from({ length: 40 }, (_, index) => 'Paragraph ' + (index + 1) + '. ' + filler.repeat(4).trim() + '\n'),
+    ...Array.from({ length: 200 }, (_, index) => '- item ' + (index + 1))].join('\n');
+  await richRow('rich_long', 'channel', long, { kind: 'rich' }, ['Heading1', ...Array(40).fill('Paragraph'), 'List'], rich => rich.blocks[41].items.length === 200, [], [marker, '- item 200']);
+
+  await richRow('rich_group', 'group', '## In the group ' + marker + '\n\n- one\n- two', { kind: 'rich' }, ['Heading2', 'List'], () => true, [], [marker, '- two']);
+
+  // Reading: the history names a rich post with its title and size; a forward of it is refused before anything is approved.
+  const history = await ok('tg_read_history', { account: premiumId, chat: channel.handle, limit: 10 });
+  receipt.rows.push({ row: 'rich_brief', shows: history.text.includes('[rich, ') });
+  expect(history.text.includes('[rich, '), 'rich_brief: the history does not mark the rich posts: ' + history.text.slice(0, 600));
+  if (full.message_id) {
+    const forward = await call('tg_send', { op: 'prepare', account: premiumId, chat: channel.handle, request_json: JSON.stringify({ forward: { from: channel.handle, ids: [full.message_id] }, silent: true }) });
+    receipt.rows.push({ row: 'rich_forward_refused', refused: forward.error });
+    expect(forward.error && forward.text.includes('is a rich message, which this build does not forward'), 'rich_forward_refused: a forward of a rich post was accepted: ' + forward.text.slice(0, 300));
+  }
+  save(receiptPath, receipt);
+  speaker = accountId;
+  check(failures.length === 0, 'Rich rows failed:\n' + failures.join('\n'));
   }
 
   if (section('schedule')) {

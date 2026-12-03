@@ -82,7 +82,7 @@ Full files are limited to 20 MiB by default, checked against available metadata,
 | Tool | Behavior | MTProto methods |
 |---|---|---|
 | `tg_reply` | Draft post/comment reply (`...?comment=N`), as the account or a channel. `link_preview=true` enables cards | messages.getDiscussionMessage, messages.sendMessage |
-| `tg_send` | Draft group/channel/person message; `reply_to` targets a chat message; `link_preview=true` enables cards. With `op`: formatted text, a chosen link card, one attachment or an album from staged files, a poll or quiz, a checklist and changes of one, a contact, a location, a dice, a forward or copy of existing messages, a comment on a channel post, a reply to a message of another chat, to a story, to an answer of a poll or an item of a checklist, silent and scheduled delivery with read-back, and a draft in the input field of a chat. Private send requires `scope allow`, `send`, or `open` | messages.sendMessage, messages.sendMedia, messages.sendMultiMedia, messages.forwardMessages, messages.uploadMedia, upload.saveFilePart, upload.saveBigFilePart, messages.getWebPagePreview, help.getConfig, help.getAppConfig, users.getUsers, users.getFullUser, channels.getChannels, messages.getChats, messages.getHistory, channels.getParticipant, messages.getForumTopicsByID, channels.getMessages, messages.getMessages, messages.getScheduledMessages, messages.saveDraft, messages.getPeerDialogs, messages.getDiscussionMessage, stories.getStoriesByID, messages.toggleTodoCompleted, messages.appendTodoList |
+| `tg_send` | Draft group/channel/person message; `reply_to` targets a chat message; `link_preview=true` enables cards. With `op`: formatted text, a chosen link card, one attachment or an album from staged files, a poll or quiz, a checklist and changes of one, a rich message of blocks, a contact, a location, a dice, a forward or copy of existing messages, a comment on a channel post, a reply to a message of another chat, to a story, to an answer of a poll or an item of a checklist, silent and scheduled delivery with read-back, and a draft in the input field of a chat. Private send requires `scope allow`, `send`, or `open` | messages.sendMessage, messages.sendMedia, messages.sendMultiMedia, messages.forwardMessages, messages.uploadMedia, upload.saveFilePart, upload.saveBigFilePart, messages.getWebPagePreview, help.getConfig, help.getAppConfig, users.getUsers, users.getFullUser, channels.getChannels, messages.getChats, messages.getHistory, channels.getParticipant, messages.getForumTopicsByID, channels.getMessages, messages.getMessages, messages.getScheduledMessages, messages.saveDraft, messages.getPeerDialogs, messages.getDiscussionMessage, stories.getStoriesByID, messages.toggleTodoCompleted, messages.appendTodoList |
 | `tg_edit_post` | Replace one hidden link destination with `op=replace_link_url`, or use legacy `text` to replace the complete text of a broadcast channel post or its photo/document caption. Pass `link` or `chat` and `id`. The preview identifies the account, channel, original text and proposed replacement. Confirmation reloads the original before editing it in place. | channels.getMessages, channels.getParticipant, messages.editMessage |
 | `tg_confirm` | Confirm, reject or check a prepared action. Text override is available for legacy editable actions | Executes the prepared action |
 | `tg_join` | Join request: joined, pending admin approval, already a member. Joining does not solve gatekeeper-bot challenges | channels.joinChannel, messages.importChatInvite |
@@ -106,7 +106,7 @@ An edit using legacy `text` sends plain text. Existing styled spans and hidden l
 | `capabilities` | Optional `request_json` `{"kind":"text"}`, optional `chat` | Without a kind: the index and the `text` reference with an example, enough to write a post after one call. With a kind: that kind only. With a chat: the posting right, read-back availability and limits there, each with its source. |
 | `upload_status`, `upload_abort` | `request_json` `{"asset_id":"as_..."}`; `upload_status` also without it | The state of one staged file, the list of all staged files of the profile, or the removal of one from the gateway. Never a Telegram call. |
 
-`content` is ordinary text of up to 32,768 characters and `request_json` is a JSON object written as a string. The gateway refuses unknown keys, duplicate keys and integers too large for a JSON number, and names the offending key together with the valid ones. A setting passed as a top-level argument is refused by name. All keys are optional:
+`content` is ordinary text of up to 32,768 characters (the Markdown of a rich message: up to 131,072) and `request_json` is a JSON object written as a string. The gateway refuses unknown keys, duplicate keys and integers too large for a JSON number, and names the offending key together with the valid ones. A setting passed as a top-level argument is refused by name. All keys are optional:
 
 | Key | Meaning |
 | --- | --- |
@@ -302,6 +302,45 @@ The preview states the rights in words, lists the items by number in quotes and 
 Reading shows a checklist as content of the chat. In a list it is its title with `[checklist, 1 of 4 done]`; in full mode and in `tg_get_message` it is its title and all its numbered items, marked `[x]` when done and never cut, followed by a gateway line with the rights and who marked each item when. An account that writes in a group as an anonymous admin marks items in the name of the group.
 
 Examples: `{"op":"prepare","chat":"@team_group","content":"Before the release","request_json":"{\"checklist\":{\"items\":[\"Freeze the branch\",\"Run the tests\"],\"others_can_mark\":true}}"}`, then `{"op":"checklist","chat":"@team_group","request_json":"{\"message\":211,\"done\":[1]}"}`.
+
+### Send a rich message
+
+A rich message is made of blocks: headings, paragraphs, lists with checkboxes and nesting, quotes, details, tables, code, formulas, dividers and anchors, with styles inside the texts. `"kind":"rich"` or the key `"rich"` in `request_json` selects it. `content` is the message in the rich Markdown below, up to 131,072 characters with its markup; or `request_json` `rich.blocks` holds the blocks as JSON, and then there is no `content`. Both are compiled by the gateway into one document, which the preview shows and the plan binds: a request in Markdown and the same blocks in JSON are one request. `reply_to`, `quote`, `topic`, `comment_on`, `direct`, `silent`, `clear_draft`, `schedule`, `verify`, `idempotency_key` and `send_as` work as for text. A rich message takes no `format`, `entities`, link card or file, and is sent with a request of its own, not as a part or a draft.
+
+| Key of `rich` | Meaning |
+| --- | --- |
+| `direction` | `ltr` (default) or `rtl`. |
+| `automatic_detection` | `false` stops Telegram from linking mentions, hashtags, cashtags, bot commands, web addresses, emails and phone numbers it finds in the texts. By default it links them, so they are written as plain words. |
+| `blocks` | The blocks as JSON, instead of `content`. |
+
+| Markdown | Block |
+| --- | --- |
+| `#` to `######` | Heading of level 1 to 6. |
+| Lines of words | A paragraph; its line breaks stay. |
+| `-`, `*`, `+` or `1.`, with `[ ]` or `[x]` after the marker for a checkbox | A list, numbered from the first number; an item indented under another is nested in it. |
+| `>` lines, `> [!collapsed]` as the first | A quote, folded with the mark. |
+| ```` ``` ```` or `~~~` with a language | Code. |
+| `$$ ... $$` on one line, or between `$$` lines | A formula. |
+| `---` | A divider. |
+| `{#name}` alone on a line | An anchor. |
+| A pipe table with a header row; `:--`, `:-:`, `--:` | A table with aligned columns. |
+| `::: details \| Title` ... `:::` (`open` before `\|` unfolds it) | Details: a title that unfolds its blocks. |
+| `::: quote \| Credit` (`collapsed`) | A quote with a credit line. |
+| `::: pullquote \| Credit`, `::: footer` | One paragraph shown as a pull quote, or as a footer. |
+| `::: table bordered striped compact \| Caption` | One pipe table with a caption and the borders, stripes and spacing named. |
+| `::: json` | One JSON block or an array of them, in the form of `rich.blocks`: for what Markdown cannot say, such as a cell that spans columns. |
+
+Directives nest and end at a line holding only `:::`. Inside the texts the Markdown of `kind=text` applies (bold, italic, underline, strike, spoiler, code, links, mentions by user ID, custom emoji, dates), and also `==marked==`, `~sub~`, `^sup^`, `$formula$`, `[words](#name)` to an anchor, `{#name}` or `[words]{#name}` as an anchor, `mailto:` and `tel:` links. A backslash escapes a marker. Images are refused. A mistake is named by its line and column, a mistake in JSON by its path, such as `request_json.rich.blocks.3.rows.0.1.align`.
+
+A JSON block has a `type` and its keys, with texts as inline Markdown strings: `heading` (`level`, `text`), `paragraph` (`text`), `code` (`text`, `language`), `math` (`source`), `footer` (`text`), `divider`, `anchor` (`name`), `list` (`ordered`: `false`, `true`, `"1"`, `"a"`, `"A"`, `"i"` or `"I"`; `start`; `items`: a text, or `{"text"}` or `{"blocks"}` with `checked`), `quote` (`blocks`, `credit`, `collapsed`), `pullquote` (`text`, `credit`), `details` (`title`, `open`, `blocks`) and `table` (`caption`, `bordered`, `striped`, `compact`, `rows`: rows of cells, each a text, `null` for an invisible cell, or `{"text","header","align","valign","colspan","rowspan"}`).
+
+Telegram takes a rich message from an account with Telegram Premium when the configuration of the account says so (`rich_message_posting`), and bounds it there: the characters of all texts, formulas and custom emoji glyphs (`rich_message_length_limit`, 32,768 today, counted in UTF-16 units), the blocks with each list item and table row (`rich_message_max_blocks`, 500), the nesting (`rich_message_max_depth`, 16) and the columns of a table (`rich_message_max_table_cols`, 20). The gateway checks them, Premium, the users the message mentions by ID (known to the account, or resolved with `tg_resolve` first) and its custom emoji at preparation and again at confirmation; `op=capabilities` with `{"kind":"rich"}` and a chat states them.
+
+The preview states the size and the settings, then shows the message in this Markdown between its markers. Each block is shown in the form that reads back as the same block; a block Markdown cannot state exactly is shown as `::: json`. Read-back compares the blocks and the direction. What Telegram linked by itself is no difference. Telegram returns a long message in part: the gateway reads it whole with `messages.getRichMessage` before comparing.
+
+Reading shows a rich message as content of the chat. In a list it is its first heading or paragraph with `[rich, 5 blocks, 0 media]`; in full mode and in `tg_get_message` it is the whole document in this Markdown, then a gateway line that names the format and the direction. What this build does not author, such as photos or buttons inside, is named in brackets. `tg_get_message` reads a long message whole; a list says when it holds only its start.
+
+Example: `{"op":"prepare","chat":"@channel","content":"# Release 1.2\n\n- [x] Faster sync\n- [ ] Dark theme\n\n| Platform | Size |\n|---|--:|\n| macOS | 41 MB |","request_json":"{\"kind\":\"rich\"}"}`.
 
 ### Forward or copy messages
 

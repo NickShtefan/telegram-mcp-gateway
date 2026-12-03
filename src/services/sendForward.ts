@@ -214,8 +214,10 @@ export function sourceMessage(message: ForwardedMessage | undefined, id: number,
   if (message.className !== 'Message') return `Message ${id} of the source chat is a service note (someone joined, a pin, a call): it cannot be forwarded.`;
   if (message.noforwards === true) return `Message ${id} of the source chat has protected content: Telegram lets it be neither forwarded nor copied.`;
   if (message.media?.ttlSeconds) return `Message ${id} of the source chat is a self-destructing photo or video: it cannot be forwarded.`;
-  // The owner approves what is shown. Content this build cannot show is not forwarded on trust.
-  if (message.richMessage !== undefined && message.richMessage !== null) return `Message ${id} of the source chat is a rich message: this build cannot show its content for approval, so it does not forward it.`;
+  // What arrives is compared with what was approved, and this build compares the text of a message, not the blocks of a rich one.
+  if (message.richMessage !== undefined && message.richMessage !== null) {
+    return `Message ${id} of the source chat is a rich message, which this build does not forward. tg_get_message shows it in the Markdown that tg_send "kind":"rich" sends.`;
+  }
   const attached = attachmentOf(message.media);
   if ('unshown' in attached) return `Message ${id} of the source chat holds ${attached.unshown}, which this build cannot show for approval, so it does not forward it.`;
   const raw = message.message ?? '';

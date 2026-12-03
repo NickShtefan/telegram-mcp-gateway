@@ -153,7 +153,9 @@ gw.tg.on('messages.SendMessage', req => {
     return { className: 'Updates', updates: [{ className: 'UpdateMessageID', id, randomId: req.randomId }, { className: 'UpdateNewChannelMessage', message: stored }] };
   }
   const id = 42 + posts.size + scheduled.size;
-  const stored = rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities, silent: req.silent,
+  // A rich message comes back with the blocks it was sent with.
+  const rich = req.richMessage ? { richMessage: new Api.RichMessage({ rtl: req.richMessage.rtl, blocks: req.richMessage.blocks, photos: [], documents: [] }) } : {};
+  const stored = rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities, silent: req.silent, ...rich,
     ...replyHeader(req.replyTo),
     ...(req.scheduleDate ? { date: req.scheduleDate } : {}) });
   if (req.scheduleDate) {
@@ -195,8 +197,8 @@ function shownFile(input: { id: { id: unknown }; spoiler?: boolean } | undefined
 // The poll limits a user account has today; without them the documented defaults of ten answers and ten minutes would apply.
 gw.tg.on('help.GetAppConfig', () => ({ className: 'help.AppConfig', hash: 0, config: { className: 'JsonObject', value: [
   ['poll_answers_max', 12], ['poll_close_period_max', 2_628_000], ['poll_countries_max', 12],
-].map(([key, value]) => ({ key, value: { className: 'JsonNumber', value } })) } }));
-/** The account has Telegram Premium only when the fixture is started with --premium, for the scenario of a checklist. */
+].map(([key, value]) => ({ key, value: { className: 'JsonNumber', value } })).concat([{ key: 'rich_message_posting', value: { className: 'JsonString', value: 'premium' } as never }]) } }));
+/** The account has Telegram Premium only when the fixture is started with --premium, for the scenarios of a checklist and a rich message. */
 const premium = process.argv.includes('--premium');
 gw.tg.on('users.GetUsers', () => [{ className: 'User', id: bigInt(1001), premium }]);
 gw.tg.on('messages.SendMedia', req => {

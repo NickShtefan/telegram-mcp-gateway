@@ -7,6 +7,8 @@ import { sha256Hex } from '../core/crypto.js';
 import { normalizeButtons } from './buttons.js';
 import { describeEntity, isAutomatic, type Span } from './postEntities.js';
 import { attachmentOf, firstSender, peerName, quote, showable, type ForwardedMessage } from './sendForward.js';
+import { renderRich } from './richMarkdown.js';
+import { readRich } from './richMessage.js';
 import { renderHtml } from './sendMarkup.js';
 import { canonicalJson, utc } from './sendPayload.js';
 import { span as duration } from './sendSpecial.js';
@@ -55,7 +57,7 @@ function content(value: unknown): unknown {
 /** What is attached and everything there is to say about it. Files of a poll are named besides its question and answers. */
 function attached(message: QueueMessage): { word: string | null; facts: string[] } {
   const media = message.media as (NonNullable<QueueMessage['media']> & { attachedMedia?: unknown; results?: Record<string, unknown> | null }) | null | undefined;
-  if (message.richMessage !== undefined && message.richMessage !== null) return { word: 'rich message', facts: ['its content cannot be shown by this build'] };
+  if (message.richMessage !== undefined && message.richMessage !== null) return { word: 'rich message', facts: readRich(message.richMessage) ? [] : ['its content cannot be shown by this build'] };
   const read = attachmentOf(media);
   if (!('unshown' in read)) return read;
   if (media?.className !== 'MessageMediaPoll') return { word: read.unshown, facts: ['its content cannot be shown by this build'] };
@@ -75,6 +77,9 @@ function attached(message: QueueMessage): { word: string | null; facts: string[]
 /** An entry as it waits in the queue now. `differs` names what is not as it was approved, when that is known. */
 export function queueEntry(message: QueueMessage, differs: string[] = []): QueueEntry {
   const { word, facts } = attached(message);
+  // A rich message is shown as its blocks, in the Markdown of tg_send kind=rich.
+  const rich = readRich(message.richMessage);
+  const markdown = rich ? renderRich(rich.doc, true) : null;
   const raw = message.message ?? '';
   const spans: Span[] = [];
   let unknown = 0;
@@ -99,9 +104,10 @@ export function queueEntry(message: QueueMessage, differs: string[] = []): Queue
     ...(message.silent === true ? ['silent'] : []), ...(message.invertMedia === true ? [word ? 'caption above' : 'link card above the text'] : []),
     ...(buttons.length ? [`buttons ${buttons.join(', ')}`] : []),
     ...(differs.length ? [`not as it was approved: ${differs.join(', ')}`] : []),
-    raw === '' ? `no ${what}` : `${what} of ${[...raw].length} characters, ${spans.length === 0 ? 'no formatting' : tags ? `${spans.length} formatted ranges shown as HTML tags`
+    markdown !== null ? `its blocks in the Markdown of tg_send kind=rich, ${[...markdown].length} characters${rich!.doc.rtl ? ', right to left' : ''}${rich!.part ? ', of which Telegram returned only the start' : ''}`
+      : raw === '' ? `no ${what}` : `${what} of ${[...raw].length} characters, ${spans.length === 0 ? 'no formatting' : tags ? `${spans.length} formatted ranges shown as HTML tags`
       : `${spans.length} formatted ranges that cannot be shown as tags${links.length ? `, with hidden links ${links.join(', ')}` : ''}`}${unknown ? `, ${unknown} more of a kind this build cannot show` : ''}`,
   ].join(', ');
   return { id: message.id, date: message.date, repeats, sha256: sha256Hex(canonicalJson(content(message))), facts: `${utc(message.date)} UTC, ${stated}`,
-    text: spans.length && tags ? renderHtml(raw, spans) : raw };
+    text: markdown ?? (spans.length && tags ? renderHtml(raw, spans) : raw) };
 }

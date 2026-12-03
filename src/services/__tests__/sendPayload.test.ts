@@ -64,7 +64,7 @@ describe('prepare request', () => {
     expect(failure(() => parsePrepareRequest('{"reply_to":"5"}'))).toContain('request_json.reply_to:');
     expect(failure(() => parsePrepareRequest('{"entities":[{"type":"url","offset":0,"length":1}],"format":"plain"}'))).toContain('request_json.entities.0.type:');
     expect(failure(() => parsePrepareRequest('{"schema_version":2}'))).toContain('request_json.schema_version:');
-    expect(failure(() => parsePrepareRequest('{"kind":"rich"}'))).toContain('request_json.kind:');
+    expect(failure(() => parsePrepareRequest('{"kind":"html"}'))).toContain('request_json.kind:');
     expect(failure(() => parsePrepareRequest('[1]'))).toContain('request_json must be a JSON object');
   });
 

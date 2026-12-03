@@ -643,9 +643,11 @@ const tgGetMessage = defineTool({
     const before = clampCount(args.before, 20);
     const after = clampCount(args.after, 20);
     const wantContext = before > 0 || after > 0;
-    const page = wantContext
+    const read = wantContext
       ? await services.history.around(where.accountId, where.chat, where.messageId, before, after, where.topicId)
       : await services.history.byIds(where.accountId, where.chat, [where.messageId]);
+    // A long rich message comes back as its start: the message asked for is read whole.
+    const page = await services.history.withWholeRich(where.accountId, where.chat, read, where.messageId);
 
     if (!page.messages.some(m => m.id === where.messageId)) {
       throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${where.messageId} not found in ${chatLabel(where.chat)}: it was deleted or the id is wrong.`);
