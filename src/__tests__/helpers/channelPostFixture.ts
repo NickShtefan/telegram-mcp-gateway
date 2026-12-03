@@ -196,8 +196,18 @@ function shownFile(input: { id: { id: unknown }; spoiler?: boolean } | undefined
 gw.tg.on('help.GetAppConfig', () => ({ className: 'help.AppConfig', hash: 0, config: { className: 'JsonObject', value: [
   ['poll_answers_max', 12], ['poll_close_period_max', 2_628_000], ['poll_countries_max', 12],
 ].map(([key, value]) => ({ key, value: { className: 'JsonNumber', value } })) } }));
-gw.tg.on('users.GetUsers', () => [{ className: 'User', id: bigInt(1001), premium: false }]);
+/** The account has Telegram Premium only when the fixture is started with --premium, for the scenario of a checklist. */
+const premium = process.argv.includes('--premium');
+gw.tg.on('users.GetUsers', () => [{ className: 'User', id: bigInt(1001), premium }]);
 gw.tg.on('messages.SendMedia', req => {
+  // A checklist, a poll and the other special kinds sent to the group stand there, written by the account.
+  if (String(req.peer?.channelId) === '700') {
+    const id = 599 + groupPosts.size;
+    const stored = rawMessage(700, id, { out: true, message: req.message, silent: req.silent, ...replyHeader(req.replyTo), fromId: new Api.PeerUser({ userId: bigInt(1001) }),
+      media: storedSpecial(req.media, Math.floor(Date.now() / 1000)) });
+    groupPosts.set(id, stored);
+    return { className: 'Updates', updates: [{ className: 'UpdateMessageID', id, randomId: req.randomId }, { className: 'UpdateNewChannelMessage', message: stored }] };
+  }
   const id = 42 + posts.size + scheduled.size;
   const size = Buffer.concat(uploads.get(String(req.media.file?.id)) ?? []).length;
   // A link card is sent through the same method as a file: it comes back as the page, not as a document.
@@ -221,6 +231,23 @@ gw.tg.on('messages.SendMedia', req => {
   }
   posts.set(id, rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities ?? [], silent: req.silent, media, invertMedia: req.invertMedia, ...replyHeader(req.replyTo) }));
   return { className: 'UpdateShortSentMessage', id };
+});
+/** The checklist of a message of the group, which Telegram changes in place when items are marked or added. */
+const todoIn = (id: number): Api.MessageMediaToDo => {
+  const media = groupPosts.get(id)?.media as Api.MessageMediaToDo | undefined;
+  if (media?.className !== 'MessageMediaToDo') throw new GatewayError('INVALID_ARGUMENT', 'MESSAGE_ID_INVALID', { telegramCode: 'MESSAGE_ID_INVALID' });
+  return media;
+};
+gw.tg.on('messages.ToggleTodoCompleted', req => {
+  const media = todoIn(req.msgId);
+  const kept = (media.completions ?? []).filter(c => !req.incompleted.includes(c.id) && !req.completed.includes(c.id));
+  media.completions = [...kept, ...req.completed.map((id: number) => new Api.TodoCompletion({ id, completedBy: new Api.PeerUser({ userId: bigInt(1001) }), date: Math.floor(Date.now() / 1000) }))];
+  return { className: 'Updates', updates: [], chats: [], users: [] };
+});
+gw.tg.on('messages.AppendTodoList', req => {
+  const media = todoIn(req.msgId);
+  media.todo.list.push(...req.list.map((item: Api.TodoItem) => new Api.TodoItem({ id: item.id, title: new Api.TextWithEntities({ text: item.title.text, entities: [] }) })));
+  return { className: 'Updates', updates: [], chats: [], users: [] };
 });
 // A forward within the fixture channel: each source post becomes a new post that names its origin, unless it is a copy.
 gw.tg.on('channels.GetChannels', req => ({ chats: [String(req.id?.[0]?.channelId) === '700' ? group : String(req.id?.[0]?.channelId) === '710' ? directs : channel], users: [] }));

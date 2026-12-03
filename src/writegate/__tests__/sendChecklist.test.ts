@@ -176,6 +176,22 @@ describe('a new checklist', () => {
     expect(done.text).toMatch(/title.*others_can_mark|others_can_mark.*title/);
   });
 
+  it('names items others added when they may not, items Telegram numbered otherwise, and another right to add', async () => {
+    const extra = await prepare({ checklist: { items: ['A'] } }, 'No additions');
+    gw.tg.on('messages.SendMedia', req => { const reply = deliver(req); todoOf(nextId - 1).todo.list.push(new Api.TodoItem({ id: 2, title: text('Added by Ann') })); return reply; });
+    expect((await confirm(extra)).text).toMatch(/acknowledged_unverified[\s\S]*items/);
+
+    const renumbered = await prepare({ checklist: { items: ['A', 'B'] } }, 'Renumbered');
+    gw.tg.on('messages.SendMedia', req => { const reply = deliver(req); todoOf(nextId - 1).todo.list.forEach((item, index) => { item.id = index + 5; }); return reply; });
+    expect((await confirm(renumbered)).text).toMatch(/acknowledged_unverified[\s\S]*items/);
+
+    const rights = await prepare({ checklist: { items: ['A'] } }, 'Rights');
+    gw.tg.on('messages.SendMedia', req => { const reply = deliver(req); todoOf(nextId - 1).todo.othersCanAppend = true; return reply; });
+    const done = await confirm(rights);
+    expect(done.text).toContain('others_can_add');
+    expect(done.text).not.toContain('items');
+  });
+
   it('notes markup that stays literal in the title and items', async () => {
     const reply = await prepare({ checklist: { items: ['**Bold**', 'plain'] } }, 'A *title*');
     expect(reply.text).toContain('Note: Markup in the title is not applied: a checklist is sent as written.');
@@ -195,6 +211,7 @@ describe('a new checklist', () => {
   });
 
   it('is held to the limits of the account configuration', async () => {
+    expect(await refused(prepare({ checklist: { items: ['A'] } }, 'Plan \u202Egnp.exe'))).toContain('The title of a checklist takes no control characters or directional marks.');
     expect(await refused(prepare({ checklist: { items: ['1', '2', '3', '4', '5', '6'] } }, 'List'))).toContain('A checklist holds up to 5 items; the request has 6.');
     expect(await refused(prepare({ checklist: { items: ['x'.repeat(21)] } }, 'List'))).toContain('request_json.checklist.items.0 is 21 characters; an item of a checklist is up to 20.');
     expect(await refused(prepare({ checklist: { items: ['A'] } }, 'T'.repeat(41)))).toContain('The title of a checklist is 1 to 40 characters; this one has 41.');
@@ -228,6 +245,12 @@ describe('a new checklist', () => {
 });
 
 describe('op=capabilities for a checklist', () => {
+  it('falls back to the limits Telegram documents when the configuration names none', async () => {
+    config = [];
+    const reply = await agent.call('tg_send', { op: 'capabilities', chat: '@fixture_group', request_json: json({ kind: 'checklist' }) });
+    expect(reply.text).toContain('Checklist limits: up to 30 items, a title of up to 255 and items of up to 200 characters');
+  });
+
   it('states the limits of the account, whether it has Premium, and that a channel takes none', async () => {
     const reference = await agent.call('tg_send', { op: 'capabilities', chat: '@fixture_group', request_json: json({ kind: 'checklist' }) });
     expect(reference.text).toContain('kind=checklist: one message with a checklist.');
@@ -288,6 +311,14 @@ describe('op=checklist marks items', () => {
   });
 
   it('follows the rights the checklist of someone else gives', async () => {
+    checklist(62, ['Say "hi"'], { out: false, othersCanMark: true });
+    const quoted = await change({ message: 62, done: [1] });
+    // A quote in the words of someone else cannot close the quotes the preview puts around them.
+    expect(quoted.text).toContain(`Mark done: 1. "Say 'hi'"`);
+    // The author took the right back before the confirmation.
+    todoOf(62).todo.othersCanComplete = false;
+    expect(await refused(confirm(quoted))).toContain('This checklist was sent by someone else and lets only its author mark items. Nothing was changed.');
+    expect(callsOf('messages.ToggleTodoCompleted')).toHaveLength(0);
     checklist(60, ['A'], { out: false });
     expect(await refused(change({ message: 60, done: [1] }))).toContain('This checklist was sent by someone else and lets only its author mark items.');
     expect(await refused(change({ message: 60, add: ['B'] }))).toContain('lets only its author add items');
@@ -301,6 +332,9 @@ describe('op=checklist marks items', () => {
     checklist(50, ['A', 'B']);
     const first = await change({ message: 50, done: [1] });
     expect(await refused(change({ message: 50, done: [2] }))).toContain(`A change of this checklist is already prepared (${String(first.structured!.approval_id)}).`);
+    // Another checklist of the same chat has its own change.
+    checklist(51, ['A']);
+    expect((await change({ message: 51, done: [1] })).isError).toBe(false);
   });
 
   it('stops at confirmation when an item changed, and sends nothing for items marked meanwhile', async () => {
@@ -325,6 +359,45 @@ describe('op=checklist marks items', () => {
     gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: '-1000000000600', effect: 'deny' });
     expect((await confirm(reply)).isError).toBe(true);
     expect(callsOf('messages.ToggleTodoCompleted')).toHaveLength(0);
+  });
+
+  it('stops when the profile loses the chat while the checklist is read at confirmation', async () => {
+    checklist(50, ['A']);
+    const reply = await change({ message: 50, done: [1] });
+    gw.tg.on('channels.GetMessages', (req: { id: Array<{ id: number }> }) => {
+      gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: '-1000000000600', effect: 'deny' });
+      return { messages: req.id.flatMap(i => (posts.has(i.id) ? [posts.get(i.id)!] : [])), chats: [group()], users: [] };
+    });
+    expect(await refused(confirm(reply))).toContain('deny list');
+    expect(callsOf('messages.ToggleTodoCompleted')).toHaveLength(0);
+  });
+
+  it('needs the right to read the chat, which a private chat open for sending only does not give', async () => {
+    writePrivateMode(gw.storage, 'user_a', 'agent', 'send');
+    checklist(70, ['A']);
+    expect(await refused(change({ message: 70, done: [1] }, '@ann_user'))).toContain('Private chats are open for sending only');
+    expect(callsOf('messages.GetMessages')).toHaveLength(0);
+  });
+
+  it('takes items marked by someone between the reading and the request as done, and explains other refusals of Telegram', async () => {
+    checklist(50, ['A', 'B']);
+    gw.tg.on('messages.ToggleTodoCompleted', (req: { msgId: number; completed: number[] }) => {
+      todoOf(req.msgId).completions = req.completed.map(id => new Api.TodoCompletion({ id, completedBy: new Api.PeerUser({ userId: bigInt(OTHER) }), date: 1 }));
+      throw new GatewayError('INVALID_ARGUMENT', 'MESSAGE_NOT_MODIFIED', { telegramCode: 'MESSAGE_NOT_MODIFIED' });
+    });
+    const done = await confirm(await change({ message: 50, done: [1] }));
+    expect(done.isError, done.text).toBe(false);
+    expect(done.text).toContain('marked done: item 1. Read back: 1 of 2 items done.');
+
+    gw.tg.on('messages.ToggleTodoCompleted', () => { throw new GatewayError('WRITE_FORBIDDEN', 'PREMIUM_ACCOUNT_REQUIRED', { telegramCode: 'PREMIUM_ACCOUNT_REQUIRED' }); });
+    expect(await refused(confirm(await change({ message: 50, done: [2] }))))
+      .toContain('Only an account with Telegram Premium marks items of a checklist or adds to it. (Telegram: PREMIUM_ACCOUNT_REQUIRED)');
+  });
+
+  it('takes no content', async () => {
+    checklist(50, ['A']);
+    expect(await refused(agent.call('tg_send', { op: 'checklist', chat: '@fixture_group', content: 'x', request_json: json({ message: 50, done: [1] }) })))
+      .toContain('op=checklist takes no content');
   });
 
   it('says when the result does not read back as approved', async () => {
@@ -365,6 +438,16 @@ describe('op=checklist adds items', () => {
     checklist(50, ['A']);
     gw.tg.on('messages.AppendTodoList', () => { throw new GatewayError('INVALID_ARGUMENT', 'TODO_ITEM_DUPLICATE', { telegramCode: 'TODO_ITEM_DUPLICATE' }); });
     expect(await refused(confirm(await change({ message: 50, add: ['B'] })))).toContain('Items were added to the checklist meanwhile. Read it again and prepare the request again. (Telegram: TODO_ITEM_DUPLICATE)');
+  });
+
+  it('says when a new item does not read back as approved', async () => {
+    checklist(50, ['A']);
+    gw.tg.on('messages.AppendTodoList', (req: { msgId: number; list: Api.TodoItem[] }) => {
+      todoOf(req.msgId).todo.list.push(...req.list.map(item => new Api.TodoItem({ id: item.id, title: text(item.title.text + '!') })));
+      return { className: 'Updates', updates: [], chats: [], users: [] };
+    });
+    const done = await confirm(await change({ message: 50, add: ['B'] }));
+    expect(done.text).toContain('but 1 of the new items do not read back as approved. Read the checklist with tg_get_message; do not repeat the request blindly.');
   });
 });
 
