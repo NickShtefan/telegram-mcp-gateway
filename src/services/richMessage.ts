@@ -178,9 +178,16 @@ export function canonicalText(text: Inline[]): Inline[] {
   return out;
 }
 
-/** A text with what Telegram detected by itself taken back to the words it found it in. */
-function withoutDetected(text: Inline[]): Inline[] {
-  return canonicalText(text.flatMap(piece => (piece.t === 'auto' ? withoutDetected(piece.c) : 'c' in piece ? [{ ...piece, c: withoutDetected(piece.c) } as Inline] : [piece])));
+/** A web address as the URL standard writes it: Telegram stores "https://example.org" as "https://example.org/". */
+function standardUrl(url: string): string {
+  return /^https?:\/\//i.test(url) && URL.canParse(url) ? new URL(url).href : url;
+}
+
+/** A text as it is compared: what Telegram detected by itself taken back to the words it found it in, and web addresses in their standard form. */
+function comparableText(text: Inline[]): Inline[] {
+  return canonicalText(text.flatMap(piece => (piece.t === 'auto' ? comparableText(piece.c)
+    : piece.t === 'link' ? [{ ...piece, url: standardUrl(piece.url), c: comparableText(piece.c) }]
+      : 'c' in piece ? [{ ...piece, c: comparableText(piece.c) } as Inline] : [piece])));
 }
 
 function mapBlockTexts(block: Block, map: (text: Inline[]) => Inline[]): Block {
@@ -199,9 +206,12 @@ function mapBlockTexts(block: Block, map: (text: Inline[]) => Inline[]): Block {
   }
 }
 
-/** The blocks of a document as they are compared: canonical texts, without what Telegram detected by itself, an empty cell as an empty text. */
+/**
+ * The blocks of a document as they are compared: canonical texts without what Telegram detected by itself, web addresses in their
+ * standard form, and an empty cell as an empty text, as Telegram stores them.
+ */
 export function comparable(blocks: Block[]): Block[] {
-  return blocks.map(block => mapBlockTexts(block, withoutDetected));
+  return blocks.map(block => mapBlockTexts(block, comparableText));
 }
 
 /** JSON with the keys of every object in one order: two equal trees give one string. */

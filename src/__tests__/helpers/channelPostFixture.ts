@@ -105,13 +105,17 @@ function automaticFixtureCard(message: string, entities: Api.TypeMessageEntity[]
   return url ? fixtureCard(url) : new Api.MessageMediaEmpty();
 }
 gw.tg.on('messages.GetWebPagePreview', req => ({ media: automaticFixtureCard(req.message, req.entities) }));
-/** Blocks of a rich message as Telegram stores them: a table cell sent without text comes back with an empty text, as the live channel showed. */
+/**
+ * Blocks of a rich message as Telegram stores them, as the live channel showed: a table cell sent without text comes back with an empty
+ * text, and a web address in the form of the URL standard.
+ */
 function storedBlocks<T>(node: T): T {
   if (Array.isArray(node)) return node.map(storedBlocks) as T;
   if (!node || typeof node !== 'object' || !('className' in node)) return node;
   const copy = Object.create(Object.getPrototypeOf(node)) as Record<string, unknown>;
   for (const [key, value] of Object.entries(node)) copy[key] = key === 'className' ? value : storedBlocks(value);
   if (copy.className === 'PageTableCell' && copy.text === undefined) copy.text = new Api.TextEmpty();
+  if (copy.className === 'TextUrl' && typeof copy.url === 'string' && /^https?:\/\//.test(copy.url)) copy.url = new URL(copy.url).href;
   return copy as T;
 }
 /**

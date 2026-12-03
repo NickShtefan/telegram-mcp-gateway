@@ -27,6 +27,21 @@ const json = (value: unknown) => JSON.stringify(value);
 const callsOf = (name: string) => gw.tg.calls.filter(c => c.className === name);
 const channelPeer = () => new Api.PeerChannel({ channelId: bigInt(CHANNEL) });
 const number = (value: number) => new Api.JsonNumber({ value });
+/**
+ * Blocks as the live channel stored them: a list number without its dot, a table cell sent without text as an empty text, a web address
+ * in the form of the URL standard.
+ */
+function asStored<T>(node: T): T {
+  if (Array.isArray(node)) return node.map(asStored) as T;
+  if (!node || typeof node !== 'object' || !('className' in node)) return node;
+  const copy = Object.create(Object.getPrototypeOf(node)) as Record<string, unknown>;
+  for (const [key, value] of Object.entries(node)) copy[key] = key === 'className' ? value : asStored(value);
+  if (copy.className === 'PageTableCell' && copy.text === undefined) copy.text = new Api.TextEmpty();
+  if (copy.className === 'PageListOrderedItemBlocks' && typeof copy.num === 'string') copy.num = copy.num.replace(/\.$/, '');
+  if (copy.className === 'TextUrl' && typeof copy.url === 'string' && /^https?:\/\//.test(copy.url)) copy.url = new URL(copy.url).href;
+  return copy as T;
+}
+
 /** A message as Telegram returns it. The types of teleproto do not name its rich message, which the library parses. */
 const msg = (fields: Record<string, unknown>): Api.Message => new Api.Message(fields as unknown as ConstructorParameters<typeof Api.Message>[0]);
 
@@ -49,7 +64,7 @@ beforeEach(async () => {
   whole = new Map();
   nextId = 100;
   premium = true;
-  server = rich => rich;
+  server = asStored;
   config = [{ key: 'rich_message_posting', value: new Api.JsonString({ value: 'premium' }) }, { key: 'rich_message_max_blocks', value: number(40) }];
   gw = makeTestGateway({ now: () => clock });
   gw.config.toolsets = ALL;
@@ -107,6 +122,19 @@ describe('a rich message', () => {
     expect(rich.rtl).toBeUndefined();
     expect(rich.noautolink).toBeUndefined();
     expect(gw.tg.last('messages.SendMessage').options).toMatchObject({ write: true, singleAttempt: true });
+  });
+
+  it('verifies the forms Telegram stores: list numbers without a dot, empty cells as empty texts, web addresses in standard form', async () => {
+    const reply = await prepare({ rich: { blocks: [{ type: 'list', ordered: 'i', start: 3, items: ['three', 'four'] }, { type: 'paragraph', text: 'See [the site](https://example.org).' },
+      { type: 'table', rows: [['a', null]] }] } });
+    expect(reply.isError, reply.text).toBe(false);
+    const done = await confirm(reply);
+    expect(done.isError, done.text).toBe(false);
+    expect(done.structured).toMatchObject({ state: 'verified', differences: [] });
+    const stored = (posts.get(100) as unknown as { richMessage: Api.RichMessage }).richMessage;
+    expect((stored.blocks[0] as Api.PageBlockOrderedList).items.map(item => (item as Api.PageListOrderedItemBlocks).num)).toEqual(['iii', 'iv']);
+    expect(((stored.blocks[1] as Api.PageBlockParagraph).text as Api.TextConcat).texts[1]).toMatchObject({ className: 'TextUrl', url: 'https://example.org/' });
+    expect((stored.blocks[2] as Api.PageBlockTable).rows[0]!.cells[1]!.text).toBeInstanceOf(Api.TextEmpty);
   });
 
   it('takes its blocks as JSON, which make one request with the same Markdown, and its direction and detection as options', async () => {

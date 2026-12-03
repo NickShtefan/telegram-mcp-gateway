@@ -202,16 +202,18 @@ describe('rich messages on the wire', () => {
   });
 
   it('takes the forms the live channel stored for what it was sent as the same document', () => {
-    // Telegram stores a list number without its dot, a cell without text as an empty text, and wraps a hashtag it detects.
+    // Telegram stores a list number without its dot, a cell without text as an empty text and a web address in its standard form,
+    // and wraps a hashtag it detects.
     const doc = richDocument({ blocks: [{ type: 'list', ordered: 'a', start: 2, items: ['x', 'y'] }, { type: 'table', rows: [['a', null]] },
-      { type: 'paragraph', text: 'see #release' }] });
+      { type: 'paragraph', text: 'see #release on [the site](https://example.org)' }] });
     const item = (num: string, value: number, text: string) => new Api.PageListOrderedItemBlocks({ num, value, type: 'a',
       blocks: [new Api.PageBlockParagraph({ text: new Api.TextPlain({ text }) })] });
     const stored = (first: string) => new Api.RichMessage({ photos: [], documents: [], blocks: [
       new Api.PageBlockOrderedList({ start: 0, items: [item(first, 2, 'x'), item('c', 3, 'y')] }),
       new Api.PageBlockTable({ title: new Api.TextEmpty(), rows: [new Api.PageTableRow({ cells: [
         new Api.PageTableCell({ valignMiddle: true, text: new Api.TextPlain({ text: 'a' }) }), new Api.PageTableCell({ valignMiddle: true, text: new Api.TextEmpty() })] })] }),
-      new Api.PageBlockParagraph({ text: new Api.TextConcat({ texts: [new Api.TextPlain({ text: 'see ' }), new Api.TextHashtag({ text: new Api.TextPlain({ text: '#release' }) })] }) }),
+      new Api.PageBlockParagraph({ text: new Api.TextConcat({ texts: [new Api.TextPlain({ text: 'see ' }), new Api.TextHashtag({ text: new Api.TextPlain({ text: '#release' }) }),
+        new Api.TextPlain({ text: ' on ' }), new Api.TextUrl({ text: new Api.TextPlain({ text: 'the site' }), url: 'https://example.org/', webpageId: bigInt(0) })] }) }),
     ] });
     expect(richDifferences(doc, readRich(stored('b'))!.doc)).toEqual([]);
     expect(richDifferences(doc, readRich(stored('b.'))!.doc)).toEqual([]);
