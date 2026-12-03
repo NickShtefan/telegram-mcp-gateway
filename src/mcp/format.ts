@@ -6,7 +6,7 @@
 import type { ReactionCount } from '../core/reactions.js';
 import { safeLabel, type Envelope } from '../policy/envelope.js';
 import type { ButtonDto } from '../services/buttons.js';
-import type { AuthorDto, MediaDto, MessageDto } from '../services/messages.js';
+import type { AuthorDto, ChecklistDto, MediaDto, MessageDto } from '../services/messages.js';
 
 export type FormatMode = 'brief' | 'full' | 'compact';
 
@@ -109,6 +109,8 @@ function formatMediaTag(media: MediaDto | null, grouped: boolean): string {
       return media.url ? `[link ${safeLabel(media.url, 80)}]` : '[link]';
     case 'poll':
       return '[poll]';
+    case 'checklist':
+      return media.checklist ? `[checklist, ${media.checklist.items.filter(item => item.done).length} of ${media.checklist.items.length} done]` : '[checklist]';
     case 'geo':
       return '[location]';
     case 'contact':
@@ -170,6 +172,20 @@ function formatHiddenLinks(m: MessageDto): string {
   return `hidden links: ${shown.join(' | ')}${rest > 0 ? ` | +${rest} more` : ''}`;
 }
 
+/** A checklist as text written in Telegram: its title, then its items, one line each, numbered and marked [x] when done. */
+function checklistText(checklist: ChecklistDto): string {
+  // A title written over several lines must not pass for items.
+  const line = (text: string): string => text.replace(/\s*[\r\n\u2028\u2029]+\s*/g, ' ');
+  return [line(checklist.title), ...checklist.items.map((item, index) => `${index + 1}. [${item.done ? 'x' : ' '}] ${line(item.title)}`)].join('\n');
+}
+
+/** What others may do with a checklist and who marked which item when: names come from Telegram and are flattened to one line. */
+function formatChecklist(checklist: ChecklistDto): string {
+  const marked = checklist.items.flatMap((item, index) => (item.done ? [`${index + 1} by ${formatAuthor(item.done.by)} ${formatDate(item.done.date)}`] : []));
+  return `checklist: ${checklist.othersCanMark ? 'others may' : 'only its author may'} mark items, ${checklist.othersCanAdd ? 'others may' : 'only its author may'} add items`
+    + (marked.length ? `; done: ${marked.join(' | ')}` : '');
+}
+
 /** Message header line containing everything except the text. */
 function formatHeader(m: MessageDto, options: FormatOptions): string {
   const parts: string[] = [`#${m.id}`, formatDate(m.date)];
@@ -205,15 +221,19 @@ export function formatMessage(m: MessageDto, options: FormatOptions): string {
     return `> #${m.id} ${formatDate(m.date)}${media}${snippet}`;
   }
   const header = formatHeader(m, options);
+  const checklist = m.media?.checklist;
   if (options.mode === 'brief') {
-    return m.text ? `${header}\n${options.envelope.inline(m.text, options.briefChars ?? DEFAULT_BRIEF_CHARS)}` : header;
+    // A checklist has no text of its own: its title stands in its place, and the header counts what is done.
+    const brief = m.text || checklist?.title || '';
+    return brief ? `${header}\n${options.envelope.inline(brief, options.briefChars ?? DEFAULT_BRIEF_CHARS)}` : header;
   }
   // Hidden links and buttons appear only in full mode; brief mode keeps two lines.
-  const tail = [formatHiddenLinks(m), formatButtons(m)].filter(Boolean).map(line => `\n${line}`).join('');
-  if (!m.text) return header + tail;
+  const tail = [checklist ? formatChecklist(checklist) : '', formatHiddenLinks(m), formatButtons(m)].filter(Boolean).map(line => `\n${line}`).join('');
+  const text = [m.text, checklist ? checklistText(checklist) : ''].filter(Boolean).join('\n\n');
+  if (!text) return header + tail;
   const max = options.maxTextChars ?? DEFAULT_MAX_TEXT_CHARS;
-  const cut = m.text.length > max ? `\n(text cut at ${max} of ${m.text.length} chars; read it in full with tg_get_message)` : '';
-  return `${header}\n${options.envelope.block(m.text, max)}${cut}${tail}`;
+  const cut = text.length > max ? `\n(text cut at ${max} of ${text.length} chars; read it in full with tg_get_message)` : '';
+  return `${header}\n${options.envelope.block(text, max)}${cut}${tail}`;
 }
 
 export interface ListOptions extends FormatOptions {

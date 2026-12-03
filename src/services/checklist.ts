@@ -1,0 +1,243 @@
+/**
+ * A checklist that exists: marking its items done or not done, and adding items at its end. Each change is shown to the owner with
+ * the items it touches, binds them by ID and title, and is checked again against the checklist as it stands at confirmation. After
+ * the change the checklist is read back and the result says what it holds now.
+ */
+import { Api } from 'teleproto';
+import { toInputPeer } from '../core/entities.js';
+import { GatewayError, isGatewayError } from '../core/errors.js';
+import type { Tg } from '../core/tg.js';
+import { safeLabel } from '../policy/envelope.js';
+import type { EntityRecord } from '../storage/port.js';
+import type { Approvals } from '../writegate/approvals.js';
+import type { HistoryService } from './history.js';
+import { SEND_CHECKLIST, utc, type ChecklistOpRequest } from './sendPayload.js';
+import { checklistItems, checklistItemsProblem, type SpecialLimits } from './sendSpecial.js';
+
+/** One item of a checklist as a change reads it. */
+export interface ChecklistItemState { id: number; title: string; done: boolean }
+/** A checklist as Telegram returns it, reduced to what a change reads. `own` is a checklist this account sent. */
+export interface ChecklistState { title: string; items: ChecklistItemState[]; othersCanAdd: boolean; othersCanMark: boolean; own: boolean }
+
+/** One item a change marks: its place from 1, its ID and its title as the owner was shown them, and the state it is to have. */
+export interface ChecklistMark { position: number; id: number; title: string; done: boolean }
+
+/** The approved change, carried by its approval. It marks items or adds items, never both. */
+export interface ChecklistChange {
+  accountId: string;
+  telegramUserId: string;
+  chatKey: string;
+  messageId: number;
+  /** What the result calls the message: its link, or its ID and chat. */
+  where: string;
+  marks?: ChecklistMark[];
+  /** The texts of new items, in order, as they are sent. */
+  add?: string[];
+}
+
+interface RawTodo {
+  className?: string;
+  todo?: { title?: { text?: string }; list?: Array<{ id?: number; title?: { text?: string } }>; othersCanAppend?: boolean; othersCanComplete?: boolean };
+  completions?: Array<{ id?: number }> | null;
+}
+
+/** The checklist of a message as Telegram returns it, or null for a message that holds none. */
+export function checklistState(raw: unknown): ChecklistState | null {
+  const message = raw as { media?: RawTodo | null; out?: boolean } | null;
+  const media = message?.media;
+  if (media?.className !== 'MessageMediaToDo' || !media.todo) return null;
+  const done = new Set((media.completions ?? []).map(completion => completion.id));
+  return {
+    title: media.todo.title?.text ?? '',
+    items: (media.todo.list ?? []).flatMap(item => (typeof item.id === 'number' ? [{ id: item.id, title: item.title?.text ?? '', done: done.has(item.id) }] : [])),
+    othersCanAdd: media.todo.othersCanAppend === true,
+    othersCanMark: media.todo.othersCanComplete === true,
+    own: message!.out === true,
+  };
+}
+
+/** A text of a checklist written by anyone, shown on one line in quotes it cannot close. */
+const shown = (text: string): string => `"${safeLabel(text, 200).replace(/"/g, "'")}"`;
+/** Items named by their places: "2 and 3", "1, 2 and 4". */
+function places(marks: Array<{ position: number }>): string {
+  const numbers = marks.map(mark => String(mark.position));
+  return numbers.length > 1 ? `${numbers.slice(0, -1).join(', ')} and ${numbers.at(-1)}` : numbers[0] ?? '';
+}
+
+/** What a refusal of Telegram means for a change of a checklist, where its code alone would not tell. */
+const HINTS: Record<string, string> = {
+  PREMIUM_ACCOUNT_REQUIRED: 'Only an account with Telegram Premium marks items of a checklist or adds to it.',
+  TODO_ITEM_DUPLICATE: 'Items were added to the checklist meanwhile. Read it again and prepare the request again.',
+  TODO_NOT_MODIFIABLE: 'This checklist does not let this account change it.',
+  MESSAGE_ID_INVALID: 'The message is gone, or it is no checklist this account can change.',
+};
+
+function hinted(err: unknown): unknown {
+  if (!isGatewayError(err) || !err.telegramCode || !HINTS[err.telegramCode]) return err;
+  return new GatewayError(err.code, `${HINTS[err.telegramCode]} (Telegram: ${err.telegramCode})`, { telegramCode: err.telegramCode, retryAfter: err.retryAfter, outcomeUnknown: err.outcomeUnknown });
+}
+
+export interface ChecklistDeps {
+  tg: Tg;
+  history: Pick<HistoryService, 'byIds'>;
+  approvals: Approvals;
+  /** The chat under the rights of the profile, for the action named; a refusal is thrown. */
+  chat: (userId: string, accountId: string, chatKey: string, action: 'read' | 'write') => EntityRecord;
+  premium: (accountId: string, telegramUserId: string) => Promise<boolean>;
+  limits: (accountId: string, telegramUserId: string) => Promise<SpecialLimits>;
+}
+
+export class ChecklistChanges {
+  constructor(private readonly deps: ChecklistDeps) {}
+
+  /** The checklist of one message, read now. */
+  private async read(accountId: string, telegramUserId: string, chat: EntityRecord, messageId: number): Promise<ChecklistState> {
+    const found = await this.deps.history.byIds(accountId, chat, [messageId], { expectedTelegramUserId: telegramUserId });
+    const raw = found.raw[0];
+    if (!raw) throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${messageId} is not in this chat: it was deleted or the ID is wrong.`);
+    const state = checklistState(raw);
+    if (!state) throw new GatewayError('INVALID_ARGUMENT', `Message ${messageId} is no checklist. tg_get_message shows what it is.`);
+    return state;
+  }
+
+  /** What the account may not do with this checklist, or null. Telegram lets its author do everything, others what it allows them. */
+  private static refusal(state: ChecklistState, marks: boolean): string | null {
+    if (state.own) return null;
+    if (marks && !state.othersCanMark) return 'This checklist was sent by someone else and lets only its author mark items.';
+    if (!marks && !state.othersCanAdd) return 'This checklist was sent by someone else and lets only its author add items.';
+    return null;
+  }
+
+  /** Prepares a change for an approval of its own. Nothing is asked of Telegram that changes anything. */
+  async prepare(userId: string, input: { accountId: string; telegramUserId: string; chat: EntityRecord; where: string; destination: string; request: ChecklistOpRequest }): Promise<{ text: string; approval: { id: string; expiresAt: number } }> {
+    const { accountId, telegramUserId, chat, request } = input;
+    const messageId = request.message;
+    const waiting = this.deps.approvals.findPending(userId, SEND_CHECKLIST, p => p.accountId === accountId && p.chatKey === chat.peerKey && p.messageId === messageId);
+    if (waiting) throw new GatewayError('LIMIT_REACHED', `A change of this checklist is already prepared (${waiting.id}). Confirm or reject it with tg_confirm first.`);
+    // The checklist is shown to the owner: the profile has to be allowed to read the chat.
+    this.deps.chat(userId, accountId, chat.peerKey, 'read');
+    const state = await this.read(accountId, telegramUserId, chat, messageId);
+    const marking = request.add === undefined;
+    const refused = ChecklistChanges.refusal(state, marking);
+    if (refused) throw new GatewayError('WRITE_FORBIDDEN', refused);
+    let marks: ChecklistMark[] | undefined;
+    let add: string[] | undefined;
+    if (marking) {
+      const wanted = [...(request.done ?? []).map(position => ({ position, done: true })), ...(request.undone ?? []).map(position => ({ position, done: false }))];
+      marks = wanted.map(({ position, done }) => {
+        const item = state.items[position - 1];
+        if (!item) throw new GatewayError('INVALID_ARGUMENT', `The checklist of message ${messageId} has ${state.items.length} items: name items from 1 to ${state.items.length}.`);
+        if (item.done === done) throw new GatewayError('INVALID_ARGUMENT', `Item ${position} is ${done ? 'done' : 'not done'} already. Name only items that change.`);
+        return { position, id: item.id, title: item.title, done };
+      }).sort((a, b) => a.position - b.position);
+    } else {
+      add = request.add!.map(item => item.trim());
+      const limits = await this.deps.limits(accountId, telegramUserId);
+      const problem = checklistItemsProblem(add, limits, index => `request_json.add.${index}`, state.items.length);
+      if (problem) throw new GatewayError('INVALID_ARGUMENT', problem);
+    }
+    if (!await this.deps.premium(accountId, telegramUserId)) {
+      throw new GatewayError('WRITE_FORBIDDEN', `Only an account with Telegram Premium ${marking ? 'marks items of a checklist' : 'adds items to a checklist'}, and this one has none now.`);
+    }
+    const done = state.items.filter(item => item.done).length;
+    const header = [
+      `${marking ? 'Mark items of' : 'Add items to'} the checklist ${shown(state.title)} in message ${messageId} (${input.where}) of ${input.destination}.`,
+      `It was sent by ${state.own ? 'this account' : 'someone else'}; it has ${state.items.length} items, ${done} done; ${state.othersCanMark ? 'others may' : 'only its author may'} mark items and ${state.othersCanAdd ? 'others may' : 'only its author may'} add items.`,
+    ];
+    const lines = marks
+      ? [
+        ...(marks.some(mark => mark.done) ? [`Mark done: ${marks.filter(mark => mark.done).map(mark => `${mark.position}. ${shown(mark.title)}`).join('  ')}`] : []),
+        ...(marks.some(mark => !mark.done) ? [`Mark not done: ${marks.filter(mark => !mark.done).map(mark => `${mark.position}. ${shown(mark.title)}`).join('  ')}`] : []),
+      ]
+      : [`New items, as they are written, numbered as they will stand: ${add!.map((item, index) => `${state.items.length + index + 1}. ${JSON.stringify(item)}`).join('  ')}`];
+    const preview = [...header, ...lines, 'Titles in quotes are written in Telegram and shown on one line. Telegram adds a service message about the change to the chat.'].join('\n');
+    const change: ChecklistChange = { accountId, telegramUserId, chatKey: chat.peerKey, messageId, where: input.where, ...(marks ? { marks } : { add: add! }) };
+    const approval = this.deps.approvals.request({ userId, accountId, kind: SEND_CHECKLIST, payload: { ...change }, title: preview });
+    return { approval, text: `${preview}\nNothing is changed yet. Show this preview to the owner in full. Only after they clearly agree: tg_confirm approval_id ${approval.id} (expires ${utc(Math.floor(approval.expiresAt / 1000))} UTC). To leave the checklist as it is: tg_confirm with action=reject.` };
+  }
+
+  /** Carries out an approved change: the checklist is read again first, and read back after. */
+  async execute(userId: string, change: ChecklistChange): Promise<{ summary: string; data: Record<string, unknown> }> {
+    const { accountId, telegramUserId, messageId } = change;
+    const chat = this.deps.chat(userId, accountId, change.chatKey, 'write');
+    this.deps.chat(userId, accountId, change.chatKey, 'read');
+    const before = await this.read(accountId, telegramUserId, chat, messageId);
+    const refused = ChecklistChanges.refusal(before, change.marks !== undefined);
+    if (refused) throw new GatewayError('WRITE_FORBIDDEN', `${refused} Nothing was changed.`);
+    const options = { expectedTelegramUserId: telegramUserId, write: true, singleAttempt: true, beforeInvoke: () => { this.deps.chat(userId, accountId, change.chatKey, 'write'); } };
+    if (change.marks) {
+      for (const mark of change.marks) {
+        const item = before.items.find(candidate => candidate.id === mark.id);
+        if (!item || item.title !== mark.title) {
+          throw new GatewayError('EDIT_CONFLICT', `Item ${mark.position} of the checklist is gone or changed since the preview. Nothing was changed. Read the checklist again and prepare the request again.`);
+        }
+      }
+      // Someone may have marked an item meanwhile: it is what was approved, and Telegram would refuse to mark it again.
+      const pending = change.marks.filter(mark => before.items.find(item => item.id === mark.id)!.done !== mark.done);
+      if (pending.length) {
+        try {
+          await this.deps.tg.invoke(accountId, new Api.messages.ToggleTodoCompleted({ peer: toInputPeer(chat), msgId: messageId,
+            completed: pending.filter(mark => mark.done).map(mark => mark.id), incompleted: pending.filter(mark => !mark.done).map(mark => mark.id) }), options);
+        } catch (err) {
+          // The items are in the approved state already: someone marked them between the reading above and the request.
+          if (!(isGatewayError(err) && err.telegramCode === 'MESSAGE_NOT_MODIFIED')) throw hinted(err);
+        }
+      }
+      return this.marked(userId, change, chat, change.marks, pending.length);
+    }
+    const add = change.add!;
+    const limits = await this.deps.limits(accountId, telegramUserId);
+    const problem = checklistItemsProblem(add, limits, index => `Item ${index + 1} to add`, before.items.length);
+    if (problem) throw new GatewayError('INVALID_ARGUMENT', `${problem} Nothing was changed.`);
+    // The sender numbers new items: after the highest ID the checklist holds now.
+    const first = before.items.reduce((highest, item) => Math.max(highest, item.id), 0) + 1;
+    try {
+      await this.deps.tg.invoke(accountId, new Api.messages.AppendTodoList({ peer: toInputPeer(chat), msgId: messageId, list: checklistItems(add, first) }), options);
+    } catch (err) {
+      throw hinted(err);
+    }
+    return this.added(userId, change, chat, add, first);
+  }
+
+  /** The checklist after it was marked, and what the result says of it. */
+  private async marked(userId: string, change: ChecklistChange, chat: EntityRecord, marks: ChecklistMark[], sent: number): Promise<{ summary: string; data: Record<string, unknown> }> {
+    const after = await this.readBack(userId, change, chat);
+    const done = marks.filter(mark => mark.done);
+    const undone = marks.filter(mark => !mark.done);
+    const what = [done.length ? `marked done: item ${places(done)}` : '', undone.length ? `marked not done: item ${places(undone)}` : ''].filter(Boolean).join('; ');
+    const already = sent === 0 ? ' Every item was in that state already, so nothing was sent to Telegram.' : '';
+    if (!after) return { summary: `Telegram accepted the change of the checklist in ${change.where} (${what}), but it was not read back.${already}`, data: { message_id: change.messageId, verified: false } };
+    const wrong = marks.filter(mark => after.items.find(item => item.id === mark.id)?.done !== mark.done);
+    const count = after.items.filter(item => item.done).length;
+    if (wrong.length) {
+      return { summary: `Telegram accepted the change of the checklist in ${change.where} (${what}), but item ${places(wrong)} does not read back in the approved state. Read the checklist with tg_get_message; do not repeat the request blindly.`,
+        data: { message_id: change.messageId, verified: false, done: count, items: after.items.length } };
+    }
+    return { summary: `Checklist in ${change.where}: ${what}. Read back: ${count} of ${after.items.length} items done.${already}`, data: { message_id: change.messageId, verified: true, done: count, items: after.items.length } };
+  }
+
+  /** The checklist after items were added, and what the result says of it. */
+  private async added(userId: string, change: ChecklistChange, chat: EntityRecord, add: string[], first: number): Promise<{ summary: string; data: Record<string, unknown> }> {
+    const after = await this.readBack(userId, change, chat);
+    const what = `${add.length === 1 ? '1 item' : `${add.length} items`} added`;
+    if (!after) return { summary: `Telegram accepted the change of the checklist in ${change.where} (${what}), but it was not read back.`, data: { message_id: change.messageId, verified: false } };
+    const missing = add.filter((item, index) => !after.items.some(held => held.id === first + index && held.title === item));
+    const positions = add.map((_item, index) => after.items.findIndex(held => held.id === first + index) + 1).filter(position => position > 0);
+    if (missing.length) {
+      return { summary: `Telegram accepted the change of the checklist in ${change.where} (${what}), but ${missing.length} of the new items do not read back as approved. Read the checklist with tg_get_message; do not repeat the request blindly.`,
+        data: { message_id: change.messageId, verified: false, items: after.items.length } };
+    }
+    return { summary: `Checklist in ${change.where}: ${what} as item ${places(positions.map(position => ({ position })))}. Read back: ${after.items.length} items, ${after.items.filter(item => item.done).length} done.`,
+      data: { message_id: change.messageId, verified: true, items: after.items.length } };
+  }
+
+  /** The checklist as it stands after the change, or null when it cannot be read now. The change itself is done by then. */
+  private async readBack(userId: string, change: ChecklistChange, chat: EntityRecord): Promise<ChecklistState | null> {
+    try {
+      this.deps.chat(userId, change.accountId, change.chatKey, 'read');
+      return await this.read(change.accountId, change.telegramUserId, chat, change.messageId);
+    } catch {
+      return null;
+    }
+  }
+}

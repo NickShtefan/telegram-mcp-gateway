@@ -1,5 +1,5 @@
 /**
- * Messages whose content is neither text nor a file: a poll or quiz, a contact, a location and a
+ * Messages whose content is neither text nor a file: a poll or quiz, a checklist, a contact, a location and a
  * dice. Each is one message built from typed fields of the approved plan. Limits that Telegram
  * publishes in the account configuration are read from there; nothing here guesses a value.
  */
@@ -11,17 +11,22 @@ import type { EntityRecord } from '../storage/port.js';
 import { coverageEntities } from './postEntities.js';
 import { entityFingerprints } from './linkEdit.js';
 import { describeMedia, mediaDifferences, named } from './sendMedia.js';
-import type { LocationSpec, MediaSpec, PollSpec, SpecialPlan } from './sendPayload.js';
+import type { ChecklistSpec, LocationSpec, MediaSpec, PollSpec, SpecialPlan } from './sendPayload.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
-/** Limits of polls and the dice the account may roll, from Telegram's configuration for it. */
+/** Limits of polls and checklists and the dice the account may roll, from Telegram's configuration for it. */
 export interface SpecialLimits {
   /** A limit is null when Telegram's configuration holds something else than a number for it. */
   pollAnswers: number | null;
   /** Longest time, in seconds, a poll may stay open by a timer. */
   pollClosePeriod: number | null;
   pollCountries: number | null;
+  /** Most items a checklist holds, also after items are added to it. */
+  checklistItems: number | null;
+  /** Longest title of a checklist and longest item, in characters. */
+  checklistTitle: number | null;
+  checklistItem: number | null;
   dice: string[];
 }
 
@@ -98,11 +103,48 @@ export function listedDice(dice: string, limits: SpecialLimits): string | null {
   return limits.dice.find(emoji => plain(emoji) === plain(dice)) ?? null;
 }
 
+/** Why the title of a checklist cannot be sent, or null. It is a text of its own, like the question of a poll. */
+export function checklistTitleProblem(title: string, limits: SpecialLimits): string | null {
+  const length = [...title].length;
+  const most = known(limits.checklistTitle, 'todo_title_length_max');
+  if (length === 0 || length > most) return `The title of a checklist is 1 to ${most} characters; this one has ${length}.`;
+  if (DISGUISING_TEXT.test(title)) return 'The title of a checklist takes no control characters or directional marks.';
+  if (blank(title)) return 'The title of a checklist has no visible character.';
+  return null;
+}
+
+/**
+ * Why items cannot go into a checklist, or null. `where` names an item by its place in the request; `held` is how many items the
+ * checklist has already, for items that are added to it.
+ */
+export function checklistItemsProblem(items: string[], limits: SpecialLimits, where: (index: number) => string, held = 0): string | null {
+  const most = known(limits.checklistItems, 'todo_items_max');
+  if (held + items.length > most) {
+    return held ? `A checklist holds up to ${most} items; this one has ${held}, so up to ${Math.max(0, most - held)} can be added, and the request adds ${items.length}.`
+      : `A checklist holds up to ${most} items; the request has ${items.length}.`;
+  }
+  const longest = known(limits.checklistItem, 'todo_item_length_max');
+  for (const [index, item] of items.entries()) {
+    const length = [...item].length;
+    if (length > longest) return `${where(index)} is ${length} characters; an item of a checklist is up to ${longest}.`;
+    if (blank(item)) return `${where(index)} has no visible character.`;
+  }
+  return null;
+}
+
 /**
  * Everything about a special message that can be refused before it is sent. `now` is Unix seconds.
- * `limits` are needed for a poll and a dice only.
+ * `limits` are needed for a poll, a checklist and a dice only.
  */
 export function checkSpecial(plan: SpecialPlan, limits: SpecialLimits | null, chat: EntityRecord, now: number): void {
+  if (plan.kind === 'checklist') {
+    // Telegram refuses a checklist in a channel (MEDIA_INVALID): it goes to a group or a private chat.
+    if (chat.kind === 'channel' && chat.meta.broadcast === true) invalid('Telegram takes no checklist in a channel. Send it to a group, to the comments of a post or to a private chat.');
+    if (!limits) return;
+    const problem = checklistTitleProblem(plan.checklist.title, limits) ?? checklistItemsProblem(plan.checklist.items, limits, index => `request_json.checklist.items.${index}`);
+    if (problem) invalid(problem);
+    return;
+  }
   if (plan.kind === 'poll') {
     const poll = plan.poll;
     const length = [...poll.question].length;
@@ -190,6 +232,7 @@ export function pollFileProblem(poll: PollSpec): string | null {
 /** Texts of the author in a special message, for the note about invisible characters. */
 export function specialTexts(plan: SpecialPlan): string[] {
   if (plan.kind === 'poll') return [plan.poll.question, ...plan.poll.answers, plan.poll.solution ?? ''];
+  if (plan.kind === 'checklist') return [plan.checklist.title, ...plan.checklist.items];
   if (plan.kind === 'contact') return [plan.contact.first_name, plan.contact.last_name, plan.contact.vcard];
   if (plan.kind === 'location') return [plan.location.title ?? '', plan.location.address ?? ''];
   return [];
@@ -277,6 +320,7 @@ export function specialMedia(plan: SpecialPlan, solution: Api.TypeMessageEntity[
       solution: poll.solution ?? undefined, solutionEntities: poll.solution !== null ? solution : undefined, solutionMedia: files.solution,
     });
   }
+  if (plan.kind === 'checklist') return new Api.InputMediaTodo({ todo: checklistOf(plan.checklist) });
   if (plan.kind === 'contact') {
     const { phone, first_name: firstName, last_name: lastName, vcard } = plan.contact;
     return new Api.InputMediaContact({ phoneNumber: phone, firstName, lastName, vcard });
@@ -293,7 +337,25 @@ export function specialMedia(plan: SpecialPlan, solution: Api.TypeMessageEntity[
   return new Api.InputMediaGeoPoint({ geoPoint: geoPoint(location) });
 }
 
+/** A text of a checklist as Telegram takes it: as written, without formatting. */
+const plainText = (value: string): Api.TextWithEntities => new Api.TextWithEntities({ text: value, entities: [] });
+
+/** Items as Telegram takes them. The IDs are chosen by the sender: a new checklist numbers its items from `first`, which is 1. */
+export function checklistItems(items: string[], first = 1): Api.TodoItem[] {
+  return items.map((item, index) => new Api.TodoItem({ id: first + index, title: plainText(item) }));
+}
+
+function checklistOf(checklist: ChecklistSpec): Api.TodoList {
+  return new Api.TodoList({ title: plainText(checklist.title), list: checklistItems(checklist.items),
+    othersCanAppend: checklist.others_can_add || undefined, othersCanComplete: checklist.others_can_mark || undefined });
+}
+
 const quoted = (value: string): string => JSON.stringify(value);
+
+/** What others may do with a checklist, in words. */
+export function checklistRights(checklist: Pick<ChecklistSpec, 'others_can_add' | 'others_can_mark'>): string {
+  return `others ${checklist.others_can_mark ? 'may' : 'may not'} mark items, others ${checklist.others_can_add ? 'may' : 'may not'} add items`;
+}
 
 function pollOptions(poll: PollSpec, utc: (unix: number) => string): string {
   return [
@@ -327,6 +389,11 @@ export function describeSpecial(plan: SpecialPlan, utc: (unix: number) => string
       ...(poll.answer_media ?? []).flatMap((file, index) => (file ? [`File of answer ${index + 1}: ${describeMedia(file)}.`] : [])),
     ];
   }
+  if (plan.kind === 'checklist') {
+    const { items } = plan.checklist;
+    return [`Checklist: ${checklistRights(plan.checklist)}. Only an account with Telegram Premium creates one, marks its items or adds to it.`,
+      `Items, ${items.length}: ${items.map((item, index) => `${index + 1}. ${quoted(item)}`).join('  ')}`];
+  }
   if (plan.kind === 'contact') {
     const { phone, first_name: first, last_name: last, vcard } = plan.contact;
     // The two names are shown apart: "Ann Lee" as a first name is another contact than "Ann" with the last name "Lee".
@@ -346,7 +413,7 @@ export function describeSpecial(plan: SpecialPlan, utc: (unix: number) => string
 const ranges = (entities: Api.TypeMessageEntity[] | undefined | null): string => JSON.stringify(entityFingerprints(coverageEntities(entities ?? [])).sort());
 
 /**
- * Names of fields in which the delivered message differs from the approved poll, contact, location or
+ * Names of fields in which the delivered message differs from the approved poll, checklist, contact, location or
  * dice. `solution` are the approved ranges of a quiz explanation; `manual` reduces delivered ranges to
  * those an author can write, leaving out what Telegram detects itself, and answers null for ranges it
  * does not know. A field Telegram left out arrives as null or as undefined, and a flag that is not set
@@ -411,6 +478,21 @@ export function specialDifferences(plan: SpecialPlan, media: Api.TypeMessageMedi
     }
     return diff;
   }
+  if (plan.kind === 'checklist') {
+    if (media?.className !== 'MessageMediaToDo') return ['checklist'];
+    const checklist = plan.checklist;
+    const sent = media.todo;
+    // The texts go out without formatting: a range an author can write is not the approved text. A link or mention Telegram marks by itself is no such range.
+    const formatted = (text: Api.TextWithEntities | undefined): boolean => { const ranges = manual(text?.entities); return ranges === null || ranges.length > 0; };
+    if (sent.title.text !== checklist.title || formatted(sent.title)) diff.push('title');
+    // Others may have added items to a checklist that allows it: the approved ones still come first, in order, numbered from 1.
+    const items = sent.list;
+    const same = checklist.others_can_add ? items.length >= checklist.items.length : items.length === checklist.items.length;
+    if (!same || checklist.items.some((item, index) => items[index]?.id !== index + 1 || items[index]?.title.text !== item || formatted(items[index]?.title))) diff.push('items');
+    if ((sent.othersCanAppend === true) !== checklist.others_can_add) diff.push('others_can_add');
+    if ((sent.othersCanComplete === true) !== checklist.others_can_mark) diff.push('others_can_mark');
+    return diff;
+  }
   if (plan.kind === 'contact') {
     if (media?.className !== 'MessageMediaContact') return ['contact'];
     const digits = (value: string): string => value.replace(/\D/g, '');
@@ -439,7 +521,7 @@ export function specialDifferences(plan: SpecialPlan, media: Api.TypeMessageMedi
   return diff;
 }
 
-/** What a refusal of Telegram means for a poll, contact, location or dice, where its code alone would not tell. */
+/** What a refusal of Telegram means for a poll, checklist, contact, location or dice, where its code alone would not tell. */
 const HINTS: Record<string, string> = {
   POLL_QUESTION_INVALID: 'Telegram does not accept this poll question. Keep it to one short text without unusual characters.',
   POLL_ANSWERS_INVALID: 'Telegram does not accept this number of answers for the poll.',
@@ -456,9 +538,11 @@ const HINTS: Record<string, string> = {
   ANONYMOUS_OPEN_INVALID: 'Voters cannot add answers to an anonymous poll. Omit open_answers.',
   EMOTICON_INVALID: 'Telegram does not roll this emoji.',
   PHONE_NUMBER_INVALID: 'Telegram does not accept this phone number for a contact.',
-  MEDIA_INVALID: 'Telegram does not accept this poll, contact, location or dice in this chat.',
+  PREMIUM_ACCOUNT_REQUIRED: 'Only an account with Telegram Premium creates a checklist, marks its items or adds to it.',
 };
 
-export function specialHint(telegramCode: string | undefined): string | undefined {
+export function specialHint(telegramCode: string | undefined, kind: SpecialPlan['kind']): string | undefined {
+  // Telegram answers this for any media a chat does not take: the kind of the request says what it was.
+  if (telegramCode === 'MEDIA_INVALID') return `Telegram does not accept this ${kind} in this chat.`;
   return telegramCode ? HINTS[telegramCode] : undefined;
 }

@@ -30,6 +30,7 @@ import { assertContentLength, type ContentPlan } from './contentEdit.js';
 import { CARD_EDIT, type CardPlan } from './cardEdit.js';
 import { cardMedia, checkSize, readCard, sameCardUrl, stableAutomaticInput } from './webPreview.js';
 import { checkEntityRules, coverageEntities, describeEntity, entityOf, type Span } from './postEntities.js';
+import type { SpecialLimits } from './sendSpecial.js';
 
 type ApprovedPostPlan = LinkPlan | ContentPlan | CardPlan;
 type EditEvidence = 'acknowledged' | 'not_modified' | 'already_matched' | 'unknown';
@@ -539,11 +540,11 @@ export class WriteService {
   }
 
   /**
-   * Limits of polls and the dice Telegram rolls for this account, from its configuration. Telegram's documented
+   * Limits of polls and checklists and the dice Telegram rolls for this account, from its configuration. Telegram's documented
    * defaults apply to a missing key. A key that holds something else than a number gives null, so that it
    * refuses only a request that depends on it.
    */
-  async specialLimits(accountId: string, expectedTelegramUserId: string, read?: Api.help.TypeAppConfig): Promise<{ pollAnswers: number | null; pollClosePeriod: number | null; pollCountries: number | null; dice: string[] }> {
+  async specialLimits(accountId: string, expectedTelegramUserId: string, read?: Api.help.TypeAppConfig): Promise<SpecialLimits> {
     // `read` is the configuration a caller has just read for another limit of the same request.
     const app = read ?? await this.deps.tg.invoke(accountId, new Api.help.GetAppConfig({ hash: 0 }), { expectedTelegramUserId });
     const entries = app.className === 'help.AppConfig' && app.config.className === 'JsonObject' ? app.config.value : [];
@@ -555,6 +556,7 @@ export class WriteService {
       return entry.value.className === 'JsonNumber' && Number.isSafeInteger(entry.value.value) && entry.value.value >= 0 ? entry.value.value : null;
     };
     return { pollAnswers: limit('poll_answers_max', 10), pollClosePeriod: limit('poll_close_period_max', 600), pollCountries: limit('poll_countries_max', 12),
+      checklistItems: limit('todo_items_max', 30), checklistTitle: limit('todo_title_length_max', 255), checklistItem: limit('todo_item_length_max', 200),
       dice: dice.length ? dice : ['\u{1F3B2}', '\u{1F3AF}', '\u{1F3C0}', '\u{26BD}', '\u{1F3B3}', '\u{1F3B0}'] };
   }
 

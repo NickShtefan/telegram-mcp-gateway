@@ -9,7 +9,8 @@ import { chatTypeOf } from '../../services/resolve.js';
 import { capabilitiesIndex, destinationReference, kindReference } from '../../services/sendCapabilities.js';
 import type { AssetView } from '../../services/assets.js';
 import { PART_BYTES, UPLOAD_PARTS_PER_MINUTE } from '../../services/sendMedia.js';
-import { parseAssetRequest, parseCapabilitiesRequest, parseLookupRequest, parsePrepareRequest, SEND_CONTRACT, type SendOp } from '../../services/sendPayload.js';
+import { parseAssetRequest, parseCapabilitiesRequest, parseChecklistRequest, parseLookupRequest, parsePrepareRequest, SEND_CONTRACT, type SendOp } from '../../services/sendPayload.js';
+import { messageLink } from '../../services/links.js';
 import { describeAsset } from '../../transport/upload.js';
 import { journaledParts } from '../../services/send.js';
 import { cancellationOf, cancellationState, cancellationView, describeCancellation, type Cancellation, type CancelPlan } from '../../services/sendCancel.js';
@@ -254,7 +255,7 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
     const limits = kind === 'media' || kind === 'album' || kind === 'parts' ? await write.mediaLimits(accountId, identity.telegram_user_id)
       : kind === 'poll' ? await write.mediaLimits(accountId, identity.telegram_user_id).catch(err => { if (err instanceof GatewayError && err.code === 'UNAVAILABLE') return null; throw err; }) : null;
     // One reading of the account configuration serves both kinds of limit.
-    const special = kind === 'poll' || kind === 'dice' ? await write.specialLimits(accountId, identity.telegram_user_id, limits?.app) : null;
+    const special = kind === 'poll' || kind === 'checklist' || kind === 'dice' ? await write.specialLimits(accountId, identity.telegram_user_id, limits?.app) : null;
     const rights = special && kind === 'poll' ? await send.pollRights(identity, chat) : null;
     parts.push(destinationReference({
       destination: destinationLabel(chat), account: `account ${accountId}, Telegram ID ${identity.telegram_user_id}`,
@@ -264,9 +265,11 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
         stagingFileBytes: assets.policy.fileMaxBytes, stagingQuotaBytes: assets.policy.quotaBytes },
       // A part can be a text as well as a file with a caption.
       ...(kind === 'parts' ? { textLimit: await send.textLimit(identity) } : {}) }
-        : kind === 'poll' || kind === 'contact' || kind === 'location' || kind === 'dice' || kind === 'forward' ? {} : { textLimit: await send.textLimit(identity) }),
+        : kind === 'poll' || kind === 'checklist' || kind === 'contact' || kind === 'location' || kind === 'dice' || kind === 'forward' ? {} : { textLimit: await send.textLimit(identity) }),
       ...(special && kind === 'poll' ? { poll: { answers: special.pollAnswers, closeSeconds: special.pollClosePeriod, countries: special.pollCountries,
         allowed: rights?.allowed ?? null, forbiddenFiles: rights?.forbidden ?? [] } } : {}),
+      ...(special && kind === 'checklist' ? { checklist: { items: special.checklistItems, title: special.checklistTitle, item: special.checklistItem,
+        premium: await send.accountPremium(identity), channel: broadcast } } : {}),
       ...(special && kind === 'dice' ? { dice: special.dice } : {}),
       minLeadSeconds: kind === 'parts' || kind === 'draft' ? null : send.minLeadSeconds, newDialogsLeft: write.newDialogsLeft(accountId, chat),
       // A draft has no sender of its own: it waits in the input field of the account.
@@ -306,6 +309,20 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
     const sent = DELIVERED.includes(prepared.intent.state) || prepared.intent.state === 'unknown';
     return intentOutput('prepare', prepared.intent, 'Nothing new was prepared. This request repeats', ctx.now(), sent
       ? ['To send the same content once more on purpose, add "idempotency_key" with a new value to request_json.'] : []);
+  }
+
+  if (args.op === 'checklist') {
+    if (!args.chat) invalid('op=checklist needs "chat": the chat of the checklist, and request_json with "message", for example {"message":211,"done":[1]}.');
+    if (args.content !== undefined) invalid('op=checklist takes no content: new items stand in request_json "add".');
+    const request = parseChecklistRequest(args.request_json);
+    const accountId = ctx.account(args.account);
+    const { chat } = await ctx.openChat(args.chat, accountId, 'write');
+    const telegramUserId = (await ctx.services.runtime.tg.whoami(accountId)).tgUserId;
+    const link = messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: request.message });
+    const prepared = await ctx.services.writeGate.checklists.prepare(userId, { accountId, telegramUserId, chat, request,
+      where: link ?? `message ${request.message}`, destination: destinationLabel(chat) });
+    return { accountId, peerKey: chat.peerKey, text: prepared.text,
+      structuredContent: markers('checklist', undefined, { message_id: request.message, approval_id: prepared.approval.id, expires_at: Math.floor(prepared.approval.expiresAt / 1000) }) };
   }
 
   if (args.chat !== undefined || args.content !== undefined) invalid(`op=${args.op} takes request_json with "intent_id" only.`);

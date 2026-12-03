@@ -6,7 +6,7 @@ const flag = (value: boolean | undefined): boolean => value === true;
 const absent = <T>(value: T | undefined): T => (value ?? null) as T;
 
 /**
- * What Telegram stores for the media of a poll, a contact, a location or a dice, or null for media of
+ * What Telegram stores for the media of a poll, a checklist, a contact, a location or a dice, or null for media of
  * another kind. It builds its own objects: nothing of the request is passed through. `now` is Unix seconds.
  */
 export function storedSpecial(media: any, now: number, rolled = 4): Api.TypeMessageMedia | null {
@@ -26,6 +26,13 @@ export function storedSpecial(media: any, now: number, rolled = 4): Api.TypeMess
       results: new Api.PollResults({ solution: absent(media.solution), solutionEntities: absent(media.solutionEntities),
         results: absent(poll.quiz ? poll.answers.map((_answer, index) => new Api.PollAnswerVoters({ option: Buffer.from(String(index)), correct: flag(key.includes(index)), voters: 0 })) : undefined) }),
     });
+  }
+  if (media.className === 'InputMediaTodo') {
+    const todo = media.todo as Api.TodoList;
+    // Telegram keeps the IDs the sender chose and the texts as they were sent.
+    return new Api.MessageMediaToDo({ todo: new Api.TodoList({ title: new Api.TextWithEntities({ text: todo.title.text, entities: [] }),
+      list: todo.list.map(item => new Api.TodoItem({ id: item.id, title: new Api.TextWithEntities({ text: item.title.text, entities: [] }) })),
+      othersCanAppend: flag(todo.othersCanAppend), othersCanComplete: flag(todo.othersCanComplete) }), completions: absent(undefined) });
   }
   if (media.className === 'InputMediaContact') {
     // Telegram keeps the digits of a phone number.

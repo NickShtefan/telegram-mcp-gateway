@@ -19,7 +19,7 @@ import { journaledParts, journaledStop, partSettled, unsentRest, UNWATCHED, type
 import { compileMarkup, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
 import { allowsCaption, companionSpec, describeMedia, mediaSpec, named, NO_LENGTH, uploadMinutes } from './sendMedia.js';
 import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, labelProblem, MAX_TEXT_CONTENT, partError, partsFingerprint, planAttachments, canonicalJson, planDigest, planMessages, requestFingerprint, resolveMoment, senderSpelling,
-  pollContent, resolveSchedule, retainedSince, SEND_CONTRACT, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ContactSpec, type ForwardPlan, type PollAttachmentRequest, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
+  pollContent, resolveSchedule, retainedSince, SEND_CONTRACT, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ChecklistSpec, type ContactSpec, type ForwardPlan, type PollAttachmentRequest, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
   type DraftPlan, type PartPlan, type PartsPlan, type PrepareRequest, type QuoteSpec, type SendPlan, type SpecialPlan, type StagedFile, type TextPlan } from './sendPayload.js';
 import { describeCancellation, type Cancellation } from './sendCancel.js';
 import { bytes, paginate } from './previewPages.js';
@@ -76,7 +76,7 @@ interface Shape {
   drafts: Draft[];
   staged: Staged[];
   seconds: Array<{ cover?: Staged; motion?: Staged }>;
-  special: { spec: PollSpec | ContactSpec | LocationSpec | string; notes: string[] } | null;
+  special: { spec: PollSpec | ChecklistSpec | ContactSpec | LocationSpec | string; notes: string[] } | null;
   fileOf(index: number): StagedFile;
 }
 
@@ -288,9 +288,9 @@ export class SendPlans {
       return [{ text: '', spans: [], notes: [] }];
     }
     if ((specialKinds as readonly string[]).includes(request.kind!)) {
-      // The question of a poll is its content and is taken as written; the other kinds carry no text at all.
-      if (request.kind !== 'poll') { if (content !== undefined && content !== '') invalid(`A ${request.kind} carries no text. Omit content.`); }
-      else if (content === undefined || content.trim() === '') invalid('op=prepare with a poll needs "content": the question.');
+      // The question of a poll and the title of a checklist are their content and are taken as written; the other kinds carry no text at all.
+      if (request.kind !== 'poll' && request.kind !== 'checklist') { if (content !== undefined && content !== '') invalid(`A ${request.kind} carries no text. Omit content.`); }
+      else if (content === undefined || content.trim() === '') invalid(`op=prepare with a ${request.kind} needs "content": ${request.kind === 'poll' ? 'the question' : 'its title'}.`);
       const description = request.kind === 'poll' ? request.poll!.description : undefined;
       if (description === undefined) return [{ text: '', spans: [], notes: [] }];
       // The description of a poll is the text of its message, written in Markdown like any text.
@@ -394,7 +394,7 @@ export class SendPlans {
       }
       return pages;
     }
-    const special = plan.kind === 'poll' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' ? plan : null;
+    const special = plan.kind === 'poll' || plan.kind === 'checklist' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' ? plan : null;
     // The vCard of a contact is free text that is sent as written: it is shown in full, like a caption.
     const vcard = special?.kind === 'contact' && special.contact.vcard !== '' ? special.contact.vcard : null;
     const result = plan.kind === 'album' ? `1 album of ${messages.length} messages, each with its own ID`
@@ -414,7 +414,7 @@ export class SendPlans {
     const quote = plan.quote && quoted ? plan.quote : null;
     // Ranges another client wrote may cross: tags would then show other words than the quoted ones.
     const tagged = quote !== null && nested(quote.entities);
-    const section = special?.kind === 'poll' ? 'question' : vcard ? 'vCard' : plan.kind === 'album' ? 'captions' : plan.kind === 'media' ? 'caption' : 'text';
+    const section = special?.kind === 'poll' ? 'question' : special?.kind === 'checklist' ? 'title' : vcard ? 'vCard' : plan.kind === 'album' ? 'captions' : plan.kind === 'media' ? 'caption' : 'text';
     const between = (many: boolean): string => (quote ? `${many ? 'They follow' : 'It follows'} the line "--- ${mark} ${section} ---" between the lines <<<${mark} and ${mark}>>>`
       : `${many ? 'They are' : 'It is'} everything between the lines <<<${mark} and ${mark}>>>`);
     const header = [
@@ -436,6 +436,7 @@ export class SendPlans {
       ...(special ? (special.kind === 'poll' ? [text.text === ''
         ? `Question, ${[...special.poll.question].length} characters, as it is written. ${between(false)}:`
         : `Question, ${[...special.poll.question].length} characters, as it is written, then the description shown with the poll. ${between(true)}; the line "--- ${mark} description: ... ---" opens the description:`]
+        : special.kind === 'checklist' ? [`Title, ${[...special.checklist.title].length} characters, as it is written. ${between(false)}:`]
         : vcard ? [`vCard of the contact, ${[...vcard].length} characters, as it is written. ${between(false)}:`] : [])
         : plan.kind === 'album'
         ? [captioned.length === 0 ? 'No captions.'
@@ -444,7 +445,8 @@ export class SendPlans {
           `${plan.kind === 'media' ? 'Caption' : 'Text'}, ${shown(text)}. ${between(false)}:`]),
     ].join('\n');
     // What the request itself wrote, or null for a message that carries none of it.
-    const own = (special && special.kind !== 'poll' && !vcard) || (!special && captioned.length === 0) ? null
+    const own = (special && special.kind !== 'poll' && special.kind !== 'checklist' && !vcard) || (!special && captioned.length === 0) ? null
+      : special?.kind === 'checklist' ? special.checklist.title
       : special?.kind === 'poll' ? `${special.poll.question}${text.text === '' ? '' : `\n--- ${mark} description: ${shown(text)} ---\n${html(text)}`}` : vcard ? vcard : plan.kind === 'album' ? captioned.map(({ message, index }) => `--- ${mark} item ${index + 1}: ${shown(message)} ---\n${html(message)}`).join('\n') : html(text);
     if (!quote) return own === null ? [header] : this.paged(intentId, mark, header, own);
     return this.paged(intentId, mark, header, `--- ${mark} quote ---\n${tagged ? html({ text: quote.text, entities: quote.entities }) : quote.text}${own === null ? '' : `\n--- ${mark} ${section} ---\n${own}`}`,
@@ -662,19 +664,29 @@ export class SendPlans {
     } };
   }
 
-  private specialSpec(input: PrepareInput): { spec: PollSpec | ContactSpec | LocationSpec | string; notes: string[] } {
+  private specialSpec(input: PrepareInput): { spec: PollSpec | ChecklistSpec | ContactSpec | LocationSpec | string; notes: string[] } {
     const { request } = input;
     const notes: string[] = [];
     const trimmed = (value: string, what: string): string => {
       if (value.trim() !== value) notes.push(`Whitespace at the start or end of ${what} was dropped.`);
       return value.trim();
     };
+    // The texts of a poll and of a checklist are sent as they are written: markup in them would stay visible as characters.
+    const marked = (text: string): boolean => { try { return compileMarkup(text, 'markdown').spans.length > 0; } catch { return false; } };
+    if (request.kind === 'checklist') {
+      const checklist = request.checklist!;
+      const title = trimmed(input.content!, 'the title');
+      const items = checklist.items.map((item, index) => trimmed(item, `item ${index + 1}`));
+      if ([title, ...items].some(text => /\p{Cs}/u.test(text)) || title.includes('\r')) invalid('The checklist contains a carriage return or an unpaired UTF-16 surrogate.');
+      if (marked(title)) notes.push('Markup in the title is not applied: a checklist is sent as written.');
+      const styled = items.flatMap((item, index) => (marked(item) ? [index + 1] : []));
+      if (styled.length) notes.push(`Markup in item ${styled.join(', ')} is not applied: an item is sent as written.`);
+      return { notes, spec: { title, items, others_can_add: checklist.others_can_add === true, others_can_mark: checklist.others_can_mark === true } satisfies ChecklistSpec };
+    }
     if (request.kind === 'poll') {
       const poll = request.poll!;
       const question = trimmed(input.content!, 'the question');
       if (/\p{Cs}/u.test(question) || question.includes('\r')) invalid('The question contains a carriage return or an unpaired UTF-16 surrogate.');
-      // The question and the answers of a poll are sent as they are written: markup in them would stay visible as characters.
-      const marked = (text: string): boolean => { try { return compileMarkup(text, 'markdown').spans.length > 0; } catch { return false; } };
       if (marked(question)) notes.push('Markup in the question is not applied: a poll question is sent as written.');
       const answers = poll.answers.map((answer, index) => trimmed(answer, `answer ${index + 1}`));
       const styled = answers.flatMap((answer, index) => (marked(answer) ? [index + 1] : []));
@@ -865,6 +877,7 @@ export class SendPlans {
     const forwarded = request.kind === 'forward' ? await this.forwardPlan(input, common) : null;
     const plan: SendPlan = forwarded?.plan ?? (special
       ? (request.kind === 'poll' ? { ...whole, kind: 'poll', poll: timedFrom(special.spec as PollSpec, common.schedule_at) }
+        : request.kind === 'checklist' ? { ...whole, kind: 'checklist', checklist: special.spec as ChecklistSpec }
         : request.kind === 'contact' ? { ...whole, kind: 'contact', contact: special.spec as ContactSpec }
           : request.kind === 'location' ? { ...whole, kind: 'location', location: special.spec as LocationSpec }
             : { ...whole, kind: 'dice', dice: listed!.dice }) satisfies SpecialPlan
@@ -897,8 +910,8 @@ export class SendPlans {
     if (plan.kind === 'poll' && plan.schedule_at !== null && (special!.spec as PollSpec).close_period !== null) {
       notes.push(`close_in runs from the publication of a scheduled poll: it closes ${span((special!.spec as PollSpec).close_period!)} after ${utc(plan.schedule_at)} UTC.`);
     }
-    if (plan.kind === 'poll' || plan.kind === 'contact' || plan.kind === 'location') {
-      // Invisible characters in a question, an answer, a name or an address are named, as they are for a text.
+    if (plan.kind === 'poll' || plan.kind === 'checklist' || plan.kind === 'contact' || plan.kind === 'location') {
+      // Invisible characters in a question, an answer, a title, an item, a name or an address are named, as they are for a text.
       const hidden = describeHidden(specialTexts(plan).join(''));
       if (hidden) notes.push(hidden);
     }

@@ -72,6 +72,15 @@ const KINDS: Record<SendKind, string> = {
     'reply_to, quote, topic, silent, clear_draft, schedule, verify, idempotency_key and send_as work as in kind=text. A poll takes no format, entities or link_preview.',
     'Example: {"op":"prepare","chat":"@channel","content":"Which day suits the release?","request_json":"{\\"poll\\":{\\"answers\\":[\\"Monday\\",\\"Wednesday\\",\\"Friday\\"],\\"close_in\\":\\"2d\\"}}"}',
   ].join('\n'),
+  checklist: [
+    'kind=checklist: one message with a checklist. content is its title, taken as written (no formatting). request_json key "checklist" is an object:',
+    'items: 1 or more texts, one line each, numbered from 1 in the order written. The limits of the account (items, title and item length) are given with chat.',
+    'others_can_mark: true lets others mark items done; others_can_add: true lets others add items. Both default to false: only this account marks and adds then.',
+    'Telegram takes a checklist only from an account with Premium, in a group, the comments of a post or a private chat; not in a channel or its direct messages.',
+    'reply_to, quote, topic, comment_on, silent, clear_draft, schedule, verify, idempotency_key and send_as work as in kind=text. A checklist takes no format, entities or link_preview.',
+    'A checklist that exists: op=checklist with chat and request_json {"message":ID,"done":[1,3]} marks items done, "undone" marks them not done (both may stand in one request); {"message":ID,"add":["..."]} adds items at its end. Items are named by their numbers in tg_get_message. Marking and adding need Premium too, and others_can_mark or others_can_add on a checklist of someone else. It has a preview and an approval of its own; tg_confirm reads the checklist back.',
+    'Example: {"op":"prepare","chat":"@group","content":"Before the release","request_json":"{\\"checklist\\":{\\"items\\":[\\"Freeze the branch\\",\\"Run the tests\\"],\\"others_can_mark\\":true}}"}',
+  ].join('\n'),
   forward: [
     'kind=forward: messages that exist in one chat, sent on to another. No content. request_json key "forward" is an object:',
     'from: the source chat, an @username or a numeric ID; this profile must be allowed to read it. ids: 1 to 100 message IDs of that chat. They arrive in the order they have there, each as a message of its own.',
@@ -83,7 +92,7 @@ const KINDS: Record<SendKind, string> = {
   ].join('\n'),
   parts: [
     'kind=parts: RANGE messages or albums (gateway setting), sent one after another to one chat under one approval. No content. request_json keys:',
-    'parts: the parts in the order they are sent (required; it also selects this kind). A part is what request_json is for a text, a media message or an album, with "text" in place of content: {"text":"..."}, {"media":"as_...","text":"its caption"}, {"album":[...],"text":"caption of the first item"}. A poll, contact, location, dice or forward is sent with a request of its own.',
+    'parts: the parts in the order they are sent (required; it also selects this kind). A part is what request_json is for a text, a media message or an album, with "text" in place of content: {"text":"..."}, {"media":"as_...","text":"its caption"}, {"album":[...],"text":"caption of the first item"}. A poll, checklist, contact, location, dice or forward is sent with a request of its own.',
     'In a part, reply_to is a message ID of this chat, or {"part":1} to answer the first message of an earlier part. format, entities, link_preview, quote and the keys of a file stand in the part they apply to.',
     'Next to parts, for all of them: topic, comment_on or direct, silent, clear_draft, verify, idempotency_key and send_as. There is no schedule.',
     'After tg_confirm everything is checked and uploaded first, then the parts go out in order. A part that fails stops the ones after it, and so does one that is to be answered and does not read back as approved. tg_confirm action=reject stops the parts not sent yet.',
@@ -119,7 +128,7 @@ const KINDS: Record<SendKind, string> = {
 
 /** What a message answers and where it goes besides its chat: served on its own, for a model that needs more than reply_to. */
 const ROUTES = [
-  'Reply targets and routes: request_json keys of kind=text, media, album, poll, contact, location and dice.',
+  'Reply targets and routes: request_json keys of kind=text, media, album, poll, checklist, contact, location and dice.',
   'reply_to: a message ID of this chat. {"chat":"@other","id":120} answers a message of another chat this profile may read, unless its content is protected; Telegram shows its author, and its attachment or the quoted words, to the readers of this chat. {"story":7} answers a story of the person of a private chat.',
   'quote: exact words of the answered message, shown above the reply. quote_occurrence: which of several equal places, from 1.',
   'poll_option: N is about answer N of the poll that reply_to names; checklist_item: N about item N of the checklist there. Both count from 1, take no quote, and the preview shows the words.',
@@ -157,6 +166,8 @@ export interface DestinationFacts {
   media?: { caption: number; uploadBytes: number; premium: boolean; stagingFileBytes: number; stagingQuotaBytes: number };
   /** A limit is null when Telegram's configuration does not hold a number for it. `allowed` is null where no right can be read in advance. */
   poll?: { answers: number | null; closeSeconds: number | null; countries: number | null; allowed: boolean | null; forbiddenFiles: string[] };
+  /** Limits of a checklist, each null when Telegram's configuration does not hold a number for it, and whether the account may create one. */
+  checklist?: { items: number | null; title: number | null; item: number | null; premium: boolean; channel: boolean };
   dice?: string[];
   /** null: this kind takes no schedule. */
   minLeadSeconds: number | null;
@@ -196,6 +207,12 @@ export function destinationReference(facts: DestinationFacts): string {
         + (facts.poll.allowed && facts.poll.forbiddenFiles.length ? ` Files this group forbids in a poll: ${facts.poll.forbiddenFiles.join(', ')}.` : '')]),
       `Poll limits: up to ${facts.poll.answers ?? 'an unknown number of'} answers, a closing timer of up to ${facts.poll.closeSeconds === null ? 'an unknown length' : span(facts.poll.closeSeconds)}, `
         + `countries to limit voters to: up to ${facts.poll.countries ?? 'an unknown number'} (Telegram configuration of this account).`,
+    ] : []),
+    ...(facts.checklist ? [
+      facts.checklist.channel ? 'Checklists: Telegram takes none in a channel; send one to a group, to the comments of a post with "comment_on" or to a private chat.'
+        : `Checklists: ${facts.checklist.premium ? 'this account has Telegram Premium and creates them' : 'refused, only an account with Telegram Premium creates one'} (Telegram).`,
+      `Checklist limits: up to ${facts.checklist.items ?? 'an unknown number of'} items, a title of up to ${facts.checklist.title ?? 'an unknown number of'} and items of up to ${
+        facts.checklist.item ?? 'an unknown number of'} characters (Telegram configuration of this account).`,
     ] : []),
     ...(facts.dice ? [`Dice this account may roll: ${facts.dice.join(' ')} (Telegram configuration of this account).`] : []),
     ...(facts.minLeadSeconds !== null ? [`Scheduling: from ${facts.minLeadSeconds} seconds ahead (gateway setting) up to 367 days ahead (Telegram).`] : []),

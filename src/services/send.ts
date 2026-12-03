@@ -826,11 +826,15 @@ export class SendService {
       // The description of a poll is the text of a message that carries media: Telegram bounds it like a caption, and the files by the
       // upload limit, both by the configuration of the account. A poll without either asks for neither.
       const media = plan.kind === 'poll' && (plan.text !== '' || places.length) ? await this.deps.write.mediaLimits(plan.account, plan.telegram_user_id, app) : null;
-      // A poll and a dice have limits in the same configuration, which is read once; a contact and a location need none of it.
-      const limits = plan.kind === 'poll' || plan.kind === 'dice' ? known ?? await this.deps.write.specialLimits(plan.account, plan.telegram_user_id, media?.app ?? app) : null;
+      // A poll, a checklist and a dice have limits in the same configuration, which is read once; a contact and a location need none of it.
+      const limits = plan.kind === 'poll' || plan.kind === 'checklist' || plan.kind === 'dice' ? known ?? await this.deps.write.specialLimits(plan.account, plan.telegram_user_id, media?.app ?? app) : null;
       // The moment is taken after the readings above: they take time.
       const now = Math.floor(this.deps.now() / 1000);
       checkSpecial(plan, limits, chat, now);
+      // Telegram refuses a checklist of an account without Premium (PREMIUM_ACCOUNT_REQUIRED): it is said before the approval, and again at confirmation.
+      if (plan.kind === 'checklist' && !await this.accountPremium(plan)) {
+        throw new GatewayError('WRITE_FORBIDDEN', 'Only an account with Telegram Premium creates a checklist, and this one has none now. Send it from an account with Premium, or send the items as a text.');
+      }
       if (plan.kind === 'poll') {
         // The closing date is weighed against the upload before approval and again at confirmation: found only after the upload, it would cost the whole transfer.
         const problem = pollFileProblem(plan.poll) ?? uploadTimeProblem(plan, uploadMinutes(places.map(place => place.file.bytes)), now);
@@ -999,7 +1003,7 @@ export class SendService {
   }
 
   private request(userId: string, plan: SinglePlan, chat: EntityRecord, randomId: string, file?: Api.TypeInputFile, pollFiles?: PollFiles, companions?: HeldCompanions): Api.messages.SendMessage | Api.messages.SendMedia {
-    if (!['text', 'media', 'poll', 'contact', 'location', 'dice'].includes(plan.kind)) throw new GatewayError('INVALID_ARGUMENT', `A plan of kind ${plan.kind} is not sent as a message.`);
+    if (!['text', 'media', 'poll', 'checklist', 'contact', 'location', 'dice'].includes(plan.kind)) throw new GatewayError('INVALID_ARGUMENT', `A plan of kind ${plan.kind} is not sent as a message.`);
     const entities = this.entities(plan.account, plan.entities);
     const common = {
       peer: toInputPeer(chat), message: plan.text, randomId: bigInt(randomId), entities: entities.length ? entities : undefined,
@@ -1304,8 +1308,8 @@ export class SendService {
     // An unexpected error may name files of the gateway: its text goes to the log, never to the client.
     if (!isGatewayError(err)) this.deps.log.error('a send failed before submission', { intent: intent.id, error: (err as Error)?.stack ?? String(err) });
     const raw = isGatewayError(err) ? err : new GatewayError('UNAVAILABLE', 'The gateway could not prepare the request (details are in its log). Nothing was sent.');
-    // A refusal of a poll, contact, location or dice whose Telegram code says little is answered with what it means for the request.
-    const hint = (plan.kind === 'poll' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' ? specialHint(raw.telegramCode)
+    // A refusal of a poll, checklist, contact, location or dice whose Telegram code says little is answered with what it means for the request.
+    const hint = (plan.kind === 'poll' || plan.kind === 'checklist' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' ? specialHint(raw.telegramCode, plan.kind)
       : plan.kind === 'forward' ? forwardHint(raw.telegramCode) : undefined) ?? (plan.quote ? quoteHint(raw.telegramCode) : undefined);
     const error = hint ? new GatewayError(raw.code, `${hint} (Telegram: ${raw.telegramCode})`, { telegramCode: raw.telegramCode, retryAfter: raw.retryAfter }) : raw;
     this.mark(intent, steps, { state: 'not_sent', evidence: { code: error.code, telegram_code: error.telegramCode ?? null, ...(error.retryAfter !== undefined ? { retry_after: error.retryAfter } : {}),
