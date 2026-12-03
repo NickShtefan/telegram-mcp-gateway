@@ -13,7 +13,7 @@ export const SEND_SDK = 'teleproto 1.234.0, layer 234';
 
 const INDEX = [
   `tg_send contract v${SEND_CONTRACT} (gateway ${RELEASE_VERSION}; ${SEND_SDK}). Nothing reaches Telegram before tg_confirm.`,
-  `Kinds in this build: ${sendKinds.join(', ')} (parts: several messages under one approval; draft: into the input field, not sent). op=capabilities with request_json {"kind":"..."} returns one kind; add chat for limits and rights there.`,
+  `Kinds in this build: ${sendKinds.join(', ')} (parts: several messages under one approval; draft: into the input field, not sent). op=capabilities with request_json {"kind":"..."} returns one kind; a top-level "chat" adds the limits and rights there.`,
   'op=prepare: chat, content (the text) and optional request_json (a JSON object written as a string; unknown keys are refused). Returns the preview.',
   'A long preview continues with op=preview and request_json {"intent_id":"in_...","page":1}. The approval_id arrives with the last page; then tg_confirm.',
   'op=status with request_json {"intent_id":"in_..."} reads the state and re-checks a delivered message. It never sends. op=cancel_scheduled with the same prepares, for an approval of its own, to take it out of the schedule queue.',

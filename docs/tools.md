@@ -106,7 +106,7 @@ An edit using legacy `text` sends plain text. Existing styled spans and hidden l
 | `capabilities` | Optional `request_json` `{"kind":"text"}`, optional `chat` | Without a kind: the index and the `text` reference with an example, enough to write a post after one call. With a kind: that kind only. With a chat: the posting right, read-back availability and limits there, each with its source. |
 | `upload_status`, `upload_abort` | `request_json` `{"asset_id":"as_..."}`; `upload_status` also without it | The state of one staged file, the list of all staged files of the profile, or the removal of one from the gateway. Never a Telegram call. |
 
-`content` is ordinary text of up to 32,768 characters (the Markdown of a rich message: up to 131,072) and `request_json` is a JSON object written as a string. The gateway refuses unknown keys, duplicate keys and integers too large for a JSON number, and names the offending key together with the valid ones. A setting passed as a top-level argument is refused by name. All keys are optional:
+`content` is ordinary text of up to 32,768 characters (the Markdown of a rich message: up to 131,072) and `request_json` is a JSON object written as a string. The gateway refuses unknown keys, duplicate keys and integers too large for a JSON number, and names the offending key together with the valid ones. A setting passed as a top-level argument is refused by name, and so is an argument of the tool, such as `chat`, written into `request_json`. All keys are optional:
 
 | Key | Meaning |
 | --- | --- |

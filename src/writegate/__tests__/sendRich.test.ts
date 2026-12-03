@@ -246,6 +246,9 @@ describe('op=capabilities for a rich message', () => {
     expect(reference.text).toContain('kind=rich: one message built of blocks');
     expect(reference.text).toContain('"::: details | Title"');
     expect(reference.text).toContain('JSON blocks: {"type":...} with texts as inline Markdown strings.');
+    // A chat written into request_json is named as the argument it is.
+    expect(await refused(agent.call('tg_send', { op: 'capabilities', request_json: json({ kind: 'rich', chat: '@fixture_channel' }) })))
+      .toContain('request_json: unknown key "chat". Keys: kind. "chat" is an argument of tg_send beside op, not a key of request_json.');
     const facts = await agent.call('tg_send', { op: 'capabilities', chat: '@fixture_channel', request_json: json({ kind: 'rich' }) });
     expect(facts.text).toContain('Rich messages: this account has Telegram Premium and posts them (Telegram).');
     expect(facts.text).toContain('Rich message limits: up to 32768 characters of text, 40 blocks (each list item and table row counts), nesting 16 deep, 20 table columns (Telegram configuration of this account).');

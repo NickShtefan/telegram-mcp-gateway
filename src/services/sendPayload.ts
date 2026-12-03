@@ -156,6 +156,9 @@ const ALBUM_ITEM_KEYS: string[] = [];
 /** Keys of the objects that hold a poll, a contact or a location, by the key they stand under. */
 const NESTED_KEYS: Record<string, string[]> = {};
 
+/** Arguments of tg_send itself that a request_json never holds at its top. */
+const TOOL_ARGUMENTS = ['op', 'chat', 'content', 'account', 'response_format'];
+
 /** One compact line a model can act on: where the problem is and which keys exist. */
 function check<T extends z.ZodType>(schema: T, data: unknown, what: string, keys?: string[]): z.infer<T> {
   const result = schema.safeParse(data);
@@ -169,8 +172,11 @@ function check<T extends z.ZodType>(schema: T, data: unknown, what: string, keys
     const nested = issue.path.length === 1 ? NESTED_KEYS[String(issue.path[0])] : undefined;
     const attachment = issue.path[0] === 'poll' && ['media', 'solution_media', 'answer_media'].includes(String(issue.path[1]));
     const shape = item ? ALBUM_ITEM_KEYS : attachment ? POLL_ATTACHMENT_KEYS : nested ?? (!issue.path.length ? keys ?? (schema instanceof z.ZodObject ? Object.keys(schema.shape) : []) : []);
+    // An argument of the tool written into request_json is named as such: the likeliest first mistake with op=capabilities and a chat.
+    const argument = !issue.path.length ? issue.keys.find(key => TOOL_ARGUMENTS.includes(key)) : undefined;
     // The likeliest first mistake with a poll is to write its question next to its answers.
-    const hint = issue.path[0] === 'poll' && issue.keys.includes('question') ? ' The question of a poll is the "content" of the request.'
+    const hint = argument ? ` "${argument}" is an argument of tg_send beside op, not a key of request_json.`
+      : issue.path[0] === 'poll' && issue.keys.includes('question') ? ' The question of a poll is the "content" of the request.'
       : attachment && issue.keys.includes('spoiler') ? ' Telegram shows the files of a poll openly: it keeps no spoiler there.'
         : item && issue.keys.includes('motion') ? ' A Live Photo is sent on its own, not in an album.' : '';
     invalid(`${path}: unknown key ${issue.keys.map(k => `"${k}"`).join(', ')}.${shape.length ? ` Keys: ${shape.join(', ')}.` : ''}${hint}`);
