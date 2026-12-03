@@ -1590,7 +1590,12 @@ try {
       if (exact) carried = r.richMessage;
       return exact;
     }, files.length ? 'stored' : false);
-    const done = await call('tg_confirm', { approval_id: approval });
+    let done = await call('tg_confirm', { approval_id: approval });
+    // A message with files may still be uploading them when the confirmation answers: the upload permit stays open until the request settles.
+    for (const until = Date.now() + 180_000; !done.error && done.data.state === 'executing' && Date.now() < until;) {
+      await new Promise(resolve => setTimeout(resolve, 2_000));
+      done = await call('tg_send', { op: 'status', account: premiumId, request_json: JSON.stringify({ intent_id: prepared.data.intent_id }) });
+    }
     permitted = null;
     unlinkSync(journalPath);
     const id = done.data.message_id ?? null;
