@@ -41,7 +41,7 @@ const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audi
 /** Rows of a section that can also run on their own. */
 const PART_ROWS = ['parts_resume'];
 /** Rows of the rich section, each of which can also run on its own. */
-const RICH_ROWS = ['rich_markdown', 'rich_json', 'rich_rtl', 'rich_long', 'rich_group', 'rich_files', 'rich_gallery', 'rich_html'];
+const RICH_ROWS = ['rich_markdown', 'rich_json', 'rich_rtl', 'rich_long', 'rich_group', 'rich_files', 'rich_gallery', 'rich_html', 'rich_quote'];
 const selected = only === '' ? SECTIONS : only.split(',');
 /** Whether a section runs, or one named row of it. */
 const section = (name, row) => selected.includes(name) || (row !== undefined && selected.includes(row));
@@ -1639,7 +1639,7 @@ try {
     { type: 'table', caption: 'Grid', bordered: true, rows: [[{ text: 'Name', header: true }, { text: 'Value', header: true, align: 'right' }], ['alpha', null], [{ text: 'wide', colspan: 2 }]] },
     { type: 'details', title: 'Closed', blocks: [{ type: 'paragraph', text: 'inside' }] },
   ];
-  await richRow('rich_json', 'channel', null, { rich: { blocks } }, ['Heading2', 'Paragraph', 'OrderedList', 'Table', 'Details'],
+  const exact = await richRow('rich_json', 'channel', null, { rich: { blocks } }, ['Heading2', 'Paragraph', 'OrderedList', 'Table', 'Details'],
     rich => rich.blocks[2].items.map(item => item.num + item.value + item.type).join() === 'b2a,c3a', [], [marker, 'alpha', 'Closed']);
 
   await richRow('rich_rtl', 'channel', '# ימין לשמאל ' + marker + '\n\nכתובת ' + channel.handle + ' #release https://example.org',
@@ -1650,7 +1650,7 @@ try {
   const filler = 'Each paragraph of this post repeats plain words so the message grows long without saying anything new. ';
   const long = ['# Long rich message ' + marker, '', ...Array.from({ length: 40 }, (_, index) => 'Paragraph ' + (index + 1) + '. ' + filler.repeat(4).trim() + '\n'),
     ...Array.from({ length: 200 }, (_, index) => '- item ' + (index + 1))].join('\n');
-  await richRow('rich_long', 'channel', long, { kind: 'rich' }, ['Heading1', ...Array(40).fill('Paragraph'), 'List'], rich => rich.blocks[41].items.length === 200, ['- item 200'], [marker, '- item 200']);
+  const longPost = await richRow('rich_long', 'channel', long, { kind: 'rich' }, ['Heading1', ...Array(40).fill('Paragraph'), 'List'], rich => rich.blocks[41].items.length === 200, ['- item 200'], [marker, '- item 200']);
 
   await richRow('rich_group', 'group', '## In the group ' + marker + '\n\n- one\n- two', { kind: 'rich' }, ['Heading2', 'List'], () => true, [], [marker, '- two']);
 
@@ -1741,6 +1741,60 @@ try {
       ['photo', 'photo', 'animation', 'audio', 'voice', 'document']);
   }
   for (const id of richAssets) await assets.abort(userId, id).catch(() => {});
+
+  // Replies of the test account that quote the rich posts of this run. A quote of a rich message is one piece of each text it covers,
+  // with the formatting a quote keeps, placed in the texts of the message joined by line breaks; texts without words count for nothing.
+  // The harness writes the pieces and the joined texts it expects itself, requires the request to carry exactly those, and reads the
+  // delivered reply: what Telegram stored is recorded, and the gateway has to verify it.
+  if (section('rich', 'rich_quote')) {
+    speaker = accountId;
+    const p = text => new Api.TextPlain({ text });
+    const richQuoteIs = (reply, target, pieces, place) => reply?.className === 'InputReplyToMessage' && reply.replyToMsgId === target && reply.quoteText === undefined
+      && reply.quoteEntities === undefined && reply.quoteOffset === place && firstDifference(pieces, reply.quoteRich ?? null, 'quote') === null
+      && [reply.topMsgId, reply.replyToPeerId, reply.monoforumPeerId, reply.todoItemId, reply.pollOption].every(value => value === undefined);
+    const richQuoting = async (row, target, joined, quote, pieces, at = quote) => {
+      const place = joined.indexOf(at);
+      if (place < 0) { failures.push(row + ': the harness does not find ' + JSON.stringify(at) + ' in its own texts of the post.'); return; }
+      const content = tag + ' ' + row.replace(/_/g, ' ');
+      const sent = await publish(row, content, { reply_to: target, quote, silent: true }, content, 'messages.SendMessage', r => richQuoteIs(r.replyTo, target, pieces, place));
+      const header = sent.result.message_id ? (await postsOf([sent.result.message_id]))[0]?.replyTo : null;
+      Object.assign(sent.result, { place, stored_quote: header?.quote === true, stored_text: header?.quoteText ?? null, stored_offset: header?.quoteOffset ?? null,
+        stored_differs: header ? firstDifference(pieces, header.quoteRich ?? null, 'quote') : 'unread' });
+      save(receiptPath, receipt);
+      expect(sent.result.state === 'verified' && sent.result.differences?.length === 0, row + ' was not verified: ' + JSON.stringify(sent.result));
+      expect(sent.prepared.text.includes('reply to message ' + target + ' with a quote of it') && sent.prepared.text.includes(' of the rich message in its Markdown')
+        && sent.prepared.text.includes(' quote ---\n'), row + ': the preview does not show the quote of the rich message.');
+      expect(header?.quote === true && (header.quoteOffset ?? 0) === place, row + ': the delivered reply does not carry the approved quote at its place: ' + JSON.stringify(sent.result));
+    };
+    if (full?.message_id) {
+      const intro = 'Intro with bold, italic, underline, strike, spoiler, code, marked, H2O, x2, E=mc^2 and the notes.\nSecond line, ' + channel.handle + ' and #release, mail us, call.';
+      // The heading keeps the space before its anchor, as the Markdown writes it.
+      const joined = ['Rich message ' + marker, intro, 'Changes ', 'Faster sync', 'Dark theme', 'nested item', 'plain', 'third', 'fourth', 'A quoted line', 'second paragraph',
+        'Quoted words.', 'Ann Lee', 'More', 'Hidden text.', 'Big words.', 'Credit'].join('\n');
+      // Styles a quote keeps, code and a mark as their words, a formula whole and the words of a link.
+      await richQuoting('rich_quote', full.message_id, joined, 'bold, italic, underline, strike, spoiler, code, marked, H2O, x2, E=mc^2 and the notes', [new Api.TextConcat({ texts: [
+        new Api.TextBold({ text: p('bold') }), p(', '), new Api.TextItalic({ text: p('italic') }), p(', '), new Api.TextUnderline({ text: p('underline') }), p(', '), new Api.TextStrike({ text: p('strike') }), p(', '),
+        new Api.TextSpoiler({ text: p('spoiler') }), p(', code, marked, H'), new Api.TextSubscript({ text: p('2') }), p('O, x'), new Api.TextSuperscript({ text: p('2') }), p(', '), new Api.TextMath({ source: 'E=mc^2' }),
+        p(' and the notes')] })]);
+      // Across the items of two lists, a nested one among them, as Markdown shows them apart.
+      await richQuoting('rich_quote_across', full.message_id, joined, 'sync\nDark theme\n  nested item\n\nplain third', ['sync', 'Dark theme', 'nested item', 'plain', 'third'].map(p),
+        'sync\nDark theme\nnested item\nplain\nthird');
+      // After a quote block without a credit: the empty credit is no text of a quote.
+      await richQuoting('rich_quote_after_empty', full.message_id, joined, 'Big words', [p('Big words')]);
+    }
+    // After an empty table cell, which Telegram keeps as an empty text.
+    if (exact?.message_id) {
+      const joined = ['Exact blocks ' + marker, 'Written as JSON blocks with a web page, one line\nand the next.', 'second', 'third', 'Grid', 'Name', 'Value', 'alpha', 'wide', 'Closed', 'inside'].join('\n');
+      await richQuoting('rich_quote_cells', exact.message_id, joined, 'alpha wide', ['alpha', 'wide'].map(p), 'alpha\nwide');
+    }
+    // The end of a long message, which Telegram returns as its start: the gateway reads it whole to find the words.
+    if (longPost?.message_id) {
+      const joined = ['Long rich message ' + marker, ...Array.from({ length: 40 }, (_, index) => 'Paragraph ' + (index + 1) + '. ' + filler.repeat(4).trim()),
+        ...Array.from({ length: 200 }, (_, index) => 'item ' + (index + 1))].join('\n');
+      await richQuoting('rich_quote_long', longPost.message_id, joined, 'item 199 item 200', ['item 199', 'item 200'].map(p), 'item 199\nitem 200');
+    }
+    speaker = premiumId;
+  }
 
   // Reading: the history names a rich post with its title and size; a forward of it is refused before anything is approved.
   const history = await ok('tg_read_history', { account: premiumId, chat: channel.handle, limit: 10 });

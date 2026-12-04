@@ -25,10 +25,11 @@ import { checkSpans, coverageEntities, describeEntity, entityOf, isAutomatic, ty
 import { allowsCaption, heldMedia, mediaDifferences, named, PART_BYTES, uploadedMedia, uploadMinutes, uploadParts, type HeldCompanions, type StoredCompanions } from './sendMedia.js';
 import { forwardDifferences, forwardHint, sourceMessage, type ForwardedMessage, type SourceMessage } from './sendForward.js';
 import { quoteDifferences, quoteHint, sourceDigest } from './sendQuote.js';
+import { readQuotePieces, richQuoteLength } from './richQuote.js';
 import { discussionRoot } from './comments.js';
 import type { DirectService } from './direct.js';
 import { answeredDigest, protectedAnswer, sameChecklistItem, samePollOption } from './sendRoute.js';
-import { inputRichMessage, readRich, RICH_VERSION, richDifferences, richHint, stableJson, richLimitProblem, richLimits, richStats, withFiles, type HeldRichFile, type RichFileKind, type RichLimits } from './richMessage.js';
+import { inputRichMessage, quoteRichText, readRich, RICH_VERSION, richDifferences, richHint, stableJson, richLimitProblem, richLimits, richStats, withFiles, type HeldRichFile, type RichFileKind, type RichLimits } from './richMessage.js';
 import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, type DirectRoute, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
 import { assertOpens, checkSpecial, listedDice, pollFilePlaces, pollFileProblem, specialDifferences, specialHint, specialMedia, storedId, uploadTimeProblem, type PollFileIds, type PollFiles, type SpecialLimits } from './sendSpecial.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
@@ -246,7 +247,7 @@ export function unsentRest(intentId: string, reports: PartReport[]): { from: num
 export function draftView(draft: unknown): DraftView | null {
   // Telegram returns an absent field of a draft as null, not as a missing key: both mean that the draft has none.
   const found = draft as { className?: string; message?: string | null; entities?: Api.TypeMessageEntity[] | null; noWebpage?: boolean | null; invertMedia?: boolean | null; effect?: unknown;
-    replyTo?: { replyToMsgId?: number | null; topMsgId?: number | null; quoteText?: string | null; quoteOffset?: number | null } | null;
+    replyTo?: { replyToMsgId?: number | null; topMsgId?: number | null; quoteText?: string | null; quoteOffset?: number | null; quoteRich?: unknown[] | null } | null;
     media?: { className?: string; url?: string | null; webpage?: { url?: string | null } | null } | null; richMessage?: unknown } | null | undefined;
   if (found?.className !== 'DraftMessage' || ((found.message ?? '') === '' && !found.media && !found.replyTo && found.richMessage == null)) return null;
   // A rich draft is named by its size: the draft that replaces it is shown in full, and the digest holds all of it.
@@ -259,14 +260,17 @@ export function draftView(draft: unknown): DraftView | null {
   const reply = found.replyTo ?? null;
   const card = found.media?.url ?? found.media?.webpage?.url ?? null;
   const extras = [
-    ...(reply?.quoteText != null ? [`it quotes ${[...reply.quoteText].length} characters of message ${reply.replyToMsgId ?? 'unknown'}`] : []),
+    ...(reply?.quoteText != null ? [`it quotes ${[...reply.quoteText].length} characters of message ${reply.replyToMsgId ?? 'unknown'}`]
+      : reply?.quoteRich?.length ? [`it quotes ${richQuoteLength(readQuotePieces(reply.quoteRich))} characters of the rich message ${reply.replyToMsgId ?? 'unknown'}`] : []),
     ...(found.media ? [card ? `a link card for ${card}${found.invertMedia ? ', shown above the text' : ''}` : `an attachment (${found.media.className ?? 'unknown'})`] : []),
     ...(found.effect != null ? ['a message effect'] : []),
     ...(found.richMessage == null ? [] : [rich ? `a rich message of ${rich.doc.blocks.length} blocks` : 'a rich message this build cannot read']),
   ];
   const view = { text: found.message ?? '', entities: known, reply_to: reply?.replyToMsgId ?? null, no_webpage: found.noWebpage === true, extras, unshown: unknown.length };
   // The kind of an attachment and the address of a card are in extras; the rest of what Telegram returned is added here.
-  return { ...view, sha256: sha256Hex(canonicalJson({ ...view, unknown, quote: reply?.quoteText ?? null, quote_offset: reply?.quoteOffset ?? null, top: reply?.topMsgId ?? null,
+  return { ...view, sha256: sha256Hex(canonicalJson({ ...view, unknown, quote: reply?.quoteText ?? null, quote_offset: reply?.quoteOffset ?? null,
+    // Present only for a draft that quotes a rich message, so the digest of every other draft is what it was.
+    quote_rich: reply?.quoteRich?.length ? stableJson(readQuotePieces(reply.quoteRich)) : undefined, top: reply?.topMsgId ?? null,
     above: found.invertMedia === true, effect: found.effect == null ? null : String(found.effect), rich: rich ? stableJson({ doc: rich.doc, part: rich.part }) : found.richMessage == null ? null : 'unreadable' })) };
 }
 
@@ -579,6 +583,15 @@ export class SendService {
       found.raw.push(...page.raw);
     }
     return found;
+  }
+
+  /**
+   * A message with the whole of its rich message: Telegram returns a long one as its start, and a quote stands in all of its texts.
+   * Any other message, and one Telegram no longer returns whole, is returned as it was read.
+   */
+  async wholeSource<T extends { id?: number; richMessage?: unknown }>(account: string, chat: EntityRecord, message: T, options: TgCallOptions): Promise<T> {
+    if (!readRich(message.richMessage)?.part || typeof message.id !== 'number') return message;
+    return ((await this.deps.history.richWhole(account, chat, message.id, options))?.raw as T | undefined) ?? message;
   }
 
   /** Posting to a broadcast channel needs the creator or an admin with the post right. Editing rights are a different right. */
@@ -982,8 +995,10 @@ export class SendService {
     const thread = plan.thread && plan.reply_to !== plan.thread.root ? plan.thread.root : undefined;
     return new Api.InputReplyToMessage({ replyToMsgId: plan.reply_to, topMsgId: plan.topic ?? thread,
       ...(plan.reply_chat !== undefined ? { replyToPeerId: toInputPeer(this.deps.chat(userId, plan.account, plan.reply_chat, 'read')) } : {}),
-      // The quote goes out with the place it has in the answered message: Telegram looks for it there.
-      ...(quote ? { quoteText: quote.text, quoteOffset: quote.offset, quoteEntities: ranges.length ? ranges : undefined } : {}),
+      // The quote goes out with the place it has in the answered message: Telegram looks for it there. A quote of a rich message is
+      // its pieces, without words of its own.
+      ...(quote?.rich ? { quoteRich: quote.rich.map(quoteRichText), quoteOffset: quote.offset }
+        : quote ? { quoteText: quote.text, quoteOffset: quote.offset, quoteEntities: ranges.length ? ranges : undefined } : {}),
       ...(plan.poll_option ? { pollOption: Buffer.from(plan.poll_option.option, 'base64') } : {}),
       ...(plan.checklist_item ? { todoItemId: plan.checklist_item.id } : {}), ...(reader ? { monoforumPeerId: reader } : {}) });
   }
@@ -1016,9 +1031,12 @@ export class SendService {
     // Access may have been revoked while the read was in flight: nothing of the message is used afterwards.
     // The chat as that read showed it: a protection switched on meanwhile counts.
     const now = this.deps.chat(userId, plan.account, key, 'read');
-    const source = read.find(message => message.className === 'Message' && message.id === plan.reply_to);
+    const found = read.find(message => message.className === 'Message' && message.id === plan.reply_to);
     const takes = plan.quote ? 'quotes' : route.poll_option ? 'is about an answer of' : route.checklist_item ? 'is about an item of' : 'answers';
-    if (!source) throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${plan.reply_to}, which the reply ${takes}, no longer exists. Prepare the request again, or answer another message.`);
+    if (!found) throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${plan.reply_to}, which the reply ${takes}, no longer exists. Prepare the request again, or answer another message.`);
+    // A quote of a long rich message is checked against the whole of it, as it was found there; the read rights are checked again after that read.
+    const source = plan.quote?.rich ? await this.wholeSource(plan.account, chat, found, { expectedTelegramUserId: plan.telegram_user_id }) : found;
+    if (source !== found) this.deps.chat(userId, plan.account, key, 'read');
     if (route.reply_chat !== undefined) {
       const refused = protectedAnswer(source, now.meta.noforwards, plan.reply_to, `chat ${route.reply_chat}`);
       if (refused) throw new GatewayError('WRITE_FORBIDDEN', refused);

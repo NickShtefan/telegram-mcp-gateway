@@ -541,6 +541,11 @@ function wirePiece(piece: Inline, users: InputUserOf): Api.TypeRichText {
   }
 }
 
+/** A piece of a quote as Telegram takes it. A quote keeps no mention of a user, so it names none. */
+export function quoteRichText(text: Inline[]): Api.TypeRichText {
+  return wireText(text, id => invalid(`A quote names no user, not ${id}.`));
+}
+
 /** Largest number written in Roman numerals: beyond it they would need signs that have no letter. */
 export const MAX_ROMAN = 3999;
 

@@ -9,7 +9,7 @@ import { sha256Hex } from '../core/crypto.js';
 import { GatewayError } from '../core/errors.js';
 import { cardPositions, type Position, type Size } from './webPreview.js';
 import type { Span } from './postEntities.js';
-import { withFiles, type RichDoc } from './richMessage.js';
+import { withFiles, type Inline, type RichDoc } from './richMessage.js';
 
 export const SEND_CONTRACT = 1;
 /** Approval kind of a structured send. Its payload carries identifiers only, never content. */
@@ -892,6 +892,11 @@ export interface QuoteSpec {
   entities: Span[];
   /** Digest of the text and formatting of the answered message as it stood at preparation: a message that changed is not the one that was quoted. */
   source_sha256: string;
+  /**
+   * A quote of a rich message: one piece for each text of the message it covers, with the formatting a quote keeps. `text` then holds
+   * their words, a line break between pieces, `offset` their place in the texts of the message joined by line breaks, and `entities` is empty.
+   */
+  rich?: Inline[][];
 }
 /** One attachment as approved: the staged bytes by digest and size, and how Telegram is to present them. */
 export interface MediaSpec {

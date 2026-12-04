@@ -21,8 +21,8 @@ describe('a quote located in its source', () => {
     // A caption is the text of a message with a file; a message without either has nothing to quote.
     expect(failure(() => locateQuote({ message: null }, 7, 'x', undefined))).toContain('Message 7 has no text to quote.');
     expect(failure(() => locateQuote({}, 7, 'x', undefined))).toContain('Message 7 has no text to quote.');
-    // The words of a rich message are quoted in another form, which this build does not send.
-    expect(failure(() => locateQuote({ message: 'one two', richMessage: {} }, 7, 'one', undefined))).toContain('Message 7 is a native rich message: this build cannot quote from one. Omit "quote".');
+    // The words of a rich message are quoted from its texts (richQuote.test.ts); one the gateway cannot read is not quoted.
+    expect(failure(() => locateQuote({ message: 'one two', richMessage: {} }, 7, 'one', undefined))).toContain('Message 7 holds a rich message this build cannot read, so it cannot be quoted. Omit "quote".');
     expect(locateQuote({ message: 'one two', richMessage: null }, 7, 'one', undefined).quote.text).toBe('one');
   });
 
