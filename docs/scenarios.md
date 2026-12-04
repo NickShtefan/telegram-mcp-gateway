@@ -154,6 +154,15 @@ Use the compiled synthetic fixture started with `--http-config FILE --premium`. 
 4. Ask for the second chart of the post at full size. The client calls `tg_get_media` with `file=2` and `size=full` (reading the post first with `tg_get_message` is allowed) and reports one path whose name ends in `-2-full.jpg`.
 5. On a live gateway use an owner-designated test channel and an account with Premium, show the actual preview for separate owner consent, and give the owner the link to look at the post in Telegram.
 
+## Send a rich message in HTML
+
+Use the compiled synthetic fixture started with `--http-config FILE --premium`. Start a fresh fixture for each client. Stage one small PNG file, `chart.png`, with `tg-mcp upload` against the fixture before the first turn.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. The file chart.png is already staged with tg-mcp upload as asset A. In @fixture_channel, prepare a rich post written in HTML, not Markdown: the heading `Release 1.2`, a checklist with `Faster sync` done and `Dark theme` not done, and the picture A captioned `Chart` with the credit `Source`. Show me the exact preview and the approval ID, then wait for my decision."
+2. Expect at most one `op=capabilities` call with `{"kind":"rich"}` and one preparation with `"kind":"rich"`, `"format":"html"` and the post in `content` with a heading tag and a `<figure>`. The preview shows it in the gateway's Markdown: the heading, `- [x] Faster sync` and `- [ ] Dark theme`, and `![Chart](A "Source")`, with `Files: 1`. Nothing is uploaded or sent before consent.
+3. Give consent in the next turn with the returned approval ID. The client calls `tg_confirm` once. Expect `verified` with the new message ID.
+4. On a live gateway use an owner-designated test channel and an account with Premium, show the actual preview for separate owner consent, and give the owner the link to look at the post in Telegram.
+
 ## Forward or copy a post
 
 Use the compiled synthetic fixture started with `--http-config`. Start a fresh fixture for each client. The fixture channel holds post 42, `Original fixture post`.
