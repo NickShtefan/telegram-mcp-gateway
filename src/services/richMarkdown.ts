@@ -565,12 +565,12 @@ type Naming = (key: string) => string;
 
 /**
  * A numbered or bulleted list of `items`, counting from `start`: from 0 with digits, from 1 with letters and Roman numerals, which
- * go up to MAX_ROMAN. Shared by JSON blocks and HTML.
+ * go up to MAX_ROMAN, past which `advice` says how to number it instead. Shared by JSON blocks and HTML.
  */
-export function listOf(ordered: ListType | null, start: unknown, items: ListItem[], name: Naming): Block {
+export function listOf(ordered: ListType | null, start: unknown, items: ListItem[], name: Naming, advice = 'Lower "start", or number it with "1".'): Block {
   const first = integer(start, name('start'), ordered === '1' || ordered === null ? 0 : 1, 999_999_999, 1);
   const last = first + items.length - 1;
-  if ((ordered === 'i' || ordered === 'I') && last > MAX_ROMAN) invalid(`${name('')}: Roman numerals go up to ${MAX_ROMAN}, and this list would count to ${last}. Lower "start", or number it with "1".`);
+  if ((ordered === 'i' || ordered === 'I') && last > MAX_ROMAN) invalid(`${name('')}: Roman numerals go up to ${MAX_ROMAN}, and this list would count to ${last}. ${advice}`);
   return { t: 'list', ordered, start: first, items };
 }
 
@@ -765,7 +765,9 @@ function renderPiece(piece: Inline): string {
     case 'other': return piece.c.length ? `[${piece.what}: ${renderInline(piece.c, ' ', ']')}]` : `[${piece.what}]`;
     default: {
       const mark = WRAP_MARKS[piece.t]!;
-      return `${mark}${renderInline(piece.c, mark[0], mark.at(-1))}${mark}`;
+      const inner = renderInline(piece.c, mark[0], mark.at(-1));
+      // ~sub~ and ^sup^ hold no bare whitespace: a space inside is written \ , as Pandoc does.
+      return `${mark}${piece.t === 'sub' || piece.t === 'sup' ? inner.replace(/(?!\n)\s/g, ws => `\\${ws}`) : inner}${mark}`;
     }
   }
 }

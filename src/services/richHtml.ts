@@ -4,11 +4,13 @@
  * gateway reads it itself, and the preview shows the result in its rich Markdown.
  *
  * Whitespace is read as HTML reads it: a run of spaces, tabs and line breaks is one space, and none stands at the edges of a block or
- * beside <br>, which breaks a line. <pre> keeps its text as written, without a line break right after its start tag or right before its
- * end. Text outside a block tag forms a paragraph. Files are staged files, named by the asset ID tg-mcp upload printed.
+ * beside <br>, which breaks a line. A space at the edge of a style, link or date stands between words, outside it, and a style inside
+ * the same style adds nothing: rich Markdown says no more, and the preview shows exactly what is sent. <pre> keeps its text as written,
+ * without a line break right after its start tag or right before its end. Text outside a block tag forms a paragraph; spaces and <br>
+ * between blocks are layout. Files are staged files, named by the asset ID tg-mcp upload printed.
  */
 import { GatewayError } from '../core/errors.js';
-import { BLOCKS_TOO_DEEP, listOf, mapOf, shows } from './richMarkdown.js';
+import { BLOCKS_TOO_DEEP, listOf, mapOf, renderRich, shows } from './richMarkdown.js';
 import { ASSET_ID, inlineOf, MAX_BLOCK_NESTING, plainText, type Align, type Block, type Cell, type FileBlock, type Inline, type ListItem, type ListType, type RichFileKind, type VAlign } from './richMessage.js';
 import { ANCHOR_NAME, dateFlags, linkNode, MarkupError, MAX_INLINE_NESTING, type Node } from './sendMarkup.js';
 
@@ -20,18 +22,24 @@ const isText = (item: Item): item is Text => 'text' in item;
 /** Whitespace of the source: what HTML collapses. A no-break space is a character of the message. */
 const SPACE = /[ \t\n\r\f]+/g;
 const blank = (item: Item): boolean => isText(item) && item.text.replace(SPACE, '') === '';
+/** Layout between blocks: whitespace, no-break spaces and <br>. */
+const spacer = (item: Item): boolean => (isText(item) ? item.text.replace(SPACE, '').replace(/\u00a0/g, '') === '' : item.tag === 'br');
 
 /** Styles without attributes, by the inline node they make. */
 const WRAP_TAGS: Record<string, string> = {
   b: 'bold', strong: 'bold', i: 'italic', em: 'italic', u: 'underline', ins: 'underline', s: 'strike', strike: 'strike', del: 'strike',
   code: 'code', mark: 'marked', sub: 'sub', sup: 'sup', 'tg-spoiler': 'spoiler',
 };
+/** Inline nodes whose words keep the spaces at their edges: code, and a formula, which has no words. */
+const KEEPS_SPACES = new Set(['code', 'math']);
+/** Styles, which show nothing without words. */
+const STYLES = new Set(Object.values(WRAP_TAGS).filter(type => type !== 'code'));
 const CELL_ATTRS = ['colspan', 'rowspan', 'align', 'valign'];
 /** The tags this build reads, with the attributes each takes. */
 const ATTRS: Record<string, string[]> = {
   ...Object.fromEntries(Object.keys(WRAP_TAGS).map(tag => [tag, tag === 'code' ? ['class'] : []])),
   span: ['class'], a: ['href', 'name'], 'tg-emoji': ['emoji-id'], 'tg-time': ['unix', 'format'], 'tg-math': [], br: [], cite: [],
-  h1: [], h2: [], h3: [], h4: [], h5: [], h6: [], p: [], pre: ['language'], footer: [], hr: [], 'tg-math-block': [],
+  h1: [], h2: [], h3: [], h4: [], h5: [], h6: [], p: [], pre: [], footer: [], hr: [], 'tg-math-block': [],
   ul: [], ol: ['start', 'type', 'reversed'], li: ['value', 'type'], input: ['type', 'checked'],
   blockquote: ['expandable'], aside: [], details: ['open'], summary: [], figure: [], figcaption: [],
   img: ['src', 'alt', 'tg-spoiler'], video: ['src', 'as', 'tg-spoiler'], audio: ['src', 'as'], 'tg-document': ['src'],
@@ -50,8 +58,8 @@ const KNOWN = 'p, h1-h6, ul, ol, li, blockquote, aside, details, summary, pre, f
 /** Tags of Telegram's rich HTML that this build does not write, with what to do instead. */
 const REFUSED: Record<string, string> = {
   'tg-reference': 'References (<tg-reference>) are not written by this build. Link to an anchor instead: <a name="note-1"></a> where the note stands and <a href="#note-1">words</a> where it is cited.',
-  'tg-button': 'Buttons inside a rich message are not sent by this build.',
-  'tg-button-row': 'Buttons inside a rich message are not sent by this build.',
+  'tg-button': 'Buttons inside a rich message are not sent by this build: link in the text instead, <a href="https://...">words</a>.',
+  'tg-button-row': 'Buttons inside a rich message are not sent by this build: link in the text instead, <a href="https://...">words</a>.',
   'tg-thinking': '<tg-thinking> belongs to the drafts of bots, not to a message.',
 };
 
@@ -67,9 +75,9 @@ function fail(problem: string, source: string, at: number): never {
 
 /** Text with its character references replaced; `at` is where it starts in the source. */
 function decode(value: string, source: string, at: number): string {
-  return value.replace(/&(#x[0-9a-f]{1,6}|#\d{1,7}|[a-z]+);/gi, (whole, name: string, offset: number) => {
+  return value.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, name: string, offset: number) => {
     if (name[0] !== '#') {
-      const code = ENTITIES[name.toLowerCase()];
+      const code = Object.hasOwn(ENTITIES, name.toLowerCase()) ? ENTITIES[name.toLowerCase()] : undefined;
       return code !== undefined ? String.fromCodePoint(code) : fail(`Unknown reference ${whole}. Named ones: ${Object.keys(ENTITIES).map(known => `&${known};`).join(' ')}; any character as &#NNNN; or &#xHHHH;.`, source, at + offset);
     }
     const code = name[1]!.toLowerCase() === 'x' ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
@@ -78,7 +86,8 @@ function decode(value: string, source: string, at: number): string {
   });
 }
 
-function attributes(tag: string, raw: string, source: string, at: number): Map<string, string> {
+/** The attributes of a tag, `raw` as written from `from` in the source; a refusal names the tag at `at`, a bad reference its own place. */
+function attributes(tag: string, raw: string, source: string, at: number, from: number): Map<string, string> {
   const allowed = ATTRS[tag]!;
   const found = new Map<string, string>();
   const pattern = /\s+([a-zA-Z][a-zA-Z0-9-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/gy;
@@ -87,7 +96,9 @@ function attributes(tag: string, raw: string, source: string, at: number): Map<s
     const name = m[1]!.toLowerCase();
     if (!allowed.includes(name)) fail(`<${tag}> takes ${allowed.length ? `the attributes ${allowed.join(', ')}` : 'no attributes'}, not "${name}".`, source, at);
     if (found.has(name)) fail(`<${tag}> names "${name}" twice.`, source, at);
-    found.set(name, decode(m[2] ?? m[3] ?? m[4] ?? '', source, at));
+    const value = m[2] ?? m[3] ?? m[4] ?? '';
+    const end = from + pattern.lastIndex - (m[2] !== undefined || m[3] !== undefined ? 1 : 0);
+    found.set(name, decode(value, source, end - value.length));
     consumed = pattern.lastIndex;
   }
   if (raw.slice(consumed).trim() !== '') fail(`The attributes of <${tag}> are malformed: write name="value".`, source, at);
@@ -114,17 +125,17 @@ function tree(source: string): Item[] {
     if (source[i + 1] === '!' || source[i + 1] === '?') fail('Declarations such as <!DOCTYPE> are not part of a message: start with its content.', source, i);
     tag.lastIndex = i;
     const m = tag.exec(source);
-    if (!m) fail('A literal "<" is written as &lt;.', source, i);
+    if (!m) fail(/^<\/?[a-zA-Z]/.test(source.slice(i, i + 3)) ? 'This tag does not end: close the quotes of its attributes and end it with ">". A literal "<" is written as &lt;.' : 'A literal "<" is written as &lt;.', source, i);
     const [whole, closing, raw, rawAttrs, selfClosing] = m;
     const name = raw!.toLowerCase();
     flush(i);
-    if (!Object.hasOwn(ATTRS, name)) fail(REFUSED[name] ?? `Unsupported tag <${name}>. Rich HTML takes ${KNOWN}.`, source, i);
+    if (!Object.hasOwn(ATTRS, name)) fail(Object.hasOwn(REFUSED, name) ? REFUSED[name]! : `Unsupported tag <${name}>. Rich HTML takes ${KNOWN}.`, source, i);
     if (closing) {
       if (VOID.has(name)) fail(`<${name}> has no end tag.`, source, i);
       const top = stack.pop();
       if (!top || top.tag !== name || rawAttrs!.trim() !== '' || selfClosing) fail(`Unexpected </${name}>${top && top.tag !== name ? `: <${top.tag}> is still open` : ''}.`, source, i);
     } else {
-      const element: Element = { tag: name, attrs: attributes(name, rawAttrs!, source, i), children: [], at: i };
+      const element: Element = { tag: name, attrs: attributes(name, rawAttrs!, source, i, i + 1 + raw!.length), children: [], at: i };
       sink().push(element);
       if (selfClosing && !SELF_CLOSING.has(name)) fail(`<${name}/> does not close itself: write <${name}>...</${name}>.`, source, i);
       if (!selfClosing && !VOID.has(name)) {
@@ -177,14 +188,57 @@ function collapse(nodes: Node[]): void {
   }
 }
 
-/** What a file of a given tag may be shown as, when the tag leaves the choice to its content. */
+type TextNode = { type: 'text'; value: string };
+const isTextNode = (node: Node): node is TextNode => node.type === 'text';
+
+/**
+ * Moves a space or line break at the edge of a style, link, anchor, custom emoji or date out of it, between the words it separates:
+ * <b>Note: </b>text is **Note:** text. A style left without words is dropped. Runs after collapse(), so no two spaces meet.
+ */
+function hoisted(nodes: Node[]): Node[] {
+  const out: Node[] = [];
+  for (const node of nodes) {
+    if (isTextNode(node) || KEEPS_SPACES.has(node.type) || !('children' in node)) {
+      if (!isTextNode(node) || node.value !== '') out.push(node);
+      continue;
+    }
+    const children = hoisted(node.children);
+    const before: Node[] = [];
+    const after: Node[] = [];
+    for (;;) {
+      const first = children[0];
+      if (!first || !isTextNode(first)) break;
+      if (BREAKS.has(first)) { before.push(children.shift()!); continue; }
+      if (!first.value.startsWith(' ')) break;
+      before.push({ type: 'text', value: ' ' });
+      if (first.value === ' ') children.shift(); else children[0] = { type: 'text', value: first.value.slice(1) };
+    }
+    for (;;) {
+      const last = children[children.length - 1];
+      if (!last || !isTextNode(last)) break;
+      if (BREAKS.has(last)) { after.unshift(children.pop()!); continue; }
+      if (!last.value.endsWith(' ')) break;
+      after.unshift({ type: 'text', value: ' ' });
+      if (last.value === ' ') children.pop(); else children[children.length - 1] = { type: 'text', value: last.value.slice(0, -1) };
+    }
+    if (children.length === 0 && !STYLES.has(node.type)) {
+      // An anchor, link or label of nothing but spaces keeps them: it says what it says.
+      out.push(node);
+      continue;
+    }
+    out.push(...before, ...(children.length ? [{ ...node, children }] : []), ...after);
+  }
+  return out;
+}
+
+/** The tag of a file and what it may be shown as: within that, a file without as is shown as what it holds. */
 export interface FileTag { tag: 'img' | 'video' | 'audio'; kinds: readonly RichFileKind[] }
 
 const FILE_KINDS: Record<FileTag['tag'], readonly RichFileKind[]> = { img: ['photo'], video: ['video', 'animation'], audio: ['audio', 'voice'] };
 
 class Builder {
   private depth = 0;
-  /** The files whose tag leaves their presentation to their content, with what that tag allows. */
+  /** The files of <img>, <video> and <audio>, with what each tag allows. */
   readonly tags = new Map<FileBlock, FileTag>();
 
   constructor(private readonly source: string) {}
@@ -208,13 +262,21 @@ class Builder {
     if (this.depth >= MAX_BLOCK_NESTING) this.fail(BLOCKS_TOO_DEEP, at);
     this.depth++;
     try {
+      const top = this.depth === 1;
       const out: Block[] = [];
       let run: Item[] = [];
-      const end = (): void => { out.push(...this.paragraph(run)); run = []; };
+      const add = (blocks: Block[], at: number): void => {
+        if (top) for (const block of blocks) this.showable(block, at);
+        out.push(...blocks);
+      };
+      const end = (): void => {
+        if (run.length) add(this.paragraph(run), run[0]!.at);
+        run = [];
+      };
       for (const item of items) {
-        if (isText(item) || PHRASING.has(item.tag) || (item.tag === 'img' && item.attrs.get('src')?.startsWith('tg://emoji'))) { run.push(item); continue; }
+        if (isText(item) || PHRASING.has(item.tag) || (item.tag === 'img' && /^tg:\/\/emoji/i.test(item.attrs.get('src') ?? ''))) { run.push(item); continue; }
         end();
-        out.push(this.block(item));
+        add([this.block(item)], item.at);
       }
       end();
       return out;
@@ -223,12 +285,22 @@ class Builder {
     }
   }
 
-  /** Text and inline tags between blocks: nothing when they are whitespace, anchors when they are empty anchors, else a paragraph. */
+  /** The preview shows a block of the message as rich Markdown: what it cannot show exactly is refused here, where its tag stands. */
+  private showable(block: Block, at: number): void {
+    try {
+      renderRich({ blocks: [block] });
+    } catch (err) {
+      if (err instanceof GatewayError && err.code === 'INVALID_ARGUMENT') this.fail('The preview cannot show this block exactly as it would be sent, so it is not prepared. Write it in other words.', at);
+      throw err;
+    }
+  }
+
+  /** Text and inline tags between blocks: nothing when they are layout, anchors when they are empty anchors, else a paragraph. */
   private paragraph(run: Item[]): Block[] {
     const anchor = (item: Item): boolean => !isText(item) && item.tag === 'a' && !item.attrs.has('href') && item.children.every(blank);
-    if (run.every(blank)) return [];
-    if (run.every(item => blank(item) || anchor(item))) {
-      return run.filter(item => !blank(item)).map(item => ({ t: 'anchor', name: this.anchorName(item as Element) }));
+    if (run.every(spacer)) return [];
+    if (run.every(item => spacer(item) || anchor(item))) {
+      return run.filter(anchor).map(item => ({ t: 'anchor', name: this.anchorName(item as Element) }));
     }
     const text = this.inline(run);
     const first = run.find(item => !blank(item))!;
@@ -246,7 +318,7 @@ class Builder {
   private inline(items: Item[], inside?: string): Inline[] {
     const nodes = this.nodes(items, 0, inside);
     collapse(nodes);
-    return this.at(items[0]?.at ?? 0, () => inlineOf(nodes));
+    return this.at(items[0]?.at ?? 0, () => inlineOf(hoisted(nodes)));
   }
 
   /** The text of a block tag, which needs words. */
@@ -256,17 +328,21 @@ class Builder {
     return text;
   }
 
-  private nodes(items: Item[], level: number, inside?: string): Node[] {
+  /** Inline nodes of `items`, `level` tags deep, inside the block tag `inside` and the styles `styles`. */
+  private nodes(items: Item[], level: number, inside?: string, styles: ReadonlySet<string> = new Set()): Node[] {
     const out: Node[] = [];
     for (const item of items) {
       if (isText(item)) { out.push({ type: 'text', value: item.text }); continue; }
       const { tag, attrs, at } = item;
       if (level >= MAX_INLINE_NESTING) this.fail(`Links and marks are nested more than ${MAX_INLINE_NESTING} levels deep here.`, at);
-      const children = (): Node[] => this.nodes(item.children, level + 1, inside);
+      if (styles.has('code') && tag !== 'br') this.fail(`<code> holds plain text: put <${tag}> around the <code>, not inside it.`, at);
+      const children = (within = styles): Node[] => this.nodes(item.children, level + 1, inside, within);
       const wrap = WRAP_TAGS[tag];
       if (wrap) {
         if (tag === 'code' && attrs.has('class')) this.fail('class="language-..." belongs to a <code> directly inside <pre>.', at);
-        out.push({ type: wrap, children: children() });
+        // A style inside the same style adds nothing: <s><del>x</del></s> is struck once.
+        if (styles.has(wrap)) out.push(...children());
+        else out.push({ type: wrap, children: children(new Set([...styles, wrap])) });
         continue;
       }
       switch (tag) {
@@ -278,7 +354,8 @@ class Builder {
         }
         case 'span':
           if (attrs.get('class') !== 'tg-spoiler') this.fail('<span> is taken only as <span class="tg-spoiler">.', at);
-          out.push({ type: 'spoiler', children: children() });
+          if (styles.has('spoiler')) out.push(...children());
+          else out.push({ type: 'spoiler', children: children(new Set([...styles, 'spoiler'])) });
           break;
         case 'a': out.push(this.link(item, children)); break;
         case 'tg-emoji': {
@@ -290,7 +367,7 @@ class Builder {
         }
         case 'img': {
           // Inside a text, an image is a custom emoji: <img src="tg://emoji?id=..." alt="🙂">.
-          const emoji = /^tg:\/\/emoji\?id=([1-9]\d{0,18})$/.exec(attrs.get('src') ?? '');
+          const emoji = /^tg:\/\/emoji\?id=([1-9]\d{0,18})$/i.exec(attrs.get('src') ?? '');
           if (!emoji) this.fail(`A file of a rich message is a block of its own: <img> cannot stand inside ${inside ? `<${inside}>` : 'a text'}. Put it between blocks, in a <figure> for a caption.`, at);
           const alt = attrs.get('alt') ?? '';
           if (alt.replace(SPACE, '') === '') this.fail('A custom emoji needs its fallback glyph as alt: <img src="tg://emoji?id=..." alt="🙂">.', at);
@@ -305,8 +382,9 @@ class Builder {
           break;
         }
         case 'tg-math': {
-          const source = this.raw(item, 'the source of a formula');
-          if (source.trim() === '') this.fail('<tg-math> is empty: it holds the source of a formula.', at);
+          const source = this.raw(item, 'the source of a formula').trim();
+          if (source === '') this.fail('<tg-math> is empty: it holds the source of a formula.', at);
+          if (/(?<!\\)\$/.test(source)) this.fail('A formula inside a text writes a dollar sign as \\$, as LaTeX does: a bare "$" would end it.', at);
           out.push({ type: 'math', attrs: { source }, children: [] });
           break;
         }
@@ -331,7 +409,13 @@ class Builder {
     }
     if (/^tg:\/\/emoji/i.test(href)) this.fail('A custom emoji is <tg-emoji emoji-id="...">🙂</tg-emoji>, not a link.', at);
     if (/^tg:\/\/time/i.test(href)) this.fail('A date is <tg-time unix="..." format="...">label</tg-time>, not a link.', at);
-    return linkNode(href, false, children(), this.source, at, true);
+    try {
+      return linkNode(href, false, children(), this.source, at, true);
+    } catch (err) {
+      // The rules of links are those of rich Markdown; their advice is given in HTML.
+      if (err instanceof MarkupError) this.fail(err.problem.replace(/\[label\]\(([^)]*)\)/g, '<a href="$1">label</a>'), err.index);
+      throw err;
+    }
   }
 
   /** The text of a tag that holds text only: a formula or code. */
@@ -389,12 +473,12 @@ class Builder {
   private cited(element: Element): { rest: Item[]; credit: Inline[] } {
     const cites = element.children.filter(child => !isText(child) && child.tag === 'cite') as Element[];
     if (cites.length > 1) this.fail(`<${element.tag}> names its credit in one <cite>.`, cites[1]!.at);
-    return { rest: element.children.filter(child => !cites.includes(child as Element)), credit: cites[0] ? this.inline(cites[0].children, 'cite') : [] };
+    // Words on both sides of a <cite> stay apart.
+    return { rest: element.children.map(child => (cites.includes(child as Element) ? { text: ' ', at: child.at } : child)), credit: cites[0] ? this.inline(cites[0].children, 'cite') : [] };
   }
 
   private code(element: Element): Block {
-    const { attrs, at } = element;
-    let language = attrs.get('language') ?? '';
+    let language = '';
     const inner = element.children.filter(child => !blank(child));
     let text: string;
     const only = inner.length === 1 && !isText(inner[0]!) && inner[0].tag === 'code' ? inner[0] : null;
@@ -404,14 +488,12 @@ class Builder {
       if (named !== undefined) {
         const found = /^language-([A-Za-z0-9_+#.-]{1,32})$/.exec(named);
         if (!found) this.fail('The class of <code> in <pre> is language-x, with a word of up to 32 letters, digits or _ + # . -', only.at);
-        if (attrs.has('language')) this.fail('Name the language once: <pre><code class="language-x">.', at);
         language = found[1]!;
       }
       text = this.raw(only, 'code');
     } else {
       text = this.raw(element, 'code');
     }
-    if (!/^[A-Za-z0-9_+#.-]{0,32}$/.test(language)) this.fail('The language of a code block is a word of up to 32 letters, digits or _ + # . -', at);
     // As in HTML, a line break right after <pre> is not part of the code; nor, as a browser shows it, one right before its end.
     return { t: 'code', text: text.replace(/^\n/, '').replace(/\n$/, ''), language };
   }
@@ -440,7 +522,8 @@ class Builder {
     }
     if (items.length === 0) this.fail(`<${tag}> holds at least one <li>.`, at);
     const start = attrs.get('start');
-    return this.at(at, () => listOf(ordered, start === undefined ? undefined : /^-?\d{1,10}$/.test(start) ? Number(start) : start, items, key => (key ? `<${tag} ${key}>` : `<${tag}>`)));
+    return this.at(at, () => listOf(ordered, start === undefined ? undefined : /^-?\d{1,10}$/.test(start) ? Number(start) : start, items, key => (key ? `<${tag} ${key}>` : `<${tag}>`),
+      'Lower start, or number it with type="1".'));
   }
 
   /** A file or map with the caption and credit of its <figcaption>. */
@@ -466,7 +549,8 @@ class Builder {
     const src = attrs.get('src');
     if (src === undefined) this.fail(`<${tag}> needs src="as_...", the ID tg-mcp upload printed for the staged file.`, at);
     if (!ASSET_ID.test(src)) {
-      this.fail(/^https?:/i.test(src) ? 'A file of a rich message is staged first with tg-mcp upload and named by its ID (src="as_..."); the gateway fetches nothing from the web.'
+      this.fail(/^tg:\/\/emoji/i.test(src) ? 'A custom emoji (<img src="tg://emoji?id=..." alt="🙂">) stands in a text, such as a <p>, not alone or in a <figure> or gallery.'
+        : /^https?:/i.test(src) ? 'A file of a rich message is staged first with tg-mcp upload and named by its ID (src="as_..."); the gateway fetches nothing from the web.'
         : /^tg:/i.test(src) ? 'A file of a rich message is staged first with tg-mcp upload and named by its ID (src="as_..."); files already in Telegram are not reused by this build.'
           : 'src is the ID tg-mcp upload printed for the staged file, such as as_1a2b3c4d5e6f.', at);
     }
@@ -476,7 +560,7 @@ class Builder {
     const kinds = tag === 'tg-document' ? null : FILE_KINDS[tag as FileTag['tag']];
     if (as !== undefined && !kinds!.includes(as as RichFileKind)) this.fail(`<${tag} as> is ${kinds!.map(kind => `"${kind}"`).join(' or ')}.`, at);
     const block: FileBlock = { t: 'file', media: src, as: tag === 'tg-document' ? 'document' : (as ?? null) as RichFileKind | null, caption, credit, spoiler: attrs.has('tg-spoiler') };
-    if (block.as === null) this.tags.set(block, { tag: tag as FileTag['tag'], kinds: kinds! });
+    if (kinds) this.tags.set(block, { tag: tag as FileTag['tag'], kinds });
     return block;
   }
 
@@ -523,6 +607,8 @@ class Builder {
   private table(element: Element): Block {
     const { attrs, at } = element;
     const rows: Cell[][] = [];
+    // Rows of <tfoot> close the table, wherever it is written.
+    const footer: Element[] = [];
     let caption: Inline[] | null = null;
     const refuse = (where: number): never => this.fail('A <table> holds one <caption> and <tr> rows, also inside <thead>, <tbody> and <tfoot>; a row holds <th> and <td> cells.', where);
     const row = (tr: Element): void => {
@@ -547,12 +633,13 @@ class Builder {
         for (const inner of child.children) {
           if (blank(inner)) continue;
           if (isText(inner) || inner.tag !== 'tr') return refuse(inner.at);
-          row(inner);
+          if (child.tag === 'tfoot') footer.push(inner); else row(inner);
         }
       } else {
         refuse(child.at);
       }
     }
+    footer.forEach(row);
     if (rows.length === 0) this.fail('<table> holds at least one <tr>.', at);
     return { t: 'table', caption: caption ?? [], bordered: attrs.has('bordered'), striped: attrs.has('striped'), compact: attrs.has('compact'), rows };
   }
@@ -577,8 +664,8 @@ class Builder {
 }
 
 /**
- * The blocks of a rich message written in HTML, and the files whose tag leaves their presentation to their content: an <img> is a
- * photo, a <video> a video or GIF and an <audio> music or a voice message, as the file is; preparation checks that it is.
+ * The blocks of a rich message written in HTML, and the tag of each file: an <img> is a photo, a <video> a video or GIF and an <audio>
+ * music or a voice message, as the file is; preparation decides which and checks that the file fits its tag.
  */
 export function parseRichHtml(source: string): { blocks: Block[]; tags: Map<FileBlock, FileTag> } {
   const builder = new Builder(source);

@@ -1694,16 +1694,22 @@ try {
       ['photo', 'photo', 'photo', 'animation']);
   }
   // The same blocks written in Telegram's rich HTML: compiled by the gateway, previewed as rich Markdown and sent as blocks; files take their presentation from the tag.
-  if (section('rich', 'rich_html')) {
+  const htmlVoice = section('rich', 'rich_html') ? encoded(['-f', 'lavfi', '-i', 'sine=frequency=330:duration=3', '-c:a', 'libopus', '-b:a', '24k', '-ac', '1'], 'html-voice.ogg', tag + ' html voice') : null;
+  if (section('rich', 'rich_html') && !htmlVoice) receipt.rows.push({ row: 'rich_html', skipped: 'ffmpeg with the needed encoder is not available' });
+  else if (section('rich', 'rich_html')) {
     const photo = await richStage('html-photo.png', pngImage(640, 400, tag + ' html photo'), 'png');
     const first = await richStage('html-collage.png', pngImage(400, 640, tag + ' html collage'), 'png');
     const loop = await richStage('html-loop.gif', gifImage(96, 64, 3, tag + ' html gif'), 'gif');
     const song = await richStage('html-tone.mp3', mp3Audio(200, tag + ' html audio'), 'mp3');
+    // An OGG with Opus in <audio> is a voice message, as Telegram reads its rich HTML.
+    const voice = await richStage('html-voice.ogg', htmlVoice, 'ogg');
     const original = await richStage('html-original.png', pngImage(320, 200, tag + ' html document'), 'png');
     const content = ['<h1>Rich HTML ' + marker + '</h1>',
       '<p>Intro with <b>bold</b>, <i>italic</i>, <u>underline</u>, <s>strike</s>, <tg-spoiler>spoiler</tg-spoiler>, <code>code</code>, <mark>marked</mark>,',
       '   H<sub>2</sub>O, x<sup>2</sup>, <tg-math>E=mc^2</tg-math>, &lt;tags&gt; &amp;&nbsp;entities and <a href="#notes">the notes</a>.<br>',
       '   Second line with <a href="https://example.org">a web page</a>.</p>',
+      // Spaces at the edges of a style stand between the words, and a subscript holds a space.
+      '<p><b>Note: </b>salt dissolves <sub>in water</sub>.</p>',
       '<h2>Checklist</h2>',
       '<ul>', '  <li><input type="checkbox" checked> Faster sync</li>', '  <li><input type="checkbox"> Dark theme', '    <ul><li>nested item</li></ul>', '  </li>', '</ul>',
       '<ol start="3" type="a"><li>third</li><li>fourth</li></ol>',
@@ -1720,16 +1726,19 @@ try {
       '<figure><img src="' + photo + '"><figcaption>A <b>photo</b><cite>Credit (test)</cite></figcaption></figure>',
       '<tg-collage><img src="' + first + '"><video src="' + loop + '"></video><figcaption>Two pictures</figcaption></tg-collage>',
       '<audio src="' + song + '"></audio>',
+      '<audio src="' + voice + '"/>',
       '<tg-document src="' + original + '"></tg-document>',
       '<tg-map lat="52.520008" long="13.404954" zoom="14"/>',
       '<footer>Fine print.</footer>'].join('\n');
     await richRow('rich_html', 'channel', content, { kind: 'rich', format: 'html' },
-      ['Heading1', 'Paragraph', 'Heading2', 'List', 'OrderedList', 'BlockquoteBlocks', 'BlockquoteBlocks', 'Details', 'Pullquote', 'Preformatted', 'Math', 'Divider', 'Anchor', 'Table',
-        'Photo', 'Collage', 'Audio', 'Document', 'InputPageBlockMap', 'Footer'],
-      rich => rich.blocks[4].items.map(item => item.num + item.type).join() === 'ca,da' && rich.blocks[15].items.length === 2 && rich.photos?.length === 2 && rich.documents?.length === 3,
-      ['Files: 5, in the order of the message.', '# Rich HTML ' + marker, '- [x] Faster sync', '<tags> &', '![A **photo**](', '::: collage | Two pictures', '"type":"map"'],
-      [marker, '- [x] Faster sync', '{"text":"41 MB","align":"right"}', '[photo 1: A **photo** (Credit \\(test\\))]', '::: collage | Two pictures', '[GIF 3]', '[audio 4]', '[file 5]', '::: footer'],
-      ['photo', 'photo', 'animation', 'audio', 'document']);
+      ['Heading1', 'Paragraph', 'Paragraph', 'Heading2', 'List', 'OrderedList', 'BlockquoteBlocks', 'BlockquoteBlocks', 'Details', 'Pullquote', 'Preformatted', 'Math', 'Divider', 'Anchor', 'Table',
+        'Photo', 'Collage', 'Audio', 'Audio', 'Document', 'InputPageBlockMap', 'Footer'],
+      rich => rich.blocks[5].items.map(item => item.num + item.type).join() === 'ca,da' && rich.blocks[16].items.length === 2 && rich.photos?.length === 2 && rich.documents?.length === 4,
+      ['Files: 6, in the order of the message.', '5. voice, ', '# Rich HTML ' + marker, '**Note:** salt dissolves ~in\\ water~.', '- [x] Faster sync', '<tags> &', '![A **photo**](', '::: collage | Two pictures',
+        '"as":"voice"', '"type":"map"'],
+      [marker, '**Note:** salt dissolves ~in\\ water~.', '- [x] Faster sync', '{"text":"41 MB","align":"right"}', '[photo 1: A **photo** (Credit \\(test\\))]', '::: collage | Two pictures', '[GIF 3]',
+        '[audio 4]', '[voice message 5]', '[file 6]', '::: footer'],
+      ['photo', 'photo', 'animation', 'audio', 'voice', 'document']);
   }
   for (const id of richAssets) await assets.abort(userId, id).catch(() => {});
 

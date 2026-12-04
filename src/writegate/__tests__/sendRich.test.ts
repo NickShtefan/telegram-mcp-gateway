@@ -142,6 +142,18 @@ describe('a rich message', () => {
     expect((sent().richMessage as Api.InputRichMessage).blocks.map(block => block.className)).toEqual(['PageBlockHeading1', 'PageBlockList', 'PageBlockTable']);
   });
 
+  it('prepares HTML as people write it: spaces inside styles, a subscript of words, spacing between blocks', async () => {
+    const reply = await prepare({ kind: 'rich', format: 'html' }, '<p><b>Note: </b>salt dissolves <sub>in water</sub>.</p>\n<br>\n<p>Hello<i> world</i></p>&nbsp;');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('\n**Note:** salt dissolves ~in\\ water~.\n\nHello *world*\n');
+    const done = await confirm(reply);
+    expect(done.structured).toMatchObject({ state: 'verified', differences: [] });
+    // HTML written without "format":"html" is Markdown, whose preview says so.
+    const words = await prepare({ kind: 'rich' }, '<h1>Release</h1>');
+    expect(words.text).toContain('content is read as rich Markdown, where tags such as <p> are words of the message. For rich HTML add "format":"html".');
+    expect((await prepare({ kind: 'rich' }, 'a <b> b'))?.text).not.toContain('For rich HTML');
+  });
+
   it('verifies the forms Telegram stores: list numbers without a dot, empty cells as empty texts, web addresses in standard form', async () => {
     const reply = await prepare({ rich: { blocks: [{ type: 'list', ordered: 'i', start: 3, items: ['three', 'four'] }, { type: 'paragraph', text: 'See [the site](https://example.org).' },
       { type: 'table', rows: [['a', null]] }] } });

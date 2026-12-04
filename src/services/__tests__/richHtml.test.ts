@@ -152,13 +152,27 @@ describe('rich HTML', () => {
     same('<table compact><tr><td rowspan="2" valign="bottom" align="center">x</td><td></td></tr></table>',
       '::: json\n{"type":"table","compact":true,"rows":[[{"text":"x","rowspan":2,"valign":"bottom","align":"center"},""]]}\n:::');
     same('<details><summary>Closed</summary><ul><li>inside</li></ul></details>', '::: details | Closed\n- inside\n:::');
-    same('<pre>plain</pre><pre language="py">x = 1</pre>', '```\nplain\n```\n\n```py\nx = 1\n```');
+    same('<pre>plain</pre><pre><code class="language-py">x = 1</code></pre>', '```\nplain\n```\n\n```py\nx = 1\n```');
   });
 
   it('collapses whitespace as HTML does, keeps a no-break space and breaks lines only at <br>', () => {
     same('\n  <p>\n    Hello\n    <b>big</b>\n    world  \n  </p>\n', 'Hello **big** world');
-    // A space at the edge of a style stays in it, as a browser underlines it.
-    expect(html('<p>Hello <u> big </u> world</p>')).toEqual([{ t: 'paragraph', text: [{ t: 'text', v: 'Hello ' }, { t: 'u', c: [{ t: 'text', v: 'big ' }] }, { t: 'text', v: 'world' }] }]);
+    // A space or line break at the edge of a style, link, custom emoji or date stands between words, outside it: rich Markdown says no
+    // more, and the preview shows exactly what is sent.
+    same('<p>Hello <u> big </u> world</p>', 'Hello __big__ world');
+    same('<p><b>Note: </b>text</p>', '**Note:** text');
+    same('<p>Hello<b> world</b>, <b>a</b><i> b</i>, x<sup> 2</sup></p>', 'Hello **world**, **a** *b*, x ^2^');
+    same('<p><b>Title\n</b>text <mark>hot </mark>stuff <tg-spoiler>a </tg-spoiler>b <u><b> x </b></u> y</p>', '**Title** text ==hot== stuff ||a|| b __**x**__ y');
+    same('<p><b>a<br></b>b <a href="https://example.org"> site </a> c</p>', '**a**\nb [site](https://example.org) c');
+    same('<ul><li><b>Size: </b>smaller</li></ul>', '- **Size:** smaller');
+    same('<p>\n <tg-emoji emoji-id="123">\n 👍\n </tg-emoji>\n Great\n</p>', '![👍](tg://emoji?id=123) Great');
+    same('<p>Starts <tg-time unix="1790000000" format="t"> noon </tg-time> sharp</p>', 'Starts ![noon](tg://time?unix=1790000000&format=t) sharp');
+    // Code keeps its spaces.
+    same('<p>a<code> x </code>b</p>', 'a` x `b');
+    // A style inside the same style adds nothing.
+    same('<p><s><del>x</del></s> <tg-spoiler><span class="tg-spoiler">y</span></tg-spoiler> <b><i><b>z</b></i></b></p>', '~~x~~ ||y|| **_z_**');
+    // Spaces in a subscript or superscript are written \  in Markdown.
+    same('<p><sub>subscript text</sub> and <sup>a <b>b c</b></sup> <sub>a&nbsp;b</sub></p>', '~subscript\\ text~ and ^a\\ **b\\ c**^ ~a\\\u00a0b~');
     same('<p>a&nbsp;&nbsp;b</p>', `a${'\u00a0'.repeat(2)}b`);
     same('<p>one <br>\n   two<br/>three</p>', 'one\ntwo\nthree');
     // A formula is a word of its own: spaces around it stay.
@@ -168,9 +182,11 @@ describe('rich HTML', () => {
     expect(words('<p>x <i> </i> y</p>')).toBe('x y');
     expect(words('<p>a <b> </b></p>')).toBe('a');
     // A custom emoji outside a tag starts a paragraph, as text does.
-    same('<img src="tg://emoji?id=78" alt="😀"> hi', '![😀](tg://emoji?id=78) hi');
+    same('<img src="tg://emoji?id=78" alt="😀"> hi <img src="TG://emoji?id=79" alt="🙂">', '![😀](tg://emoji?id=78) hi ![🙂](tg://emoji?id=79)');
     // Text outside a block tag is a paragraph; between blocks, whitespace is layout.
     same('Loose <i>words</i>\n<h2>Next</h2>\n  tail', 'Loose *words*\n\n## Next\n\ntail');
+    // Spaces and <br> between blocks are layout, as whitespace is.
+    same('<p>a</p><br>\n<p>b</p>&nbsp;<h1>C</h1><a name="x"></a><br>', 'a\n\nb\n\n# C\n\n{#x}');
     same('<blockquote>\n  <p>one</p>\n  two\n</blockquote>', '> one\n>\n> two');
   });
 
@@ -186,6 +202,13 @@ describe('rich HTML', () => {
     expect(problem('<p>a &copy; b</p>')).toBe('Markup error at line 1, column 6: Unknown reference &copy;. Named ones: &lt; &gt; &amp; &quot; &apos; &nbsp; &hellip; &mdash; &ndash; &lsquo; &rsquo; &ldquo; &rdquo;; any character as &#NNNN; or &#xHHHH;.');
     expect(problem('<p>\n x &#xD800;</p>')).toContain('line 2, column 4: Invalid character reference &#xD800;.');
     expect(html('<p>&#X42;</p>')).toEqual([{ t: 'paragraph', text: [{ t: 'text', v: 'B' }] }]);
+    expect(problem('<p>&#12345678; &#x1234567;</p>')).toContain('Invalid character reference &#12345678;.');
+    expect(problem('<p>&#x1234567;</p>')).toContain('Invalid character reference &#x1234567;.');
+    // A reference inside an attribute is named where it stands.
+    expect(problem('<p>\n<a href="https://x.org/&foo;">y</a></p>')).toContain('line 2, column 24: Unknown reference &foo;.');
+    // Names of the properties every object has are not references, nor tags.
+    expect(problem('<p>a &constructor; b</p>')).toContain('Unknown reference &constructor;.');
+    expect(problem('<constructor>x</constructor>')).toContain('Unsupported tag <constructor>. Rich HTML takes');
   });
 
   it('makes anchors of empty anchors between blocks, and keeps an anchor with words in its text', () => {
@@ -194,10 +217,11 @@ describe('rich HTML', () => {
     same('<a name="top">Title</a>', '[Title]{#top}');
   });
 
-  it('lists the files whose tag leaves the presentation to the file, and no others', () => {
+  it('lists the tag of each file of <img>, <video> and <audio>, with what it may show', () => {
     const { blocks, tags } = parseRichHtml('<img src="as_000000000001"><video src="as_000000000002"/><audio src="as_000000000003"/><video src="as_000000000004" as="video"/><tg-document src="as_000000000005"/>');
     expect([...tags.entries()].map(([block, tag]) => [block.media, tag])).toEqual([
-      ['as_000000000001', { tag: 'img', kinds: ['photo'] }], ['as_000000000002', { tag: 'video', kinds: ['video', 'animation'] }], ['as_000000000003', { tag: 'audio', kinds: ['audio', 'voice'] }]]);
+      ['as_000000000001', { tag: 'img', kinds: ['photo'] }], ['as_000000000002', { tag: 'video', kinds: ['video', 'animation'] }], ['as_000000000003', { tag: 'audio', kinds: ['audio', 'voice'] }],
+      ['as_000000000004', { tag: 'video', kinds: ['video', 'animation'] }]]);
     expect(blocks.map(block => (block as { as: string | null }).as)).toEqual([null, null, null, 'video', 'document']);
   });
 
@@ -219,12 +243,15 @@ describe('rich HTML', () => {
     expect(problem('<p onclick="x">y</p>')).toContain('<p> takes no attributes, not "onclick".');
     expect(problem('<a href="https://example.org" href="https://example.org">y</a>')).toContain('<a> names "href" twice.');
     expect(problem('<td colspan=2 =>x</td>')).toContain('The attributes of <td> are malformed');
+    expect(problem('<p><a href="x>y</a></p>')).toBe('Markup error at line 1, column 4: This tag does not end: close the quotes of its attributes and end it with ">". A literal "<" is written as &lt;.');
+    // What the preview cannot show exactly is refused where its block starts.
+    expect(problem('<p>x</p>\n<p>a <sub>b<br>c</sub></p>')).toBe('Markup error at line 2, column 1: The preview cannot show this block exactly as it would be sent, so it is not prepared. Write it in other words.');
   });
 
   it('refuses what Telegram rich HTML has and this build does not write, saying what to write', () => {
     expect(problem('<p>See <tg-reference name="n">note</tg-reference></p>')).toContain('References (<tg-reference>) are not written by this build. Link to an anchor instead');
-    expect(problem('<tg-button-row><tg-button type="url" url="https://t.me">x</tg-button></tg-button-row>')).toContain('Buttons inside a rich message are not sent by this build.');
-    expect(problem('<p><tg-button type="url" url="https://t.me">x</tg-button></p>')).toContain('Buttons inside a rich message are not sent by this build.');
+    expect(problem('<tg-button-row><tg-button type="url" url="https://t.me">x</tg-button></tg-button-row>')).toContain('Buttons inside a rich message are not sent by this build: link in the text instead, <a href="https://...">words</a>.');
+    expect(problem('<p><tg-button type="url" url="https://t.me">x</tg-button></p>')).toContain('Buttons inside a rich message are not sent by this build');
     expect(problem('<tg-thinking>hm</tg-thinking>')).toContain('belongs to the drafts of bots');
     expect(problem('<ol reversed><li>x</li></ol>')).toContain('A list counting down (reversed) is not written by this build');
     expect(problem('<ol><li value="7">x</li></ol>')).toContain('An item numbered on its own (<li value> or <li type>)');
@@ -233,6 +260,11 @@ describe('rich HTML', () => {
     expect(problem('<video src="tg://video?id=5"></video>')).toContain('files already in Telegram are not reused by this build');
     expect(problem('<audio src="clip.ogg"></audio>')).toContain('src is the ID tg-mcp upload printed');
     expect(problem('<img/>')).toContain('<img> needs src="as_...", the ID tg-mcp upload printed');
+    expect(problem('<figure><img src="tg://emoji?id=5" alt="🙂"></figure>')).toContain('A custom emoji (<img src="tg://emoji?id=..." alt="🙂">) stands in a text, such as a <p>');
+    // The rules of links are those of rich Markdown, with their advice in HTML.
+    expect(problem('<p><a href="#">x</a></p>')).toContain('A link to an anchor is <a href="#name">label</a>, with a name of 1 to 64');
+    expect(problem('<p><a href="mailto:bad">x</a></p>')).toContain('An e-mail link is <a href="mailto:name@example.org">label</a>.');
+    expect(problem('<p>\n <a href="tel:abc">x</a></p>')).toBe('Markup error at line 2, column 2: A phone link is <a href="tel:+15550100">label</a>.');
   });
 
   it('refuses a tag where it cannot stand', () => {
@@ -258,7 +290,10 @@ describe('rich HTML', () => {
     expect(problem('<ol start="-1"><li>a</li></ol>')).toContain('<ol start> is a whole number from 0 to 999999999.');
     for (const start of ['1e3', '', ' 5', '0x10']) expect(problem(`<ol start="${start}"><li>a</li></ol>`)).toContain('<ol start> is a whole number from 0 to 999999999.');
     expect(problem('<ol type="a" start="0"><li>a</li></ol>')).toContain('<ol start> is a whole number from 1 to 999999999.');
-    expect(problem('<ol type="i" start="3999"><li>a</li><li>b</li></ol>')).toContain('<ol>: Roman numerals go up to 3999, and this list would count to 4000.');
+    expect(problem('<ol type="i" start="3999"><li>a</li><li>b</li></ol>')).toContain('<ol>: Roman numerals go up to 3999, and this list would count to 4000. Lower start, or number it with type="1".');
+    // Words on both sides of a <cite> stay apart.
+    same('<blockquote>one<cite>A</cite>two</blockquote><figure><img src="as_000000000001"><figcaption>Photo by <cite>Ann</cite> in Rome</figcaption></figure>',
+      '::: quote | A\none two\n:::\n\n![Photo by in Rome](as_000000000001 "Ann")');
     expect(problem('<ul start="2"><li>a</li></ul>')).toContain('<ul> takes no attributes, not "start".');
     expect(problem('<ul><li><input type="radio">a</li></ul>')).toContain('An <input> of a list item is type="checkbox"');
     expect(html('<ul><li><input type="checkbox"></li><li></li></ul>')).toEqual([{ t: 'list', ordered: null, start: 1, items: [{ blocks: [], checked: false }, { blocks: [] }] }]);
@@ -271,8 +306,12 @@ describe('rich HTML', () => {
     expect(problem('<b> </b><br>')).toContain('These tags hold no words, and a paragraph needs some.');
     expect(problem('<pre><b>x</b></pre>')).toContain('<pre> holds code as text, without tags such as <b>.');
     expect(problem('<pre><code class="lang-ts">x</code></pre>')).toContain('The class of <code> in <pre> is language-x');
-    expect(problem('<pre language="py"><code class="language-ts">x</code></pre>')).toContain('Name the language once');
-    expect(problem('<pre language="a b">x</pre>')).toContain('The language of a code block is a word');
+    expect(problem('<pre language="py">x</pre>')).toContain('<pre> takes no attributes, not "language".');
+    expect(problem('<p><code>a<b>b</b></code></p>')).toContain('<code> holds plain text: put <b> around the <code>, not inside it.');
+    expect(problem('<p><code><a href="https://example.org">x</a></code></p>')).toContain('<code> holds plain text: put <a> around the <code>, not inside it.');
+    same('<p><code>a<br>b</code> <a href="https://example.org"><code>x</code></a></p>', '`a\nb` [`x`](https://example.org)');
+    same('<p><tg-math> a^2 </tg-math> <tg-math>a\\$b</tg-math></p>', '$a^2$ $a\\$b$');
+    expect(problem('<p><tg-math>a$b</tg-math></p>')).toContain('A formula inside a text writes a dollar sign as \\$, as LaTeX does');
     expect(problem('<p><code class="language-ts">x</code></p>')).toContain('class="language-..." belongs to a <code> directly inside <pre>.');
     expect(problem('<tg-math-block> </tg-math-block>')).toContain('<tg-math-block> is empty');
     expect(problem('<p><tg-math></tg-math></p>')).toContain('<tg-math> is empty');
@@ -323,6 +362,9 @@ describe('rich HTML', () => {
   });
 
   it('checks tables', () => {
+    // Rows of <tfoot> close the table, as a browser shows them.
+    same('<table><thead><tr><th>H</th></tr></thead><tfoot><tr><td>Total</td></tr></tfoot><tbody><tr><td>row</td></tr></tbody></table>',
+      '::: json\n{"type":"table","rows":[[{"text":"H","header":true}],["row"],["Total"]]}\n:::');
     expect(problem('<table></table>')).toContain('<table> holds at least one <tr>.');
     expect(problem('<table><tr></tr></table>')).toContain('<tr> holds at least one <th> or <td>.');
     expect(problem('<table>x<tr><td>a</td></tr></table>')).toContain('A <table> holds one <caption> and <tr> rows');

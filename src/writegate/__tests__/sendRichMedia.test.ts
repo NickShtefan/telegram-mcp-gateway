@@ -359,13 +359,15 @@ describe('a rich message with files written in HTML', () => {
     const reply = await prepare({ kind: 'rich', format: 'html' }, `<h1>One year</h1>
 <figure><img src="${photo}"/><figcaption>Market vs <b>bot</b><cite>Data: exchange</cite></figcaption></figure>
 <tg-collage><video src="${clip}" tg-spoiler></video><video src="${loop}"/></tg-collage>
-<audio src="${memo}" as="voice"/>
+<audio src="${memo}"/>
 <audio src="${song}"></audio>
 <figure><tg-document src="${report}"/><figcaption>The original</figcaption></figure>
 <tg-map lat="41.9" long="12.5" zoom="14"/>`);
     expect(reply.isError, reply.text).toBe(false);
     expect(reply.text).toMatch(/\n1\. photo, "market\.png".*\n2\. video, "clip\.mp4".*hidden behind a spoiler.*\n3\. animation, "loop\.gif".*\n4\. voice, "memo\.ogg".*\n5\. audio, "song\.mp3".*\n6\. document, "report\.png"/s);
     expect(reply.text).toContain(`\n![Market vs **bot**](${photo} "Data: exchange")\n`);
+    // An OGG file with Opus in <audio> is a voice message, as Telegram reads it, and the preview says so.
+    expect(reply.text).toContain(`{"type":"media","media":"${memo}","as":"voice"}`);
     const done = await confirm(reply);
     expect(done.isError, done.text).toBe(false);
     expect(done.structured).toMatchObject({ state: 'verified', differences: [] });
@@ -383,14 +385,32 @@ describe('a rich message with files written in HTML', () => {
     expect(await refused(html(`<img src="${loop}">`))).toContain(`File 1 of the message (${loop}): <img> shows a photo, and this file is an animation. Write it as <video src="${loop}">, or as <tg-document src="${loop}"> to send the file as it is.`);
     expect(await refused(html(`<p>x</p><video src="${photo}"/>`))).toContain(`File 1 of the message (${photo}): <video> shows a video or an animation, and this file is a photo. Write it as <img src="${photo}">, or as`);
     const memo = await stage(opus(3), 'memo.ogg');
-    // An OGG file is music unless <audio as="voice"> makes it a voice message.
-    expect(await refused(html(`<img src="${memo}">`))).toContain(`<img> shows a photo, and this file is an audio file. Write it as <audio src="${memo}">, or as <tg-document src="${memo}"> to send the file as it is.`);
+    expect(await refused(html(`<img src="${memo}">`))).toContain(`<img> shows a photo, and this file is a voice message. Write it as <audio src="${memo}">, or as <tg-document src="${memo}"> to send the file as it is.`);
+    // The tag is checked before what the file is shown with.
+    expect(await refused(html(`<img src="${blob}" tg-spoiler>`))).toContain(`File 1 of the message (${blob}): <img> shows a photo, and this file is a document. Write it as <tg-document src="${blob}">.`);
+    // A presentation chosen with as that the file cannot have: without as, the tag shows the file as what it holds.
+    expect(await refused(html(`<video src="${loop}" as="video"/>`))).toContain(`Without as, <video src="${loop}"> shows this file as an animation.`);
     expect(await refused(html(`<audio src="${blob}"/>`))).toContain(`File 1 of the message (${blob}): <audio> shows an audio file or a voice message, and this file is a document. Write it as <tg-document src="${blob}">.`);
     // A refusal of the file itself speaks of tags and attributes, not of JSON.
     expect(await refused(html(`<audio src="${song}" as="voice"/>`))).toContain(`File 1 of the message (${song}): as="voice" needs an OGG file with Opus audio; asset ${song} is MP3. Write it as <tg-document src="${song}"> to send the file as it is.`);
     expect(await refused(html(`<video src="${bare}" as="video"/>`))).toContain(`A file of a rich message takes them from the file: send it as <tg-document src="${bare}">, or a file that states them.`);
     expect(await refused(html(`<tg-collage><img src="${photo}"><video src="${bare}" as="animation"/></tg-collage>`))).toContain('File 2 of the message');
     expect(callsOf('upload.SaveFilePart')).toHaveLength(0);
+  });
+
+  it('decides the tag of a file before comparing the request with earlier ones', async () => {
+    const loop = await stage(gif(2), 'loop.gif');
+    const earlier = await prepare({ kind: 'rich' }, `# Loop\n\n![](${loop})`);
+    expect(earlier.isError, earlier.text).toBe(false);
+    // The same message in HTML is the same request; HTML the file does not fit is refused, whatever was prepared before.
+    const same = await prepare({ kind: 'rich', format: 'html' }, `<h1>Loop</h1><video src="${loop}"/>`);
+    expect(same.structured).toMatchObject({ intent_id: earlier.structured!.intent_id });
+    expect(await refused(prepare({ kind: 'rich', format: 'html' }, `<h1>Loop</h1><img src="${loop}">`))).toContain(`<img> shows a photo, and this file is an animation.`);
+    // as="audio" keeps an OGG with Opus as music.
+    const memo = await stage(opus(3), 'memo.ogg');
+    const music = await prepare({ kind: 'rich', format: 'html' }, `<h1>Tone</h1><audio src="${memo}" as="audio"/>`);
+    expect(music.text).toMatch(/\n1\. audio, "memo\.ogg"/);
+    expect(music.text).toContain(`{"type":"media","media":"${memo}","as":"audio"}`);
   });
 });
 

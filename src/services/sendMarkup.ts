@@ -399,8 +399,11 @@ function nested(node: Node, children: Node[], rich: boolean, s: string, at: numb
   return node;
 }
 
-/** Inline Markdown of a classic message, or with `rich` the larger inline set of a rich message. */
-export function markdownInline(s: string, start: number, end: number, rich = false, depth = 0): Node[] {
+/**
+ * Inline Markdown of a classic message, or with `rich` the larger inline set of a rich message. Inside ~sub~ and ^sup^, which hold no
+ * bare whitespace, `tight` reads a backslash before a space as that space, as Pandoc does: ~in\ water~.
+ */
+export function markdownInline(s: string, start: number, end: number, rich = false, depth = 0, tight = false): Node[] {
   if (depth > MAX_INLINE_NESTING) fail(tooDeep, s, start);
   const markers = rich ? RICH_MARKERS : MARKERS;
   const items: Item[] = [];
@@ -410,12 +413,12 @@ export function markdownInline(s: string, start: number, end: number, rich = fal
   let i = start;
   while (i < end) {
     const ch = s[i]!;
-    if (ch === '\\' && i + 1 < end && PUNCTUATION.test(s[i + 1]!)) { text += s[i + 1]; i += 2; continue; }
+    if (ch === '\\' && i + 1 < end && (PUNCTUATION.test(s[i + 1]!) || (tight && s[i + 1] !== '\n' && /\s/.test(s[i + 1]!)))) { text += s[i + 1]; i += 2; continue; }
     if (rich && (ch === '~' || ch === '^')) {
       const close = tightSpan(s, i, end, ch);
       if (close > 0) {
         flush();
-        const children = markdownInline(s, i + 1, close, rich, depth + 1);
+        const children = markdownInline(s, i + 1, close, rich, depth + 1, true);
         items.push({ node: nested({ type: ch === '~' ? 'sub' : 'sup', children }, children, rich, s, i) });
         i = close + 1;
         continue;
@@ -458,7 +461,7 @@ export function markdownInline(s: string, start: number, end: number, rich = fal
     if (ch === '[' || image) {
       const link = bracketLink(s, image ? i + 1 : i, end, scan);
       if (link) {
-        const label = markdownInline(s, link.label[0], link.label[1], rich, depth + 1);
+        const label = markdownInline(s, link.label[0], link.label[1], rich, depth + 1, tight);
         if (!hasText(label)) fail('A link needs a visible label between the brackets.', s, i);
         flush();
         items.push({ node: nested(linkNode(link.url, image, label, s, i, rich), label, rich, s, i) });
@@ -469,7 +472,7 @@ export function markdownInline(s: string, start: number, end: number, rich = fal
       const named = rich && !image ? bracketAnchor(s, i, end, scan) : null;
       if (named) {
         flush();
-        const children = markdownInline(s, named.label[0], named.label[1], rich, depth + 1);
+        const children = markdownInline(s, named.label[0], named.label[1], rich, depth + 1, tight);
         items.push({ node: nested({ type: 'anchor', attrs: { name: named.name }, children }, children, rich, s, i) });
         i = named.next;
         continue;
