@@ -242,6 +242,8 @@ describe('a rich message with files', () => {
     const narrow = await prepare({ rich: { blocks: [{ type: 'map', lat: 1, lon: 2, width: 640, height: 320 }] } });
     expect(narrow.text).toContain('Note: Map 1: Telegram draws a map at least 800 pixels wide and at most 800 high, so it shows this one at 800x400, not 640x320.');
     expect((await confirm(narrow)).structured).toMatchObject({ state: 'verified', differences: [] });
+    const tall = await prepare({ rich: { blocks: [{ type: 'map', lat: 1, lon: 2, width: 2000, height: 1000 }] } });
+    expect(tall.text).toContain('Note: Map 1: Telegram draws a map at least 800 pixels wide and at most 800 high, so it shows this one at 2000x800, not 2000x1000.');
   });
 
   it('uploads a file that stands in several places once, and names that one photo in each of its blocks', async () => {
@@ -259,6 +261,13 @@ describe('a rich message with files', () => {
     expect(rich.photos).toHaveLength(1);
     expect((rich.blocks[0] as Api.PageBlockPhoto).photoId.toString()).toBe('9000');
     expect(((rich.blocks[1] as Api.PageBlockCollage).items[0] as Api.PageBlockPhoto).photoId.toString()).toBe('9000');
+    // The same file shown as a photo and as a file is two files of the message, each uploaded once.
+    const twice = await prepare({ rich: { blocks: [{ type: 'media', media: file }, { type: 'media', media: file, as: 'document' }, { type: 'media', media: file, as: 'photo' }] } });
+    expect(twice.text).toMatch(/Files: 3, in the order of the message; 2 to upload, .*\n1\. photo, .*\n2\. document, .*\n3\. the same file as 1\n/);
+    const both = await confirm(twice);
+    expect(both.structured).toMatchObject({ state: 'verified', differences: [] });
+    expect(callsOf('messages.UploadMedia')).toHaveLength(3);
+    expect([sent().richMessage.photos?.length, sent().richMessage.documents?.length]).toEqual([1, 1]);
     // A reader counts its places, as file=N of tg_get_media does.
     gw.tg.on('messages.GetHistory', () => ({ messages: [...posts.values()].reverse(), chats: [channel()], users: [] }));
     expect((await agent.call('tg_read_history', { chat: '@fixture_channel', limit: 1 })).text).toContain('| [rich, 2 blocks, 2 media] |');
@@ -319,6 +328,13 @@ describe('a rich message with files', () => {
       .toContain(`File 2 of the message (${song}): A slideshow shows photos, videos and GIFs; this file is an audio file. Put it after the slideshow as a block of its own.`);
   });
 
+  it('says when a file does not state its length, with advice a rich message can follow', async () => {
+    const odd = await stage(Buffer.concat([Buffer.from('OggS'), Buffer.alloc(60)]), 'odd.ogg');
+    const reply = await prepare({ kind: 'rich' }, `![x](${odd})`);
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain(`Note: File 1 of the message (${odd}): The file does not state its length, so players show 0:00. To show it, stage a file that states it.`);
+  });
+
   it('is one request for the same files staged again', async () => {
     const bytes = Buffer.concat([png(1200, 800), randomBytes(600)]);
     const first = await stage(bytes, 'chart.png');
@@ -346,6 +362,7 @@ describe('the files of a rich message a reader asks for', () => {
 
     const read = await agent.call('tg_get_message', { chat: '@fixture_channel', id });
     expect(read.text).toContain('tg_get_media downloads the files of this rich message; file=N takes the one numbered N.');
+    const histories = callsOf('messages.GetHistory').length;
     const thumbs = await agent.call('tg_get_media', { chat: '@fixture_channel', id });
     expect(thumbs.isError, thumbs.text).toBe(false);
     expect(thumbs.text).toContain(`Media of message #${id} in @fixture_channel: 2 file(s) of the 3 its rich message shows`);
@@ -357,8 +374,12 @@ describe('the files of a rich message a reader asks for', () => {
     expect(inline.images).toBe(2);
     expect(downloadMedia).toHaveBeenCalledTimes(2);
 
+    // One file is read by its message alone, not by the album around it.
+    const afterAll = callsOf('messages.GetHistory').length;
+    expect(afterAll).toBeGreaterThan(histories);
     const full = await agent.call('tg_get_media', { chat: '@fixture_channel', id, file: 3, size: 'full' });
     expect(full.isError, full.text).toBe(false);
+    expect(callsOf('messages.GetHistory')).toHaveLength(afterAll);
     expect(full.text).toContain(`Media of message #${id} in @fixture_channel: 1 file(s)\n#${id} file 3 | audio | full | 4 B | `);
     expect(full.text).toMatch(new RegExp(`${id}-\\d+-3-full\\.mp3`));
     expect(downloadMedia.mock.calls[2]![0]).toBeInstanceOf(Api.Document);

@@ -729,9 +729,10 @@ describe('files of a rich message', () => {
     // A video block is a GIF when it plays by itself in a loop, whatever file it holds: a GIF that does not is shown as a video.
     // An audio block without its document is music.
     const bare = readRich(new Api.RichMessage({ blocks: [new Api.PageBlockVideo({ videoId: bigInt(1), autoplay: true, loop: true, caption: caption('') }),
-      new Api.PageBlockAudio({ audioId: bigInt(2), caption: caption('') }), new Api.PageBlockVideo({ videoId: bigInt(6), caption: caption('') })], photos: [],
+      new Api.PageBlockAudio({ audioId: bigInt(2), caption: caption('') }), new Api.PageBlockVideo({ videoId: bigInt(6), caption: caption('') }),
+      new Api.PageBlockVideo({ videoId: bigInt(6), autoplay: true, caption: caption('') })], photos: [],
     documents: [documentOf(6, [new Api.DocumentAttributeAnimated(), new Api.DocumentAttributeVideo({ w: 1, h: 1, duration: 1 })])] }))!;
-    expect(bare.doc.blocks.map(block => (block as { as: string }).as)).toEqual(['animation', 'audio', 'video']);
+    expect(bare.doc.blocks.map(block => (block as { as: string }).as)).toEqual(['animation', 'audio', 'video', 'video']);
     // The approved file is compared as what it was shown as and by the photo Telegram stored for it.
     const approved: RichDoc = { v: 1, rtl: false, autolink: true, blocks: [file('photo:5', words('Chart'), words('Bank (2026)'), { as: 'photo', spoiler: true })] };
     const one = (raw: Api.PageBlockPhoto) => readRich(new Api.RichMessage({ blocks: [raw], photos: [], documents: [] }))!.doc;
@@ -799,6 +800,7 @@ describe('collages, slideshows and maps of a rich message', () => {
       .toEqual([map({ lat: 90, lon: -180, zoom: 24, width: 9520, height: 476 }), map({ lat: 0, lon: 0, width: 5000, height: 5000 })]);
     expect(refused({ type: 'map', lat: 0, lon: 0, width: 5000, height: 5001 })).toBe('request_json.rich.blocks.0: width and height are 10000 pixels together at most.');
     expect(refused({ type: 'map', lat: 0, lon: 0, width: 2001, height: 100 })).toBe('request_json.rich.blocks.0: the longer side of a map is at most 20 times the shorter one.');
+    expect(refused({ type: 'map', lat: 0, lon: 0, width: 100, height: 2001 })).toBe('request_json.rich.blocks.0: the longer side of a map is at most 20 times the shorter one.');
     expect(refused({ type: 'map', lat: 0, lon: 0, zoom: 1.5 })).toBe('request_json.rich.blocks.0.zoom is a whole number from 0 to 24.');
     expect(refused({ type: 'map', lat: 0, lon: 0, w: 1 })).toBe('request_json.rich.blocks.0 has no key "w". Its keys: type, lat, lon, zoom, width, height, caption, credit.');
   });
@@ -849,6 +851,11 @@ describe('collages, slideshows and maps of a rich message', () => {
     expect([[640, 320], [600, 300], [100, 100], [300, 600], [2000, 1000], [5000, 250], [801, 399], [1000, 500]].map(([w, h]) => keptMapSize(w!, h!)))
       .toEqual([{ width: 800, height: 400 }, { width: 800, height: 400 }, { width: 800, height: 800 }, { width: 800, height: 800 }, { width: 2000, height: 800 },
         { width: 5000, height: 250 }, { width: 801, height: 399 }, { width: 1000, height: 500 }]);
+    // The height is rounded as Telegram rounds it (seen live: 700x333 at 800x381, 750x101 at 800x108).
+    expect([[700, 333], [750, 101], [600, 301]].map(([w, h]) => keptMapSize(w!, h!))).toEqual([{ width: 800, height: 381 }, { width: 800, height: 108 }, { width: 800, height: 401 }]);
+    // A map in the queue of scheduled messages comes back in the form it was sent.
+    expect(read([new Api.InputPageBlockMap({ geo: new Api.InputGeoPoint({ lat: 1.5, long: 2.5 }), zoom: 3, w: 900, h: 450, caption: caption('Queued') })]).blocks)
+      .toEqual([map({ lat: 1.5, lon: 2.5, zoom: 3, width: 900, height: 450, caption: words('Queued') })]);
     const small: RichDoc = { v: 1, rtl: false, autolink: true, blocks: [map({ width: 640, height: 320, caption: words('Office') })] };
     expect(richDifferences(small, delivered)).toEqual([]);
     expect(richDifferences({ ...small, blocks: [map({ width: 640, height: 330, caption: words('Office') })] }, delivered)).toEqual(['rich_content']);

@@ -842,29 +842,26 @@ const HEADINGS: Record<string, 1 | 2 | 3 | 4 | 5 | 6> = {
 };
 const MEDIA_BLOCKS: Record<string, string> = { PageBlockEmbed: 'embedded page', PageBlockEmbedPost: 'embedded post' };
 const GALLERY_BLOCKS: Record<string, GalleryLayout> = { PageBlockCollage: 'collage', PageBlockSlideshow: 'slideshow' };
-/** What each document of a rich message is, by its ID: Telegram names a document of a block by its ID only. */
-type DocumentKinds = ReadonlyMap<string, RichFileKind>;
+/**
+ * The documents of a rich message that are voice messages, by their IDs: Telegram names a document of a block by its ID only, and an audio
+ * block shows music or a voice message by the document it holds.
+ */
+type Voices = ReadonlySet<string>;
 
-/** What a document Telegram returned is, by its attributes: a GIF animation, a voice message, music, a video or a file. */
-function documentKind(raw: Raw): RichFileKind {
+function isVoice(raw: Raw): boolean {
   const attributes = (Array.isArray(raw.attributes) ? raw.attributes : []) as Raw[];
-  const named = (cls: string): Raw | undefined => attributes.find(attribute => attribute?.className === cls);
-  if (named('DocumentAttributeAnimated')) return 'animation';
-  const audio = named('DocumentAttributeAudio');
-  if (audio) return audio.voice === true ? 'voice' : 'audio';
-  return named('DocumentAttributeVideo') ? 'video' : 'document';
+  return attributes.some(attribute => attribute?.className === 'DocumentAttributeAudio' && attribute.voice === true);
 }
 
 /** A file block Telegram returned, named by the photo or document it shows. */
-function readFile(node: Raw, cls: string, kinds: DocumentKinds): Block {
+function readFile(node: Raw, cls: string, voices: Voices): Block {
   const caption = readCaption(node.caption);
   if (cls === 'PageBlockPhoto') return { t: 'file', media: `photo:${String(node.photoId ?? '')}`, as: 'photo', ...caption, spoiler: node.spoiler === true };
   const id = String((cls === 'PageBlockVideo' ? node.videoId : cls === 'PageBlockAudio' ? node.audioId : node.documentId) ?? '');
-  const kind = kinds.get(id);
   // A video block shows a video or, playing by itself in a loop, a GIF animation, whatever file it holds; an audio block music or a voice message.
   const as: RichFileKind = cls === 'PageBlockDocument' ? 'document'
     : cls === 'PageBlockVideo' ? (node.autoplay === true && node.loop === true ? 'animation' : 'video')
-      : kind === 'voice' ? 'voice' : 'audio';
+      : voices.has(id) ? 'voice' : 'audio';
   return { t: 'file', media: `document:${id}`, as, ...caption, spoiler: cls === 'PageBlockVideo' && node.spoiler === true };
 }
 const FILE_BLOCKS = new Set(['PageBlockPhoto', 'PageBlockVideo', 'PageBlockAudio', 'PageBlockDocument']);
@@ -879,29 +876,29 @@ function readCaption(raw: unknown): { caption: Inline[]; credit: Inline[] } {
  * An item Telegram returned with a text in place of blocks holds one paragraph: the same item as the gateway sends it, nested as
  * deep as its blocks would be.
  */
-function itemBlocks(item: Raw, depth: number, kinds: DocumentKinds): Block[] {
-  if (Array.isArray(item.blocks)) return readBlocks(item.blocks, depth, kinds);
-  return [readBlock({ className: 'PageBlockParagraph', text: item.text }, depth, kinds)];
+function itemBlocks(item: Raw, depth: number, voices: Voices): Block[] {
+  if (Array.isArray(item.blocks)) return readBlocks(item.blocks, depth, voices);
+  return [readBlock({ className: 'PageBlockParagraph', text: item.text }, depth, voices)];
 }
 
 /**
  * Blocks Telegram returned, as the gateway reads them. Unknown forms are kept as what they are, never dropped. `depth` counts the
  * quotes, lists and the like around them: blocks nested deeper than a message of the gateway can be are read as their plain words.
  */
-export function readBlocks(raw: unknown, depth = 0, kinds: DocumentKinds = new Map()): Block[] {
-  return (Array.isArray(raw) ? raw : []).map(block => readBlock(block, depth, kinds));
+export function readBlocks(raw: unknown, depth = 0, voices: Voices = new Set()): Block[] {
+  return (Array.isArray(raw) ? raw : []).map(block => readBlock(block, depth, voices));
 }
 
-function readBlock(raw: unknown, depth: number, kinds: DocumentKinds): Block {
+function readBlock(raw: unknown, depth: number, voices: Voices): Block {
   const node = (raw ?? {}) as Raw;
   const cls = node.className ?? 'unknown';
   if (depth >= MAX_BLOCK_NESTING) {
     const words = rawWords(node);
     return { t: 'other', what: 'blocks nested too deep', text: words === '' ? [] : [{ t: 'text', v: words }], blocks: [] };
   }
-  const inner = (list: unknown): Block[] => readBlocks(list, depth + 1, kinds);
+  const inner = (list: unknown): Block[] => readBlocks(list, depth + 1, voices);
   if (Object.hasOwn(HEADINGS, cls)) return { t: 'heading', level: HEADINGS[cls]!, text: readText(node.text) };
-  if (FILE_BLOCKS.has(cls)) return readFile(node, cls, kinds);
+  if (FILE_BLOCKS.has(cls)) return readFile(node, cls, voices);
   if (Object.hasOwn(GALLERY_BLOCKS, cls)) return { t: 'gallery', layout: GALLERY_BLOCKS[cls]!, items: inner(node.items), ...readCaption(node.caption) };
   if (cls === 'PageBlockMap' || cls === 'InputPageBlockMap') {
     const geo = (node.geo ?? {}) as Raw;
@@ -924,7 +921,7 @@ function readBlock(raw: unknown, depth: number, kinds: DocumentKinds): Block {
     case 'PageBlockAnchor': return { t: 'anchor', name: String(node.name ?? '') };
     case 'PageBlockMath': return { t: 'math', src: String(node.source ?? '') };
     case 'PageBlockList':
-      return { t: 'list', ordered: null, start: 1, items: (node.items as Raw[] ?? []).map(item => ({ blocks: itemBlocks(item, depth + 1, kinds), ...(item.checkbox ? { checked: item.checked === true } : {}) })) };
+      return { t: 'list', ordered: null, start: 1, items: (node.items as Raw[] ?? []).map(item => ({ blocks: itemBlocks(item, depth + 1, voices), ...(item.checkbox ? { checked: item.checked === true } : {}) })) };
     case 'PageBlockOrderedList': {
       const items = node.items as Raw[] ?? [];
       const typed = [node.type, ...items.map(item => item.type)].find(type => typeof type === 'string' && LIST_TYPES.has(type)) as ListType | undefined;
@@ -934,7 +931,7 @@ function readBlock(raw: unknown, depth: number, kinds: DocumentKinds): Block {
       return { t: 'list', ordered, start, items: items.map((item, index) => {
         // Telegram stores the number without its dot. A label that is not the number the item counts to is kept: it is what readers see.
         const label = typeof item.num === 'string' && ![listNumber(start + index, ordered), listLabel(start + index, ordered)].includes(item.num) ? { label: item.num } : {};
-        return { blocks: itemBlocks(item, depth + 1, kinds), ...(item.checkbox ? { checked: item.checked === true } : {}), ...label };
+        return { blocks: itemBlocks(item, depth + 1, voices), ...(item.checkbox ? { checked: item.checked === true } : {}), ...label };
       }) };
     }
     case 'PageBlockBlockquote': {
@@ -955,7 +952,7 @@ function readBlock(raw: unknown, depth: number, kinds: DocumentKinds): Block {
     case 'PageBlockButtonRow': return { t: 'buttons', labels: (node.buttons as Raw[] ?? []).map(button => readText(button.text)) };
     case 'PageBlockTitle': case 'PageBlockSubtitle': case 'PageBlockHeader': case 'PageBlockSubheader': case 'PageBlockKicker': case 'PageBlockThinking':
       return { t: 'other', what: cls.replace(/^PageBlock/, '').toLowerCase(), text: readText(node.text), blocks: [] };
-    case 'PageBlockCover': return { t: 'other', what: 'cover', text: [], blocks: [readBlock(node.cover, depth + 1, kinds)] };
+    case 'PageBlockCover': return { t: 'other', what: 'cover', text: [], blocks: [readBlock(node.cover, depth + 1, voices)] };
     default: return { t: 'other', what: cls.replace(/^PageBlock/, '').toLowerCase() || 'unknown', text: [], blocks: [] };
   }
 }
@@ -964,12 +961,12 @@ function readBlock(raw: unknown, depth: number, kinds: DocumentKinds): Block {
 export function readRich(raw: unknown): { doc: RichDoc; part: boolean } | null {
   const rich = raw as Raw | null | undefined;
   if (rich?.className !== 'RichMessage') return null;
-  const kinds = new Map<string, RichFileKind>();
+  const voices = new Set<string>();
   for (const document of Array.isArray(rich.documents) ? rich.documents as Raw[] : []) {
-    if (document?.className === 'Document') kinds.set(String(document.id ?? ''), documentKind(document));
+    if (document?.className === 'Document' && isVoice(document)) voices.add(String(document.id ?? ''));
   }
   return {
-    doc: { v: RICH_VERSION, rtl: rich.rtl === true, autolink: true, blocks: readBlocks(rich.blocks, 0, kinds) },
+    doc: { v: RICH_VERSION, rtl: rich.rtl === true, autolink: true, blocks: readBlocks(rich.blocks, 0, voices) },
     part: rich.part === true,
   };
 }
