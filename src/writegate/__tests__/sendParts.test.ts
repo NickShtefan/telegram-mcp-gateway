@@ -1155,6 +1155,21 @@ describe('resuming a request of several parts', () => {
     whole = rich(['Start.', 'Some other words to quote.']);
     posts.set(42, rich(['Start.'], true));
     expect((await resume(root)).text).toContain(`Error: EDIT_CONFLICT\nPart 2 of intent ${root}: Message 42, which the reply quotes, changed since the preview. The rest cannot be sent as approved: send it as a new request.`);
+    // Not returned whole, or not now: the refusal names the part, as the others do, and keeps the wait Telegram asked for.
+    gw.tg.on('messages.GetRichMessage', () => { throw new GatewayError('FLOOD_WAIT', 'Too many requests.', { telegramCode: 'FLOOD_WAIT_30', retryAfter: 30 }); });
+    const waiting = await resume(root);
+    expect(waiting.text).toContain(`Error: FLOOD_WAIT\nPart 2 of intent ${root}: Too many requests.`);
+    expect(waiting.text).toContain('retry_after: 30');
+    gw.tg.on('messages.GetRichMessage', () => ({ messages: [], chats: [], users: [] }));
+    expect((await resume(root)).text).toContain(`Error: UNAVAILABLE\nPart 2 of intent ${root}: Telegram did not return message 42 whole, so the quote cannot be checked against it`);
+    // The right to read taken back while the message is read: nothing of it is told, not even that it changed.
+    gw.tg.on('messages.GetRichMessage', () => {
+      gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: '-1000000000500', effect: 'deny' });
+      return { messages: [rich(['Start.', 'Other words.'])], chats: [], users: [] };
+    });
+    const denied = await resume(root);
+    expect(denied.text).toContain(`Error: ACCESS_DENIED\nPart 2 of intent ${root}: this profile can no longer read this chat, so it cannot quote from it.`);
+    expect(denied.text).not.toContain('changed since the preview');
     expect(sends()).toHaveLength(sent);
   });
 

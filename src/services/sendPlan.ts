@@ -1344,15 +1344,26 @@ export class SendPlans {
       const answer = (read!.raw as Array<QuoteSource & { className?: string; id?: number }>).find(item => item.className === 'Message' && item.id === part.reply_to);
       if (!answer) throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${part.reply_to}, which part ${from + index + 1} answers, is not in the chat any more. Send the rest as a new request without that answer.`);
       if (!part.quote) continue;
-      const message = wholes.get(part.reply_to) ?? await send.wholeSource(next.account, chat, answer, { expectedTelegramUserId: next.telegram_user_id });
-      wholes.set(part.reply_to, message);
+      const own = `Part ${from + index + 1} of intent ${intentId}: `;
+      let message = wholes.get(part.reply_to);
+      if (!message) {
+        try {
+          message = await send.wholeSource(next.account, chat, answer, { expectedTelegramUserId: next.telegram_user_id });
+        } catch (err) {
+          if (!isGatewayError(err)) throw err;
+          throw new GatewayError(err.code, own + err.message, { retryAfter: err.retryAfter, outcomeUnknown: err.outcomeUnknown, telegramCode: err.telegramCode, cause: err });
+        }
+        wholes.set(part.reply_to, message);
+      }
+      // The right to read may have been taken back while the message was read: nothing of it is used afterwards.
+      if (!send.canVerify(userId, next)) throw new GatewayError('ACCESS_DENIED', `${own}this profile can no longer read this chat, so it cannot quote from it.`);
       try {
         notes[index]!.push(...quoteNotes(message, part.reply_to, part.quote));
         quoted[index] = quotePlace(message, part.reply_to, part.quote);
       } catch (err) {
         // A rich message edited into one the quote cannot stand in is no longer the one the rest was approved against.
         if (!isGatewayError(err) || err.code !== 'INVALID_ARGUMENT') throw err;
-        throw new GatewayError('EDIT_CONFLICT', `Part ${from + index + 1} of intent ${intentId}: message ${part.reply_to}, which it quotes, changed since the preview. The rest cannot be sent as approved: send it as a new request.`);
+        throw new GatewayError('EDIT_CONFLICT', `${own}message ${part.reply_to}, which it quotes, changed since the preview. The rest cannot be sent as approved: send it as a new request.`);
       }
     }
     try { await send.preflight(userId, next, 'submit'); } catch (err) {

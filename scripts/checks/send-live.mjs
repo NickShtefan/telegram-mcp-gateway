@@ -1754,7 +1754,7 @@ try {
     const richQuoteIs = (reply, target, pieces, place) => reply?.className === 'InputReplyToMessage' && reply.replyToMsgId === target && reply.quoteText === undefined
       && reply.quoteEntities === undefined && reply.quoteOffset === place && firstDifference(pieces, reply.quoteRich ?? null, 'quote') === null
       && [reply.topMsgId, reply.replyToPeerId, reply.monoforumPeerId, reply.todoItemId, reply.pollOption].every(value => value === undefined);
-    const richQuoting = async (row, target, joined, quote, pieces, at = quote) => {
+    const richQuoting = async (row, target, joined, quote, pieces, at = quote, shows = null) => {
       receipt.stage = row;
       const place = joined.indexOf(at);
       if (place < 0) { failures.push(row + ': the harness does not find ' + JSON.stringify(at) + ' in its own texts of the post.'); return; }
@@ -1781,6 +1781,7 @@ try {
       expect(result.state === 'verified' && result.differences?.length === 0, row + ' was not verified: ' + JSON.stringify(result));
       expect(prepared.text.includes('reply to message ' + target + ' with a quote of it') && prepared.text.includes(' of the rich message in its Markdown')
         && prepared.text.includes(' quote ---\n'), row + ': the preview does not show the quote of the rich message.');
+      if (shows) expect(prepared.text.includes(shows), row + ': the preview does not show ' + JSON.stringify(shows) + '.');
       expect(header?.quote === true && (header.quoteOffset ?? 0) === place, row + ': the delivered reply does not carry the approved quote at its place: ' + JSON.stringify(result));
       expect(result.stored_differs === null, row + ': Telegram stored other pieces than the request carried: ' + JSON.stringify(result.stored_differs));
     };
@@ -1802,7 +1803,7 @@ try {
       // After a quote block without a credit: the empty credit is no text of a quote.
       await richQuoting('rich_quote_after_empty', full.message_id, joined, 'Big words', [p('Big words')]);
       // From a heading that ends in a space: the first piece keeps it, and the preview shows that piece as JSON.
-      await richQuoting('rich_quote_edges', full.message_id, joined, 'Changes\n\nFaster', ['Changes ', 'Faster'].map(p), 'Changes \nFaster');
+      await richQuoting('rich_quote_edges', full.message_id, joined, 'Changes\n\nFaster', ['Changes ', 'Faster'].map(p), 'Changes \nFaster', '::: json');
     }
     // After an empty table cell, which Telegram keeps as an empty text.
     if (exact?.message_id) {

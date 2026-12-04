@@ -11,7 +11,7 @@ import { GatewayError } from '../core/errors.js';
 import { sanitizeText } from '../policy/envelope.js';
 import { boundaries } from './postEntities.js';
 import { parseRichMarkdown } from './richMarkdown.js';
-import { canonicalText, DATE_FLAGS, MAX_BLOCK_NESTING, plainText, readText, stableJson, type Block, type Inline, type Wrap } from './richMessage.js';
+import { canonicalText, DATE_FLAGS, MAX_BLOCK_NESTING, plainText, readRich, readText, stableJson, type Block, type Inline, type Wrap } from './richMessage.js';
 import { MAX_INLINE_NESTING } from './sendMarkup.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
@@ -194,64 +194,148 @@ export function richQuoteDigest(rich: unknown): string {
   return createHash('sha256').update(stableJson({ rich: texts })).digest('hex');
 }
 
-/**
- * A text as the read tools show it, with the place of each of its characters, and its whitespace as one space each run: the Markdown
- * of a rich message shows blocks apart by empty lines, and the words of a quote may run across them.
- */
-function flattened(text: string): { clean: string; start: number[]; end: number[] } {
-  let clean = '';
-  const start: number[] = [];
-  const end: number[] = [];
-  let unit = 0;
-  let space = false;
-  for (const character of text) {
-    const kept = sanitizeText(character);
-    for (let index = 0; index < kept.length; index++) {
-      const at = unit + Math.min(index, character.length - 1);
-      if (/\s/.test(kept[index]!)) {
-        if (space) continue;
-        space = true;
-        clean += ' ';
-      } else {
-        space = false;
-        clean += kept[index];
-      }
-      start.push(at);
-      end.push(unit + character.length);
-    }
-    unit += character.length;
-  }
-  return { clean, start, end };
-}
+/** A run of words with the formatting a reading shows around them, and the text they belong to: -1 between texts. */
+interface Run { v: string; style: string; text: number }
 
 /**
- * The words of a quote written in the Markdown of a reading, as the texts of a quote hold them: each text on a line of its own, in the
- * order a quote counts them (the credit of a quote block after its words). null when it is no Markdown the gateway reads.
+ * Texts as the read tools show them, with the place of each of their characters, and their whitespace as one space each run: the
+ * Markdown of a rich message shows blocks apart by empty lines, and the words of a quote may run across them. Each character keeps
+ * the formatting it is shown with, the text it belongs to and whether it is the first that text shows.
  */
-function markdownWords(markdown: string): string | null {
-  let blocks: Block[];
-  try { blocks = parseRichMarkdown(markdown); } catch { return null; }
-  const out: string[] = [];
-  const text = (inline: Inline[]): void => { out.push(plainText(inline)); };
-  const walk = (list: Block[]): void => { for (const block of list) one(block); };
-  const one = (block: Block): void => {
+interface View { clean: string; start: number[]; end: number[]; style: string[]; text: number[]; first: boolean[] }
+
+function flattened(runs: Run[]): View {
+  const view: View = { clean: '', start: [], end: [], style: [], text: [], first: [] };
+  let unit = 0;
+  let space = false;
+  let last = -1;
+  for (const run of runs) {
+    for (const character of run.v) {
+      const kept = sanitizeText(character);
+      for (let index = 0; index < kept.length; index++) {
+        const visible = !/\s/.test(kept[index]!);
+        if (!visible && space) continue;
+        space = !visible;
+        view.clean += visible ? kept[index] : ' ';
+        view.style.push(visible ? run.style : '');
+        view.text.push(visible ? run.text : -1);
+        view.first.push(visible && run.text >= 0 && run.text !== last);
+        if (visible) last = run.text;
+        view.start.push(unit + Math.min(index, character.length - 1));
+        view.end.push(unit + character.length);
+      }
+      unit += character.length;
+    }
+  }
+  return view;
+}
+
+/** A view without the whitespace at its ends. */
+function trimmedView(view: View): View {
+  const from = view.clean.length - view.clean.trimStart().length;
+  const to = view.clean.trimEnd().length;
+  return { clean: view.clean.slice(from, to), start: view.start.slice(from, to), end: view.end.slice(from, to), style: view.style.slice(from, to),
+    text: view.text.slice(from, to), first: view.first.slice(from, to) };
+}
+
+/** A text of blocks: where it stands, such as an item of a numbered list or a cell of a table, and its words. */
+interface Placed { shape: string; text: Inline[]; code: boolean }
+
+/**
+ * The texts of blocks in the order a quote counts them, each with where it stands: the same walk for a message as a reading shows it
+ * and for the Markdown a request copied from that reading.
+ */
+function placedTexts(blocks: Block[]): Placed[] {
+  const out: Placed[] = [];
+  const text = (shape: string, inline: Inline[]): void => { out.push({ shape, text: inline, code: false }); };
+  const walk = (list: Block[], at: string): void => { for (const block of list) one(block, at); };
+  const one = (block: Block, at: string): void => {
     switch (block.t) {
-      case 'heading': case 'paragraph': case 'footer': text(block.text); return;
-      case 'code': out.push(block.text); return;
-      case 'math': out.push(block.src); return;
-      case 'list': for (const item of block.items) walk(item.blocks); return;
-      case 'quote': walk(block.blocks); text(block.credit); return;
-      case 'pullquote': text(block.text); text(block.credit); return;
-      case 'details': text(block.title); walk(block.blocks); return;
-      case 'table': text(block.caption); for (const row of block.rows) for (const cell of row) text(cell.text ?? []); return;
-      case 'file': case 'map': case 'media': text(block.caption); text(block.credit); return;
-      case 'gallery': walk(block.items); text(block.caption); text(block.credit); return;
-      case 'other': text(block.text); walk(block.blocks); return;
+      case 'heading': text(`${at}h${block.level}`, block.text); return;
+      case 'paragraph': case 'footer': text(at + block.t, block.text); return;
+      case 'code': out.push({ shape: `${at}code`, text: [{ t: 'text', v: block.text }], code: true }); return;
+      case 'math': text(`${at}math`, [{ t: 'math', src: block.src }]); return;
+      case 'list':
+        block.items.forEach((item, index) => {
+          const marker = block.ordered ? `${block.ordered} ${item.label ?? block.start + index}` : '-';
+          walk(item.blocks, `${at}item ${marker}${item.checked === undefined ? '' : item.checked ? ' [x]' : ' [ ]'}/`);
+        });
+        return;
+      case 'quote': walk(block.blocks, `${at}quote/`); text(`${at}quote credit`, block.credit); return;
+      case 'pullquote': text(`${at}pullquote`, block.text); text(`${at}pullquote credit`, block.credit); return;
+      case 'details': text(`${at}details title`, block.title); walk(block.blocks, `${at}details/`); return;
+      case 'table': text(`${at}table caption`, block.caption); for (const row of block.rows) for (const cell of row) text(`${at}cell`, cell.text ?? []); return;
+      case 'file': case 'map': text(`${at}caption`, block.caption); text(`${at}credit`, block.credit); return;
+      case 'media': walk(block.items ?? [], `${at}${block.what}/`); text(`${at}caption`, block.caption); text(`${at}credit`, block.credit); return;
+      case 'gallery': walk(block.items, `${at}${block.layout}/`); text(`${at}caption`, block.caption); text(`${at}credit`, block.credit); return;
+      case 'other': text(`${at}${block.what}`, block.text); walk(block.blocks, `${at}${block.what}/`); return;
       default: return;
     }
   };
-  walk(blocks);
-  return out.join('\n');
+  walk(blocks, '');
+  return out;
+}
+
+/** The formatting a piece of a text gives its words, as a reading shows it. */
+function styleOf(piece: Exclude<Inline, { t: 'text' } | { t: 'auto' }>): string {
+  switch (piece.t) {
+    case 'link': return `link ${piece.url}`;
+    case 'email': return `email ${piece.email}`;
+    case 'phone': return `phone ${piece.phone}`;
+    case 'user': return `user ${piece.id}`;
+    case 'emoji': return `emoji ${piece.id}`;
+    case 'date': return `date ${piece.date} ${[...piece.flags].sort().join(' ')}`;
+    case 'anchor': return `anchor ${piece.name}`;
+    case 'other': return piece.what;
+    default: return piece.t;
+  }
+}
+
+/** The words of a text in runs, each with the formatting around it. */
+function styledRuns(text: Inline[], styles: string[], index: number, out: Run[]): Run[] {
+  // A list of styles, written so that no address it holds is taken for two styles; no style at all is written as nothing.
+  const style = (more: string[]): string => (more.length ? JSON.stringify([...new Set(more)].sort()) : '');
+  for (const piece of text) {
+    switch (piece.t) {
+      case 'text': out.push({ v: piece.v, style: style(styles), text: index }); break;
+      // What Telegram found in the words by itself is shown as the words.
+      case 'auto': styledRuns(piece.c, styles, index, out); break;
+      case 'math': out.push({ v: piece.src, style: style([...styles, 'math']), text: index }); break;
+      case 'emoji': out.push({ v: piece.alt, style: style([...styles, styleOf(piece)]), text: index }); break;
+      default: styledRuns(piece.c, [...styles, styleOf(piece)], index, out);
+    }
+  }
+  return out;
+}
+
+/** Texts as runs of words, a line break between them. */
+function textRuns(texts: Placed[]): Run[] {
+  return texts.flatMap((item, index) => [...(index > 0 ? [{ v: '\n', style: '', text: -1 }] : []),
+    ...(item.code ? [{ v: plainText(item.text), style: 'code block', text: index }] : styledRuns(item.text, [], index, []))]);
+}
+
+/** A text without words is no place of a quote. */
+function worded(texts: Placed[]): Placed[] {
+  return texts.filter(item => plainText(item.text) !== '');
+}
+
+/**
+ * The texts of a message as a reading shows them, in the texts a quote counts: null when the two do not walk the same texts, as for a
+ * block a reading shows another way.
+ */
+function shownTexts(rich: unknown, texts: Array<{ words: string }>): Placed[] | null {
+  const read = readRich(rich);
+  const shown = read ? worded(placedTexts(read.doc.blocks)) : [];
+  if (shown.length !== texts.length) return null;
+  return shown.every((item, index) => textRuns([item]).map(run => run.v).join('') === texts[index]!.words) ? shown : null;
+}
+
+/** The quote a request wrote, read as the Markdown of a reading: null when it is none the gateway reads. */
+function markdownView(markdown: string): { view: View; shapes: string[] } | null {
+  let blocks: Block[];
+  try { blocks = parseRichMarkdown(markdown); } catch { return null; }
+  const texts = worded(placedTexts(blocks));
+  return { view: trimmedView(flattened(textRuns(texts))), shapes: texts.map(item => item.shape) };
 }
 
 /** Every place a text stands in another, also where two places overlap. */
@@ -282,41 +366,93 @@ export function locateRichQuote(rich: unknown, id: number, wanted: string, occur
   const text = texts.map(item => item.words).join('\n');
   const trimmed = wanted.trim();
   const notes = trimmed === wanted ? [] : ['Whitespace at the start or end of the quote was dropped.'];
-  const view = flattened(text);
-  const words = (value: string): string => sanitizeText(value).replace(/\s+/g, ' ').trim();
-  let part = words(trimmed);
+  const shown = shownTexts(rich, texts);
+  const view = flattened(shown ? textRuns(shown) : [{ v: text, style: '', text: -1 }]);
+  let part = sanitizeText(trimmed).replace(/\s+/g, ' ').trim();
   if (part === '') invalid('request_json.quote is the words to quote, not blank space.');
-  let found = places(view.clean, part);
-  // Words copied from the Markdown a reading shows may keep its escapes: a backslash before a marker is no part of the message.
-  if (found.length === 0 && /\\[!-/:-@[-`{-~]/.test(part)) {
-    const plain = part.replace(/\\([!-/:-@[-`{-~])/g, '$1');
-    if (places(view.clean, plain).length > 0) { part = plain; found = places(view.clean, plain); }
-  }
-  // Words copied with the markup of the reading: the words that Markdown says are looked for.
-  if (found.length === 0) {
-    const written = markdownWords(trimmed);
-    const plain = written === null ? '' : words(written);
-    if (plain !== '' && plain !== part && places(view.clean, plain).length > 0) {
-      part = plain;
-      found = places(view.clean, plain);
-      notes.push('The quote was read as the Markdown of the message: its markers are no part of the quoted words.');
-    }
-  }
-  if (found.length === 0) {
-    // The reading shows a rich message in Markdown, whose markers are no part of its texts.
-    invalid(`The quote is not a part of the texts of message ${id}. ${view.clean.toLowerCase().includes(part.toLowerCase()) ? 'It differs from the text in upper and lower case.'
-      : 'Quote its words without the Markdown tg_get_message shows them in: no style markers (such as ** _ ~ ^ == ||), link targets, list markers, heading marks, table bars or labels in brackets, and a formula as its source.'}`);
-  }
   const whole = boundaries(text);
-  const candidates = found.map(place => {
-    let end = view.end[place + part.length - 1]!;
+  const placesOf = (found: number[], length: number): Array<{ offset: number; end: number }> => found.map(place => {
+    let end = view.end[place + length - 1]!;
     // A character the reader does not see, such as a joiner after the last letter, belongs to the letter before it.
     while (end < text.length && !whole.has(end) && sanitizeText(String.fromCodePoint(text.codePointAt(end)!)) === '') end += String.fromCodePoint(text.codePointAt(end)!).length;
     return { offset: view.start[place]!, end };
   })
     // An emoji or a letter with its marks is one character to a reader: a place inside one is no place for a quote.
     .filter(place => whole.has(place.offset) && whole.has(place.end));
-  if (candidates.length === 0) invalid(`The quote splits a character of message ${id}, such as an emoji made of several parts. Quote whole characters.`);
+  const literal = places(view.clean, part);
+  const written = placesOf(literal, part.length);
+  // Words copied with the Markdown of a reading stand where the reading shows them so: the same words, with at least the formatting
+  // the Markdown states (a style it leaves out may stand there), and a text the Markdown places (as a heading, an item of a list or a
+  // cell of a table) starting a text of the message placed the same way.
+  const markdown = shown ? markdownView(trimmed) : null;
+  const read = markdown && markdown.view.clean !== part ? markdown.view : null;
+  const near = read && read.clean !== '' ? places(view.clean, read.clean) : [];
+  // The formatting of each character as one code, so that a place is compared at once where it is formatted the same. A message holds
+  // far fewer than 65,536 characters, and so formattings.
+  const styles: string[] = [];
+  const codes = new Map<string, string>();
+  const coded = (list: string[]): string => list.map(style => {
+    if (!codes.has(style)) { codes.set(style, String.fromCharCode(styles.length)); styles.push(style); }
+    return codes.get(style)!;
+  }).join('');
+  const viewStyles = near.length > 0 ? coded(view.style) : '';
+  const readStyles = near.length > 0 ? coded(read!.style) : '';
+  const placed = near.length > 0 ? read!.first.flatMap((first, index) => (first && markdown!.shapes[read!.text[index]!] !== 'paragraph' ? [index] : [])) : [];
+  // The formatting the copy states, in runs of one formatting each: whitespace between words does not end a run.
+  const runs: Array<{ code: number; from: number; to: number }> = [];
+  for (let index = 0; near.length > 0 && index < read!.clean.length; index++) {
+    const last = runs.at(-1);
+    if (read!.clean[index] === ' ') { if (last?.to === index) last.to++; continue; }
+    const code = readStyles.charCodeAt(index);
+    if (read!.style[index] === '') continue;
+    if (last?.code === code && last.to === index) last.to++;
+    else runs.push({ code, from: index, to: index + 1 });
+  }
+  // For each formatting stated, how many characters of the message before each place do not carry it.
+  const missing = new Map<number, Int32Array>();
+  const lacking = (code: number): Int32Array => {
+    let counts = missing.get(code);
+    if (!counts) {
+      const wanted = JSON.parse(styles[code]!) as string[];
+      const known = new Map<number, boolean>();
+      counts = new Int32Array(view.clean.length + 1);
+      for (let index = 0; index < view.clean.length; index++) {
+        const held = viewStyles.charCodeAt(index);
+        if (!known.has(held)) {
+          const own = new Set<string>(styles[held] ? JSON.parse(styles[held]) as string[] : []);
+          known.set(held, wanted.every(style => own.has(style)));
+        }
+        counts[index + 1] = counts[index]! + (view.clean[index] !== ' ' && !known.get(held) ? 1 : 0);
+      }
+      missing.set(code, counts);
+    }
+    return counts;
+  };
+  const fits = (place: number): boolean => styles.length <= 0x10000 && placed.every(index => {
+    const shape = markdown!.shapes[read!.text[index]!]!;
+    const own = shown![view.text[place + index]!]?.shape ?? '';
+    return view.first[place + index] && (own === shape || own.endsWith(`/${shape}`));
+  }) && (viewStyles.startsWith(readStyles, place) || runs.every(run => {
+    const counts = lacking(run.code);
+    return counts[place + run.to] === counts[place + run.from];
+  }));
+  const shownSo = placesOf(near.filter(fits), read?.clean.length ?? 0);
+  if (written.length > 0 && shownSo.length > 0) {
+    invalid(`The quote reads two ways in message ${id}: as its characters and as the Markdown tg_get_message shows, which stand in other places. Copy its Markdown exactly as tg_get_message shows it, escapes, code marks and fences included, or write only its words and pick the place with "quote_occurrence".`);
+  }
+  if (written.length === 0 && shownSo.length > 0) {
+    part = read!.clean;
+    notes.push('The quote was read as the Markdown tg_get_message shows: its markers are no part of the quoted words.');
+  }
+  const candidates = written.length > 0 ? written : shownSo;
+  if (candidates.length === 0) {
+    if (literal.length > 0 || near.some(fits)) invalid(`The quote splits a character of message ${id}, such as an emoji made of several parts. Quote whole characters.`);
+    const lower = view.clean.toLowerCase();
+    // The reading shows a rich message in Markdown, whose markers are no part of its texts.
+    invalid(`The quote is not a part of the texts of message ${id}. ${[part, read?.clean ?? ''].some(value => value !== '' && lower.includes(value.toLowerCase())) && near.length === 0 ? 'It differs from the text in upper and lower case.'
+      : near.length > 0 ? 'Its words stand there, but tg_get_message shows them with other formatting or in another block: quote the words alone, without Markdown.'
+        : 'Quote its words without the Markdown tg_get_message shows them in: no style markers (such as ** _ ~ ^ == ||), link targets, list markers, heading marks, table bars or labels in brackets, and a formula as its source.'}`);
+  }
   if (occurrence === undefined && candidates.length > 1) {
     invalid(`The quote stands ${candidates.length} times in message ${id}. Add "quote_occurrence" (1 to ${candidates.length}) to pick one, or quote more words.`);
   }

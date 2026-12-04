@@ -517,7 +517,7 @@ describe('a quote of a rich message', () => {
     expect(await refusal('x', { reply_to: RICH_ID, quote: 'Slower **sync**' })).toContain('Quote its words without the Markdown');
     // Words copied from the reading with its markers are found by what that Markdown says.
     const copied = await prepare('x', { reply_to: RICH_ID, quote: 'Faster **sync**' });
-    expect(copied.text).toContain('Note: Quote: The quote was read as the Markdown of the message: its markers are no part of the quoted words.');
+    expect(copied.text).toContain('Note: Quote: The quote was read as the Markdown tg_get_message shows: its markers are no part of the quoted words.');
     expect(block(copied.text)).toContain('--- MARK quote ---\nFaster **sync**\n');
     expect(block((await prepare('x', { reply_to: RICH_ID, quote: '- one\n- two' })).text)).toContain('--- MARK quote ---\none\n\ntwo\n');
     quoteMax = 5;
@@ -545,14 +545,17 @@ describe('a quote of a rich message', () => {
     post(72, '', [], { richMessage: richOf(tail.slice(0, 2), true) });
     // At preparation: the words may stand after the start, so not finding them there says nothing.
     const early = await prepare('Yes.', { reply_to: 72, quote: 'Faster sync' });
-    expect(early.text).toContain('Error: UNAVAILABLE\nTelegram returned only the start of message 72 and not the whole of it, so the quote cannot be checked against it. Try again later.');
+    expect(early.text).toContain('Error: UNAVAILABLE\nTelegram did not return message 72 whole, so the quote cannot be checked against it: the message may have been edited or deleted meanwhile. Try again.');
+    // Returned as its start again: the quote is not looked for in it either.
+    whole.set(72, posts.get(72)!);
+    expect((await prepare('Yes.', { reply_to: 72, quote: 'Faster sync' })).text).toContain('Error: UNAVAILABLE\nTelegram returned only the start of message 72 and not the whole of it, so the quote cannot be checked against it. Try again later.');
     // At confirmation: the message did not change, Telegram did not return it.
     whole.set(72, new Api.Message({ id: 72, peerId: channelPeer(), date: 1, message: '', post: true, richMessage: richOf(tail) } as ConstructorParameters<typeof Api.Message>[0]));
     const reply = await prepare('Yes.', { reply_to: 72, quote: 'last words' });
     expect(reply.isError, reply.text).toBe(false);
     whole.delete(72);
     const done = await confirm(reply);
-    expect(done.text).toContain('Error: UNAVAILABLE\nNothing was sent: Telegram returned only the start of message 72');
+    expect(done.text).toContain('Error: UNAVAILABLE\nNothing was sent: Telegram did not return message 72 whole');
     expect(done.text).not.toContain('changed since the preview');
     expect(sends()).toHaveLength(0);
   });
