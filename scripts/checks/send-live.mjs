@@ -40,7 +40,7 @@ const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audi
 /** Rows of a section that can also run on their own. */
 const PART_ROWS = ['parts_resume'];
 /** Rows of the rich section, each of which can also run on its own. */
-const RICH_ROWS = ['rich_markdown', 'rich_json', 'rich_rtl', 'rich_long', 'rich_group'];
+const RICH_ROWS = ['rich_markdown', 'rich_json', 'rich_rtl', 'rich_long', 'rich_group', 'rich_files', 'rich_gallery'];
 const selected = only === '' ? SECTIONS : only.split(',');
 /** Whether a section runs, or one named row of it. */
 const section = (name, row) => selected.includes(name) || (row !== undefined && selected.includes(row));
@@ -51,7 +51,7 @@ const accountId = 'devwip_test';
 /** The Premium test account the owner logged in to this profile; it owns the discussion group and speaks there as the channel or as the group. */
 const premiumId = 'devwip_premium';
 const userId = 'live_owner';
-const scenario = 'send-text-media-album-special-parts-forward-sendas-routes-checklist-direct-rich-v19';
+const scenario = 'send-text-media-album-special-parts-forward-sendas-routes-checklist-direct-rich-v20';
 const consent = { policy: 'devwip-channel-tests-v3', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 // A run that only reads the limits keeps the record of the last run that published.
 const receiptPath = join(state, only === 'limits' ? 'send-limits.json' : 'send-result.json');
@@ -203,6 +203,8 @@ try {
   let permitted = null;
   /** The photos and documents Telegram stored without a message since the open step began, in the order they were stored. */
   let storedIds = [];
+  /** The same, as a request names them: a stored photo or document with its access hash and file reference. */
+  let storedHeld = [];
   let sentIds = [];
   /** Called once a write of the open step has its reply: a row stops its own request there, as the owner can. */
   let afterWrite = null;
@@ -277,14 +279,20 @@ try {
     }
     // What Telegram stored for a file of the open step: the send request has to name exactly these, each in its place.
     return request.className !== 'messages.UploadMedia' ? answer
-      : answer.then(media => { storedIds.push(String(media?.photo?.id ?? media?.document?.id ?? '')); return media; });
+      : answer.then(media => {
+        storedIds.push(String(media?.photo?.id ?? media?.document?.id ?? ''));
+        const kept = media?.photo ?? media?.document;
+        storedHeld.push(kept ? new (media.photo ? Api.InputPhoto : Api.InputDocument)({ id: kept.id, accessHash: kept.accessHash, fileReference: kept.fileReference }) : null);
+        return media;
+      });
   };
   // `upload` allows the parts of a file while the step is open; 'stored' also allows a file to be stored without a message, as the files of a poll are.
-  const permit = (method, accept, upload = false) => { check(!permitted, 'A previous write step is still open.'); storedIds = []; sentIds = []; permitted = { method, accept, upload: upload !== false, stores: upload === 'stored' || method === 'messages.SendMultiMedia' }; };
+  const permit = (method, accept, upload = false) => { check(!permitted, 'A previous write step is still open.'); storedIds = []; storedHeld = []; sentIds = []; permitted = { method, accept, upload: upload !== false, stores: upload === 'stored' || method === 'messages.SendMultiMedia' }; };
   /** The writes of a plan of several parts, in order: each is open only after the one before it was made. Every file is uploaded and stored while the first is open, and none after it. */
   const permitSeries = steps => {
     check(!permitted, 'A previous write step is still open.');
     storedIds = [];
+    storedHeld = [];
     sentIds = [];
     permitted = steps.reduceRight((then, step, index) => ({ ...step, upload: index === 0, stores: index === 0, then }), null);
   };
@@ -557,8 +565,8 @@ try {
   // Media rows: generated files, each staged, previewed with its digest, uploaded after the approval and read back.
   const { assets } = services.writeGate;
   const stagedAssets = [];
-  const stage = async (name, bytes, type) => {
-    const id = (await assets.begin(userId, accountId, { filename: name, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') })).record.id;
+  const stage = async (name, bytes, type, account = accountId) => {
+    const id = (await assets.begin(userId, account, { filename: name, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') })).record.id;
     for (let offset = 0; offset < bytes.length; offset += assets.policy.chunkBytes) await assets.append(userId, id, offset, bytes.subarray(offset, offset + assets.policy.chunkBytes));
     const view = await assets.finalize(userId, id);
     check(view.record.sniffed?.type === type, name + ' was recognized as ' + view.record.sniffed?.type + ', not as ' + type + '.');
@@ -1545,7 +1553,7 @@ try {
    * Prepare a rich message of the Premium account, check its preview, confirm it under the standing consent, then read it back: the
    * blocks Telegram stored, what tg_get_message shows of them, and whatever Telegram added to the message besides its blocks.
    */
-  const richRow = async (row, where, content, request, expected, accept, shows, reads) => {
+  const richRow = async (row, where, content, request, expected, accept, shows, reads, files = []) => {
     if (!section('rich', row)) return null;
     receipt.stage = row;
     await room(premiumId);
@@ -1570,16 +1578,24 @@ try {
     // The message the request must carry: what was written, compiled apart from the run by the build under test. The harness mentions nobody by ID.
     const options = request.rich ?? {};
     const written = richDocument({ ...(content === null ? { blocks: options.blocks } : { markdown: content }), rtl: options.direction === 'rtl', autolink: options.automatic_detection !== false });
-    const wanted = inputRichMessage(written, id => { throw new Error('The harness mentions nobody by ID, not ' + id + '.'); });
+    const nobody = id => { throw new Error('The harness mentions nobody by ID, not ' + id + '.'); };
+    // A message with files names the photos and documents Telegram stored for them during this step, each as it is shown.
+    const wantedOf = () => inputRichMessage(written, nobody, files.map((as, index) => ({ as, held: storedHeld[index] })));
     let carried = null;
     permit('messages.SendMessage', r => {
-      const exact = r.message === '' && r.entities === undefined && r.noWebpage === undefined && r.media === undefined && r.richMessage?.className === 'InputRichMessage'
+      const wanted = files.length === storedHeld.length && storedHeld.every(Boolean) ? wantedOf() : null;
+      const exact = wanted !== null && r.message === '' && r.entities === undefined && r.noWebpage === undefined && r.media === undefined && r.richMessage?.className === 'InputRichMessage'
         && r.silent === true && r.scheduleDate === undefined && r.replyTo === undefined && r.sendAs === undefined && channelOf(r.peer) === target
         && firstDifference(wanted, r.richMessage, 'request') === null && JSON.stringify(kinds(r.richMessage.blocks)) === JSON.stringify(expected) && accept(r.richMessage);
       if (exact) carried = r.richMessage;
       return exact;
-    });
-    const done = await call('tg_confirm', { approval_id: approval });
+    }, files.length ? 'stored' : false);
+    let done = await call('tg_confirm', { approval_id: approval });
+    // A message with files may still be uploading them when the confirmation answers: the upload permit stays open until the request settles.
+    for (const until = Date.now() + 180_000; !done.error && done.data.state === 'executing' && Date.now() < until;) {
+      await new Promise(resolve => setTimeout(resolve, 2_000));
+      done = await call('tg_send', { op: 'status', account: premiumId, request_json: JSON.stringify({ intent_id: prepared.data.intent_id }) });
+    }
     permitted = null;
     unlinkSync(journalPath);
     const id = done.data.message_id ?? null;
@@ -1595,7 +1611,9 @@ try {
     Object.assign(result, { part: message?.richMessage?.part === true, text_besides: message?.message ?? null, entities: shape(message?.entities), media: message?.media?.className ?? null,
       top: kinds(whole?.blocks), rtl: whole?.rtl === true, stored_differs: carried && whole ? firstDifference(carried.blocks, whole.blocks) : 'unread', shown_chars: shown.text.length });
     save(receiptPath, receipt);
-    expect(whole !== null && JSON.stringify(result.top) === JSON.stringify(expected), row + ': Telegram does not hold the blocks of the request: ' + JSON.stringify(result.top));
+    // Telegram keeps a map that was sent with a point as a map of its own.
+    const kept = expected.map(kind => (kind === 'InputPageBlockMap' ? 'Map' : kind));
+    expect(whole !== null && JSON.stringify(result.top) === JSON.stringify(kept), row + ': Telegram does not hold the blocks of the request: ' + JSON.stringify(result.top));
     expect(!shown.error && reads.every(text => shown.text.includes(text)), row + ': tg_get_message does not show the message whole: ' + shown.text.slice(0, 600));
     return result;
   };
@@ -1632,6 +1650,47 @@ try {
   await richRow('rich_long', 'channel', long, { kind: 'rich' }, ['Heading1', ...Array(40).fill('Paragraph'), 'List'], rich => rich.blocks[41].items.length === 200, ['- item 200'], [marker, '- item 200']);
 
   await richRow('rich_group', 'group', '## In the group ' + marker + '\n\n- one\n- two', { kind: 'rich' }, ['Heading2', 'List'], () => true, [], [marker, '- two']);
+
+  // Files inside a rich message: each kind as Telegram shows it, uploaded and stored after the approval, then named by the stored photo or document.
+  const richAssets = [];
+  const richStage = async (name, bytes, type) => { const id = await stage('pr-live-' + marker + '-' + name, bytes, type, premiumId); richAssets.push(id); return id; };
+  if (section('rich', 'rich_files')) {
+    const clip = encoded([...picture, '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3', ...h264, '-c:a', 'aac', '-shortest'], 'rich-clip.mp4', tag + ' rich video');
+    const memo = encoded(['-f', 'lavfi', '-i', 'sine=frequency=330:duration=3', '-c:a', 'libopus', '-b:a', '24k', '-ac', '1'], 'rich-voice.ogg', tag + ' rich voice');
+    if (clip && memo) {
+      const photo = await richStage('photo.png', pngImage(640, 400, tag + ' rich photo'), 'png');
+      const video = await richStage('clip.mp4', clip, 'mp4');
+      const loop = await richStage('loop.gif', gifImage(96, 64, 3, tag + ' rich gif'), 'gif');
+      const song = await richStage('tone.mp3', mp3Audio(200, tag + ' rich audio'), 'mp3');
+      const voice = await richStage('voice.ogg', memo, 'ogg');
+      const original = await richStage('original.png', pngImage(320, 200, tag + ' rich document'), 'png');
+      const content = ['## Files ' + marker, '', '![A **photo** with a caption](' + photo + ' "Credit (test)")', '', '![A video](' + video + ')', '', '![](' + loop + ')', '', '![Music](' + song + ' "Gateway check")', '',
+        '::: json', JSON.stringify([{ type: 'media', media: voice, as: 'voice' }, { type: 'media', media: original, as: 'document', caption: 'The original' }]), ':::'].join('\n');
+      await richRow('rich_files', 'channel', content, { kind: 'rich' }, ['Heading2', 'Photo', 'Video', 'Video', 'Audio', 'Audio', 'Document'],
+        rich => rich.photos?.length === 1 && rich.documents?.length === 5 && rich.blocks[3].autoplay === true && rich.blocks[3].loop === true,
+        ['Files: 6, in the order of the message.', '4. audio, ', '5. voice, ', '6. document, '], [marker, '[photo 1: A **photo** with a caption (Credit \\(test\\))]', '[video 2: A video]', '[GIF 3]', '[audio 4: Music (Gateway check)]', '[voice message 5]', '[file 6: The original]'],
+        ['photo', 'video', 'animation', 'audio', 'voice', 'document']);
+    } else receipt.rows.push({ row: 'rich_files', skipped: 'ffmpeg with the needed encoder is not available' });
+  }
+  // A collage and a slideshow of files, and a map, which Telegram keeps by a point on a grid of its own.
+  if (section('rich', 'rich_gallery')) {
+    const one = await richStage('collage-1.png', pngImage(640, 400, tag + ' collage one'), 'png');
+    const two = await richStage('collage-2.png', pngImage(400, 640, tag + ' collage two'), 'png');
+    const three = await richStage('slide-1.png', pngImage(640, 360, tag + ' slide one'), 'png');
+    const four = await richStage('slide-2.gif', gifImage(96, 64, 3, tag + ' slide two'), 'gif');
+    const content = ['## Gallery ' + marker, '', '::: collage | Two pictures', '![](' + one + ')', '![Second](' + two + ')', ':::', '', '::: slideshow | Slides', '![](' + three + ')', '![](' + four + ')', ':::', '',
+      '::: json', JSON.stringify([{ type: 'map', lat: 52.520008, lon: 13.404954, zoom: 14, width: 640, height: 320, caption: 'Brandenburg Gate', credit: 'Test' },
+        // Telegram draws a narrow map wider, keeping its proportions: these sizes show how it rounds the height.
+        // 640x34 is drawn 42.5 pixels high: the rounding of a half.
+        ...[[700, 333], [750, 101], [600, 301], [640, 34], [2000, 1000]].map(([width, height]) => ({ type: 'map', lat: 48.8584, lon: 2.2945, zoom: 15, width, height, caption: width + 'x' + height })),
+        // The bounds of the zoom.
+        { type: 'map', lat: 0, lon: 0, zoom: 0, caption: 'zoom 0' }, { type: 'map', lat: 35.6586, lon: 139.7454, zoom: 24, caption: 'zoom 24' }]), ':::'].join('\n');
+    await richRow('rich_gallery', 'channel', content, { kind: 'rich' }, ['Heading2', 'Collage', 'Slideshow', ...Array(8).fill('InputPageBlockMap')],
+      rich => rich.blocks[1].items.length === 2 && rich.blocks[2].items.length === 2 && rich.blocks[3].geo?.className === 'InputGeoPoint' && rich.blocks[3].w === 640,
+      ['Files: 4, in the order of the message.', '::: collage | Two pictures', '"type":"map"', 'Map 1: Telegram draws a map at least 800 pixels wide and at most 800 high, so it shows this one at 800x400, not 640x320.'], [marker, '::: collage | Two pictures', '[photo 2: Second]', '::: slideshow | Slides', '[GIF 4]', '"type":"map"', '"zoom":24'],
+      ['photo', 'photo', 'photo', 'animation']);
+  }
+  for (const id of richAssets) await assets.abort(userId, id).catch(() => {});
 
   // Reading: the history names a rich post with its title and size; a forward of it is refused before anything is approved.
   const history = await ok('tg_read_history', { account: premiumId, chat: channel.handle, limit: 10 });

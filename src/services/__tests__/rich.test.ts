@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { GatewayError } from '../../core/errors.js';
 import { compileMarkup } from '../sendMarkup.js';
 import { blockJson, parseRichMarkdown, renderRich, richDocument } from '../richMarkdown.js';
-import { canonicalText, comparable, inputRichMessage, listNumber, readRich, richDifferences, richLimitProblem, richLimits, richStats, richTexts, stableJson, type Block, type Inline, type RichDoc } from '../richMessage.js';
+import { canonicalText, comparable, galleryFiles, inputRichMessage, keptMapSize, richFiles, listNumber, readRich, richDifferences, richLimitProblem, richLimits, richStats, richTexts, stableJson, type Block, type Inline, type RichDoc } from '../richMessage.js';
 
 /** Every block of the grammar, as a model writes it. */
 const DOCUMENT = [
@@ -221,10 +221,12 @@ describe('rich Markdown', () => {
   it('names the line and column of a mistake', () => {
     expect(problem(() => parseRichMarkdown('Intro\n\n```ts\ncode'))).toBe('Markup error at line 3, column 1: This code block is never closed. End it with a line containing only ```.');
     expect(problem(() => parseRichMarkdown('::: details\nx\n:::'))).toMatch(/^Markup error at line 1, column 1: ::: details needs a title after "\|"/);
-    expect(problem(() => parseRichMarkdown('::: nope\n:::'))).toBe('Markup error at line 1, column 1: Unknown directive ::: nope. Known: details, quote, pullquote, footer, table, json.');
+    expect(problem(() => parseRichMarkdown('::: nope\n:::'))).toBe('Markup error at line 1, column 1: Unknown directive ::: nope. Known: details, quote, pullquote, footer, table, collage, slideshow, json.');
     expect(problem(() => parseRichMarkdown('::: quote shut | X\ny\n:::'))).toContain('::: quote takes the flags collapsed before "|", not "shut".');
     expect(problem(() => parseRichMarkdown('| a |\n|---|\n| 1 | 2 |'))).toBe('Markup error at line 3, column 1: This row has 2 cells; the header of the table has 1.');
-    expect(problem(() => parseRichMarkdown('Look ![x](https://example.org/a.png)'))).toMatch(/^Markup error at line 1, column 6: This build sends rich messages without images\./);
+    expect(problem(() => parseRichMarkdown('Look ![x](https://example.org/a.png)'))).toMatch(/^Markup error at line 1, column 6: An image of a rich message is a staged file on a line of its own: !\[caption\]\(as_\.\.\.\), with the ID tg-mcp upload printed\./);
+    expect(problem(() => parseRichMarkdown('Look ![x](as_0123456789ab) here'))).toBe('Markup error at line 1, column 6: A file of a rich message stands on a line of its own: ![caption](as_...), not inside other words.');
+    expect(problem(() => parseRichMarkdown('# ![x](as_0123456789ab)'))).toMatch(/^Markup error at line 1, column 3: A file of a rich message stands on a line of its own/);
     expect(problem(() => parseRichMarkdown('one\ntwo {#bad name}'))).toMatch(/^Markup error at line 2, column 5: An anchor is \{#name\}/);
     expect(problem(() => richDocument({ markdown: '\n\n' }))).toBe('A rich message needs at least one block: write its Markdown in content.');
   });
@@ -569,7 +571,16 @@ describe('rich messages on the wire', () => {
       { t: 'list', ordered: null, start: 1, items: [{ blocks: [{ t: 'paragraph', text: [{ t: 'text', v: 'item' }] }] }] },
       { t: 'quote', blocks: [{ t: 'paragraph', text: [{ t: 'text', v: 'said' }] }], credit: [], collapsed: false },
     ]);
-    expect(renderRich(read.doc, true)).toBe('- item\n\n> said\n\n[photo: a cat]');
+    expect(renderRich(read.doc, true)).toBe('- item\n\n> said\n\n[photo 1: a cat]');
+    // An embedded post holds blocks of its own: its words are shown, and its files are numbered with the others.
+    const post = readRich(new Api.RichMessage({ blocks: [
+      new Api.PageBlockEmbedPost({ url: 'https://example.org/p', webpageId: bigInt(1), authorPhotoId: bigInt(0), author: 'Author', date: 1,
+        blocks: [new Api.PageBlockParagraph({ text: new Api.TextPlain({ text: 'inner words' }) }), new Api.PageBlockPhoto({ photoId: bigInt(2), caption: new Api.PageCaption({ text: new Api.TextEmpty(), credit: new Api.TextEmpty() }) })],
+        caption: new Api.PageCaption({ text: new Api.TextPlain({ text: 'Post caption' }), credit: new Api.TextEmpty() }) }),
+      new Api.PageBlockPhoto({ photoId: bigInt(3), caption: new Api.PageCaption({ text: new Api.TextEmpty(), credit: new Api.TextEmpty() }) }),
+    ], photos: [], documents: [] }))!;
+    expect(renderRich(post.doc, true)).toBe('[embedded post: Post caption]\ninner words\n\n[photo 1]\n\n[photo 2]');
+    expect(richFiles(post.doc.blocks).map(block => block.media)).toEqual(['photo:2', 'photo:3']);
   });
 });
 
@@ -620,7 +631,7 @@ describe('the size of a rich message', () => {
   it('counts blocks, list items and table rows, nesting, UTF-16 characters and columns', () => {
     const doc = richDocument({ blocks: [{ type: 'paragraph', text: '**a😀**' }, { type: 'list', items: ['x', { blocks: [{ type: 'quote', blocks: [{ type: 'paragraph', text: 'y' }] }] }] },
       { type: 'table', rows: [[{ text: 'w', colspan: 3 }], ['1', '2']] }, { type: 'math', source: 'e^x' }] });
-    expect(richStats(doc.blocks)).toEqual({ blocks: 11, depth: 4, length: 11, columns: 3, users: [], emoji: [] });
+    expect(richStats(doc.blocks)).toEqual({ blocks: 11, depth: 4, length: 11, columns: 3, media: 0, users: [], emoji: [] });
   });
 
   it('takes the limits of the account from its configuration, with the defaults of Telegram for a missing key', () => {
@@ -634,5 +645,222 @@ describe('the size of a rich message', () => {
     // Each item holds its paragraph: a list of three items is seven blocks.
     expect(richLimitProblem(stats, { ...set, depth: 16 })).toBe('The rich message has 7 blocks, list items and table rows; this account\'s limit is 3 (Telegram configuration).');
     expect(richLimitProblem(stats, { ...set, depth: 16, blocks: 7 })).toBeNull();
+  });
+});
+
+describe('files of a rich message', () => {
+  const A = 'as_0123456789ab';
+  const B = 'as_ba9876543210';
+  const C = 'as_00000000000c';
+  const file = (media: string, caption: Inline[] = [], credit: Inline[] = [], extra: Partial<Extract<Block, { t: 'file' }>> = {}): Block =>
+    ({ t: 'file', media, as: null, caption, credit, spoiler: false, ...extra });
+  const words = (v: string): Inline[] => [{ t: 'text', v }];
+
+  it('reads a staged file on a line of its own, with a caption and a credit in quotes that run to the last one', () => {
+    expect(parseRichMarkdown(`Intro\n![The **chart**](${A} "Source: "Bank" (2026)")\n\n  ![](${B})  \n- ![item](${C})`)).toEqual([
+      { t: 'paragraph', text: words('Intro') },
+      file(A, [{ t: 'text', v: 'The ' }, { t: 'b', c: words('chart') }], words('Source: "Bank" (2026)')),
+      file(B),
+      { t: 'list', ordered: null, start: 1, items: [{ blocks: [file(C, words('item'))] }] },
+    ]);
+    // A line that holds more than the file, or a file of no staged asset, is no file.
+    expect(parseRichMarkdown(`\\![x\\](${A})`)).toEqual([{ t: 'paragraph', text: words(`![x](${A})`) }]);
+    expect(problem(() => parseRichMarkdown(`![x](${A}) and more`))).toMatch(/stands on a line of its own/);
+    expect(problem(() => parseRichMarkdown(`![x](${A} credit)`))).toBe('Markup error at line 1, column 1: After the ID of a file comes only its credit, in quotes: ![caption](as_... "credit").');
+    // A parenthesis that pairs with none in the credit closes the file early.
+    expect(problem(() => parseRichMarkdown(`![x](${A} "a ) b")`))).toBe('Markup error at line 1, column 1: After the ID of a file comes only its credit, in quotes: ![caption](as_... "credit").');
+    expect(problem(() => parseRichMarkdown(`![x](as_0123)`))).toMatch(/An image of a rich message is a staged file on a line of its own/);
+    expect(parseRichMarkdown(`![x](${A} "a \\) b")`)).toEqual([file(A, words('x'), words('a ) b'))]);
+  });
+
+  it('takes a file as JSON with its presentation, credit and spoiler', () => {
+    expect(richDocument({ blocks: [{ type: 'media', media: A, as: 'document', caption: 'The *report*', credit: 'Me', spoiler: true }] }).blocks).toEqual([
+      file(A, [{ t: 'text', v: 'The ' }, { t: 'i', c: words('report') }], words('Me'), { as: 'document', spoiler: true })]);
+    expect(problem(() => richDocument({ blocks: [{ type: 'media', media: 'photo:1' }] }))).toBe('request_json.rich.blocks.0.media is the ID of a staged file, such as as_1a2b3c4d5e6f, printed by tg-mcp upload.');
+    expect(problem(() => richDocument({ blocks: [{ type: 'media', media: A, as: 'sticker' }] }))).toBe('request_json.rich.blocks.0.as is one of photo, video, animation, audio, voice, document; without it the file is shown as what it holds.');
+    expect(problem(() => richDocument({ blocks: [{ type: 'media', media: A, size: 1 }] }))).toBe('request_json.rich.blocks.0 has no key "size". Its keys: type, media, as, caption, credit, spoiler.');
+  });
+
+  it('previews a file as it is written, and as JSON what Markdown cannot state', () => {
+    const shown = (markdown: string) => renderRich(richDocument({ markdown }));
+    expect(shown(`![The **chart**](${A} "Source (2026)")`)).toBe(`![The **chart**](${A} "Source (2026)")`);
+    expect(shown(`![x](${A} "a \\) b")`)).toBe(`![x](${A} "a \\) b")`);
+    expect(shown(`![](${A})\n\n> ![\\[1\\] *x*](${B})`)).toBe(`![](${A})\n\n> ![\\[1\\] *x*](${B})`);
+    expect(renderRich(richDocument({ blocks: [{ type: 'media', media: A, as: 'document' }, { type: 'media', media: B, spoiler: true, caption: 'c' }] })))
+      .toBe(`::: json\n{"type":"media","media":"${A}","as":"document"}\n:::\n\n::: json\n{"type":"media","media":"${B}","caption":"c","spoiler":true}\n:::`);
+    expect(blockJson(file(A, words('c'), words('d')))).toEqual({ type: 'media', media: A, caption: 'c', credit: 'd' });
+  });
+
+  it('names each file once in the request, by the photo or document Telegram holds, in the order of the blocks', () => {
+    const doc = richDocument({ markdown: `# T\n\n![Cap](${A} "Cr")\n\n> ![](${B})\n\n::: json\n{"type":"media","media":"${C}","as":"animation","spoiler":true}\n:::` });
+    const photo = new Api.InputPhoto({ id: bigInt(5), accessHash: bigInt(1), fileReference: Buffer.from('r') });
+    const doc1 = new Api.InputDocument({ id: bigInt(6), accessHash: bigInt(1), fileReference: Buffer.from('r') });
+    const doc2 = new Api.InputDocument({ id: bigInt(7), accessHash: bigInt(1), fileReference: Buffer.from('r') });
+    const nobody = (id: string): never => { throw new Error(id); };
+    const input = inputRichMessage(doc, nobody, [{ as: 'photo', held: photo }, { as: 'audio', held: doc1 }, { as: 'animation', held: doc2 }]);
+    expect(input.photos).toEqual([photo]);
+    expect(input.documents).toEqual([doc1, doc2]);
+    expect(input.blocks[1]).toMatchObject({ className: 'PageBlockPhoto', photoId: bigInt(5), caption: { text: { className: 'TextPlain', text: 'Cap' }, credit: { className: 'TextPlain', text: 'Cr' } } });
+    expect((input.blocks[1] as Api.PageBlockPhoto).spoiler).toBeUndefined();
+    expect((input.blocks[2] as Api.PageBlockBlockquoteBlocks).blocks[0]).toMatchObject({ className: 'PageBlockAudio', audioId: bigInt(6), caption: { text: { className: 'TextEmpty' } } });
+    expect(input.blocks[3]).toMatchObject({ className: 'PageBlockVideo', videoId: bigInt(7), autoplay: true, loop: true, spoiler: true });
+    // A request is built only with every file uploaded, and with no file more.
+    expect(() => inputRichMessage(doc, nobody, [{ as: 'photo', held: photo }])).toThrow(/A file of the rich message was not uploaded/);
+    expect(() => inputRichMessage(richDocument({ markdown: 'x' }), nobody, [{ as: 'photo', held: photo }])).toThrow(/The uploaded files are not the files of the rich message/);
+    expect(inputRichMessage(richDocument({ markdown: 'x' }), nobody).photos).toBeUndefined();
+  });
+
+  it('reads each file by what it shows and compares it with the approved one', () => {
+    const caption = (text: string, credit = '') => new Api.PageCaption({ text: text ? new Api.TextPlain({ text }) : new Api.TextEmpty(), credit: credit ? new Api.TextPlain({ text: credit }) : new Api.TextEmpty() });
+    const documentOf = (id: number, attributes: Api.TypeDocumentAttribute[]) => new Api.Document({ id: bigInt(id), accessHash: bigInt(1), fileReference: Buffer.from('r'), date: 1, mimeType: 'video/mp4', size: bigInt(1), dcId: 2, attributes });
+    const raw = new Api.RichMessage({ blocks: [
+      new Api.PageBlockPhoto({ photoId: bigInt(5), caption: caption('Chart', 'Bank (2026)'), spoiler: true }),
+      new Api.PageBlockVideo({ videoId: bigInt(6), autoplay: true, loop: true, caption: caption('') }),
+      new Api.PageBlockVideo({ videoId: bigInt(7), caption: caption('Clip') }),
+      new Api.PageBlockAudio({ audioId: bigInt(8), caption: caption('') }),
+      new Api.PageBlockDocument({ documentId: bigInt(9), caption: caption('Report') }),
+      new Api.PageBlockCollage({ items: [new Api.PageBlockPhoto({ photoId: bigInt(10), caption: caption('') })], caption: caption('Both') }),
+    ], photos: [], documents: [documentOf(6, [new Api.DocumentAttributeAnimated(), new Api.DocumentAttributeVideo({ w: 1, h: 1, duration: 1 })]),
+      documentOf(7, [new Api.DocumentAttributeVideo({ w: 1, h: 1, duration: 1 })]), documentOf(8, [new Api.DocumentAttributeAudio({ voice: true, duration: 1 })])] });
+    const read = readRich(raw)!;
+    expect(read.doc.blocks.slice(0, 5)).toEqual([file('photo:5', words('Chart'), words('Bank (2026)'), { as: 'photo', spoiler: true }), file('document:6', [], [], { as: 'animation' }),
+      file('document:7', words('Clip'), [], { as: 'video' }), file('document:8', [], [], { as: 'voice' }), file('document:9', words('Report'), [], { as: 'document' })]);
+    expect(renderRich(read.doc, true)).toBe('[hidden photo 1: Chart (Bank \\(2026\\))]\n\n[GIF 2]\n\n[video 3: Clip]\n\n[voice message 4]\n\n[file 5: Report]\n\n::: collage | Both\n[photo 6]\n:::');
+    // A video block is a GIF when it plays by itself in a loop, whatever file it holds: a GIF that does not is shown as a video.
+    // An audio block without its document is music.
+    const bare = readRich(new Api.RichMessage({ blocks: [new Api.PageBlockVideo({ videoId: bigInt(1), autoplay: true, loop: true, caption: caption('') }),
+      new Api.PageBlockAudio({ audioId: bigInt(2), caption: caption('') }), new Api.PageBlockVideo({ videoId: bigInt(6), caption: caption('') }),
+      new Api.PageBlockVideo({ videoId: bigInt(6), autoplay: true, caption: caption('') })], photos: [],
+    documents: [documentOf(6, [new Api.DocumentAttributeAnimated(), new Api.DocumentAttributeVideo({ w: 1, h: 1, duration: 1 })])] }))!;
+    expect(bare.doc.blocks.map(block => (block as { as: string }).as)).toEqual(['animation', 'audio', 'video', 'video']);
+    // The approved file is compared as what it was shown as and by the photo Telegram stored for it.
+    const approved: RichDoc = { v: 1, rtl: false, autolink: true, blocks: [file('photo:5', words('Chart'), words('Bank (2026)'), { as: 'photo', spoiler: true })] };
+    const one = (raw: Api.PageBlockPhoto) => readRich(new Api.RichMessage({ blocks: [raw], photos: [], documents: [] }))!.doc;
+    expect(richDifferences(approved, one(new Api.PageBlockPhoto({ photoId: bigInt(5), caption: caption('Chart', 'Bank (2026)'), spoiler: true })))).toEqual([]);
+    expect(richDifferences(approved, one(new Api.PageBlockPhoto({ photoId: bigInt(4), caption: caption('Chart', 'Bank (2026)'), spoiler: true })))).toEqual(['rich_content']);
+    expect(richDifferences(approved, one(new Api.PageBlockPhoto({ photoId: bigInt(5), caption: caption('Chart', 'Bank (2026)') })))).toEqual(['rich_content']);
+  });
+
+  it('takes a file line after any space, and says why a file right after a table reads as a row', () => {
+    expect(richDocument({ markdown: `\u00a0![Chart](${A})` }).blocks).toEqual([file(A, words('Chart'))]);
+    expect(() => richDocument({ markdown: `| a | b |\n|---|---|\n| 1 | 2 |\n![a | b | c](${A})` })).toThrow(/This row has 3 cells; the header of the table has 2\. A file after a table needs a blank line before it\./);
+    expect(richDocument({ markdown: `| a | b |\n|---|---|\n| 1 | 2 |\n\n![a | b | c](${A})` }).blocks.map(block => block.t)).toEqual(['table', 'file']);
+  });
+  it('counts files and their captions against the limits of the account', () => {
+    const doc = richDocument({ markdown: `![ab](${A} "cd")\n\n![](${B})` });
+    const stats = richStats(doc.blocks);
+    expect(stats).toMatchObject({ blocks: 2, length: 4, media: 2 });
+    expect(richTexts(doc.blocks)).toEqual(['ab', 'cd']);
+    const set = { length: 100, blocks: 10, depth: 16, columns: 20, posting: 'premium' };
+    expect(richLimitProblem(stats, { ...set, media: 1 })).toBe('The rich message has 2 photos, videos, audio files and documents (a file in several places counted once); this account\'s limit is 1 (Telegram configuration).');
+    expect(richLimitProblem(stats, { ...set, media: 2 })).toBeNull();
+    // A message without files is not held to a number of files the configuration does not give.
+    expect(richLimitProblem(richStats(richDocument({ markdown: 'x' }).blocks), { ...set, media: null })).toBeNull();
+    expect(() => richLimitProblem(stats, { ...set, media: null })).toThrow(/rich_message_max_media/);
+  });
+});
+
+describe('collages, slideshows and maps of a rich message', () => {
+  const A = 'as_0123456789ab';
+  const B = 'as_ba9876543210';
+  const words = (v: string): Inline[] => [{ t: 'text', v }];
+  const file = (media: string, caption: Inline[] = [], extra: Partial<Extract<Block, { t: 'file' }>> = {}): Block =>
+    ({ t: 'file', media, as: null, caption, credit: [], spoiler: false, ...extra });
+  const map = (extra: Partial<Extract<Block, { t: 'map' }>> = {}): Block =>
+    ({ t: 'map', lat: 52.52, lon: 13.405, zoom: 15, width: 800, height: 400, caption: [], credit: [], ...extra });
+
+  it('reads a collage and a slideshow of files, and refuses anything else inside', () => {
+    expect(parseRichMarkdown(`::: collage | Two **charts**\n![a](${A})\n![](${B} "Bank")\n:::\n\n::: slideshow\n![](${A})\n:::`)).toEqual([
+      { t: 'gallery', layout: 'collage', items: [file(A, words('a')), { ...file(B), credit: words('Bank') }], caption: [{ t: 'text', v: 'Two ' }, { t: 'b', c: words('charts') }], credit: [] },
+      { t: 'gallery', layout: 'slideshow', items: [file(A)], caption: [], credit: [] },
+    ]);
+    expect(problem(() => parseRichMarkdown(`::: collage\n![a](${A})\ntext\n:::`))).toBe('Markup error at line 1, column 1: ::: collage holds files only, each ![caption](as_...) on a line of its own, or {"type":"media",...} in ::: json.');
+    expect(problem(() => parseRichMarkdown('::: slideshow\n:::'))).toMatch(/::: slideshow holds files only/);
+    expect(problem(() => parseRichMarkdown(`::: collage wide | x\n![a](${A})\n:::`))).toMatch(/::: collage takes no flags/);
+    // A file with a presentation of its own stands in ::: json inside the collage.
+    expect(parseRichMarkdown(`::: collage\n::: json\n{"type":"media","media":"${A}","spoiler":true}\n:::\n:::`)).toEqual([
+      { t: 'gallery', layout: 'collage', items: [file(A, [], { spoiler: true })], caption: [], credit: [] }]);
+  });
+
+  it('takes a collage, a slideshow and a map as JSON, with the defaults and bounds of a map', () => {
+    expect(richDocument({ blocks: [{ type: 'slideshow', items: [{ type: 'media', media: A }], caption: 'c', credit: 'd' }, { type: 'map', lat: 52.52, lon: 13.405 }] }).blocks).toEqual([
+      { t: 'gallery', layout: 'slideshow', items: [file(A)], caption: words('c'), credit: words('d') }, map()]);
+    expect(richDocument({ blocks: [{ type: 'map', lat: -90, lon: 180, zoom: 0, width: 9500, height: 500, caption: 'Here' }] }).blocks).toEqual([
+      map({ lat: -90, lon: 180, zoom: 0, width: 9500, height: 500, caption: words('Here') })]);
+    const refused = (block: unknown) => problem(() => richDocument({ blocks: [block] }));
+    expect(refused({ type: 'collage', items: [{ type: 'paragraph', text: 'x' }] })).toBe('request_json.rich.blocks.0.items.0 is a file: {"type":"media","media":"as_..."}. A collage holds files only.');
+    expect(refused({ type: 'collage', items: [] })).toBe('request_json.rich.blocks.0.items is an array of at least one file: {"type":"media","media":"as_..."}.');
+    expect(refused({ type: 'map', lat: 91, lon: 0 })).toBe('request_json.rich.blocks.0.lat is a number of degrees from -90 to 90.');
+    expect(refused({ type: 'map', lat: 0, lon: '13' })).toBe('request_json.rich.blocks.0.lon is a number of degrees from -180 to 180.');
+    expect(refused({ type: 'map', lat: 0, lon: 0, zoom: 25 })).toBe('request_json.rich.blocks.0.zoom is a whole number from 0 to 24.');
+    expect(refused({ type: 'map', lat: 0, lon: 0, width: 6000, height: 5000 })).toBe('request_json.rich.blocks.0: width and height are 10000 pixels together at most.');
+    expect(refused({ type: 'map', lat: 0, lon: 0, width: 2100, height: 100 })).toBe('request_json.rich.blocks.0: the longer side of a map is at most 20 times the shorter one.');
+    // The bounds themselves are taken: zoom 24, 10000 pixels together, a side 20 times the other, the poles.
+    expect(richDocument({ blocks: [{ type: 'map', lat: 90, lon: -180, zoom: 24, width: 9520, height: 476 }, { type: 'map', lat: 0, lon: 0, width: 5000, height: 5000 }] }).blocks)
+      .toEqual([map({ lat: 90, lon: -180, zoom: 24, width: 9520, height: 476 }), map({ lat: 0, lon: 0, width: 5000, height: 5000 })]);
+    expect(refused({ type: 'map', lat: 0, lon: 0, width: 5000, height: 5001 })).toBe('request_json.rich.blocks.0: width and height are 10000 pixels together at most.');
+    expect(refused({ type: 'map', lat: 0, lon: 0, width: 2001, height: 100 })).toBe('request_json.rich.blocks.0: the longer side of a map is at most 20 times the shorter one.');
+    expect(refused({ type: 'map', lat: 0, lon: 0, width: 100, height: 2001 })).toBe('request_json.rich.blocks.0: the longer side of a map is at most 20 times the shorter one.');
+    expect(refused({ type: 'map', lat: 0, lon: 0, zoom: 1.5 })).toBe('request_json.rich.blocks.0.zoom is a whole number from 0 to 24.');
+    expect(refused({ type: 'map', lat: 0, lon: 0, w: 1 })).toBe('request_json.rich.blocks.0 has no key "w". Its keys: type, lat, lon, zoom, width, height, caption, credit.');
+  });
+
+  it('previews a collage as it is written, and a map and a credited gallery as JSON', () => {
+    const shown = (markdown: string) => renderRich(richDocument({ markdown }));
+    expect(shown(`::: collage | Both\n![a](${A})\n![](${B})\n:::`)).toBe(`::: collage | Both\n![a](${A})\n\n![](${B})\n:::`);
+    expect(shown(`::: slideshow\n![](${A})\n::: json\n{"type":"media","media":"${B}","as":"document"}\n:::\n:::`))
+      .toBe(`::: slideshow\n![](${A})\n\n::: json\n{"type":"media","media":"${B}","as":"document"}\n:::\n:::`);
+    expect(renderRich(richDocument({ blocks: [{ type: 'collage', items: [{ type: 'media', media: A }], credit: 'Me' }, { type: 'map', lat: 1.5, lon: 2, caption: 'Office' }] })))
+      .toBe(`::: json\n{"type":"collage","items":[{"type":"media","media":"${A}"}],"credit":"Me"}\n:::\n\n::: json\n{"type":"map","lat":1.5,"lon":2,"zoom":15,"width":800,"height":400,"caption":"Office"}\n:::`);
+  });
+
+  it('sends a gallery around its files and a map by its point', () => {
+    const doc = richDocument({ blocks: [{ type: 'collage', items: [{ type: 'media', media: A }, { type: 'media', media: B }], caption: 'Both' },
+      { type: 'map', lat: 52.52, lon: 13.405, zoom: 12, width: 640, height: 320, caption: 'Office', credit: 'OSM' }] });
+    const photo = (id: number) => new Api.InputPhoto({ id: bigInt(id), accessHash: bigInt(1), fileReference: Buffer.from('r') });
+    const input = inputRichMessage(doc, (id: string): never => { throw new Error(id); }, [{ as: 'photo', held: photo(5) }, { as: 'photo', held: photo(6) }]);
+    expect(input.photos).toEqual([photo(5), photo(6)]);
+    expect(input.blocks[0]).toMatchObject({ className: 'PageBlockCollage', caption: { text: { className: 'TextPlain', text: 'Both' } },
+      items: [{ className: 'PageBlockPhoto', photoId: bigInt(5) }, { className: 'PageBlockPhoto', photoId: bigInt(6) }] });
+    expect(input.blocks[1]).toMatchObject({ className: 'InputPageBlockMap', geo: { className: 'InputGeoPoint', lat: 52.52, long: 13.405 }, zoom: 12, w: 640, h: 320,
+      caption: { text: { className: 'TextPlain', text: 'Office' }, credit: { className: 'TextPlain', text: 'OSM' } } });
+    expect(richFiles(doc.blocks).map(block => block.media)).toEqual([A, B]);
+    expect([...galleryFiles(doc.blocks).values()]).toEqual(['collage', 'collage']);
+    expect(richStats(doc.blocks)).toMatchObject({ blocks: 4, depth: 2, media: 2, length: 'BothOfficeOSM'.length });
+  });
+
+  it('reads a collage with its files and a map by its point, and takes a point Telegram moved by its grid as the approved one', () => {
+    const caption = (text = '') => new Api.PageCaption({ text: text ? new Api.TextPlain({ text }) : new Api.TextEmpty(), credit: new Api.TextEmpty() });
+    const read = (blocks: Api.TypePageBlock[]) => readRich(new Api.RichMessage({ blocks, photos: [], documents: [] }))!.doc;
+    const doc = read([new Api.PageBlockSlideshow({ items: [new Api.PageBlockPhoto({ photoId: bigInt(5), caption: caption('a') })], caption: caption('Trip') }),
+      new Api.PageBlockMap({ geo: new Api.GeoPoint({ lat: 52.520004, long: 13.405006, accessHash: bigInt(1) }), zoom: 15, w: 800, h: 400, caption: caption('Office') })]);
+    expect(doc.blocks).toEqual([{ t: 'gallery', layout: 'slideshow', items: [file('photo:5', words('a'), { as: 'photo' })], caption: words('Trip'), credit: [] },
+      map({ lat: 52.520004, lon: 13.405006, caption: words('Office') })]);
+    expect(renderRich(doc, true)).toBe('::: slideshow | Trip\n[photo 1: a]\n:::\n\n::: json\n{"type":"map","lat":52.520004,"lon":13.405006,"zoom":15,"width":800,"height":400,"caption":"Office"}\n:::');
+    // Where a collage ends is plain: a collage of two photos reads otherwise than one of one photo followed by another.
+    const photoOf = (id: number) => new Api.PageBlockPhoto({ photoId: bigInt(id), caption: caption() });
+    const credited = new Api.PageCaption({ text: new Api.TextPlain({ text: 'C' }), credit: new Api.TextPlain({ text: 'OSM (2026)' }) });
+    expect(renderRich(read([new Api.PageBlockCollage({ items: [photoOf(5), photoOf(6)], caption: credited })]), true)).toBe('::: collage | C (OSM \\(2026\\))\n[photo 1]\n\n[photo 2]\n:::');
+    expect(renderRich(read([new Api.PageBlockCollage({ items: [photoOf(5)], caption: caption('C') }), photoOf(6)]), true)).toBe('::: collage | C\n[photo 1]\n:::\n\n[photo 2]');
+    expect(read([new Api.PageBlockMap({ geo: new Api.GeoPointEmpty(), zoom: 1, w: 1, h: 1, caption: caption('Gone') })]).blocks).toEqual([{ t: 'media', what: 'map', caption: words('Gone'), credit: [] }]);
+    const approved = (lat: number): RichDoc => ({ v: 1, rtl: false, autolink: true, blocks: [map({ lat, caption: words('Office') })] });
+    const delivered = read([new Api.PageBlockMap({ geo: new Api.GeoPoint({ lat: 52.520004, long: 13.405, accessHash: bigInt(1) }), zoom: 15, w: 800, h: 400, caption: caption('Office') })]);
+    expect(richDifferences(approved(52.52), delivered)).toEqual([]);
+    expect(richDifferences(approved(52.5201), delivered)).toEqual(['rich_content']);
+    // Telegram draws a map at least 800 pixels wide and at most 800 high: the approved map is compared at that size.
+    expect([[640, 320], [600, 300], [100, 100], [300, 600], [2000, 1000], [5000, 250], [801, 399], [1000, 500]].map(([w, h]) => keptMapSize(w!, h!)))
+      .toEqual([{ width: 800, height: 400 }, { width: 800, height: 400 }, { width: 800, height: 800 }, { width: 800, height: 800 }, { width: 2000, height: 800 },
+        { width: 5000, height: 250 }, { width: 801, height: 399 }, { width: 1000, height: 500 }]);
+    // The height is rounded as Telegram rounds it (seen live: 700x333 at 800x381, 750x101 at 800x108).
+    expect([[700, 333], [750, 101], [600, 301]].map(([w, h]) => keptMapSize(w!, h!))).toEqual([{ width: 800, height: 381 }, { width: 800, height: 108 }, { width: 800, height: 401 }]);
+    // A map in the queue of scheduled messages comes back in the form it was sent.
+    expect(read([new Api.InputPageBlockMap({ geo: new Api.InputGeoPoint({ lat: 1.5, long: 2.5 }), zoom: 3, w: 900, h: 450, caption: caption('Queued') })]).blocks)
+      .toEqual([map({ lat: 1.5, lon: 2.5, zoom: 3, width: 900, height: 450, caption: words('Queued') })]);
+    const small: RichDoc = { v: 1, rtl: false, autolink: true, blocks: [map({ width: 640, height: 320, caption: words('Office') })] };
+    expect(richDifferences(small, delivered)).toEqual([]);
+    expect(richDifferences({ ...small, blocks: [map({ width: 640, height: 330, caption: words('Office') })] }, delivered)).toEqual(['rich_content']);
+    // A map returned at the size it was sent is that map too.
+    const asSent = read([new Api.PageBlockMap({ geo: new Api.GeoPoint({ lat: 52.520004, long: 13.405, accessHash: bigInt(1) }), zoom: 15, w: 640, h: 320, caption: caption('Office') })]);
+    expect(richDifferences(small, asSent)).toEqual([]);
   });
 });

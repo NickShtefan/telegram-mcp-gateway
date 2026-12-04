@@ -19,7 +19,7 @@ import { journaledParts, journaledStop, partSettled, unsentRest, UNWATCHED, type
 import { compileMarkup, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
 import { allowsCaption, companionSpec, describeMedia, mediaSpec, named, NO_LENGTH, uploadMinutes } from './sendMedia.js';
 import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, labelProblem, MAX_TEXT_CONTENT, partError, partsFingerprint, planAttachments, canonicalJson, planDigest, planMessages, requestFingerprint, resolveMoment, senderSpelling,
-  pollContent, resolveSchedule, retainedSince, SEND_CONTRACT, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ChecklistSpec, type ContactSpec, type ForwardPlan, type PollAttachmentRequest, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
+  pollContent, resolveSchedule, richContent, retainedSince, SEND_CONTRACT, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ChecklistSpec, type ContactSpec, type ForwardPlan, type PollAttachmentRequest, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
   type DraftPlan, type PartPlan, type PartsPlan, type PrepareRequest, type QuoteSpec, type RichPlan, type SendPlan, type SpecialPlan, type StagedFile, type TextPlan } from './sendPayload.js';
 import { describeCancellation, type Cancellation } from './sendCancel.js';
 import { bytes, paginate } from './previewPages.js';
@@ -29,7 +29,7 @@ import { locateQuote, nested, quoteTooLong, type QuoteSource } from './sendQuote
 import { answeredDigest, checklistItemOf, pollOptionOf, protectedAnswer, savedPeerOf, shownWords, threadOf, type RouteSource } from './sendRoute.js';
 import { httpUrl, readCard, sameCardUrl, type Size } from './webPreview.js';
 import { renderRich, richDocument } from './richMarkdown.js';
-import { richStats, richTexts, type RichDoc } from './richMessage.js';
+import { GALLERY_KINDS, galleryFiles, keptMapSize, MAP_KEPT_SIDE, richFiles, richMaps, richStats, richTexts, type RichDoc, type RichFileKind } from './richMessage.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
@@ -83,6 +83,8 @@ interface Shape {
   special: { spec: PollSpec | ChecklistSpec | ContactSpec | LocationSpec | string; notes: string[] } | null;
   /** The document of a rich message, as it is approved. */
   rich: { doc: RichDoc; notes: string[] } | null;
+  /** The staged files a rich message names, in the order of their blocks. */
+  richStaged: Staged[];
   fileOf(index: number): StagedFile;
 }
 
@@ -209,7 +211,8 @@ function quoteNotes(source: QuoteSource, id: number, quote: QuoteSpec): string[]
 /** The size and settings of a rich message, for its preview. */
 function describeRich(doc: RichDoc): string {
   const stats = richStats(doc.blocks);
-  return `Rich message: ${stats.blocks} block${stats.blocks === 1 ? '' : 's'} (list items and table rows counted), nesting ${stats.depth} deep, ${stats.length} characters of text; `
+  return `Rich message: ${stats.blocks} block${stats.blocks === 1 ? '' : 's'} (list items and table rows counted), nesting ${stats.depth} deep, ${stats.length} characters of text`
+    + `${stats.media ? `, ${stats.media} file${stats.media === 1 ? '' : 's'}` : ''}; `
     + `${doc.rtl ? 'right to left' : 'left to right'}; ${doc.autolink ? 'Telegram links mentions, hashtags, web addresses and the like by itself' : 'automatic detection off, Telegram links nothing by itself'}.`;
 }
 
@@ -384,6 +387,7 @@ export class SendPlans {
       ...(plan.verify === 'receipt_only' ? ['no read-back (receipt only)'] : []),
     ];
     const attached = planAttachments(plan);
+    const places = plan.kind === 'rich' ? plan.files ?? [] : [];
     const upload = uploadMinutes(attached.map(file => file.bytes));
     const files = attached.length > 1 ? 'files' : 'file';
     // Markers the text cannot contain: they are chosen after the text was written, and drawn again should the text hold one by chance.
@@ -421,7 +425,7 @@ export class SendPlans {
     // The vCard of a contact is free text that is sent as written: it is shown in full, like a caption.
     const vcard = special?.kind === 'contact' && special.contact.vcard !== '' ? special.contact.vcard : null;
     const result = plan.kind === 'album' ? `1 album of ${messages.length} messages, each with its own ID`
-      : plan.kind === 'rich' ? '1 rich message'
+      : plan.kind === 'rich' ? `1 rich message${places.length ? ` with ${places.length} file${places.length > 1 ? 's' : ''}` : ''}`
       : `1 message${plan.kind === 'media' ? ' with 1 attachment' : special ? ` with a ${special.kind === 'poll' && special.poll.quiz ? 'quiz' : special.kind}` : ''}`;
     const queued = plan.kind === 'album' ? `${messages.length} entries in the Telegram schedule queue, published together as one album at that time`
       : '1 entry in the Telegram schedule queue, published at that time';
@@ -452,6 +456,13 @@ export class SendPlans {
         ? { shown: special.poll.solution_entities.length ? renderHtml(special.poll.solution, special.poll.solution_entities) : special.poll.solution, ranges: special.poll.solution_entities.length } : null) : []),
       ...(special && attached.length ? [`The ${files} of the poll ${attached.length > 1 ? 'are' : 'is'} ${uploaded}`] : []),
       ...(plan.kind === 'rich' ? [describeRich(plan.rich)] : []),
+      // A file of a rich message is named in the message by its asset, which each line names too. The files are numbered by place, as
+      // refusals, a reading and tg_get_media number them; a file that stands again is uploaded once.
+      ...(places.length ? [`Files: ${places.length}, in the order of the message${attached.length < places.length ? `; ${attached.length} to upload, as a file that stands in several places is uploaded once` : ''}. `
+        + `The ${files} ${attached.length > 1 ? 'are' : 'is'} ${uploaded}`, ...places.map((file, index, all) => {
+        const first = all.findIndex(other => other.asset === file.asset && other.as === file.as);
+        return `${index + 1}. ${first < index ? `the same file as ${first + 1}` : describeMedia(file)}`;
+      })] : []),
       `Options: ${options.length ? options.join('; ') : 'none'}.`,
       ...notes.map(note => `Note: ${note}`),
       ...(quote ? [`Quote: ${[...quote.text].length} of the ${quoted!.total} characters of message ${plan.reply_to}, from character ${quoted!.from}, ${
@@ -782,7 +793,43 @@ export class SendPlans {
     const notes: string[] = [];
     const hidden = describeHidden(texts.join(''));
     if (hidden) notes.push(hidden);
+    // Telegram redraws a map at a size of its own: the preview says so, and read-back expects that size.
+    for (const [index, map] of richMaps(doc.blocks).entries()) {
+      const kept = keptMapSize(map.width, map.height);
+      if (kept.width !== map.width || kept.height !== map.height) {
+        notes.push(`Map ${index + 1}: Telegram draws a map at least ${MAP_KEPT_SIDE} pixels wide and at most ${MAP_KEPT_SIDE} high, so it shows this one at ${kept.width}x${kept.height}, not ${map.width}x${map.height}.`);
+      }
+    }
     return { doc, notes };
+  }
+
+  /** The files of a rich message, each checked as what it is shown as. A refusal says which file it is about. */
+  private richFileSpecs(doc: RichDoc, staged: Staged[]): { specs: MediaSpec[]; notes: string[] } {
+    const notes: string[] = [];
+    const galleries = galleryFiles(doc.blocks);
+    const specs = richFiles(doc.blocks).map((block, index) => {
+      const where = `File ${index + 1} of the message (${block.media})`;
+      try {
+        const made = mediaSpec(staged[index]!, { ...(block.as ? { as: block.as } : {}), ...(block.spoiler ? { spoiler: true } : {}) }, { privateChat: false, caption: false });
+        const layout = galleries.get(block);
+        if (layout && !GALLERY_KINDS.includes(made.spec.as as RichFileKind)) {
+          invalid(`A ${layout} shows photos, videos and GIFs; this file is ${named(made.spec.as)}. Put it after the ${layout} as a block of its own.`);
+        }
+        // A file of a rich message takes its length from the file: the advice to add it to the request does not apply.
+        notes.push(...made.notes.map(note => `${where}: ${note === NO_LENGTH ? NO_LENGTH.replace(/ Add .*$/, ' To show it, stage a file that states it.') : note}`));
+        const hidden = describeHidden(made.spec.filename);
+        if (hidden) notes.push(`${where}, in the file name: ${hidden}`);
+        return made.spec;
+      } catch (err) {
+        if (!(err instanceof GatewayError) || err.code !== 'INVALID_ARGUMENT') throw err;
+        // A file of rich Markdown is shown as what it holds: another presentation is a JSON block.
+        // A file of a rich message takes its size and length from the file: the advice to add them to the request does not apply.
+        const message = err.message.replace(/ Add ("(?:width|height|duration)"(?:, )?)+ to request_json\./, ' A file of a rich message takes them from the file: send it with "as":"document", or a file that states them.');
+        const how = block.as === null && message.includes('"as":') ? ` A file shown as something else is written as {"type":"media","media":"${block.media}","as":"document"} in ::: json or in rich.blocks.` : '';
+        throw new GatewayError('INVALID_ARGUMENT', `${where}: ${message}${how}`);
+      }
+    });
+    return { specs, notes };
   }
 
   /** The attachments of an album form one group Telegram accepts, or the reason they do not. */
@@ -836,18 +883,21 @@ export class SendPlans {
       ...(seconds[index]!.cover ? { cover: content(seconds[index]!.cover) } : {}), ...(seconds[index]!.motion ? { motion: content(seconds[index]!.motion) } : {}) });
     const special = (specialKinds as readonly string[]).includes(request.kind!) ? this.specialSpec(input) : null;
     const rich = request.kind === 'rich' ? this.richSpec(input) : null;
-    return { drafts, staged, seconds, special, rich, fileOf };
+    // A file of a rich message is a staged file like any other: identified by its content.
+    const richStaged = rich ? richFiles(rich.doc.blocks).map(block => send.asset(input.userId, input.accountId, block.media)) : [];
+    return { drafts, staged, seconds, special, rich, richStaged, fileOf };
   }
 
   /** Identity of one request as it was written, by the content of its files. */
   private fingerprint(input: PrepareInput, shape: Shape, telegramUserId: string): string {
     const { request, chat } = input;
-    const { drafts, special, rich, fileOf } = shape;
+    const { drafts, special, rich, richStaged, fileOf } = shape;
     return requestFingerprint({ account: input.accountId, telegramUserId, chat: chat.peerKey, request,
       text: request.kind === 'album' ? '' : drafts[0]!.text, entities: request.kind === 'album' ? [] : drafts[0]!.spans,
       // The files of a poll are part of the request by their content, not by the handle they were staged under.
       ...(special ? { special: request.kind === 'poll' ? pollContent(special.spec as PollSpec) as PollSpec : special.spec } : {}),
-      ...(rich ? { rich: rich.doc } : {}),
+      // The files of a rich message are named by their content, not by the handles they were staged under.
+      ...(rich ? { rich: richContent(rich.doc, richStaged), richFiles: richStaged.map(file => ({ sha256: file.sha256, bytes: file.bytes, filename: file.filename })) } : {}),
       ...(request.kind === 'media' ? { file: fileOf(0) } : {}),
       ...(request.kind === 'forward' ? { forward: { source: this.source(input).chat.peerKey, ids: [...request.forward!.ids].sort((a, b) => a - b),
         copy: request.forward!.as === 'copy', drop_captions: request.forward!.drop_captions === true } } : {}),
@@ -864,7 +914,7 @@ export class SendPlans {
   private async planOf(input: PrepareInput, telegramUserId: string, shape: Shape, facts?: AccountFacts): Promise<Planned> {
     const { send } = this.deps;
     const { request, chat } = input;
-    const { drafts, staged, seconds, special, rich } = shape;
+    const { drafts, staged, seconds, special, rich, richStaged } = shape;
     /** What the text of the request is called where it was written: "content", or "text" in a part. */
     const named = input.part === undefined ? 'content' : 'text';
     // Checked before anything is asked of Telegram: each file fits its presentation and every option applies to it.
@@ -894,6 +944,7 @@ export class SendPlans {
     for (const [index, spec] of specs.entries()) {
       if (drafts[index]!.text !== '' && !allowsCaption(spec.as)) invalid(`A ${spec.as.replace('_', ' ')} takes no caption. Omit ${named}.`);
     }
+    const shown = rich ? this.richFileSpecs(rich.doc, richStaged) : { specs: [], notes: [] };
     if (request.kind === 'album') {
       const problem = this.albumProblem(specs);
       if (problem) invalid(problem);
@@ -933,7 +984,7 @@ export class SendPlans {
         items: specs.map((spec, index) => ({ media: spec, text: drafts[index]!.text, entities: drafts[index]!.spans })) } satisfies AlbumPlan
       : request.kind === 'media' ? { ...common, ...single, kind: 'media', media: specs[0]!, caption_above: request.caption_above === true } satisfies MediaPlan
         : request.kind === 'draft' ? { ...common, ...single, kind: 'draft', no_webpage: request.link_preview !== 'auto', replaces: await send.readDraft(common, chat) } satisfies DraftPlan
-          : rich ? { ...common, text: '', entities: [], kind: 'rich', rich: rich.doc } satisfies RichPlan
+          : rich ? { ...common, text: '', entities: [], kind: 'rich', rich: rich.doc, ...(shown.specs.length ? { files: shown.specs } : {}) } satisfies RichPlan
             : { ...common, ...single, kind: 'text', link_preview: null } satisfies TextPlan);
     send.checkSchedule(plan, 'prepare');
     // Every file the plan uploads: the attachments of a message or an album, and the files of a poll.
@@ -946,7 +997,7 @@ export class SendPlans {
         invalid(`The upload of ${files.length > 1 ? 'these files' : 'this file'} takes about ${minutes} minutes after confirmation. Schedule the message at least ${Math.ceil(needed / 60) + 1} minutes ahead.`);
       }
     }
-    const notes = [...drafts.flatMap(draft => draft.notes), ...(special?.notes ?? []), ...(rich?.notes ?? []), ...attachments.flatMap((attachment, index) => (specs.length > 1 ? attachment.notes.map(note => `Item ${index + 1}: ${note}`) : attachment.notes))];
+    const notes = [...drafts.flatMap(draft => draft.notes), ...(special?.notes ?? []), ...(rich?.notes ?? []), ...shown.notes, ...attachments.flatMap((attachment, index) => (specs.length > 1 ? attachment.notes.map(note => `Item ${index + 1}: ${note}`) : attachment.notes))];
     for (const [index, spec] of specs.entries()) {
       const hidden = describeHidden([spec.filename, spec.title ?? '', spec.performer ?? ''].join(''));
       if (hidden) notes.push(`${specs.length > 1 ? `Item ${index + 1}: in` : 'In'} the file name or audio tags: ${hidden}`);

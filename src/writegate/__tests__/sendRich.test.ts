@@ -176,7 +176,7 @@ describe('a rich message', () => {
     expect(await refused(prepare({ rich: { blocks: POST_JSON } }, POST))).toContain('A rich message is written either in content, as Markdown, or as request_json rich.blocks, not both.');
     expect(await refused(prepare({ kind: 'rich', format: 'html' }, POST))).toContain('request_json.format does not apply to "kind":"rich". A rich message is written in its own Markdown in content');
     expect(await refused(prepare({ kind: 'rich', link_preview: 'auto' }, POST))).toContain('A rich message carries no link card.');
-    expect(await refused(prepare({ kind: 'rich', media: 'as_1a2b3c4d5e6f' }, POST))).toContain('This build sends rich messages without files.');
+    expect(await refused(prepare({ kind: 'rich', media: 'as_1a2b3c4d5e6f' }, POST))).toContain('request_json.media does not apply to "kind":"rich". A rich message names its files in its blocks: ![caption](as_...) on a line of its own, or {"type":"media","media":"as_..."} in rich.blocks.');
     expect(await refused(prepare({ rich: { blocks: [] } }))).toContain('a rich message has at least 1 block');
     expect(await refused(prepare({ rich: { dir: 'rtl' } }, POST))).toContain('Keys: direction, automatic_detection, blocks.');
     expect(await refused(prepare({ parts: [{ text: 'a' }, { text: 'b' }], rich: {} }))).toContain('a rich is sent with a request of its own');
@@ -262,7 +262,7 @@ describe('op=capabilities for a rich message', () => {
       .toContain('request_json: unknown key "chat". Keys: kind. "chat" is an argument of tg_send beside op, not a key of request_json.');
     const facts = await agent.call('tg_send', { op: 'capabilities', chat: '@fixture_channel', request_json: json({ kind: 'rich' }) });
     expect(facts.text).toContain('Rich messages: this account has Telegram Premium and posts them (Telegram).');
-    expect(facts.text).toContain('Rich message limits: up to 32768 characters of text, 40 blocks (each list item and table row counts), nesting 16 deep, 20 table columns (Telegram configuration of this account).');
+    expect(facts.text).toContain('Rich message limits: up to 32768 characters of text, 40 blocks (each list item and table row counts), nesting 16 deep, 20 table columns, 50 files (Telegram configuration of this account).');
     expect(facts.text).not.toContain('Text limit');
     premium = false;
     expect((await agent.call('tg_send', { op: 'capabilities', chat: '@fixture_channel', request_json: json({ kind: 'rich' }) })).text)

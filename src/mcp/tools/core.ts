@@ -12,6 +12,7 @@ import type { DialogDto, DialogFolder, DialogsPosition } from '../../services/di
 import { EXPORT_MAX_ROWS, type ExportParams, type ExportResult } from '../../services/export.js';
 import { messageLink, parseRef } from '../../services/links.js';
 import type { MessageDto } from '../../services/messages.js';
+import { richFileSources } from '../../services/richMessage.js';
 import type { EntityRecord, JobRecord } from '../../storage/port.js';
 import { clampCount, clampLimit, describeWindow, parseWindow } from '../args.js';
 import { contentEdit, linkEdit, mediaEdit, previewCard, specialEdit } from './postEdit.js';
@@ -661,6 +662,7 @@ const tgGetMessage = defineTool({
     if (wantContext) hints.push(`The requested message is #${where.messageId}; the rest is context, oldest first.`);
     if (target.groupedId !== null) hints.push('This message is part of an album: tg_get_media with album=true downloads all its photos.');
     if (target.hasComments && target.replies) hints.push(`${target.replies} comments: read them with tg_get_comments.`);
+    if (target.rich?.media) hints.push('tg_get_media downloads the files of this rich message; file=N takes the one numbered N.');
     if (target.rich?.part) hints.push(`Telegram returned only the start of this rich message${page.wholeRichError ? `; reading it whole failed: ${page.wholeRichError}` : ''}.`);
 
     return {
@@ -874,16 +876,17 @@ const tgExport = defineTool({
 const tgGetMedia = defineTool({
   name: 'tg_get_media',
   toolset: 'core',
-  title: 'Download photos and previews',
+  title: 'Download media',
   description:
-    'Downloads the photo, the whole album, or a video preview of a message to a file and returns the path. size=thumb (default, about 320 px) is cheap to look at; ask size=full only when details matter. inline=true also returns small previews as images in the answer.',
+    'Downloads the photo, album, video preview or rich-message files of a message; returns paths. size=thumb (default, about 320 px) is cheap to look at; ask size=full only when details matter.',
   input: {
     link: z.string().optional().describe('t.me link to the message.'),
     chat: z.string().optional().describe('Chat, when "link" is not given.'),
     id: z.number().int().positive().max(2_147_483_647).optional().describe('Message id, when "link" is not given.'),
-    album: z.boolean().optional().describe('Download every item of the album the message belongs to. Default true.'),
+    album: z.boolean().optional().describe('Every item of the album of the message. Default true.'),
+    file: z.number().int().positive().max(999).optional().describe('Only file N of a rich message, as a reading numbers it.'),
     size: z.enum(['thumb', 'full']).optional().describe('thumb (default) or full.'),
-    inline: z.boolean().optional().describe('Return previews as images in the answer (thumb only, up to 4). Default false.'),
+    inline: z.boolean().optional().describe('Also return up to 4 thumb previews as images.'),
     account: accountArg,
   },
   readOnly: true,
@@ -891,23 +894,37 @@ const tgGetMedia = defineTool({
     const where = await locateMessage(ctx, args);
     const { services } = ctx;
     const size = args.size ?? 'thumb';
-    const page =
-      args.album === false
+    const read =
+      args.album === false || args.file !== undefined
         ? await services.history.byIds(where.accountId, where.chat, [where.messageId])
         : await services.history.album(where.accountId, where.chat, where.messageId);
-    if (page.raw.length === 0) {
+    if (read.raw.length === 0) {
       throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${where.messageId} not found in ${chatLabel(where.chat)}.`);
     }
+    // A rich message is downloaded as its files: a long one Telegram returned in part is read whole first, so that each file has its number.
+    const page = await services.history.withWholeRich(where.accountId, where.chat, read, where.messageId);
+    const rich = page.messages.find(m => m.id === where.messageId)?.rich;
+    if (args.file !== undefined && !rich) throw new GatewayError('INVALID_ARGUMENT', `Message ${where.messageId} is not a rich message: "file" picks a file of a rich message. Omit it.`);
+    // A wait Telegram asks for is passed on with its time: the files after the start are numbered only once the message is read whole.
+    if (rich?.part && page.wholeRichCause?.retryAfter !== undefined) throw page.wholeRichCause;
 
-    const result = await services.media.download(where.accountId, where.chat.peerKey, page.raw, size);
-    const lines = [
-      `Media of message #${where.messageId} in ${chatLabel(where.chat)}: ${result.files.length} file(s)${page.messages.length > 1 ? ` from an album of ${page.messages.length}` : ''}`,
-    ];
-    for (const f of result.files) {
-      lines.push(`#${f.messageId} | ${f.kind} | ${f.size} | ${formatBytes(f.bytes)} | ${f.path}`);
+    const files = rich ? richFileSources((page.raw.find(m => (m as { id?: number }).id === where.messageId) as { richMessage?: unknown } | undefined)?.richMessage)?.length ?? 0 : 0;
+    if (args.file !== undefined && args.file > files) {
+      throw new GatewayError(rich?.part ? 'UNAVAILABLE' : 'INVALID_ARGUMENT', rich?.part
+        ? `Telegram returned only the start of message ${where.messageId}, which shows ${files} file${files === 1 ? '' : 's'}${page.wholeRichError ? `; reading it whole failed: ${page.wholeRichError.replace(/\.$/, '')}` : ''}. Try again later.`
+        : `Message ${where.messageId} shows ${files} file${files === 1 ? '' : 's'}${files ? `: "file" is from 1 to ${files}` : ''}.`);
     }
-    for (const s of result.skipped) lines.push(`#${s.messageId} skipped: ${s.reason}`);
+    const result = await services.media.download(where.accountId, where.chat.peerKey, page.raw, size, undefined, rich ? { file: args.file } : undefined);
+    const lines = [
+      `Media of message #${where.messageId} in ${chatLabel(where.chat)}: ${result.files.length} file(s)${page.messages.length > 1 ? ` from an album of ${page.messages.length}` : ''}${rich && args.file === undefined ? ` of the ${files} its rich message shows` : ''}`,
+    ];
+    const which = (item: { messageId: number; file?: number }): string => `#${item.messageId}${item.file === undefined ? '' : ` file ${item.file}`}`;
+    for (const f of result.files) {
+      lines.push(`${which(f)} | ${f.kind} | ${f.size} | ${formatBytes(f.bytes)} | ${f.path}`);
+    }
+    for (const s of result.skipped) lines.push(`${which(s)} skipped: ${s.reason}`);
     if (result.files.length === 0) lines.push('Nothing was downloaded.');
+    if (rich?.part && page.wholeRichError) lines.push(`Telegram returned only the start of this rich message; reading it whole failed: ${page.wholeRichError}`);
 
     const images: ToolImage[] = [];
     if (args.inline === true && size === 'thumb') {

@@ -103,8 +103,12 @@ function richLink(url: string, source: string, index: number): { type: string; a
 function linkNode(url: string, image: boolean, children: Node[], source: string, index: number, rich = false): Node {
   const special = specialLink(url, image, source, index);
   if (special) return { ...special, children };
-  if (image) fail(rich ? 'This build sends rich messages without images. Remove the image or write a plain link.'
-    : 'Images are not part of a text message. Remove the image or write a plain link.', source, index);
+  if (image) {
+    fail(!rich ? 'Images are not part of a text message. Remove the image or write a plain link.'
+      : /^as_[0-9a-f]{12}(?:\s+"[^]*")?$/.test(url) ? 'A file of a rich message stands on a line of its own: ![caption](as_...), not inside other words.'
+        : /^as_[0-9a-f]{12}\s/.test(url) ? 'After the ID of a file comes only its credit, in quotes: ![caption](as_... "credit").'
+        : 'An image of a rich message is a staged file on a line of its own: ![caption](as_...), with the ID tg-mcp upload printed. For a web page, write a link.', source, index);
+  }
   const own = rich ? richLink(url, source, index) : null;
   if (own) return { ...own, children };
   try { validateUrl(url); } catch { fail('A link needs an absolute http, https or tg URL without spaces.', source, index); }
@@ -283,6 +287,27 @@ function bracketLink(s: string, open: number, end: number, scan: Scan): { label:
   if (paren < 0) return null;
   const url = s.slice(close + 2, paren).trim().replace(/\\([!-/:-@[-`{-~])/g, '$1');
   return { label: [open + 1, close], url, next: paren + 1 };
+}
+
+/** What a rich message writes in the parentheses of a file: its asset ID, then perhaps its credit in quotes. */
+const FILE_TARGET = /^[ \t]*(as_[0-9a-f]{12})(?:[ \t]+"(.*)")?[ \t]*$/;
+
+/**
+ * A line of a rich message that is one staged file and nothing else, ![caption](as_... "credit"): the asset, and where the caption
+ * and the credit are written in the line. Null for any other line. The credit runs to the last quote, so quotes inside it need no escape.
+ */
+export function fileLine(s: string): { asset: string; caption: [number, number]; credit: [number, number] | null } | null {
+  const start = s.length - s.trimStart().length;
+  const end = s.trimEnd().length;
+  if (!s.startsWith('![', start)) return null;
+  const scan: Scan = { start, unclosedTicks: new Set(), lastLinkClose: lastAt(s, '](', start, end), lastParenClose: lastAt(s, ')', start, end), address: {} };
+  const link = bracketLink(s, start + 1, end, scan);
+  if (!link || link.next !== end) return null;
+  const from = link.label[1] + 2;
+  const target = s.slice(from, end - 1);
+  const found = FILE_TARGET.exec(target);
+  if (!found) return null;
+  return { asset: found[1]!, caption: link.label, credit: found[2] === undefined ? null : [from + target.indexOf('"') + 1, from + target.lastIndexOf('"')] };
 }
 
 /** `[label]{#name}` starting at the opening bracket (rich messages only). */
