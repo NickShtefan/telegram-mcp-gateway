@@ -382,6 +382,9 @@ describe('a rich message with files written in HTML', () => {
     const html = (body: string) => prepare({ kind: 'rich', format: 'html' }, body);
     expect(await refused(html(`<img src="${loop}">`))).toContain(`File 1 of the message (${loop}): <img> shows a photo, and this file is an animation. Write it as <video src="${loop}">, or as <tg-document src="${loop}"> to send the file as it is.`);
     expect(await refused(html(`<p>x</p><video src="${photo}"/>`))).toContain(`File 1 of the message (${photo}): <video> shows a video or an animation, and this file is a photo. Write it as <img src="${photo}">, or as`);
+    const memo = await stage(opus(3), 'memo.ogg');
+    // An OGG file is music unless <audio as="voice"> makes it a voice message.
+    expect(await refused(html(`<img src="${memo}">`))).toContain(`<img> shows a photo, and this file is an audio file. Write it as <audio src="${memo}">, or as <tg-document src="${memo}"> to send the file as it is.`);
     expect(await refused(html(`<audio src="${blob}"/>`))).toContain(`File 1 of the message (${blob}): <audio> shows an audio file or a voice message, and this file is a document. Write it as <tg-document src="${blob}">.`);
     // A refusal of the file itself speaks of tags and attributes, not of JSON.
     expect(await refused(html(`<audio src="${song}" as="voice"/>`))).toContain(`File 1 of the message (${song}): as="voice" needs an OGG file with Opus audio; asset ${song} is MP3. Write it as <tg-document src="${song}"> to send the file as it is.`);

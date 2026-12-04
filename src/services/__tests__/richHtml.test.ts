@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { GatewayError } from '../../core/errors.js';
 import { parseRichHtml } from '../richHtml.js';
 import { parseRichMarkdown, renderRich, richDocument } from '../richMarkdown.js';
-import { MAX_BLOCK_NESTING, stableJson, type Block } from '../richMessage.js';
+import { MAX_BLOCK_NESTING, plainText, stableJson, type Block, type Inline } from '../richMessage.js';
 import { MAX_INLINE_NESTING } from '../sendMarkup.js';
 
 const html = (source: string): Block[] => parseRichHtml(source).blocks;
@@ -163,6 +163,12 @@ describe('rich HTML', () => {
     same('<p>one <br>\n   two<br/>three</p>', 'one\ntwo\nthree');
     // A formula is a word of its own: spaces around it stay.
     same('<p>x <tg-math>a</tg-math> y</p>', 'x $a$ y');
+    // A style holding only a space takes the space between words: it is shown once, and none at the end.
+    const words = (source: string): string => plainText((html(source)[0] as { text: Inline[] }).text);
+    expect(words('<p>x <i> </i> y</p>')).toBe('x y');
+    expect(words('<p>a <b> </b></p>')).toBe('a');
+    // A custom emoji outside a tag starts a paragraph, as text does.
+    same('<img src="tg://emoji?id=78" alt="😀"> hi', '![😀](tg://emoji?id=78) hi');
     // Text outside a block tag is a paragraph; between blocks, whitespace is layout.
     same('Loose <i>words</i>\n<h2>Next</h2>\n  tail', 'Loose *words*\n\n## Next\n\ntail');
     same('<blockquote>\n  <p>one</p>\n  two\n</blockquote>', '> one\n>\n> two');
@@ -179,11 +185,13 @@ describe('rich HTML', () => {
       v: `<>&"'${[0x2026, 0x2014, 0x2013, 0x2018, 0x2019, 0x201c, 0x201d].map(code => String.fromCodePoint(code)).join('')} \u{1F600}A AT&T &amp c` }] }]);
     expect(problem('<p>a &copy; b</p>')).toBe('Markup error at line 1, column 6: Unknown reference &copy;. Named ones: &lt; &gt; &amp; &quot; &apos; &nbsp; &hellip; &mdash; &ndash; &lsquo; &rsquo; &ldquo; &rdquo;; any character as &#NNNN; or &#xHHHH;.');
     expect(problem('<p>\n x &#xD800;</p>')).toContain('line 2, column 4: Invalid character reference &#xD800;.');
+    expect(html('<p>&#X42;</p>')).toEqual([{ t: 'paragraph', text: [{ t: 'text', v: 'B' }] }]);
   });
 
   it('makes anchors of empty anchors between blocks, and keeps an anchor with words in its text', () => {
     expect(html('<a name="top"></a>\n<a name="start"> </a><p>x</p>')).toEqual([{ t: 'anchor', name: 'top' }, { t: 'anchor', name: 'start' }, { t: 'paragraph', text: [{ t: 'text', v: 'x' }] }]);
     expect(html('<a name="top"></a> words')).toEqual([{ t: 'paragraph', text: [{ t: 'anchor', name: 'top', c: [] }, { t: 'text', v: 'words' }] }]);
+    same('<a name="top">Title</a>', '[Title]{#top}');
   });
 
   it('lists the files whose tag leaves the presentation to the file, and no others', () => {
@@ -198,6 +206,11 @@ describe('rich HTML', () => {
     expect(problem('<p>a</p>\n  <p>never')).toBe('Markup error at line 2, column 3: <p> is never closed.');
     expect(problem('<p>1 < 2</p>')).toBe('Markup error at line 1, column 6: A literal "<" is written as &lt;.');
     expect(problem('</p>')).toBe('Markup error at line 1, column 1: Unexpected </p>.');
+    expect(problem('<p>a</p x>')).toBe('Markup error at line 1, column 5: Unexpected </p>.');
+    expect(problem('<p>a</p/>')).toBe('Markup error at line 1, column 5: Unexpected </p>.');
+    // A value out of bounds is named where its tag starts.
+    expect(problem('<p>x</p>\n <ol start="-1"><li>a</li></ol>')).toBe('Markup error at line 2, column 2: <ol start> is a whole number from 0 to 999999999.');
+    expect(problem('<p>x</p>\n<tg-map lat="91" long="0"/>')).toBe('Markup error at line 2, column 1: <tg-map lat> is a number of degrees from -90 to 90.');
     expect(problem('<br></br>')).toContain('<br> has no end tag.');
     expect(problem('<p/>')).toContain('<p/> does not close itself: write <p>...</p>.');
     expect(problem('<!-- note --><p>x</p>')).toContain('Comments (<!-- -->) are not part of a message.');
@@ -215,6 +228,7 @@ describe('rich HTML', () => {
     expect(problem('<tg-thinking>hm</tg-thinking>')).toContain('belongs to the drafts of bots');
     expect(problem('<ol reversed><li>x</li></ol>')).toContain('A list counting down (reversed) is not written by this build');
     expect(problem('<ol><li value="7">x</li></ol>')).toContain('An item numbered on its own (<li value> or <li type>)');
+    expect(problem('<ol><li type="a">x</li></ol>')).toContain('An item numbered on its own (<li value> or <li type>)');
     expect(problem('<img src="https://telegram.org/example/photo.jpg"/>')).toContain('the gateway fetches nothing from the web');
     expect(problem('<video src="tg://video?id=5"></video>')).toContain('files already in Telegram are not reused by this build');
     expect(problem('<audio src="clip.ogg"></audio>')).toContain('src is the ID tg-mcp upload printed');
@@ -242,12 +256,14 @@ describe('rich HTML', () => {
     expect(problem('<ol></ol>')).toContain('<ol> holds at least one <li>.');
     expect(problem('<ol type="x"><li>a</li></ol>')).toContain('<ol type> is 1, a, A, i or I.');
     expect(problem('<ol start="-1"><li>a</li></ol>')).toContain('<ol start> is a whole number from 0 to 999999999.');
+    for (const start of ['1e3', '', ' 5', '0x10']) expect(problem(`<ol start="${start}"><li>a</li></ol>`)).toContain('<ol start> is a whole number from 0 to 999999999.');
     expect(problem('<ol type="a" start="0"><li>a</li></ol>')).toContain('<ol start> is a whole number from 1 to 999999999.');
     expect(problem('<ol type="i" start="3999"><li>a</li><li>b</li></ol>')).toContain('<ol>: Roman numerals go up to 3999, and this list would count to 4000.');
     expect(problem('<ul start="2"><li>a</li></ul>')).toContain('<ul> takes no attributes, not "start".');
     expect(problem('<ul><li><input type="radio">a</li></ul>')).toContain('An <input> of a list item is type="checkbox"');
     expect(html('<ul><li><input type="checkbox"></li><li></li></ul>')).toEqual([{ t: 'list', ordered: null, start: 1, items: [{ blocks: [], checked: false }, { blocks: [] }] }]);
     expect(problem('<details>text<summary>x</summary></details>')).toContain('<details> starts with <summary>Title</summary>.');
+    expect(problem('<details><p>x</p><summary>y</summary></details>')).toContain('<details> starts with <summary>Title</summary>.');
     expect(problem('<details><summary> </summary>x</details>')).toContain('<summary> holds no words.');
     expect(problem('<aside><p>x</p></aside>')).toContain('<p> is a block: it cannot stand inside <aside>.');
     expect(problem('<h1> <b> </b> </h1>')).toContain('<h1> holds no words.');
