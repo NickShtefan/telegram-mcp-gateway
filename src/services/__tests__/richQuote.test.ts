@@ -1,7 +1,7 @@
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
 import { describe, expect, it } from 'vitest';
-import { readingParts, renderRich } from '../richMarkdown.js';
+import { renderRich } from '../richMarkdown.js';
 import { quoteRichText, readRich } from '../richMessage.js';
 import { locateRichQuote, readQuotePieces, richQuoteDigest, richQuoteLength, richQuoteText } from '../richQuote.js';
 import { locateQuote, quoteDifferences, quotePlace, quoteShown, quoteTooLong, sourceDigest } from '../sendQuote.js';
@@ -16,6 +16,8 @@ const paragraph = (text: Api.TypeRichText) => new Api.PageBlockParagraph({ text 
 const caption = (text: Api.TypeRichText, credit: Api.TypeRichText = new Api.TextEmpty()) => new Api.PageCaption({ text, credit });
 const rich = (...blocks: Api.TypePageBlock[]) => new Api.RichMessage({ blocks, photos: [], documents: [] });
 const at = (located: ReturnType<typeof locateRichQuote>) => ({ text: located.quote.text, offset: located.quote.offset, pieces: located.quote.pieces });
+const several = (fitting: number, times: number) => `INVALID_ARGUMENT: The quote stands in ${fitting} places of message 7 with the formatting it shows, and its Markdown does not tell which one it was copied from. `
+  + `Quote the words alone, without Markdown, and add "quote_occurrence" (1 to ${times}): they stand ${times} times.`;
 
 describe('a quote of a rich message', () => {
   // A heading, a paragraph with styles, a link and code, a list, a quote block with a credit, a table and a formula.
@@ -175,16 +177,19 @@ describe('a quote of a rich message', () => {
     expect(locateRichQuote(rich(paragraph(plain('a **literal** b'))), 7, 'a **literal** b', undefined)).toMatchObject({ notes: [], quote: { pieces: [[{ t: 'text', v: 'a **literal** b' }]] } });
   });
 
-  it('counts the places where the reading shows the Markdown a quote copied: the same formatting, in the same kind of block', () => {
+  it('finds where the Markdown a quote copied fits: the same words with at least its formatting, in the same kind of block', () => {
     const bold = (text: string) => new Api.TextBold({ text: plain(text) });
-    // The reading shows **sync** twice: the plain word of the heading is no place of it.
+    // Two places hold **sync**: the plain word of the heading is no place of it. Which one was copied, the Markdown does not tell,
+    // with quote_occurrence or without; the words alone are counted wherever they stand.
     const twice = rich(new Api.PageBlockHeading2({ text: plain('Sync notes: sync') }), paragraph(concat(plain('Faster '), bold('sync'))), paragraph(concat(plain('More '), bold('sync'), plain(' here'))));
-    expect(failure(() => locateRichQuote(twice, 7, '**sync**', undefined))).toContain('The quote stands 2 times in message 7.');
-    expect(locateRichQuote(twice, 7, '**sync**', 1).quote.offset).toBe('Sync notes: sync\nFaster '.length);
-    expect(locateRichQuote(twice, 7, '**sync**', 2).quote.offset).toBe('Sync notes: sync\nFaster sync\nMore '.length);
-    expect(failure(() => locateRichQuote(twice, 7, '**sync**', 3))).toContain('The quote stands 2 times in message 7; "quote_occurrence":3 names none of them.');
-    // Words alone are found wherever they stand.
+    expect(failure(() => locateRichQuote(twice, 7, '**sync**', undefined))).toBe(several(2, 3));
+    expect(failure(() => locateRichQuote(twice, 7, '**sync**', 1))).toBe(several(2, 3));
     expect(failure(() => locateRichQuote(twice, 7, 'sync', undefined))).toContain('The quote stands 3 times in message 7.');
+    expect(locateRichQuote(twice, 7, 'sync', 2).quote.offset).toBe('Sync notes: sync\nFaster '.length);
+    expect(failure(() => locateRichQuote(twice, 7, 'sync', 4))).toContain('The quote stands 3 times in message 7; "quote_occurrence":4 names none of them.');
+    // More words fit in one place.
+    expect(locateRichQuote(twice, 7, '**sync** here', undefined).quote.offset).toBe('Sync notes: sync\nFaster sync\nMore '.length);
+    expect(failure(() => locateRichQuote(twice, 7, '**sync** here', 2))).toContain('The quote stands once in message 7; "quote_occurrence":2 names none of them.');
     // The number of an item, its checkbox and the level of a heading are part of what the Markdown copied.
     const item = (text: string, num: string, checked?: boolean) => new Api.PageListOrderedItemText({ num, text: plain(text), ...(checked === undefined ? {} : { checkbox: true, checked }) });
     const steps = rich(new Api.PageBlockOrderedList({ items: ['Install', 'Run', 'Test', 'Ship', 'Wait', 'Read', 'Install'].map((text, index) => item(text, String(index + 1))) }),
@@ -246,83 +251,77 @@ describe('a quote of a rich message', () => {
     expect(locateRichQuote(block, 7, 'milk eggs', undefined).quote.offset).toBe('- milk\n- eggs\n'.length);
   });
 
-  it('counts the places the reading shows as copied, block by block, and every place that fits where it shows the copy nowhere', () => {
-    const bold = (text: string) => new Api.TextBold({ text: plain(text) });
-    // Bold over both words holds the bold the copy states, but a reading shows it otherwise: the place shown so is the one meant.
+  it('takes the one place a copy with Markdown fits, and asks for its words alone where several fit', () => {
+    const bold = (text: string | Api.TypeRichText) => new Api.TextBold({ text: typeof text === 'string' ? plain(text) : text });
+    const formatted = 'with the formatting it shows, and its Markdown does not tell which one it was copied from';
+    // A copy may leave out a style around its words, or close bold that goes on: bold over both words holds the bold it states.
     const faster = rich(paragraph(concat(bold('Faster sync'), plain(' today'))), paragraph(concat(plain('Faster '), bold('sync'), plain(' now'))));
-    expect(at(locateRichQuote(faster, 7, 'Faster **sync**', undefined))).toMatchObject({ offset: 'Faster sync today\n'.length, text: 'Faster sync' });
-    expect(at(locateRichQuote(faster, 7, '**Faster sync**', undefined))).toMatchObject({ offset: 0 });
-    // Bold that goes on before the words, or after them, is shown with its markers elsewhere.
-    expect(locateRichQuote(faster, 7, '**sync**', undefined).quote.offset).toBe('Faster sync today\nFaster '.length);
-    const longer = rich(paragraph(concat(bold('sync faster'), plain(' x'))), paragraph(concat(bold('sync'), plain(' faster x'))));
-    expect(locateRichQuote(longer, 7, '**sync**', undefined).quote.offset).toBe('sync faster x\n'.length);
-    // Bold words apart, or a formula beside another, are shown so.
-    const apart = rich(paragraph(concat(bold('a'), plain(' '), bold('b'))), paragraph(bold('a b')));
-    expect(locateRichQuote(apart, 7, '**b**', undefined).quote.offset).toBe(2);
-    const formulas = rich(paragraph(concat(new Api.TextMath({ source: 'x' }), plain(' '), new Api.TextMath({ source: 'y' }))));
-    expect(locateRichQuote(formulas, 7, '$y$', undefined).quote.offset).toBe(2);
-    // Bold over a line break is shown as one; the next text shows its own.
-    const lines = rich(paragraph(bold('x\nsync')), paragraph(bold('x ')), paragraph(bold('sync')), paragraph(concat(plain('y '), bold('sync'))));
-    expect(renderRich(readRich(lines)!.doc, true)).toContain('**x\nsync**');
-    expect(failure(() => locateRichQuote(lines, 7, '**sync**', undefined))).toContain('The quote stands 2 times in message 7.');
-    expect(locateRichQuote(lines, 7, '**sync**', 1).quote.offset).toBe('x\nsync\nx \n'.length);
-    // Bold that ends with the space after the words is shown in JSON, where the copy is not written so: every place that fits counts.
-    const spaced = rich(paragraph(concat(bold('sync '), plain('now'))), paragraph(bold('sync now')));
-    expect(failure(() => locateRichQuote(spaced, 7, '**sync**', undefined))).toContain('The quote stands 2 times in message 7.');
-    // Custom emoji side by side are each shown whole.
-    const emoji = () => new Api.TextCustomEmoji({ documentId: bigInt(1), alt: '😀' });
-    const smiles = rich(paragraph(concat(emoji(), emoji())), paragraph(concat(plain('x '), emoji())));
-    expect(failure(() => locateRichQuote(smiles, 7, '![😀](tg://emoji?id=1)', undefined))).toContain('The quote stands 3 times in message 7.');
-    expect(failure(() => locateRichQuote(smiles, 7, '![😀]( tg://emoji?id=1 )', undefined))).toContain('The quote stands 3 times in message 7.');
-    // Without a place shown exactly so, the places with at least the formatting stated are counted.
+    for (const copy of ['Faster **sync**', '**sync**']) expect(failure(() => locateRichQuote(faster, 7, copy, undefined))).toContain(formatted);
+    expect(at(locateRichQuote(faster, 7, '**Faster sync**', undefined))).toMatchObject({ offset: 0, text: 'Faster sync' });
+    expect(at(locateRichQuote(faster, 7, '**Faster**', undefined))).toMatchObject({ offset: 0, text: 'Faster' });
     expect(locateRichQuote(faster, 7, '**sync** today', undefined).quote.offset).toBe('Faster '.length);
-    // An item in a quote block is shown as "> - Install", which holds "- Install" as well.
+    // Formatting the copy states that one place lacks, a formula among other words, and an item in a quote block.
+    const underlined = rich(paragraph(concat(new Api.TextUnderline({ text: bold('sync') }), plain(' x'))), paragraph(concat(plain('y '), bold('sync'))));
+    expect(failure(() => locateRichQuote(underlined, 7, '**sync**', undefined))).toBe(several(2, 2));
+    expect(locateRichQuote(underlined, 7, '__**sync**__', undefined).quote.offset).toBe(0);
+    expect(locateRichQuote(rich(paragraph(concat(new Api.TextMath({ source: 'x' }), plain(' '), new Api.TextMath({ source: 'y' })))), 7, '$y$', undefined).quote.offset).toBe(2);
     const items = rich(new Api.PageBlockList({ items: [new Api.PageListItemText({ text: plain('Install') })] }),
       new Api.PageBlockBlockquoteBlocks({ blocks: [new Api.PageBlockList({ items: [new Api.PageListItemText({ text: plain('Install') })] })], caption: new Api.TextEmpty() }));
-    expect(failure(() => locateRichQuote(items, 7, '- Install', undefined))).toContain('The quote stands 2 times in message 7.');
+    expect(failure(() => locateRichQuote(items, 7, '- Install', undefined))).toBe(several(2, 2));
     expect(locateRichQuote(items, 7, '> - Install', undefined).quote.offset).toBe('Install\n'.length);
-    // Without a place shown so, an item copied without the quote marker of its block is that item.
-    const nested = rich(paragraph(plain('Install')), new Api.PageBlockBlockquoteBlocks({ blocks: [new Api.PageBlockList({ items: [new Api.PageListItemText({ text: plain('Install') })] })], caption: new Api.TextEmpty() }));
+    const nested = rich(paragraph(plain('Install')), items.blocks[1]!);
     expect(locateRichQuote(nested, 7, '- Install', undefined).quote.offset).toBe('Install\n'.length);
     // A text the copy places after its first must stand so too.
     expect(failure(() => locateRichQuote(rich(paragraph(bold('x')), paragraph(plain('y'))), 7, '**x**\n\n- y', undefined))).toContain('Its words stand there, but tg_get_message shows them');
-    // Words without a marker are shown so in an item as well.
-    const opened = rich(new Api.PageBlockList({ items: [new Api.PageListItemText({ text: concat(bold('Go'), plain(' on')) })] }), paragraph(concat(bold('Go'), plain(' on'))));
-    expect(failure(() => locateRichQuote(opened, 7, '**Go** on', undefined))).toContain('The quote stands 2 times in message 7.');
-    // Texts that start where the copy starts them.
+    // A text or a line the copy starts after its first character starts one in the message; one the message starts the copy may not.
     const split = rich(paragraph(concat(bold('a'), plain(' b'))), paragraph(plain('c')), paragraph(concat(bold('a'), plain(' b c'))));
     expect(locateRichQuote(split, 7, '**a** b\n\nc', undefined).quote.offset).toBe(0);
-    expect(locateRichQuote(split, 7, '**a** b c', undefined).quote.offset).toBe('a b\nc\n'.length);
-    // The reading tells a line break from a space.
-    const splits = rich(...split.blocks, paragraph(concat(bold('a'), plain(' b c'))));
-    expect(locateRichQuote(splits, 7, '**a** b\n\nc', undefined).quote.offset).toBe(0);
-    // A copy of one character, shown exactly so at the end of the message.
+    expect(locateRichQuote(split, 7, '**a** b\nc', undefined).quote.offset).toBe(0);
+    expect(failure(() => locateRichQuote(split, 7, '**a** b c', undefined))).toBe(several(2, 2));
+    const broken = rich(paragraph(concat(bold('a'), plain(' b\nc'))), paragraph(concat(bold('a'), plain(' b c'))));
+    expect(locateRichQuote(broken, 7, '**a** b\nc', undefined).quote.offset).toBe(0);
+    // Custom emoji side by side, also with spaces in the target.
+    const emoji = () => new Api.TextCustomEmoji({ documentId: bigInt(1), alt: '😀' });
+    const smiles = rich(paragraph(concat(emoji(), emoji())), paragraph(concat(plain('x '), emoji())));
+    for (const copy of ['![😀](tg://emoji?id=1)', '![😀]( tg://emoji?id=1 )']) expect(failure(() => locateRichQuote(smiles, 7, copy, undefined))).toBe(several(3, 3));
+    // Where the words stand in a caption or a credit, the order they are counted in is told: a reading shows those first.
+    const order = ' They are counted in the order of the texts, where a caption or a credit follows the other texts of its block.';
+    const credit = rich(new Api.PageBlockBlockquoteBlocks({ blocks: [paragraph(concat(bold('Ann'), plain(' said')))], caption: bold('Ann') }));
+    expect(renderRich(readRich(credit)!.doc, true)).toBe('::: quote | **Ann**\n**Ann** said\n:::');
+    expect(failure(() => locateRichQuote(credit, 7, '**Ann**', undefined))).toBe(several(2, 2) + order);
+    expect(failure(() => locateRichQuote(credit, 7, 'Ann', undefined))).toBe(`INVALID_ARGUMENT: The quote stands 2 times in message 7. Add "quote_occurrence" (1 to 2) to pick one, or quote more words.${order}`);
+    expect(locateRichQuote(credit, 7, 'Ann', 2).quote.offset).toBe('Ann said\n'.length);
+    const sea = () => caption(bold('Sea'));
+    const collage = rich(new Api.PageBlockCollage({ items: [new Api.PageBlockPhoto({ photoId: bigInt(1), caption: sea() })], caption: sea() }));
+    expect(failure(() => locateRichQuote(collage, 7, '**Sea**', undefined))).toBe(several(2, 2) + order);
+    const pulled = rich(new Api.PageBlockPullquote({ text: concat(bold('Bob'), plain(' said')), caption: bold('Bob') }));
+    expect(failure(() => locateRichQuote(pulled, 7, 'Bob', undefined))).toContain(order);
+    const photo = rich(new Api.PageBlockPhoto({ photoId: bigInt(1), caption: caption(plain('Sea'), plain('Bob')) }), paragraph(plain('Sea')));
+    expect(failure(() => locateRichQuote(photo, 7, 'Sea', undefined))).toContain(order);
+    // A table caption comes first both ways.
+    const table = rich(new Api.PageBlockTable({ title: plain('Sea'), rows: [new Api.PageTableRow({ cells: [new Api.PageTableCell({ text: plain('Sea') })] })] }));
+    expect(failure(() => locateRichQuote(table, 7, 'Sea', undefined))).toBe('INVALID_ARGUMENT: The quote stands 2 times in message 7. Add "quote_occurrence" (1 to 2) to pick one, or quote more words.');
+    // A copy of one character at the end of the message.
     const last = rich(paragraph(concat(new Api.TextBold({ text: new Api.TextItalic({ text: plain('b') }) }), plain(' x'))), paragraph(concat(plain('y '), bold('b'))));
-    expect(locateRichQuote(last, 7, '**b**', undefined).quote.offset).toBe('b x\ny '.length);
-    // A long quote in a message of the same words over and over, where it stands in thousands of places, is found at once.
+    expect(failure(() => locateRichQuote(last, 7, '**b**', undefined))).toBe(several(2, 2));
+    expect(locateRichQuote(last, 7, '***b***', undefined).quote.offset).toBe(0);
+    // A long quote in a message of the same words over and over, where it stands in thousands of places, is found at once; so is a
+    // copy of many lines of a quote block of many lines.
     const same = rich(paragraph(new Api.TextBold({ text: new Api.TextItalic({ text: plain('a '.repeat(16000).trim()) }) })));
+    const lines = rich(new Api.PageBlockBlockquote({ text: plain(Array.from({ length: 15000 }, () => 'x').join('\n')), caption: new Api.TextEmpty() }));
     const started = performance.now();
-    expect(failure(() => locateRichQuote(same, 7, `***${'a '.repeat(4000).trim()}***`, undefined))).toContain('The quote stands 12001 times in message 7.');
-    expect(failure(() => locateRichQuote(same, 7, `**${'a '.repeat(2000).trim()}** ${'a '.repeat(2000).trim()}`, undefined))).toContain('The quote stands 12001 times in message 7.');
+    expect(failure(() => locateRichQuote(same, 7, `***${'a '.repeat(4000).trim()}***`, undefined))).toBe(several(12001, 12001));
+    expect(failure(() => locateRichQuote(same, 7, `**${'a '.repeat(2000).trim()}** ${'a '.repeat(2000).trim()}`, undefined))).toBe(several(12001, 12001));
+    expect(failure(() => locateRichQuote(lines, 7, Array.from({ length: 2000 }, () => '> x').join('\n'), undefined))).toBe(several(13001, 13001));
     expect(performance.now() - started).toBeLessThan(2000);
   });
 
-  it('counts every place a reading shows as copied, in a block without markers too, and no line that goes on a text as its start', () => {
+  it('places the items, headings and lines of quote blocks and code a copy marks', () => {
     const bold = (text: string) => new Api.TextBold({ text: plain(text) });
-    const item = (text: Api.TypeRichText) => new Api.PageListItemText({ text });
-    const wise = paragraph(concat(plain('Some '), bold('Wise'), plain(' words')));
-    // The words of a quote block with a credit, a table cell a reading shows as JSON, and an item nested by its indentation alone.
-    const credited = rich(new Api.PageBlockBlockquote({ text: concat(bold('Wise'), plain(' words')), caption: plain('Ann') }), wise);
-    expect(renderRich(readRich(credited)!.doc, true)).toBe('::: quote | Ann\n**Wise** words\n:::\n\nSome **Wise** words');
-    expect(failure(() => locateRichQuote(credited, 7, '**Wise** words', undefined))).toContain('The quote stands 2 times in message 7.');
-    const nested = rich(new Api.PageBlockList({ items: [new Api.PageListItemBlocks({ blocks: [paragraph(plain('outer')), new Api.PageBlockList({ items: [item(plain('inner'))] })] }), item(plain('inner'))] }));
-    expect(renderRich(readRich(nested)!.doc, true)).toBe('- outer\n\n  - inner\n- inner');
-    expect(failure(() => locateRichQuote(nested, 7, '  - inner', undefined))).toContain('The quote stands 2 times in message 7.');
-    // A line that goes on an item is shown with its words as well.
-    const going = rich(new Api.PageBlockList({ items: [item(concat(plain('Step one\n'), bold('Install'), plain(' now')))] }), paragraph(concat(plain('Then '), bold('Install'), plain(' now'))));
-    expect(failure(() => locateRichQuote(going, 7, '**Install** now', undefined))).toContain('The quote stands 2 times in message 7.');
-    // Such a line is no item, heading or numbered item of its own.
-    const steps = rich(new Api.PageBlockList({ items: [item(plain('Step one\nInstall')), item(plain('Install'))] }));
+    const item = (text: Api.TypeRichText | string) => new Api.PageListItemText({ text: typeof text === 'string' ? plain(text) : text });
+    const quote = (...blocks: Api.TypePageBlock[]) => new Api.PageBlockBlockquoteBlocks({ blocks, caption: new Api.TextEmpty() });
+    // A line that goes on an item, a heading or a numbered item is no start of one.
+    const steps = rich(new Api.PageBlockList({ items: [item('Step one\nInstall'), item('Install')] }));
     expect(locateRichQuote(steps, 7, '- Install', undefined).quote.offset).toBe('Step one\nInstall\n'.length);
     const headings = rich(new Api.PageBlockHeading2({ text: plain('Title\nConfigure') }), new Api.PageBlockHeading2({ text: plain('Configure') }));
     expect(locateRichQuote(headings, 7, '## Configure', undefined).quote.offset).toBe('Title\nConfigure\n'.length);
@@ -331,127 +330,63 @@ describe('a quote of a rich message', () => {
     expect(locateRichQuote(numbered, 7, '2. Second', undefined).quote.offset).toBe('First\nSecond\n'.length);
     // A line of a code block is one, with its fences.
     expect(locateRichQuote(rich(paragraph(plain('b')), new Api.PageBlockPreformatted({ text: plain('a\nb\nc'), language: '' })), 7, '```\nb\n```', undefined).quote.offset).toBe(4);
-  });
-
-  it('lets the reading tell how many times it shows a copy, and refuses a copy whose places it cannot tell apart', () => {
-    const bold = (text: string | Api.TypeRichText) => new Api.TextBold({ text: typeof text === 'string' ? plain(text) : text });
-    const item = (text: string) => new Api.PageListItemText({ text: plain(text) });
-    const quote = (...blocks: Api.TypePageBlock[]) => new Api.PageBlockBlockquoteBlocks({ blocks, caption: new Api.TextEmpty() });
-    const twice = 'The quote stands 2 times in message 7.';
-    // A line copied with "> " is a line of a quote block at any depth of the blocks in it: a line that goes on an item, a nested
-    // item, the body of a details block and a line of code.
-    const going = rich(quote(new Api.PageBlockList({ items: [item('Step one\nInstall')] })), paragraph(plain('x')), quote(paragraph(plain('Install'))));
-    expect(renderRich(readRich(going)!.doc, true)).toBe('> - Step one\n>   Install\n\nx\n\n> Install');
-    for (const copy of ['> Install', '>   Install']) expect(failure(() => locateRichQuote(going, 7, copy, undefined))).toContain(twice);
-    expect(locateRichQuote(going, 7, '> Install', 1).quote.offset).toBe('Step one\n'.length);
-    expect(locateRichQuote(rich(going.blocks[0]!, paragraph(plain('Install now'))), 7, '> Install', undefined).quote.offset).toBe('Step one\n'.length);
-    const nested = rich(quote(new Api.PageBlockList({ items: [new Api.PageListItemBlocks({ blocks: [paragraph(plain('Step')), new Api.PageBlockList({ items: [item('Install')] })] })] })),
-      quote(new Api.PageBlockList({ items: [item('Install')] })));
-    expect(failure(() => locateRichQuote(nested, 7, '>   - Install', undefined))).toContain(twice);
+    // Words copied without the marks of their block fit there as well: in a quote block with a credit, an item nested by its indentation
+    // alone, and a line that goes on an item.
+    const credited = rich(new Api.PageBlockBlockquote({ text: concat(bold('Wise'), plain(' words')), caption: plain('Ann') }), paragraph(concat(plain('Some '), bold('Wise'), plain(' words'))));
+    expect(failure(() => locateRichQuote(credited, 7, '**Wise** words', undefined))).toBe(several(2, 2));
+    const indented = rich(new Api.PageBlockList({ items: [new Api.PageListItemBlocks({ blocks: [paragraph(plain('outer')), new Api.PageBlockList({ items: [item('inner')] })] }), item('inner')] }));
+    expect(renderRich(readRich(indented)!.doc, true)).toBe('- outer\n\n  - inner\n- inner');
+    expect(failure(() => locateRichQuote(indented, 7, '  - inner', undefined))).toBe(several(2, 2));
+    const going = rich(new Api.PageBlockList({ items: [item(concat(plain('Step one\n'), bold('Install'), plain(' now')))] }), paragraph(concat(plain('Then '), bold('Install'), plain(' now'))));
+    expect(failure(() => locateRichQuote(going, 7, '**Install** now', undefined))).toBe(several(2, 2));
+    // A line copied with "> " is a line of words or code in a quote block, at any depth of the blocks in it: a line that goes on an
+    // item, a nested item, the body of a details block, a line of code, and the first line of an item, shown with its marker.
+    const lines = (...blocks: Api.TypePageBlock[]) => rich(quote(...blocks), quote(paragraph(plain('Install'))));
+    for (const message of [lines(new Api.PageBlockList({ items: [item('Step one\nInstall')] })), lines(new Api.PageBlockPreformatted({ text: plain('a\nInstall'), language: '' })),
+      lines(new Api.PageBlockPreformatted({ text: plain('Install'), language: '' })), lines(new Api.PageBlockList({ items: [item('Install')] })),
+      rich(new Api.PageBlockBlockquoteBlocks({ blocks: [paragraph(plain('Install'))], caption: plain('Ann') }), quote(paragraph(plain('Install'))))]) {
+      expect(failure(() => locateRichQuote(message, 7, '> Install', undefined))).toBe(several(2, 2));
+    }
+    expect(locateRichQuote(lines(new Api.PageBlockList({ items: [item('Step one\nInstall')] })), 7, 'Install', 1).quote.offset).toBe('Step one\n'.length);
+    // Not a paragraph outside a quote block, nor a line that goes on an item copied as an item of its own.
+    expect(locateRichQuote(rich(quote(new Api.PageBlockList({ items: [item('Step one\nInstall')] })), paragraph(plain('Install now'))), 7, '> Install', undefined).quote.offset).toBe('Step one\n'.length);
+    expect(failure(() => locateRichQuote(rich(quote(new Api.PageBlockList({ items: [item('Step one\nInstall')] }))), 7, '> - Install', undefined))).toContain('Its words stand there, but tg_get_message shows them');
+    const deeper = rich(quote(new Api.PageBlockList({ items: [new Api.PageListItemBlocks({ blocks: [paragraph(plain('Step')), new Api.PageBlockList({ items: [item('Install')] })] })] })), quote(new Api.PageBlockList({ items: [item('Install')] })));
+    expect(failure(() => locateRichQuote(deeper, 7, '>   - Install', undefined))).toBe(several(2, 2));
     const details = rich(quote(new Api.PageBlockDetails({ open: true, title: plain('More'), blocks: [paragraph(plain('Install now'))] })), quote(paragraph(plain('Install now'))));
-    expect(failure(() => locateRichQuote(details, 7, '> Install now', undefined))).toContain(twice);
-    // The start of a block in a quote block, copied without its closing line.
+    expect(failure(() => locateRichQuote(details, 7, '> Install now', undefined))).toBe(several(2, 2));
+    // The start of a block in a quote block, copied without its closing lines, at any depth; and a block closed inside one left open.
     expect(locateRichQuote(details, 7, '> ::: details | More\n> Install now', undefined).quote).toMatchObject({ offset: 0, text: 'More\nInstall now' });
-    const code = rich(quote(new Api.PageBlockPreformatted({ text: plain('a\nInstall'), language: '' })), quote(paragraph(plain('Install'))));
-    expect(failure(() => locateRichQuote(code, 7, '> Install', undefined))).toContain(twice);
-    const opening = rich(quote(new Api.PageBlockPreformatted({ text: plain('Install'), language: '' })), quote(paragraph(plain('Install'))));
-    expect(failure(() => locateRichQuote(opening, 7, '> Install', undefined))).toContain(twice);
+    const opened = rich(quote(new Api.PageBlockDetails({ open: true, title: plain('A'), blocks: [new Api.PageBlockDetails({ open: true, title: plain('B'), blocks: [paragraph(plain('Install'))] })] })), paragraph(plain('Install')));
+    expect(locateRichQuote(opened, 7, '> ::: details open | A\n> ::: details open | B\n> Install', undefined).quote).toMatchObject({ offset: 0, text: 'A\nB\nInstall' });
+    const open = (title: string, ...blocks: Api.TypePageBlock[]) => new Api.PageBlockDetails({ blocks, title: plain(title), open: true });
+    const inner = rich(open('A', open('B', paragraph(plain('x'))), paragraph(plain('y'))), paragraph(plain('y')));
+    expect(locateRichQuote(inner, 7, '::: details open | A\n::: details open | B\nx\n:::\ny', undefined).quote).toMatchObject({ offset: 0, text: 'A\nB\nx\ny' });
     // A quote block in an item is one too.
     const inItem = rich(new Api.PageBlockList({ items: [new Api.PageListItemBlocks({ blocks: [paragraph(plain('Step')), quote(paragraph(plain('Install')))] })] }), paragraph(plain('Install')));
     expect(locateRichQuote(inItem, 7, '> Install', undefined).quote.offset).toBe('Step\n'.length);
-    // The first line of an item in a quote block is shown with its marker, the words of a quote block with a credit without "> ".
-    expect(locateRichQuote(rich(quote(new Api.PageBlockList({ items: [item('Install')] })), quote(paragraph(plain('Install')))), 7, '> Install', undefined).quote.offset).toBe('Install\n'.length);
-    const creditedQuote = rich(new Api.PageBlockBlockquoteBlocks({ blocks: [paragraph(plain('Install'))], caption: plain('Ann') }), quote(paragraph(plain('Install'))));
-    expect(locateRichQuote(creditedQuote, 7, '> Install', undefined).quote.offset).toBe('Install\nAnn\n'.length);
-    // Blocks in a quote block copied without their closing lines.
-    const opened = rich(quote(new Api.PageBlockDetails({ open: true, title: plain('A'), blocks: [new Api.PageBlockDetails({ open: true, title: plain('B'), blocks: [paragraph(plain('Install'))] })] })), paragraph(plain('Install')));
-    expect(locateRichQuote(opened, 7, '> ::: details open | A\n> ::: details open | B\n> Install', undefined).quote).toMatchObject({ offset: 0, text: 'A\nB\nInstall' });
-    // A heading in a quote block is shown with its marks.
+    // A heading in a quote block is shown with its marks; a line that goes on one is no heading of its own.
     const headed = rich(quote(new Api.PageBlockHeading2({ text: plain('Install') })), quote(paragraph(plain('Install'))));
     expect(locateRichQuote(headed, 7, '> Install', undefined).quote.offset).toBe('Install\n'.length);
     expect(locateRichQuote(headed, 7, '> ## Install', undefined).quote.offset).toBe(0);
-    // A line that goes on a heading in a quote block is no heading of its own.
     const titled = rich(quote(new Api.PageBlockHeading2({ text: plain('Title\nConfigure') })), quote(new Api.PageBlockHeading2({ text: plain('Configure') })));
     expect(locateRichQuote(titled, 7, '> ## Configure', undefined).quote.offset).toBe('Title\nConfigure\n'.length);
     expect(failure(() => locateRichQuote(titled, 7, '> Configure', undefined))).toContain('Its words stand there, but tg_get_message shows them');
-    // A style the copy leaves out around its words, inner styles of code, links side by side to one address and bold over spaces
-    // between bold words: the reading shows the copy in both places.
-    const U = 'https://a.example/';
-    const underlined = rich(paragraph(concat(new Api.TextUnderline({ text: bold('sync') }), plain(' x'))), paragraph(concat(plain('y '), bold('sync'))));
-    const linked = rich(paragraph(concat(plain('Read '), new Api.TextUrl({ text: bold('sync'), url: U, webpageId: bigInt.zero }), plain(' now'))), paragraph(concat(plain('Fast '), bold('sync'), plain(' now'))));
-    const inner = rich(paragraph(bold(concat(plain('Release '), new Api.TextItalic({ text: plain('v2') }), plain(' today')))), paragraph(concat(plain('See '), new Api.TextItalic({ text: plain('v2') }), plain(' notes'))));
+    // Code is compared as its characters, whatever formatting the message holds inside it, and stands only where the message holds code.
     const fixed = rich(paragraph(concat(plain('Run '), new Api.TextFixed({ text: bold('npm i') }), plain(' first'))), paragraph(concat(plain('Or '), new Api.TextFixed({ text: plain('npm i') }), plain(' later'))));
-    // Code written another way than the reading shows it is the same code, whatever formatting the message holds inside it.
-    expect(failure(() => locateRichQuote(fixed, 7, '``npm i``', undefined))).toContain(twice);
-    // Code stands only where the message holds code.
+    for (const copy of ['`npm i`', '``npm i``']) expect(failure(() => locateRichQuote(fixed, 7, copy, undefined))).toBe(several(2, 2));
+    expect(locateRichQuote(fixed, 7, '`npm i` later', undefined).quote.offset).toBe('Run npm i first\nOr '.length);
     expect(locateRichQuote(rich(paragraph(plain('Run npm i')), paragraph(new Api.TextFixed({ text: plain('npm i') }))), 7, '`npm i`', undefined).quote.offset).toBe('Run npm i\n'.length);
-    const link = (text: string) => new Api.TextUrl({ text: plain(text), url: U, webpageId: bigInt.zero });
-    const sides = rich(paragraph(concat(link('docs'), link('more'), plain(' x'))), paragraph(concat(plain('See '), link('more'))));
-    const date = (text: string) => new Api.TextDate({ text: plain(text), date: 100 } as ConstructorParameters<typeof Api.TextDate>[0]);
-    const dates = rich(paragraph(concat(date('Mon'), date('Tue'), plain(' x'))), paragraph(concat(plain('See '), date('Tue'))));
-    const spaces = rich(paragraph(concat(bold('a '), plain(' '), bold('b'))), paragraph(concat(plain('c '), bold('b'))));
-    for (const [message, copy] of [[underlined, '**sync**'], [linked, '**sync**'], [inner, '*v2*'], [fixed, '`npm i`'], [sides, `[more](${U})`], [dates, '![Tue](tg://time?unix=100)'], [spaces, '**b**']] as const) {
-      expect(failure(() => locateRichQuote(message, 7, copy, undefined))).toContain(twice);
-    }
-    // A block where the reading does not show the copy holds none of its places.
-    const three = rich(...underlined.blocks, paragraph(bold('sync now')));
-    expect(failure(() => locateRichQuote(three, 7, '**sync**', undefined))).toContain(twice);
-    expect(locateRichQuote(three, 7, '**sync**', 2).quote.offset).toBe('sync x\ny '.length);
-    // The reading may write a style otherwise than the copy, beside another style or in JSON: the place is where it shows the copy.
-    const italic = (text: string) => new Api.TextItalic({ text: plain(text) });
-    const otherwise = rich(paragraph(concat(new Api.TextUnderline({ text: italic('sync') }), plain(' x'))), paragraph(concat(bold('y'), italic('sync'))));
-    expect(renderRich(readRich(otherwise)!.doc, true)).toBe('__*sync*__ x\n\n**y**_sync_');
-    expect(locateRichQuote(otherwise, 7, '*sync*', undefined).quote.offset).toBe(0);
-    // quote_occurrence counts the places in the order the reading shows them.
-    const ordered = rich(...otherwise.blocks.slice(0, 1), paragraph(concat(plain('a '), italic('sync'))), ...otherwise.blocks.slice(1));
-    expect(locateRichQuote(ordered, 7, '*sync*', 1).quote.offset).toBe(0);
-    expect(locateRichQuote(ordered, 7, '*sync*', 2).quote.offset).toBe('sync x\na '.length);
-    const cell = (text: Api.TypeRichText) => new Api.PageBlockTable({ title: new Api.TextEmpty(), rows: [new Api.PageTableRow({ cells: [new Api.PageTableCell({ text }), new Api.PageTableCell({ text: plain('x') })] })] });
-    const pressed = rich(paragraph(concat(plain('Press '), new Api.TextUrl({ text: bold('"Go"'), url: U, webpageId: bigInt.zero }), plain(' now'))), cell(bold('"Go"')));
-    expect(locateRichQuote(pressed, 7, '**"Go"**', undefined).quote.offset).toBe('Press '.length);
-    const said = rich(paragraph(concat(bold('say "hi"'), plain(' x'))), paragraph(concat(bold('say "hi"'), plain(' '))));
-    expect(locateRichQuote(said, 7, '**say \\"hi\\"**', undefined).quote.offset).toBe('say "hi" x\n'.length);
-    // Links side by side to one address are shown apart, also in one block with another such link.
-    const E = 'https://e.org/a_(b)';
-    const linkTo = (text: string) => new Api.TextUrl({ text: plain(text), url: E, webpageId: bigInt.zero });
-    expect(locateRichQuote(rich(paragraph(concat(linkTo('docs'), linkTo('more'), plain(' x'))), paragraph(concat(linkTo('more'), plain(' ')))), 7, '[more](https://e.org/a_\\(b\\))', undefined).quote.offset).toBe(4);
-    expect(failure(() => locateRichQuote(rich(paragraph(concat(linkTo('docs'), linkTo('more'), plain(' and '), linkTo('more')))), 7, '[more](https://e.org/a_\\(b\\))', undefined))).toContain(twice);
-    // In one block, bold that goes on past the words shows other words, and bold over the spaces between bold words ends there.
-    const items = rich(new Api.PageBlockList({ items: [new Api.PageListItemText({ text: bold('i30') }), new Api.PageListItemText({ text: bold('i3') })] }));
-    expect(locateRichQuote(items, 7, '**i3**', undefined).quote.offset).toBe('i30\n'.length);
-    expect(locateRichQuote(rich(paragraph(concat(bold('a '), plain(' '), bold('b'), plain(' c b')))), 7, '**b**', undefined).quote.offset).toBe('a  '.length);
-    // A block that shows the copy fewer or more times than places there may show it, or in a credit beside its words, is no help.
-    const unclear = 'INVALID_ARGUMENT: The places where tg_get_message shows the quote in message 7 cannot be told from the other places of its words. Quote the words alone, without Markdown, and pick the place with "quote_occurrence".';
-    const marked = rich(new Api.PageBlockList({ items: [new Api.PageListItemText({ text: bold('x') }), new Api.PageListItemText({ text: new Api.TextUnderline({ text: bold('x') }) })] }));
-    expect(failure(() => locateRichQuote(marked, 7, '- **x**', undefined))).toBe(unclear);
-    const credit = rich(new Api.PageBlockBlockquoteBlocks({ blocks: [paragraph(concat(bold('Ann'), plain(' said')))], caption: bold('Ann') }));
-    expect(renderRich(readRich(credit)!.doc, true)).toBe('::: quote | **Ann**\n**Ann** said\n:::');
-    expect(failure(() => locateRichQuote(credit, 7, '**Ann**', undefined))).toBe(unclear);
-    expect(failure(() => locateRichQuote(credit, 7, 'Ann', undefined))).toContain(twice);
-    // The parts of a reading are its blocks.
-    expect(readingParts(readRich(credit)!.doc)).toEqual(['::: quote | **Ann**\n**Ann** said\n:::']);
-    expect(readingParts(readRich(three)!.doc).join('\n\n')).toBe(renderRich(readRich(three)!.doc, true));
-    // A copy that starts or ends amid a run of one marker or of digits is no copy of that run, and a copy that starts with the marker of
-    // a block starts a line.
-    const starred = rich(paragraph(concat(plain('a '), bold('sync'))), paragraph(concat(plain('b '), italic('sync'))));
-    expect(locateRichQuote(starred, 7, '*sync*', undefined).quote.offset).toBe('a sync\nb '.length);
-    const crossed = rich(paragraph(concat(plain('a '), new Api.TextStrike({ text: plain('x') }))), paragraph(concat(plain('b '), new Api.TextSubscript({ text: plain('x') }))));
-    expect(locateRichQuote(crossed, 7, '~x~', undefined).quote.offset).toBe('a x\nb '.length);
+    // An item, a numbered item, a heading of its level and a quote line start lines of the reading, not words amid others.
     const note = (before: Api.TypeRichText, block: Api.TypePageBlock) => rich(paragraph(concat(before, bold('Note'))), block);
-    expect(locateRichQuote(note(plain('Read this - '), new Api.PageBlockList({ items: [new Api.PageListItemText({ text: bold('Note') })] })), 7, '- **Note**', undefined).quote.offset).toBe('Read this - Note\n'.length);
+    expect(locateRichQuote(note(plain('Read this - '), new Api.PageBlockList({ items: [item(bold('Note'))] })), 7, '- **Note**', undefined).quote.offset).toBe('Read this - Note\n'.length);
     expect(locateRichQuote(note(plain('Step 1. '), new Api.PageBlockOrderedList({ items: [new Api.PageListOrderedItemText({ num: '1', text: bold('Note') })] })), 7, '1. **Note**', undefined).quote.offset).toBe('Step 1. Note\n'.length);
     expect(locateRichQuote(note(plain('a > '), quote(paragraph(bold('Note')))), 7, '> **Note**', undefined).quote.offset).toBe('a > Note\n'.length);
-    const tabled = rich(cell(concat(plain('- '), bold('x'))), new Api.PageBlockList({ items: [new Api.PageListItemText({ text: bold('x') })] }));
-    expect(locateRichQuote(tabled, 7, '- **x**', undefined).quote.offset).toBe('- x\nx\n'.length);
     const levels = rich(new Api.PageBlockHeading1({ text: plain('Configure') }), new Api.PageBlockHeading2({ text: plain('Configure') }));
     expect(locateRichQuote(levels, 7, '# Configure', undefined).quote.offset).toBe(0);
     const eleven = rich(new Api.PageBlockOrderedList({ items: Array.from({ length: 11 }, (_, index) => new Api.PageListOrderedItemText({ num: String(index + 1), text: plain(index % 10 === 0 ? 'Install' : `x${index}`) })) }));
     expect(locateRichQuote(eleven, 7, '1. Install', undefined).quote.offset).toBe(0);
     expect(locateRichQuote(eleven, 7, '11. Install', undefined).quote.offset).toBeGreaterThan(0);
-    // Italic around bold words shows the bold copy there too.
-    const both = rich(paragraph(concat(new Api.TextItalic({ text: bold('sync') }), plain(' x'))), paragraph(concat(plain('y '), bold('sync'))));
-    expect(renderRich(readRich(both)!.doc, true)).toBe('_**sync**_ x\n\ny **sync**');
-    expect(failure(() => locateRichQuote(both, 7, '**sync**', undefined))).toContain(twice);
   });
 
   it('reads the link targets, lines and credits a reading shows', () => {
@@ -462,9 +397,9 @@ describe('a quote of a rich message', () => {
     const reading = renderRich(readRich(linked)!.doc, true).split('\n\n');
     expect(reading).toEqual(['See [docs](https://example.org/) now.', 'Read [docs](https://example.org/) too.',
       '[Path](https://example.org/Path) and [путь](https://example.org/%D0%BF%D1%83%D1%82%D1%8C) and [рф](https://xn--e1afmkfd.xn--p1ai/)']);
-    expect(failure(() => locateRichQuote(linked, 7, '[docs](https://example.org/)', undefined))).toContain('The quote stands 2 times in message 7.');
+    expect(failure(() => locateRichQuote(linked, 7, '[docs](https://example.org/)', undefined))).toBe(several(2, 2));
     expect(locateRichQuote(linked, 7, reading[0]!, undefined).quote.offset).toBe(0);
-    expect(locateRichQuote(linked, 7, '[docs](https://example.org)', 2).quote.offset).toBe('See docs now.\nRead '.length);
+    expect(locateRichQuote(linked, 7, '[docs](https://example.org) too', undefined).quote.offset).toBe('See docs now.\nRead '.length);
     expect(locateRichQuote(linked, 7, reading[2]!, undefined).quote.text).toBe('Path and путь and рф');
     // A link to an address, a phone or a user is shown in the JSON of its text, and its Markdown reads back as a link of that kind.
     const kinds = rich(paragraph(concat(link('mail', 'mailto:a@example.org'), plain(', '), link('call', 'tel:+15550100'), plain(', '), link('Ann', 'tg://user?id=42'))));
@@ -531,9 +466,9 @@ describe('a quote of a rich message', () => {
     // Words that stand with the backslash as well read two ways.
     const both = rich(new Api.PageBlockAuthorDate({ author: plain('Ann'), publishedDate: 0 }), paragraph(plain('a*b')), paragraph(plain('a\\*b')));
     expect(failure(() => locateRichQuote(both, 7, 'a\\*b', undefined))).toContain('The quote reads two ways in message 7');
-    // Such a reading does not count the places: code shows the words without escapes, and they stand there too.
+    // Code shows the words without escapes, and they stand there too.
     const coded = rich(new Api.PageBlockAuthorDate({ author: plain('Ann'), publishedDate: 0 }), paragraph(plain('a*b')), paragraph(new Api.TextFixed({ text: plain('a*b') })));
-    expect(failure(() => locateRichQuote(coded, 7, 'a\\*b', undefined))).toContain('The quote stands 2 times in message 7.');
+    expect(failure(() => locateRichQuote(coded, 7, 'a\\*b', undefined))).toBe(several(2, 2));
   });
 
   it('refuses a message nested deeper than the gateway reads', () => {
