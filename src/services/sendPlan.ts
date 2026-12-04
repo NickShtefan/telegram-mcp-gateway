@@ -213,10 +213,10 @@ function quoteNotes(source: QuoteSource, id: number, quote: QuoteSpec): string[]
 /** Said of a reply whose target this profile may not read. */
 /** The message a reply answers, as the preview names it: a comment of the thread, the post itself, or a message. */
 /** The size and settings of a rich message, for its preview. */
-/** The HTML tag that shows a staged file as `kind`. */
-function htmlTagOf(kind: RichFileKind, media: string): string {
-  const tag = kind === 'photo' ? 'img' : kind === 'video' || kind === 'animation' ? 'video' : kind === 'audio' || kind === 'voice' ? 'audio' : 'tg-document';
-  return `<${tag} src="${media}"${kind === 'voice' ? ' as="voice"' : ''}>`;
+/** The HTML tag that shows a staged file as `kind`. A file is a voice message only by <audio as="voice">, so a tag never misses one. */
+function htmlTagOf(kind: Exclude<RichFileKind, 'voice'>, media: string): string {
+  const tag = kind === 'photo' ? 'img' : kind === 'video' || kind === 'animation' ? 'video' : kind === 'document' ? 'tg-document' : 'audio';
+  return `<${tag} src="${media}">`;
 }
 
 function describeRich(doc: RichDoc): string {
@@ -828,7 +828,7 @@ export class SendPlans {
         // The tag of an HTML file says what it shows; the file decides only within that.
         const tag = tags.get(block);
         if (tag && !tag.kinds.includes(made.spec.as as RichFileKind)) {
-          const kind = made.spec.as as RichFileKind;
+          const kind = made.spec.as as Exclude<RichFileKind, 'voice'>;
           invalid(`<${tag.tag}> shows ${tag.kinds.map(shown => named(shown)).join(' or ')}, and this file is ${named(kind)}. Write it as ${htmlTagOf(kind, block.media)}${kind === 'document' ? '' : `, or as ${htmlTagOf('document', block.media)} to send the file as it is`}.`);
         }
         const layout = galleries.get(block);
