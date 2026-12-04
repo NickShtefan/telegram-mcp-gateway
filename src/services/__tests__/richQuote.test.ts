@@ -356,6 +356,8 @@ describe('a quote of a rich message', () => {
     // Lines of a quote block copied together stand where its lines start so, not in an item that goes on a line.
     const quoted = rich(new Api.PageBlockList({ items: [new Api.PageListItemText({ text: plain('line zero\nline one\nline two') })] }), new Api.PageBlockBlockquote({ text: plain('line one\nline two'), caption: new Api.TextEmpty() }));
     expect(locateRichQuote(quoted, 7, '> line one\n> line two', undefined).quote.offset).toBe('line zero\nline one\nline two\n'.length);
+    // A line the copy puts in a quote block stands in one.
+    expect(failure(() => locateRichQuote(rich(new Api.PageBlockBlockquote({ text: plain('a'), caption: new Api.TextEmpty() }), paragraph(plain('b'))), 7, '> a\n> b', undefined))).toContain('Its words stand there, but tg_get_message shows them');
     // A reading shows a credit on the ::: line before the words; copied so without that line, the words are told where it stands.
     const credited = rich(new Api.PageBlockBlockquote({ text: plain('Wise words'), caption: plain('Ann') }));
     expect(failure(() => locateRichQuote(credited, 7, 'Ann\n\nWise words', undefined))).toBe('INVALID_ARGUMENT: The quote is not a part of the texts of message 7. '
@@ -367,6 +369,8 @@ describe('a quote of a rich message', () => {
     // The start of a block copied without its closing line; cut short, it holds other words.
     expect(locateRichQuote(credited, 7, '::: quote | Ann\nWise words', undefined).quote.text).toBe('Wise words\nAnn');
     expect(failure(() => locateRichQuote(credited, 7, '::: quote | Ann\nWise', undefined))).toContain('A credit that a ::: line shows before the words of a quote stands after them in the message.');
+    // A case difference is told alone.
+    expect(failure(() => locateRichQuote(credited, 7, 'Wise WORDS Ann', undefined))).toBe('INVALID_ARGUMENT: The quote is not a part of the texts of message 7. It differs from the text in upper and lower case.');
     // Words that hold no credit are not told of credits.
     expect(failure(() => locateRichQuote(credited, 7, 'Wiser words', undefined))).toBe('INVALID_ARGUMENT: The quote is not a part of the texts of message 7. '
       + 'Quote its words without the Markdown tg_get_message shows them in: no style markers (such as ** _ ~ ^ == ||), backslashes before characters, link targets, list markers, heading marks, table bars or labels in brackets, and a formula as its source.');
