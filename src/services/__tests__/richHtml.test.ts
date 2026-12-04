@@ -164,6 +164,8 @@ describe('rich HTML', () => {
     same('<p>Hello<b> world</b>, <b>a</b><i> b</i>, x<sup> 2</sup></p>', 'Hello **world**, **a** *b*, x ^2^');
     same('<p><b>Title\n</b>text <mark>hot </mark>stuff <tg-spoiler>a </tg-spoiler>b <u><b> x </b></u> y</p>', '**Title** text ==hot== stuff ||a|| b __**x**__ y');
     same('<p><b>a<br></b>b <a href="https://example.org"> site </a> c</p>', '**a**\nb [site](https://example.org) c');
+    // A space that shows nothing does not keep a line break inside: the break still moves out.
+    same('<p>x<b><br>a</b> c <i> <br>d</i></p>', 'x\n**a** c\n*d*');
     same('<ul><li><b>Size: </b>smaller</li></ul>', '- **Size:** smaller');
     same('<p>\n <tg-emoji emoji-id="123">\n 👍\n </tg-emoji>\n Great\n</p>', '![👍](tg://emoji?id=123) Great');
     same('<p>Starts <tg-time unix="1790000000" format="t"> noon </tg-time> sharp</p>', 'Starts ![noon](tg://time?unix=1790000000&format=t) sharp');

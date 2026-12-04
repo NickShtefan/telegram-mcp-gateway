@@ -298,7 +298,6 @@ class Builder {
   /** Text and inline tags between blocks: nothing when they are layout, anchors when they are empty anchors, else a paragraph. */
   private paragraph(run: Item[]): Block[] {
     const anchor = (item: Item): boolean => !isText(item) && item.tag === 'a' && !item.attrs.has('href') && item.children.every(blank);
-    if (run.every(spacer)) return [];
     if (run.every(item => spacer(item) || anchor(item))) {
       return run.filter(anchor).map(item => ({ t: 'anchor', name: this.anchorName(item as Element) }));
     }
