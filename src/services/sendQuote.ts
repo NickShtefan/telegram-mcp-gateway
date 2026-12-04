@@ -71,12 +71,12 @@ export function nested(spans: Span[]): boolean {
 
 /**
  * The quote a request asks for, located in the source. `id` is the message, `wanted` the words as the request wrote them and
- * `occurrence` which of several equal places is meant (from 1). `from` and `total` say where the quote stands, in characters
- * as a reader counts them.
+ * `occurrence` which of several equal places is meant (from 1); `at` instead takes the words at that offset, as approved, and refuses
+ * them when they stand there no longer. `from` and `total` say where the quote stands, in characters as a reader counts them.
  */
-export function locateQuote(source: QuoteSource, id: number, wanted: string, occurrence: number | undefined): { quote: QuoteSpec; notes: string[]; from: number; total: number } {
+export function locateQuote(source: QuoteSource, id: number, wanted: string, occurrence: number | undefined, at?: number): { quote: QuoteSpec; notes: string[]; from: number; total: number } {
   if (isRich(source)) {
-    const located = locateRichQuote(source.richMessage, id, wanted, occurrence);
+    const located = locateRichQuote(source.richMessage, id, wanted, occurrence, at);
     const { text, offset, pieces, source_sha256 } = located.quote;
     return { ...located, quote: { text, offset, entities: [], source_sha256, rich: pieces } };
   }
@@ -103,7 +103,7 @@ export function locateQuote(source: QuoteSource, id: number, wanted: string, occ
     invalid(`The quote is not a part of the text of message ${id}.${near} Quote the words exactly as tg_get_message shows them.`);
   }
   // An emoji or a letter with its marks is one character to a reader: a place inside one is no place for a quote.
-  const found = candidates.filter(place => whole.has(place.offset) && whole.has(place.end));
+  const found = candidates.filter(place => whole.has(place.offset) && whole.has(place.end) && (at === undefined || place.offset === at));
   if (found.length === 0) invalid(`The quote splits a character of message ${id}, such as an emoji made of several parts. Quote whole characters.`);
   if (occurrence === undefined && found.length > 1) {
     invalid(`The quote stands ${found.length} times in message ${id}. Add "quote_occurrence" (1 to ${found.length}) to pick one, or quote more words.`);

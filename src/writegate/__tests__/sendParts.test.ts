@@ -1161,7 +1161,7 @@ describe('resuming a request of several parts', () => {
     expect(waiting.text).toContain(`Error: FLOOD_WAIT\nPart 2 of intent ${root}: Too many requests.`);
     expect(waiting.text).toContain('retry_after: 30');
     gw.tg.on('messages.GetRichMessage', () => ({ messages: [], chats: [], users: [] }));
-    expect((await resume(root)).text).toContain(`Error: UNAVAILABLE\nPart 2 of intent ${root}: Telegram did not return message 42 whole, so the quote cannot be checked against it`);
+    expect((await resume(root)).text).toBe(`Error: UNAVAILABLE\nPart 2 of intent ${root}: Telegram did not return message 42 whole, so the quote cannot be checked against it: the message may have been edited or deleted meanwhile. Try again.`);
     // The right to read taken back while the message is read: nothing of it is told, not even that it changed.
     gw.tg.on('messages.GetRichMessage', () => {
       gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: '-1000000000500', effect: 'deny' });
@@ -1403,6 +1403,21 @@ describe('resuming a request of several parts', () => {
     expect(rest.text).toContain('2 items have captions');
     expect(rest.text).toContain('note: Item 1: in the file name or audio tags: Invisible characters are kept as written: U+200B x1.');
     expect(rest.text).toContain('note: The file does not state its length, so players show 0:00.');
+  });
+
+  it('shows the notes of a rich quote at the place approved, of several where its words stand', async () => {
+    const link = new Api.TextUrl({ text: new Api.TextPlain({ text: 'docs' }), url: 'https://example.org/', webpageId: bigInt.zero });
+    posts.set(43, new Api.Message({ id: 43, peerId: channelPeer(), date: 1, message: '', entities: [], out: true, post: true,
+      richMessage: new Api.RichMessage({ blocks: [new Api.PageBlockParagraph({ text: new Api.TextPlain({ text: 'docs' }) }), new Api.PageBlockParagraph({ text: link })], photos: [], documents: [] }) } as never));
+    const parts = (occurrence: number) => ({ parts: [{ text: 'First' }, { text: 'Second' }, { text: 'Third', reply_to: 43, quote: 'docs', quote_occurrence: occurrence }] });
+    const linked = 'Quote: The quoted words carry formatting a quote does not keep';
+    const second = await resume(String((await stoppedAt('Second', parts(2))).structured!.intent_id));
+    expect(second.isError, second.text).toBe(false);
+    expect(second.text).toContain(linked);
+    await confirm(second, 'reject');
+    const first = await resume(String((await stoppedAt('Second', parts(1))).structured!.intent_id));
+    expect(first.isError, first.text).toBe(false);
+    expect(first.text).not.toContain(linked);
   });
 
   it('says what became of a part sent before that cannot be found any more', async () => {

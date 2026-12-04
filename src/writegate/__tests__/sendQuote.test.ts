@@ -545,10 +545,10 @@ describe('a quote of a rich message', () => {
     post(72, '', [], { richMessage: richOf(tail.slice(0, 2), true) });
     // At preparation: the words may stand after the start, so not finding them there says nothing.
     const early = await prepare('Yes.', { reply_to: 72, quote: 'Faster sync' });
-    expect(early.text).toContain('Error: UNAVAILABLE\nTelegram did not return message 72 whole, so the quote cannot be checked against it: the message may have been edited or deleted meanwhile. Try again.');
+    expect(early.text).toContain('Error: UNAVAILABLE\nTelegram did not return message 72 whole, so the quote cannot be checked against it: the message may have been edited or deleted meanwhile. Try again, or omit "quote".');
     // Returned as its start again: the quote is not looked for in it either.
     whole.set(72, posts.get(72)!);
-    expect((await prepare('Yes.', { reply_to: 72, quote: 'Faster sync' })).text).toContain('Error: UNAVAILABLE\nTelegram returned only the start of message 72 and not the whole of it, so the quote cannot be checked against it. Try again later.');
+    expect((await prepare('Yes.', { reply_to: 72, quote: 'Faster sync' })).text).toContain('Error: UNAVAILABLE\nTelegram returned only the start of message 72 and not the whole of it, so the quote cannot be checked against it. Try again later, or omit "quote".');
     // At confirmation: the message did not change, Telegram did not return it.
     whole.set(72, new Api.Message({ id: 72, peerId: channelPeer(), date: 1, message: '', post: true, richMessage: richOf(tail) } as ConstructorParameters<typeof Api.Message>[0]));
     const reply = await prepare('Yes.', { reply_to: 72, quote: 'last words' });

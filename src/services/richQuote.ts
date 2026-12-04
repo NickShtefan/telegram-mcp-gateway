@@ -11,7 +11,7 @@ import { GatewayError } from '../core/errors.js';
 import { sanitizeText } from '../policy/envelope.js';
 import { boundaries } from './postEntities.js';
 import { parseRichMarkdown } from './richMarkdown.js';
-import { canonicalText, DATE_FLAGS, MAX_BLOCK_NESTING, plainText, readRich, readText, stableJson, type Block, type Inline, type Wrap } from './richMessage.js';
+import { canonicalText, comparable, DATE_FLAGS, MAX_BLOCK_NESTING, plainText, readRich, readText, stableJson, type Block, type Inline, type Wrap } from './richMessage.js';
 import { MAX_INLINE_NESTING } from './sendMarkup.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
@@ -200,7 +200,7 @@ interface Run { v: string; style: string; text: number }
 /**
  * Texts as the read tools show them, with the place of each of their characters, and their whitespace as one space each run: the
  * Markdown of a rich message shows blocks apart by empty lines, and the words of a quote may run across them. Each character keeps
- * the formatting it is shown with, the text it belongs to and whether it is the first that text shows.
+ * the formatting it is shown with, the text it belongs to and whether it is the first that text or a line of it shows.
  */
 interface View { clean: string; start: number[]; end: number[]; style: string[]; text: number[]; first: boolean[] }
 
@@ -214,6 +214,8 @@ function flattened(runs: Run[]): View {
       const kept = sanitizeText(character);
       for (let index = 0; index < kept.length; index++) {
         const visible = !/\s/.test(kept[index]!);
+        // A line of a text starts as a text does: a copy may start with a line of a quote block or of a code block.
+        if (/[\n\r\u2028\u2029]/.test(kept[index]!)) last = -1;
         if (!visible && space) continue;
         space = !visible;
         view.clean += visible ? kept[index] : ' ';
@@ -277,10 +279,18 @@ function placedTexts(blocks: Block[]): Placed[] {
   return out;
 }
 
+/** A link as the Markdown of a reading reads back: a link to an address, a phone or a user is a link of that kind. */
+function linkStyle(url: string): string {
+  const [, scheme, rest] = /^(mailto|tel):(.*)$/is.exec(url) ?? [];
+  if (scheme !== undefined) return `${scheme.toLowerCase() === 'tel' ? 'phone' : 'email'} ${rest}`;
+  const user = /^tg:\/\/user\?id=(\d+)$/i.exec(url);
+  return user ? `user ${user[1]}` : `link ${url}`;
+}
+
 /** The formatting a piece of a text gives its words, as a reading shows it. */
 function styleOf(piece: Exclude<Inline, { t: 'text' } | { t: 'auto' }>): string {
   switch (piece.t) {
-    case 'link': return `link ${piece.url}`;
+    case 'link': return linkStyle(piece.url);
     case 'email': return `email ${piece.email}`;
     case 'phone': return `phone ${piece.phone}`;
     case 'user': return `user ${piece.id}`;
@@ -325,24 +335,53 @@ function worded(texts: Placed[]): Placed[] {
  */
 function shownTexts(rich: unknown, texts: Array<{ words: string }>): Placed[] | null {
   const read = readRich(rich);
-  const shown = read ? worded(placedTexts(read.doc.blocks)) : [];
+  // The blocks a reading renders: web addresses in their standard form, and what Telegram detected by itself as the words.
+  const shown = read ? worded(placedTexts(comparable(read.doc.blocks))) : [];
   if (shown.length !== texts.length) return null;
   return shown.every((item, index) => textRuns([item]).map(run => run.v).join('') === texts[index]!.words) ? shown : null;
 }
 
 /** The quote a request wrote, read as the Markdown of a reading: null when it is none the gateway reads. */
 function markdownView(markdown: string): { view: View; shapes: string[] } | null {
-  let blocks: Block[];
-  try { blocks = parseRichMarkdown(markdown); } catch { return null; }
-  const texts = worded(placedTexts(blocks));
+  const parsed = (value: string): Block[] | null => { try { return parseRichMarkdown(value); } catch { return null; } };
+  // A copy of the start of a block a reading shows between ::: lines may leave out the closing line.
+  const blocks = parsed(markdown) ?? (/^:::/m.test(markdown) ? parsed(`${markdown}\n:::`) : null);
+  if (!blocks) return null;
+  // Web addresses are compared in their standard form, as a reading shows them.
+  const texts = worded(placedTexts(comparable(blocks)));
   return { view: trimmedView(flattened(textRuns(texts))), shapes: texts.map(item => item.shape) };
+}
+
+/** Words copied from a reading without its escapes: a backslash before a marker is no part of the message. Null without one. */
+function unescaped(part: string): { view: View; shapes: string[] } | null {
+  const plain = part.replace(/\\([!-/:-@[-`{-~])/g, '$1');
+  return plain === part ? null : { view: flattened([{ v: plain, style: '', text: 0 }]), shapes: ['paragraph'] };
+}
+
+/**
+ * Every place a sequence of at least one item stands in another, also where two places overlap, in time linear in both: the matcher
+ * of Knuth, Morris and Pratt. A text of the same characters over and over holds a long quote in thousands of places.
+ */
+function matches(text: ArrayLike<number>, part: ArrayLike<number>): number[] {
+  const found: number[] = [];
+  const back = new Int32Array(part.length);
+  for (let index = 1, size = 0; index < part.length; index++) {
+    while (size > 0 && part[index] !== part[size]) size = back[size - 1]!;
+    if (part[index] === part[size]) size++;
+    back[index] = size;
+  }
+  for (let index = 0, size = 0; index < text.length; index++) {
+    while (size > 0 && text[index] !== part[size]) size = back[size - 1]!;
+    if (text[index] === part[size]) size++;
+    if (size === part.length) { found.push(index + 1 - size); size = back[size - 1]!; }
+  }
+  return found;
 }
 
 /** Every place a text stands in another, also where two places overlap. */
 function places(text: string, part: string): number[] {
-  const found: number[] = [];
-  for (let at = text.indexOf(part); at >= 0; at = text.indexOf(part, at + 1)) found.push(at);
-  return found;
+  const units = (value: string): Uint16Array => Uint16Array.from({ length: value.length }, (_, index) => value.charCodeAt(index));
+  return matches(units(text), units(part));
 }
 
 /** A quote of a rich message: the words, the place, the pieces of the texts it covers and a digest of those texts. */
@@ -357,10 +396,11 @@ export interface RichQuote {
 
 /**
  * The quote a request asks for, located in the texts of a rich message. `wanted` is the words as the request wrote them and
- * `occurrence` which of several equal places is meant (from 1). `from` and `total` say where the quote stands, in characters as a
- * reader counts them.
+ * `occurrence` which of several equal places is meant (from 1); `at` instead takes the words as written at that offset, as approved,
+ * and refuses them when they stand there no longer.
+ * `from` and `total` say where the quote stands, in characters as a reader counts them.
  */
-export function locateRichQuote(rich: unknown, id: number, wanted: string, occurrence: number | undefined): { quote: RichQuote; notes: string[]; from: number; total: number } {
+export function locateRichQuote(rich: unknown, id: number, wanted: string, occurrence: number | undefined, at?: number): { quote: RichQuote; notes: string[]; from: number; total: number } {
   const texts = quoteTexts(rich, id);
   if (texts.length === 0) invalid(`Message ${id} has no text to quote. Omit "quote".`);
   const text = texts.map(item => item.words).join('\n');
@@ -380,31 +420,34 @@ export function locateRichQuote(rich: unknown, id: number, wanted: string, occur
     // An emoji or a letter with its marks is one character to a reader: a place inside one is no place for a quote.
     .filter(place => whole.has(place.offset) && whole.has(place.end));
   const literal = places(view.clean, part);
-  const written = placesOf(literal, part.length);
+  const written = placesOf(literal, part.length).filter(place => at === undefined || place.offset === at);
   // Words copied with the Markdown of a reading stand where the reading shows them so: the same words, with at least the formatting
   // the Markdown states (a style it leaves out may stand there), and a text the Markdown places (as a heading, an item of a list or a
-  // cell of a table) starting a text of the message placed the same way.
-  const markdown = shown ? markdownView(trimmed) : null;
-  const read = markdown && markdown.view.clean !== part ? markdown.view : null;
-  const near = read && read.clean !== '' ? places(view.clean, read.clean) : [];
-  // The formatting of each character as one code, so that a place is compared at once where it is formatted the same. A message holds
-  // far fewer than 65,536 characters, and so formattings.
+  // cell of a table) starting a text of the message placed the same way. Where a reading shows the texts another way, a copy is read
+  // only without its escapes.
+  const markdown = at !== undefined ? null : shown ? markdownView(trimmed) : unescaped(part);
+  const read = markdown && markdown.view.clean !== part && markdown.view.clean !== '' ? markdown.view : null;
+  const near = read ? places(view.clean, read.clean) : [];
+  // The formatting of each character as one number, so that the places formatted the same are found at once.
   const styles: string[] = [];
-  const codes = new Map<string, string>();
-  const coded = (list: string[]): string => list.map(style => {
-    if (!codes.has(style)) { codes.set(style, String.fromCharCode(styles.length)); styles.push(style); }
+  const codes = new Map<string, number>();
+  const coded = (list: string[]): Int32Array => Int32Array.from(list, style => {
+    if (!codes.has(style)) { codes.set(style, styles.length); styles.push(style); }
     return codes.get(style)!;
-  }).join('');
-  const viewStyles = near.length > 0 ? coded(view.style) : '';
-  const readStyles = near.length > 0 ? coded(read!.style) : '';
-  const placed = near.length > 0 ? read!.first.flatMap((first, index) => (first && markdown!.shapes[read!.text[index]!] !== 'paragraph' ? [index] : [])) : [];
+  });
+  const viewStyles = read ? coded(view.style) : new Int32Array(0);
+  const readStyles = read ? coded(read.style) : new Int32Array(0);
+  const starts = read ? read.first.flatMap((first, index) => (first ? [index] : [])) : [];
+  const shapeOf = (index: number): string => markdown!.shapes[read!.text[index]!]!;
+  /** The kind of block of the text that starts at a character of the message, if one starts there. */
+  const ownAt = (index: number): string | null => (view.first[index] ? shown?.[view.text[index]!]?.shape ?? 'paragraph' : null);
   // The formatting the copy states, in runs of one formatting each: whitespace between words does not end a run.
   const runs: Array<{ code: number; from: number; to: number }> = [];
-  for (let index = 0; near.length > 0 && index < read!.clean.length; index++) {
+  for (let index = 0; read && index < read.clean.length; index++) {
     const last = runs.at(-1);
-    if (read!.clean[index] === ' ') { if (last?.to === index) last.to++; continue; }
-    const code = readStyles.charCodeAt(index);
-    if (read!.style[index] === '') continue;
+    if (read.clean[index] === ' ') { if (last?.to === index) last.to++; continue; }
+    const code = readStyles[index]!;
+    if (read.style[index] === '') continue;
     if (last?.code === code && last.to === index) last.to++;
     else runs.push({ code, from: index, to: index + 1 });
   }
@@ -417,7 +460,7 @@ export function locateRichQuote(rich: unknown, id: number, wanted: string, occur
       const known = new Map<number, boolean>();
       counts = new Int32Array(view.clean.length + 1);
       for (let index = 0; index < view.clean.length; index++) {
-        const held = viewStyles.charCodeAt(index);
+        const held = viewStyles[index]!;
         if (!known.has(held)) {
           const own = new Set<string>(styles[held] ? JSON.parse(styles[held]) as string[] : []);
           known.set(held, wanted.every(style => own.has(style)));
@@ -428,17 +471,32 @@ export function locateRichQuote(rich: unknown, id: number, wanted: string, occur
     }
     return counts;
   };
-  const fits = (place: number): boolean => styles.length <= 0x10000 && placed.every(index => {
-    const shape = markdown!.shapes[read!.text[index]!]!;
-    const own = shown![view.text[place + index]!]?.shape ?? '';
-    return view.first[place + index] && (own === shape || own.endsWith(`/${shape}`));
-  }) && (viewStyles.startsWith(readStyles, place) || runs.every(run => {
+  // The places formatted as the copy, and those where also the texts and their lines start where the copy starts them, after its
+  // first character: that one starts a text of the copy, though it may stand amid one. Each found once, when first asked for.
+  let same: Set<number> | null = null;
+  let aligned: Set<number> | null = null;
+  const sameAt = (place: number): boolean => (same ??= new Set(matches(viewStyles, readStyles))).has(place);
+  const keys = (styled: Int32Array, first: boolean[], from: number): Int32Array => Int32Array.from({ length: first.length - from }, (_, index) => styled[from + index]! * 2 + (first[from + index] ? 1 : 0));
+  const alignedAt = (place: number): boolean => read!.clean.length === 1 || (aligned ??= new Set(matches(keys(viewStyles, view.first, 0), keys(readStyles, read!.first, 1)))).has(place + 1);
+  /** A place where the reading shows at least what the copy states. */
+  const fits = (place: number): boolean => starts.every(index => {
+    const shape = shapeOf(index);
+    const own = ownAt(place + index);
+    return shape === 'paragraph' || own === shape || own?.endsWith(`/${shape}`) === true;
+  }) && (sameAt(place) || runs.every(run => {
     const counts = lacking(run.code);
     return counts[place + run.to] === counts[place + run.from];
   }));
-  const shownSo = placesOf(near.filter(fits), read?.clean.length ?? 0);
+  /** A place where the reading shows what the copy shows: the same formatting, texts and lines starting at the same characters, in the same blocks. */
+  const exact = (place: number): boolean => sameAt(place) && alignedAt(place) && starts.every(index => {
+    const own = ownAt(place + index);
+    return shapeOf(index) === 'paragraph' ? own === null || own === 'paragraph' : own === shapeOf(index);
+  });
+  // The places a reading shows exactly as copied are counted first; the places with at least the formatting stated only without one.
+  const exactly = placesOf(near.filter(exact), read?.clean.length ?? 0);
+  const shownSo = exactly.length > 0 ? exactly : placesOf(near.filter(fits), read?.clean.length ?? 0);
   if (written.length > 0 && shownSo.length > 0) {
-    invalid(`The quote reads two ways in message ${id}: as its characters and as the Markdown tg_get_message shows, which stand in other places. Copy its Markdown exactly as tg_get_message shows it, escapes, code marks and fences included, or write only its words and pick the place with "quote_occurrence".`);
+    invalid(`The quote reads two ways in message ${id}: its characters stand in one place and the Markdown tg_get_message shows in another. To quote the formatted words, write them without Markdown and pick the place with "quote_occurrence"; to quote the characters, copy them with the code marks or escapes tg_get_message shows around them.`);
   }
   if (written.length === 0 && shownSo.length > 0) {
     part = read!.clean;
@@ -447,11 +505,18 @@ export function locateRichQuote(rich: unknown, id: number, wanted: string, occur
   const candidates = written.length > 0 ? written : shownSo;
   if (candidates.length === 0) {
     if (literal.length > 0 || near.some(fits)) invalid(`The quote splits a character of message ${id}, such as an emoji made of several parts. Quote whole characters.`);
-    const lower = view.clean.toLowerCase();
+    // Lower case of each character that keeps its length, so that a place in lower case is the same place.
+    const caseless = (value: string): string => value.replace(/[^]/gu, character => (character.toLowerCase().length === character.length ? character.toLowerCase() : character));
+    const lower = caseless(view.clean);
+    // The same words in other upper and lower case, placed and formatted as the copy states.
+    const caseFits = read !== null && places(lower, caseless(read.clean)).some(fits);
+    const otherCase = caseFits || (near.length === 0 && [part, read?.clean ?? ''].some(value => value !== '' && lower.includes(caseless(value))));
+    // A reading shows the credit of a quote on the ::: line before its words; a quote counts it after them.
+    const credited = shown?.some(item => item.shape.endsWith(' credit')) ? ' A credit that a ::: line shows before the words of a quote stands after them in the message.' : '';
     // The reading shows a rich message in Markdown, whose markers are no part of its texts.
-    invalid(`The quote is not a part of the texts of message ${id}. ${[part, read?.clean ?? ''].some(value => value !== '' && lower.includes(value.toLowerCase())) && near.length === 0 ? 'It differs from the text in upper and lower case.'
+    invalid(`The quote is not a part of the texts of message ${id}. ${otherCase ? 'It differs from the text in upper and lower case.'
       : near.length > 0 ? 'Its words stand there, but tg_get_message shows them with other formatting or in another block: quote the words alone, without Markdown.'
-        : 'Quote its words without the Markdown tg_get_message shows them in: no style markers (such as ** _ ~ ^ == ||), link targets, list markers, heading marks, table bars or labels in brackets, and a formula as its source.'}`);
+        : 'Quote its words without the Markdown tg_get_message shows them in: no style markers (such as ** _ ~ ^ == ||), backslashes before characters, link targets, list markers, heading marks, table bars or labels in brackets, and a formula as its source.'}${otherCase ? '' : credited}`);
   }
   if (occurrence === undefined && candidates.length > 1) {
     invalid(`The quote stands ${candidates.length} times in message ${id}. Add "quote_occurrence" (1 to ${candidates.length}) to pick one, or quote more words.`);

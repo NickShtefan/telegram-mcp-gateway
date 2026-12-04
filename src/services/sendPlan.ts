@@ -197,12 +197,10 @@ function planNotes(plan: PartPlan): string[] {
 /** What the preview says of quoted words: formatting a quote does not keep, invisible characters and characters that break a line. */
 function quoteNotes(source: QuoteSource, id: number, quote: QuoteSpec): string[] {
   const notes: string[] = [];
-  // The place of the words in the message is found as it was at preparation: the words, then the occurrence at the approved place.
-  for (let occurrence = 1; occurrence <= 100; occurrence++) {
-    let located: ReturnType<typeof locateQuote>;
-    try { located = locateQuote(source, id, quote.text, occurrence); } catch { break; }
-    if (located.quote.offset === quote.offset) { notes.push(...located.notes.map(note => `Quote: ${note}`)); break; }
-  }
+  // The words are taken at the approved place. Words that no longer stand there get no notes: the check of the message refuses them.
+  try {
+    notes.push(...locateQuote(source, id, quote.text, undefined, quote.offset).notes.map(note => `Quote: ${note}`));
+  } catch { /* no notes */ }
   const hidden = describeHidden(quote.text);
   if (hidden) notes.push(`In the quoted words: ${hidden}`);
   const breaking = breakingCharacters(quote.text);
@@ -1351,7 +1349,8 @@ export class SendPlans {
           message = await send.wholeSource(next.account, chat, answer, { expectedTelegramUserId: next.telegram_user_id });
         } catch (err) {
           if (!isGatewayError(err)) throw err;
-          throw new GatewayError(err.code, own + err.message, { retryAfter: err.retryAfter, outcomeUnknown: err.outcomeUnknown, telegramCode: err.telegramCode, cause: err });
+          // The rest is approved with its quote: it is read again, or sent as a new request.
+          throw new GatewayError(err.code, own + err.message.replace(', or omit "quote".', '.'), { retryAfter: err.retryAfter, outcomeUnknown: err.outcomeUnknown, telegramCode: err.telegramCode, cause: err });
         }
         wholes.set(part.reply_to, message);
       }
