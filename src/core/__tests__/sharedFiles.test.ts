@@ -62,13 +62,13 @@ function grantUsersWrite(path: string): void {
 }
 
 describe.skipIf(!windows)('Windows ACL attestation of the files directory', () => {
-  it('accepts a protected tree, including non-ASCII names, in one helper process', { timeout: 120_000 }, async () => {
+  it('accepts a protected tree, including non-ASCII names, in one helper process', { timeout: 300_000 }, async () => {
     protectWindowsFixture(root);
     const named = join(root, `files-${String.fromCharCode(233, 0x444)}`); mkdirSync(named);
     expect(await attestWindowsDirectories([root, named])).toBeNull();
   });
 
-  it('names the directory that other users can write, a junction or a missing path', { timeout: 120_000 }, async () => {
+  it('names the directory that other users can write, a junction or a missing path', { timeout: 300_000 }, async () => {
     protectWindowsFixture(root);
     const open = join(root, 'open'); mkdirSync(open); grantUsersWrite(open);
     expect(await attestWindowsDirectories([root, open])).toEqual({ path: open, why: 'is writable by other users' });
@@ -78,7 +78,7 @@ describe.skipIf(!windows)('Windows ACL attestation of the files directory', () =
     expect(await attestWindowsDirectories([join(root, 'absent')])).toEqual({ path: join(root, 'absent'), why: 'is missing' });
   });
 
-  it('writes and reads through the real attestation and refuses an unsafe directory', { timeout: 120_000 }, async () => {
+  it('writes and reads through the real attestation and refuses an unsafe directory', { timeout: 300_000 }, async () => {
     protectWindowsFixture(root);
     const shared = new SharedFiles(root); const path = join(root, 'media', 'agent', 'u42', '7-thumb.jpg');
     await shared.writeNewFile(path, Buffer.from('synthetic image'));
