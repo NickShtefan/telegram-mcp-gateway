@@ -264,10 +264,11 @@ function hoisted(nodes: Node[]): Node[] {
 const WORDLESS_EDGES = new Set(['italic', 'underline', 'marked']);
 
 /**
- * Whether a text has no words: only whitespace, as JavaScript trims it, and styles of it. A custom emoji or a formula is not that.
+ * Whether a text has no words, as the label of a link in rich Markdown needs some: only whitespace, as JavaScript trims it, formulas,
+ * which hold none, and styles of them. A custom emoji has words: its glyph.
  */
 function wordless(nodes: Node[]): boolean {
-  return nodes.every(node => (isTextNode(node) ? node.value.trim() === '' : node.type !== 'math' && node.type !== 'custom_emoji' && wordless((node as { children: Node[] }).children)));
+  return nodes.every(node => (isTextNode(node) ? node.value.trim() === '' : wordless((node as { children: Node[] }).children)));
 }
 
 /** The tag of a file and what it may be shown as: within that, a file without as is shown as what it holds. */
@@ -376,7 +377,8 @@ class Builder {
   private writable(nodes: Node[], script?: { tag: string; at: number }, parent?: string): void {
     nodes.forEach((node, index) => {
       if (isTextNode(node)) {
-        if (script && BREAKS.has(node) && node.value !== '') this.fail(`<${script.tag}> holds one line: close it before the <br>.`, script.at);
+        // A <br> at the edge of a block is empty, and moved out of every style around it.
+        if (script && BREAKS.has(node)) this.fail(`<${script.tag}> holds one line: close it before the <br>.`, script.at);
         return;
       }
       const place = PLACES.get(node);

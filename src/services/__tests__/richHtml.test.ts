@@ -169,6 +169,7 @@ describe('rich HTML', () => {
     same('<ul><li><b>Size: </b>smaller</li></ul>', '- **Size:** smaller');
     // So does a no-break or other Unicode space, kept as written.
     same('<p><b>Note:&nbsp;</b>text <i>x&#x2003;</i>y</p>', '**Note:**\u00a0text *x*\u2003y');
+    same('<p>a<i>&nbsp;b</i> c<u>&#x2003;d</u></p>', 'a\u00a0*b* c\u2003__d__');
     // A <br> at the start or end of a block's text shows nothing, as at the end of a block in a browser.
     same('<p>Line one<br>\nLine two<br>\n</p><blockquote>Quote<br><cite>Ann</cite></blockquote><ul><li>a<br></li></ul><h2><br>Title</h2><p>a</p><br>text',
       'Line one\nLine two\n\n::: quote | Ann\nQuote\n:::\n\n- a\n\n## Title\n\na\n\ntext');
@@ -344,6 +345,9 @@ describe('rich HTML', () => {
     // A link, a date and a custom emoji need words inside, as their Markdown needs a label.
     expect(problem('<p>Visit <a href="https://x.org"></a> now</p>')).toBe('Markup error at line 1, column 10: A link needs words inside <a>: they are what people tap.');
     expect(problem('<p><a href="https://x.org"> &nbsp;</a></p>')).toContain('A link needs words inside <a>');
+    // A formula is not words of a label, a custom emoji is.
+    expect(problem('<p><a href="https://x.org"><b><tg-math>x</tg-math></b></a></p>')).toContain('A link needs words inside <a>');
+    same('<p><a href="https://x.org"><tg-emoji emoji-id="5">🙂</tg-emoji></a> <a href="https://x.org">a <tg-math>x</tg-math></a></p>', '[![🙂](tg://emoji?id=5)](https://x.org) [a $x$](https://x.org)');
     expect(problem('<p>at <tg-time unix="1700000000"> </tg-time> ok</p>')).toBe('Markup error at line 1, column 7: <tg-time> needs words inside, shown where the date cannot be: '
       + '<tg-time unix="..." format="w">Friday</tg-time>.');
     expect(problem('<p><tg-emoji emoji-id="5"><b> </b></tg-emoji></p>')).toBe('Markup error at line 1, column 4: A custom emoji needs its fallback glyph inside: <tg-emoji emoji-id="...">🙂</tg-emoji>.');
@@ -381,7 +385,7 @@ describe('rich HTML', () => {
     expect(problem('<p><sup><tg-math>a b</tg-math></sup></p>')).toContain('column 9: A formula inside <sup> holds no spaces, which the preview cannot show there: write it without them, or outside the <sup>.');
     same('<p>x<sup><tg-math>n+1</tg-math></sup> y<sub><code>i</code></sub></p>', 'x^$n+1$^ y~`i`~');
     // Marks that would run together: ~ of a subscript with ~~ of a strikethrough or a "~", ^ of a superscript after a "^".
-    for (const [source, column] of [['<s>a</s><sub>b</sub>', 12], ['<sub>a</sub><s>b</s>', 4], ['<s><sub>a</sub>b</s>', 7], ['<s>b<sub>a</sub></s>', 8], ['<sub><s>a</s></sub>', 4], ['<sub>x<s>a</s></sub>', 4], ['~<sub>a</sub>', 5]] as const) {
+    for (const [source, column] of [['<s>a</s><sub>b</sub>', 12], ['<sub>a</sub><s>b</s>', 4], ['<s><sub>a</sub>b</s>', 7], ['<s>b<sub>a</sub></s>', 8], ['<sub><s>a</s></sub>', 4], ['<sub>x<s>a</s></sub>', 4], ['<sub><s>a</s>x</sub>', 4], ['~<sub>a</sub>', 5]] as const) {
       expect(problem(`<p>${source}</p>`)).toBe(`Markup error at line 1, column ${column}: <sub> stands right beside a strikethrough or a "~" here: rich Markdown writes both with ~, `
         + 'so the preview cannot show them together. Put a space or other words between them.');
     }

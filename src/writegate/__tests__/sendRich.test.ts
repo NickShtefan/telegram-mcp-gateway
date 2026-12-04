@@ -154,6 +154,8 @@ describe('a rich message', () => {
     expect((await prepare({ kind: 'rich' }, 'a <b> b'))?.text).not.toContain('For rich HTML');
     // Styles count with their end tag; tags in code, and Markdown said to be Markdown, are words.
     expect((await prepare({ kind: 'rich' }, 'Hello <b>world</b>'))?.text).toContain('For rich HTML add "format":"html".');
+    expect((await prepare({ kind: 'rich' }, 'one<br>two'))?.text).toContain('For rich HTML add "format":"html".');
+    expect((await prepare({ kind: 'rich' }, 'Example:\n\n~~~html\n<p>x</p>\n~~~'))?.text).not.toContain('For rich HTML');
     expect((await prepare({ kind: 'rich' }, 'Use `<pre>` here.\n\n```html\n<p>x</p>\n```'))?.text).not.toContain('For rich HTML');
     expect((await prepare({ kind: 'rich', format: 'markdown' }, '<h1>Release</h1> as words'))?.text).not.toContain('For rich HTML');
   });
