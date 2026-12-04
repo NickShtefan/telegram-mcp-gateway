@@ -345,7 +345,7 @@ function shownTexts(rich: unknown, texts: Array<{ words: string }>): Placed[] | 
 function markdownView(markdown: string): { view: View; shapes: string[] } | null {
   const parsed = (value: string): Block[] | null => { try { return parseRichMarkdown(value); } catch { return null; } };
   // A copy of the start of a block a reading shows between ::: lines may leave out the closing line.
-  const blocks = parsed(markdown) ?? (/^:::/m.test(markdown) ? parsed(`${markdown}\n:::`) : null);
+  const blocks = parsed(markdown) ?? parsed(`${markdown}\n:::`);
   if (!blocks) return null;
   // Web addresses are compared in their standard form, as a reading shows them.
   const texts = worded(placedTexts(comparable(blocks)));
@@ -510,7 +510,7 @@ export function locateRichQuote(rich: unknown, id: number, wanted: string, occur
     const lower = caseless(view.clean);
     // The same words in other upper and lower case, placed and formatted as the copy states.
     const caseFits = read !== null && places(lower, caseless(read.clean)).some(fits);
-    const otherCase = caseFits || (near.length === 0 && [part, read?.clean ?? ''].some(value => value !== '' && lower.includes(caseless(value))));
+    const otherCase = caseFits || lower.includes(caseless(part));
     // A reading shows the credit of a quote on the ::: line before its words; a quote counts it after them.
     const credited = shown?.some(item => item.shape.endsWith(' credit')) ? ' A credit that a ::: line shows before the words of a quote stands after them in the message.' : '';
     // The reading shows a rich message in Markdown, whose markers are no part of its texts.

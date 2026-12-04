@@ -154,6 +154,9 @@ describe('a quote of a rich message', () => {
     // A backslash a reading wrote before a marker is no part of the words.
     const marked = rich(paragraph(plain('a*b [c]')));
     expect(locateRichQuote(marked, 7, 'a\\*b \\[c\\]', undefined).quote.text).toBe('a*b [c]');
+    // Places that overlap are each a place, and only those.
+    expect(failure(() => locateRichQuote(rich(paragraph(plain('aaababab'))), 7, 'aab', 2))).toBe('INVALID_ARGUMENT: The quote stands once in message 7; "quote_occurrence":2 names none of them.');
+    expect(failure(() => locateRichQuote(rich(paragraph(plain('abababa'))), 7, 'aba', undefined))).toContain('The quote stands 3 times in message 7.');
     // Equal places are picked by number.
     const twice = rich(paragraph(plain('same')), paragraph(plain('same')));
     expect(failure(() => locateRichQuote(twice, 7, 'same', undefined))).toContain('The quote stands 2 times in message 7.');
@@ -256,6 +259,11 @@ describe('a quote of a rich message', () => {
       new Api.PageBlockBlockquoteBlocks({ blocks: [new Api.PageBlockList({ items: [new Api.PageListItemText({ text: plain('Install') })] })], caption: new Api.TextEmpty() }));
     expect(locateRichQuote(items, 7, '- Install', undefined).quote.offset).toBe(0);
     expect(locateRichQuote(items, 7, '> - Install', undefined).quote.offset).toBe('Install\n'.length);
+    // Without a place shown so, an item copied without the quote marker of its block is that item.
+    const nested = rich(paragraph(plain('Install')), new Api.PageBlockBlockquoteBlocks({ blocks: [new Api.PageBlockList({ items: [new Api.PageListItemText({ text: plain('Install') })] })], caption: new Api.TextEmpty() }));
+    expect(locateRichQuote(nested, 7, '- Install', undefined).quote.offset).toBe('Install\n'.length);
+    // A text the copy places after its first must stand so too.
+    expect(failure(() => locateRichQuote(rich(paragraph(bold('x')), paragraph(plain('y'))), 7, '**x**\n\n- y', undefined))).toContain('Its words stand there, but tg_get_message shows them');
     // A paragraph copied whole is not the start of an item.
     const opened = rich(new Api.PageBlockList({ items: [new Api.PageListItemText({ text: concat(bold('Go'), plain(' on')) })] }), paragraph(concat(bold('Go'), plain(' on'))));
     expect(locateRichQuote(opened, 7, '**Go** on', undefined).quote.offset).toBe('Go on\n'.length);
