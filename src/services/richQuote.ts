@@ -10,9 +10,9 @@ import { createHash } from 'node:crypto';
 import { GatewayError } from '../core/errors.js';
 import { sanitizeText } from '../policy/envelope.js';
 import { boundaries } from './postEntities.js';
-import { parseRichMarkdown } from './richMarkdown.js';
+import { parseRichMarkdown, renderRich } from './richMarkdown.js';
 import { canonicalText, comparable, DATE_FLAGS, MAX_BLOCK_NESTING, plainText, readRich, readText, stableJson, type Block, type Inline, type Wrap } from './richMessage.js';
-import { linkNode, MAX_INLINE_NESTING } from './sendMarkup.js';
+import { linkNode, MAX_INLINE_NESTING, WORD } from './sendMarkup.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
@@ -319,6 +319,8 @@ function styledRuns(text: Inline[], styles: string[], index: number, out: Run[])
       case 'text': out.push({ v: piece.v, style: style(styles), text: index }); break;
       // What Telegram found in the words by itself is shown as the words.
       case 'auto': styledRuns(piece.c, styles, index, out); break;
+      // Code is shown as its characters, without the formatting inside it.
+      case 'code': out.push({ v: plainText(piece.c), style: style([...styles, 'code']), text: index }); break;
       case 'math': out.push({ v: piece.src, style: style([...styles, 'math']), text: index }); break;
       case 'emoji': out.push({ v: piece.alt, style: style([...styles, styleOf(piece)]), text: index }); break;
       default: styledRuns(piece.c, [...styles, styleOf(piece)], index, out);
@@ -341,8 +343,7 @@ function worded(texts: Placed[]): Placed[] {
  * The texts of a message as a reading shows them, in the texts a quote counts: null when the two do not walk the same texts, as for a
  * block a reading shows another way.
  */
-function shownTexts(rich: unknown, texts: Array<{ words: string }>): Placed[] | null {
-  const read = readRich(rich);
+function shownTexts(read: ReturnType<typeof readRich>, texts: Array<{ words: string }>): Placed[] | null {
   // The blocks a reading renders: web addresses in their standard form, and what Telegram detected by itself as the words.
   const shown = read ? worded(placedTexts(comparable(read.doc.blocks))) : [];
   if (shown.length !== texts.length) return null;
@@ -353,7 +354,7 @@ function shownTexts(rich: unknown, texts: Array<{ words: string }>): Placed[] | 
 function markdownView(markdown: string): { view: View; shapes: string[] } | null {
   const parsed = (value: string): Block[] | null => { try { return parseRichMarkdown(value); } catch { return null; } };
   // A copy of the start of a block a reading shows between ::: lines may leave out the closing line.
-  const blocks = parsed(markdown) ?? parsed(`${markdown}\n:::`);
+  const blocks = parsed(markdown) ?? (markdown.startsWith('>') ? parsed(`${markdown}\n> :::`) : null) ?? parsed(`${markdown}\n:::`);
   if (!blocks) return null;
   // Web addresses are compared in their standard form, as a reading shows them.
   const texts = worded(placedTexts(comparable(blocks)));
@@ -387,6 +388,19 @@ function matches(text: ArrayLike<number>, part: ArrayLike<number>): number[] {
   return found;
 }
 
+/**
+ * How many times a reading shows a copy of its Markdown, each run of whitespace in both as one line break or one space: not where the
+ * copy starts amid the marks of a heading or the digits of a number, as "# Title" stands in "## Title" and "1. Install" in
+ * "11. Install". A style marker beside the copy is another style around its words, which the reading shows there.
+ */
+function shownTimes(reading: string, copied: string): number {
+  const lined = (value: string): string => sanitizeText(value).replace(/\s+/g, gap => (/[\n\u2028\u2029]/.test(gap) ? '\n' : ' ')).trim();
+  const shown = lined(reading);
+  const copy = lined(copied);
+  const amid = (before: string | undefined): boolean => before !== undefined && (copy[0] === '#' ? before === '#' : /\p{N}/u.test(copy[0]!) && /\p{N}/u.test(before));
+  return places(shown, copy).filter(at => !amid(shown[at - 1])).length;
+}
+
 /** Every place a text stands in another, also where two places overlap. */
 function places(text: string, part: string): number[] {
   const units = (value: string): Uint16Array => Uint16Array.from({ length: value.length }, (_, index) => value.charCodeAt(index));
@@ -415,7 +429,8 @@ export function locateRichQuote(rich: unknown, id: number, wanted: string, occur
   const text = texts.map(item => item.words).join('\n');
   const trimmed = wanted.trim();
   const notes = trimmed === wanted ? [] : ['Whitespace at the start or end of the quote was dropped.'];
-  const shown = shownTexts(rich, texts);
+  const reading = readRich(rich);
+  const shown = shownTexts(reading, texts);
   const view = flattened(shown ? textRuns(shown) : [{ v: text, style: '', text: -1 }]);
   let part = sanitizeText(trimmed).replace(/\s+/g, ' ').trim();
   if (part === '') invalid('request_json.quote is the words to quote, not blank space.');
@@ -505,12 +520,25 @@ export function locateRichQuote(rich: unknown, id: number, wanted: string, occur
   const sameAt = (place: number): boolean => (same ??= new Set(matches(viewStyles, readStyles))).has(place);
   const keys = (styled: Int32Array, line: boolean[], from: number): Int32Array => Int32Array.from({ length: line.length - from }, (_, index) => styled[from + index]! * 2 + (line[from + index] ? 1 : 0));
   const alignedAt = (place: number): boolean => (aligned ??= new Set(matches(keys(viewStyles, view.line, 0), keys(readStyles, read!.line, 1)))).has(place + 1);
+  /**
+   * Whether a text of the copy stands where a text or a line of the message starts. A text copied with "> " is a line the reading
+   * shows in a quote block, at any depth of the blocks in it: a paragraph so copied is a text of words or code there, or a line that
+   * goes on any text, and another text so copied is one placed the same way in the quote block.
+   */
+  const placed = (shape: string, at: number): boolean => {
+    if (shape === 'paragraph') return true;
+    if (!shape.startsWith('quote/')) {
+      const own = ownAt(at);
+      return own === shape || own?.endsWith(`/${shape}`) === true;
+    }
+    const inner = view.first[at] || view.line[at] ? shown?.[view.text[at]!]?.shape.match(/(?:^|\/)quote\/(.*)$/)?.[1] : undefined;
+    if (inner === undefined) return false;
+    const wanted = shape.slice('quote/'.length);
+    if (wanted === 'paragraph') return !view.first[at] || /(?:^|\/)(?:paragraph|code|pullquote|footer)$/.test(inner);
+    return (view.first[at] || LINED.test(shape)) && (inner === wanted || inner.endsWith(`/${wanted}`));
+  };
   /** A place where the reading shows at least what the copy states. */
-  const fits = (place: number): boolean => starts.every(index => {
-    const shape = shapeOf(index);
-    const own = ownAt(place + index);
-    return shape === 'paragraph' || own === shape || own?.endsWith(`/${shape}`) === true;
-  }) && (sameAt(place) || runs.every(run => holds(place, run)));
+  const fits = (place: number): boolean => starts.every(index => placed(shapeOf(index), place + index)) && (sameAt(place) || runs.every(run => holds(place, run)));
   // A style the copy opens at its first character or closes at its last that goes on in the message past it, in the same text, over
   // whitespace that carries it as well: the reading shows its markers elsewhere, also over a line break. A formula and a custom emoji
   // go on in nothing.
@@ -522,12 +550,21 @@ export function locateRichQuote(rich: unknown, id: number, wanted: string, occur
     const starting = view.first[step === 1 ? next : edge + 1];
     return next >= 0 && next < view.clean.length && !starting && shares(edge, code) && shares(next, code);
   };
-  /** A place where the reading shows what the copy shows: the same formatting with markers at the same characters, and texts and lines starting at the same characters. */
-  const exact = (place: number): boolean => fits(place) && sameAt(place) && alignedAt(place)
+  /** Of the places that fit, one where the reading shows what the copy shows: the same formatting with markers at the same characters, and texts and lines starting at the same characters. */
+  const exact = (place: number): boolean => sameAt(place) && alignedAt(place)
     && !goesOn(place - 1, -1, readStyles[0]!) && !goesOn(place + read!.clean.length, 1, readStyles[read!.clean.length - 1]!);
-  // The places a reading shows exactly as copied are counted first; the places with at least the formatting stated only without one.
-  const exactly = placesOf(near.filter(exact), read?.clean.length ?? 0);
-  const shownSo = exactly.length > 0 ? exactly : placesOf(near.filter(fits), read?.clean.length ?? 0);
+  // The reading itself tells how many times it shows the copy: the places shown exactly as copied are counted when they are as many,
+  // else the places with at least the formatting stated when they are. Places of another number are not told apart from the places
+  // the reading shows, and the copy is refused. Where the reading does not show the copy as it stands, the places shown exactly so
+  // are counted first.
+  const fitting = near.filter(fits);
+  const exactly = fitting.filter(exact);
+  const times = shown && reading && written.length === 0 && fitting.length > 0 ? shownTimes(renderRich(reading.doc, true), trimmed) : 0;
+  const chosen = times === 0 ? (exactly.length > 0 ? exactly : fitting) : [exactly, fitting].find(found => found.length === times);
+  if (!chosen) {
+    invalid(`tg_get_message shows the quote ${times === 1 ? 'once' : `${times} times`} in message ${id}, and its formatted words stand in ${fitting.length === 1 ? 'one place' : `${fitting.length} places`}: which is which is not clear. Quote the words alone, without Markdown, and pick the place with "quote_occurrence".`);
+  }
+  const shownSo = placesOf(chosen, read?.clean.length ?? 0);
   if (written.length > 0 && shownSo.length > 0) {
     invalid(`The quote reads two ways in message ${id}: its characters stand in one place and the Markdown tg_get_message shows in another. To quote the formatted words, write them without Markdown and pick the place with "quote_occurrence"; to quote the characters, copy them with the code marks or escapes tg_get_message shows around them.`);
   }
@@ -537,7 +574,7 @@ export function locateRichQuote(rich: unknown, id: number, wanted: string, occur
   }
   const candidates = written.length > 0 ? written : shownSo;
   if (candidates.length === 0) {
-    if (literal.length > 0 || near.some(fits)) invalid(`The quote splits a character of message ${id}, such as an emoji made of several parts. Quote whole characters.`);
+    if (literal.length > 0 || chosen.length > 0) invalid(`The quote splits a character of message ${id}, such as an emoji made of several parts. Quote whole characters.`);
     // Lower case of each character that keeps its length, so that a place in lower case is the same place.
     const caseless = (value: string): string => value.replace(/[^]/gu, character => (character.toLowerCase().length === character.length ? character.toLowerCase() : character));
     const lower = caseless(view.clean);
@@ -547,8 +584,8 @@ export function locateRichQuote(rich: unknown, id: number, wanted: string, occur
     // A reading shows the credit of a quote on the ::: line before its words; a quote counts it after them. Said when the copy holds
     // the words of a credit.
     const words = (value: string): string => sanitizeText(value).replace(/\s+/g, ' ').trim();
-    const credits = (shown ?? []).filter(item => item.shape.endsWith(' credit')).map(item => words(plainText(item.text)));
-    const credited = credits.some(credit => part.includes(credit)) ? ' A credit that a ::: line shows before the words of a quote stands after them in the message.' : '';
+    const credits = (shown ?? []).filter(item => item.shape.endsWith(' credit')).map(item => words(plainText(item.text))).filter(credit => credit !== '');
+    const credited = credits.some(credit => places(part, credit).some(at => !WORD.test(part[at - 1] ?? '') && !WORD.test(part[at + credit.length] ?? ''))) ? ' A credit that a ::: line shows before the words of a quote stands after them in the message.' : '';
     // The reading shows a rich message in Markdown, whose markers are no part of its texts.
     invalid(`The quote is not a part of the texts of message ${id}. ${otherCase ? 'It differs from the text in upper and lower case.'
       : near.length > 0 ? 'Its words stand there, but tg_get_message shows them with other formatting or in another block: quote the words alone, without Markdown.'
