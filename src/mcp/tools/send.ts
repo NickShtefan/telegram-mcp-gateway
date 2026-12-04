@@ -265,12 +265,13 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
         stagingFileBytes: assets.policy.fileMaxBytes, stagingQuotaBytes: assets.policy.quotaBytes },
       // A part can be a text as well as a file with a caption.
       ...(kind === 'parts' ? { textLimit: await send.textLimit(identity) } : {}) }
-        : kind === 'poll' || kind === 'checklist' || kind === 'contact' || kind === 'location' || kind === 'dice' || kind === 'forward' ? {} : { textLimit: await send.textLimit(identity) }),
+        : kind === 'poll' || kind === 'checklist' || kind === 'contact' || kind === 'location' || kind === 'dice' || kind === 'forward' || kind === 'rich' ? {} : { textLimit: await send.textLimit(identity) }),
       ...(special && kind === 'poll' ? { poll: { answers: special.pollAnswers, closeSeconds: special.pollClosePeriod, countries: special.pollCountries,
         allowed: rights?.allowed ?? null, forbiddenFiles: rights?.forbidden ?? [] } } : {}),
       ...(special && kind === 'checklist' ? { checklist: { items: special.checklistItems, title: special.checklistTitle, item: special.checklistItem,
         premium: await send.accountPremium(identity), channel: broadcast } } : {}),
       ...(special && kind === 'dice' ? { dice: special.dice } : {}),
+      ...(kind === 'rich' ? { rich: { limits: await send.richLimits(identity), premium: await send.accountPremium(identity) } } : {}),
       minLeadSeconds: kind === 'parts' || kind === 'draft' ? null : send.minLeadSeconds, newDialogsLeft: write.newDialogsLeft(accountId, chat),
       // A draft has no sender of its own: it waits in the input field of the account.
       // The senders are a hint: a group that does not answer for them leaves the line out, not the reference.

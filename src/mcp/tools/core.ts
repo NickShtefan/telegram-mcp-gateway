@@ -371,6 +371,8 @@ async function readDirect(ctx: ToolContext, args: { chat: string; direct: string
       // Direct messages have no public links, and are read only here: whole, as no other tool reads them.
       linkFor: () => null,
       maxTextChars: DIRECT_TEXT_CHARS,
+      richWhole: () => true,
+      richElsewhere: () => false,
       details: 'Read the same thread with mode=full for whole messages.',
       showAuthor: true,
       nextCursor: page.nextOffsetId !== null ? encodeCursor('history', { c: facts.monoforum.peerKey, o: page.nextOffsetId, t: 0, r: thread }) : null,
@@ -433,6 +435,7 @@ const tgReadHistory = defineTool({
         envelope: createEnvelope(),
         linkFor: linkBuilder(chat, topicId),
         showAuthor: chat.meta.broadcast !== true,
+        richWhole: () => true,
         nextCursor: page.nextOffsetId !== null ? encodeCursor('history', { c: chat.peerKey, o: page.nextOffsetId, t: topicId ?? 0 }) : null,
         hints,
       }),
@@ -643,9 +646,11 @@ const tgGetMessage = defineTool({
     const before = clampCount(args.before, 20);
     const after = clampCount(args.after, 20);
     const wantContext = before > 0 || after > 0;
-    const page = wantContext
+    const read = wantContext
       ? await services.history.around(where.accountId, where.chat, where.messageId, before, after, where.topicId)
       : await services.history.byIds(where.accountId, where.chat, [where.messageId]);
+    // A long rich message comes back as its start: the message asked for is read whole.
+    const page = await services.history.withWholeRich(where.accountId, where.chat, read, where.messageId);
 
     if (!page.messages.some(m => m.id === where.messageId)) {
       throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${where.messageId} not found in ${chatLabel(where.chat)}: it was deleted or the id is wrong.`);
@@ -656,6 +661,7 @@ const tgGetMessage = defineTool({
     if (wantContext) hints.push(`The requested message is #${where.messageId}; the rest is context, oldest first.`);
     if (target.groupedId !== null) hints.push('This message is part of an album: tg_get_media with album=true downloads all its photos.');
     if (target.hasComments && target.replies) hints.push(`${target.replies} comments: read them with tg_get_comments.`);
+    if (target.rich?.part) hints.push(`Telegram returned only the start of this rich message${page.wholeRichError ? `; reading it whole failed: ${page.wholeRichError}` : ''}.`);
 
     return {
       accountId: where.accountId,
@@ -668,6 +674,9 @@ const tgGetMessage = defineTool({
         mode: 'full',
         maxTextChars: 4096,
         envelope: createEnvelope(),
+        richWhole: m => m.id === where.messageId,
+        // The hint above says how reading the target whole went.
+        richElsewhere: m => m.id !== where.messageId,
         linkFor: where.commentOf
           ? m => messageLink({ username: where.commentOf!.chat.username, peerKey: where.commentOf!.chat.peerKey, messageId: where.commentOf!.postId, commentId: m.id })
           : linkBuilder(where.chat, where.topicId),

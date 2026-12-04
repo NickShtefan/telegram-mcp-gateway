@@ -106,6 +106,19 @@ function automaticFixtureCard(message: string, entities: Api.TypeMessageEntity[]
 }
 gw.tg.on('messages.GetWebPagePreview', req => ({ media: automaticFixtureCard(req.message, req.entities) }));
 /**
+ * Blocks of a rich message as Telegram stores them, as the live channel showed: a table cell sent without text comes back with an empty
+ * text, and a web address in the form of the URL standard.
+ */
+function storedBlocks<T>(node: T): T {
+  if (Array.isArray(node)) return node.map(storedBlocks) as T;
+  if (!node || typeof node !== 'object' || !('className' in node)) return node;
+  const copy = Object.create(Object.getPrototypeOf(node)) as Record<string, unknown>;
+  for (const [key, value] of Object.entries(node)) copy[key] = key === 'className' ? value : storedBlocks(value);
+  if (copy.className === 'PageTableCell' && copy.text === undefined) copy.text = new Api.TextEmpty();
+  if (copy.className === 'TextUrl' && typeof copy.url === 'string' && /^https?:\/\//.test(copy.url)) copy.url = new URL(copy.url).href;
+  return copy as T;
+}
+/**
  * The reply header Telegram stores for a request. A quote comes back only when the answered post holds the quoted words at the place
  * the request names: Telegram refuses any other quote.
  */
@@ -153,7 +166,9 @@ gw.tg.on('messages.SendMessage', req => {
     return { className: 'Updates', updates: [{ className: 'UpdateMessageID', id, randomId: req.randomId }, { className: 'UpdateNewChannelMessage', message: stored }] };
   }
   const id = 42 + posts.size + scheduled.size;
-  const stored = rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities, silent: req.silent,
+  // A rich message comes back with the blocks it was sent with, as Telegram stores them: a cell without text holds an empty text.
+  const rich = req.richMessage ? { richMessage: new Api.RichMessage({ rtl: req.richMessage.rtl, blocks: storedBlocks(req.richMessage.blocks), photos: [], documents: [] }) } : {};
+  const stored = rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities, silent: req.silent, ...rich,
     ...replyHeader(req.replyTo),
     ...(req.scheduleDate ? { date: req.scheduleDate } : {}) });
   if (req.scheduleDate) {
@@ -195,8 +210,8 @@ function shownFile(input: { id: { id: unknown }; spoiler?: boolean } | undefined
 // The poll limits a user account has today; without them the documented defaults of ten answers and ten minutes would apply.
 gw.tg.on('help.GetAppConfig', () => ({ className: 'help.AppConfig', hash: 0, config: { className: 'JsonObject', value: [
   ['poll_answers_max', 12], ['poll_close_period_max', 2_628_000], ['poll_countries_max', 12],
-].map(([key, value]) => ({ key, value: { className: 'JsonNumber', value } })) } }));
-/** The account has Telegram Premium only when the fixture is started with --premium, for the scenario of a checklist. */
+].map(([key, value]) => ({ key, value: { className: 'JsonNumber', value } })).concat([{ key: 'rich_message_posting', value: { className: 'JsonString', value: 'premium' } as never }]) } }));
+/** The account has Telegram Premium only when the fixture is started with --premium, for the scenarios of a checklist and a rich message. */
 const premium = process.argv.includes('--premium');
 gw.tg.on('users.GetUsers', () => [{ className: 'User', id: bigInt(1001), premium }]);
 gw.tg.on('messages.SendMedia', req => {

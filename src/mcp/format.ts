@@ -6,7 +6,7 @@
 import type { ReactionCount } from '../core/reactions.js';
 import { safeLabel, type Envelope } from '../policy/envelope.js';
 import type { ButtonDto } from '../services/buttons.js';
-import type { AuthorDto, ChecklistDto, MediaDto, MessageDto } from '../services/messages.js';
+import type { AuthorDto, ChecklistDto, MediaDto, MessageDto, RichDto } from '../services/messages.js';
 
 export type FormatMode = 'brief' | 'full' | 'compact';
 
@@ -23,6 +23,13 @@ export interface FormatOptions {
   showAuthor?: boolean;
   /** Chat label for results from multiple chats (global search). */
   chatLabel?: (message: MessageDto) => string | null;
+  /** Whether a rich message is shown whole in full mode, up to RICH_MAX_CHARS. Otherwise its Markdown is cut at maxTextChars, as a text is. */
+  richWhole?: (message: MessageDto) => boolean;
+  /**
+   * Whether tg_get_message reads more of a rich message Telegram returned only in part: not for the message it already tried to read
+   * whole, nor in the direct messages of a channel, which only tg_read_history reads. True when omitted.
+   */
+  richElsewhere?: (message: MessageDto) => boolean;
 }
 
 const DEFAULT_MAX_TEXT_CHARS = 1500;
@@ -31,6 +38,11 @@ const DEFAULT_MAX_TEXT_CHARS = 1500;
  * title of 255 today, about 6,500 characters); this bound only keeps an unexpected one sane.
  */
 const CHECKLIST_MAX_CHARS = 16_384;
+/**
+ * A rich message is shown whole as its Markdown where the reader asked for whole messages (tg_get_message, tg_read_history mode=full).
+ * Telegram bounds its texts (32,768 characters today); this bound leaves room for the markup and keeps an unexpected one sane.
+ */
+const RICH_MAX_CHARS = 65_536;
 const DEFAULT_BRIEF_CHARS = 220;
 const COMPACT_SNIPPET_CHARS = 96;
 
@@ -177,6 +189,14 @@ function formatHiddenLinks(m: MessageDto): string {
   return `hidden links: ${shown.join(' | ')}${rest > 0 ? ` | +${rest} more` : ''}`;
 }
 
+/** What the Markdown of a rich message does not say: its direction, and whether Telegram returned all of it. */
+function formatRich(rich: RichDto, elsewhere: boolean): string {
+  return [
+    `rich message in the Markdown of tg_send kind=rich${rich.rtl ? ', right to left' : ''}`,
+    ...(rich.part ? [`Telegram returned only its start${elsewhere ? '; tg_get_message with chat and id reads it whole' : ''}`] : []),
+  ].join('; ');
+}
+
 /** A checklist as text written in Telegram: its title, then its items, one line each, numbered and marked [x] when done. */
 function checklistText(checklist: ChecklistDto): string {
   // A title written over several lines must not pass for items.
@@ -210,6 +230,7 @@ function formatHeader(m: MessageDto, options: FormatOptions): string {
   if (reactions) parts.push(reactions);
   const media = formatMediaTag(m.media, m.groupedId !== null);
   if (media) parts.push(media);
+  if (m.rich) parts.push(`[rich, ${m.rich.blocks} block${m.rich.blocks === 1 ? '' : 's'}, ${m.rich.media} media${m.rich.part ? ', start only' : ''}]`);
   // Brief mode only counts buttons; full mode and tg_get_message display them.
   if (options.mode === 'brief' && buttonCount(m) > 0) parts.push(`buttons ${buttonCount(m)}`);
   if (m.pinned) parts.push('pinned');
@@ -222,24 +243,32 @@ function formatHeader(m: MessageDto, options: FormatOptions): string {
 
 export function formatMessage(m: MessageDto, options: FormatOptions): string {
   if (options.mode === 'compact') {
-    const media = m.media ? ` [${m.media.kind}]` : '';
-    const snippet = m.text ? ' ' + options.envelope.inline(m.text, COMPACT_SNIPPET_CHARS).slice(2) : '';
+    const media = m.media ? ` [${m.media.kind}]` : m.rich ? ' [rich]' : '';
+    // A rich message is its document: its first words stand for it.
+    const words = m.rich ? m.rich.title : m.text;
+    const snippet = words ? ' ' + options.envelope.inline(words, COMPACT_SNIPPET_CHARS).slice(2) : '';
     return `> #${m.id} ${formatDate(m.date)}${media}${snippet}`;
   }
   const header = formatHeader(m, options);
   const checklist = m.media?.checklist;
   if (options.mode === 'brief') {
     // A checklist has no text of its own: its title stands in its place, and the header counts what is done.
-    const brief = m.text || checklist?.title || '';
+    // So does the first heading or paragraph of a rich message.
+    const brief = (m.rich ? m.rich.title : m.text) || checklist?.title || '';
     return brief ? `${header}\n${options.envelope.inline(brief, options.briefChars ?? DEFAULT_BRIEF_CHARS)}` : header;
   }
   // Hidden links and buttons appear only in full mode; brief mode keeps two lines.
-  const tail = [checklist ? formatChecklist(checklist) : '', formatHiddenLinks(m), formatButtons(m)].filter(Boolean).map(line => `\n${line}`).join('');
+  const tail = [checklist ? formatChecklist(checklist) : '', m.rich ? formatRich(m.rich, options.richElsewhere?.(m) ?? true) : '', formatHiddenLinks(m), formatButtons(m)].filter(Boolean).map(line => `\n${line}`).join('');
   const list = checklist ? checklistText(checklist) : '';
-  const text = [m.text, list].filter(Boolean).join('\n\n');
+  // A rich message is shown as its Markdown: the text Telegram keeps beside it is not what readers see.
+  const text = m.rich ? m.rich.markdown : [m.text, list].filter(Boolean).join('\n\n');
   if (!text) return header + tail;
-  const max = (options.maxTextChars ?? DEFAULT_MAX_TEXT_CHARS) + (list ? Math.min(list.length + 2, CHECKLIST_MAX_CHARS) : 0);
-  const cut = text.length > max ? `\n(text cut at ${max} of ${text.length} chars; read it in full with tg_get_message)` : '';
+  const base = options.maxTextChars ?? DEFAULT_MAX_TEXT_CHARS;
+  const whole = m.rich !== undefined && options.richWhole?.(m) === true;
+  const max = whole ? Math.max(base, Math.min(text.length, RICH_MAX_CHARS)) : base + (list ? Math.min(list.length + 2, CHECKLIST_MAX_CHARS) : 0);
+  const cut = text.length <= max ? ''
+    : whole ? `\n(rich message cut at ${max} of ${text.length} chars of Markdown: the gateway shows no more of one message)`
+      : `\n(text cut at ${max} of ${text.length} chars; read it in full with tg_get_message)`;
   return `${header}\n${options.envelope.block(text, max)}${cut}${tail}`;
 }
 

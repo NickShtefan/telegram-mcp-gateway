@@ -1,0 +1,1066 @@
+/**
+ * The two ways a model writes a rich message, and the one way the gateway shows it.
+ *
+ * Markdown: headings, paragraphs, lists with checkboxes and nesting, quotes, fenced code, $$ formulas $$, dividers, {#anchors} and
+ * pipe tables, plus short directives for what Markdown has no syntax for:
+ *
+ *   ::: details open | Title        ::: quote collapsed | Credit     ::: pullquote | Credit
+ *   ::: footer                      ::: table bordered striped compact | Caption
+ *   ::: json                        (exact blocks as JSON, the same form as request_json rich.blocks)
+ *
+ * Each directive ends at a line holding only ":::". JSON: blocks with a "type", whose texts are inline Markdown strings.
+ *
+ * Both compile to one tree (richMessage.ts). The gateway renders that tree back to this Markdown for the preview and for reading,
+ * and checks that each rendered block reads back as the same block: a block Markdown cannot express is shown as ::: json.
+ */
+import { GatewayError } from '../core/errors.js';
+import { addressAt, ANCHOR_NAME, charBefore, markdownInline, MarkupError, PATH_CHAR, PUNCTUATION, WORD, type AddressMemo } from './sendMarkup.js';
+import { canonicalText, comparable, inlineOf, listLabel, MAX_BLOCK_NESTING, MAX_ROMAN, plainText, RICH_VERSION, stableJson, type Align, type Block, type Cell, type Inline, type ListItem, type ListType, type RichDoc, type VAlign } from './richMessage.js';
+
+const invalid = (message: string): never => { throw new GatewayError('INVALID_ARGUMENT', message); };
+
+/** One line of the source: its text and the index of its first character in the whole source. */
+interface Line { text: string; at: number }
+
+const tooDeep = `Blocks are nested more than ${MAX_BLOCK_NESTING} levels deep here.`;
+
+class Parser {
+  private depth = 0;
+
+  constructor(private readonly source: string) {}
+
+  fail(problem: string, at: number): never {
+    throw new MarkupError(problem, this.source, at);
+  }
+
+  /** The rich text of lines joined by line breaks. An error inside is named at its place in the whole source. */
+  inline(lines: Line[]): Inline[] {
+    const joined = lines.map(line => line.text).join('\n');
+    try {
+      return inlineOf(markdownInline(joined, 0, joined.length, true));
+    } catch (err) {
+      if (!(err instanceof MarkupError) || err.source !== joined) throw err;
+      let at = err.index;
+      for (const line of lines) {
+        if (at <= line.text.length) this.fail(err.problem, line.at + at);
+        at -= line.text.length + 1;
+      }
+      return this.fail(err.problem, lines[lines.length - 1]!.at);
+    }
+  }
+
+  blocks(lines: Line[]): Block[] {
+    if (this.depth >= MAX_BLOCK_NESTING) this.fail(tooDeep, lines[0]?.at ?? 0);
+    this.depth++;
+    try {
+      return this.blocksAt(lines);
+    } finally {
+      this.depth--;
+    }
+  }
+
+  private blocksAt(lines: Line[]): Block[] {
+    const out: Block[] = [];
+    let n = 0;
+    while (n < lines.length) {
+      const line = lines[n]!;
+      if (line.text.trim() === '') { n++; continue; }
+      // A divider before a list: "- - -" and "* * *" divide.
+      if (DIVIDER.test(line.text)) { out.push({ t: 'divider' }); n++; continue; }
+      const block = this.fence(lines, n) ?? this.math(lines, n) ?? this.directive(lines, n) ?? this.quote(lines, n) ?? this.list(lines, n) ?? this.table(lines, n);
+      if (block) { out.push(...block.blocks); n = block.next; continue; }
+      const heading = headingOf(line.text);
+      if (heading) {
+        if (heading.text.trim() === '') this.fail('A heading needs words after its # marks.', line.at);
+        out.push({ t: 'heading', level: heading.level as 1, text: this.inline([{ text: heading.text, at: line.at + heading.at }]) });
+        n++;
+        continue;
+      }
+      const anchor = ANCHOR_LINE.exec(line.text);
+      if (anchor) { out.push({ t: 'anchor', name: anchor[1]! }); n++; continue; }
+      // A paragraph runs to a blank line or to a line that starts another block.
+      const body: Line[] = [];
+      while (n < lines.length && lines[n]!.text.trim() !== '' && (body.length === 0 || !this.interrupts(lines, n))) {
+        const raw = lines[n]!;
+        const lead = raw.text.length - raw.text.trimStart().length;
+        body.push({ text: raw.text.trim(), at: raw.at + lead });
+        n++;
+      }
+      out.push({ t: 'paragraph', text: this.inline(body) });
+    }
+    return out;
+  }
+
+  /** Whether line n starts a block that ends the paragraph before it. */
+  private interrupts(lines: Line[], n: number): boolean {
+    const text = lines[n]!.text;
+    return FENCE.test(text) || mathLine(text) !== null || MATH_FENCE.test(text) || DIRECTIVE.test(text) || /^ {0,3}>/.test(text) || /^ {0,3}#{1,6}(?:[ \t]|$)/.test(text)
+      || DIVIDER.test(text) || ANCHOR_LINE.test(text) || /^ {0,3}(?:[-*+]|1[.)])[ \t]+\S/.test(text) || this.tableAt(lines, n);
+  }
+
+  private fence(lines: Line[], n: number): { blocks: Block[]; next: number } | null {
+    const open = FENCE.exec(lines[n]!.text);
+    if (!open) return null;
+    const indent = open[1]!.length;
+    const marks = open[2]!;
+    const language = open[3] ?? '';
+    if (marks[0] === '`' && (open[4] ?? '').includes('`')) return null;
+    if (!/^[A-Za-z0-9_+#.-]{0,32}$/.test(language)) this.fail('The language of a code block is a word of up to 32 letters, digits or _ + # . -', lines[n]!.at);
+    let close = n + 1;
+    const closing = new RegExp(`^ {0,3}${marks[0] === '`' ? '`' : '~'}{${marks.length},}[ \\t]*$`);
+    while (close < lines.length && !closing.test(lines[close]!.text)) close++;
+    if (close >= lines.length) this.fail(`This code block is never closed. End it with a line containing only ${marks}.`, lines[n]!.at);
+    const text = lines.slice(n + 1, close).map(line => dedent(line.text, indent)).join('\n');
+    return { blocks: [{ t: 'code', text, language }], next: close + 1 };
+  }
+
+  private math(lines: Line[], n: number): { blocks: Block[]; next: number } | null {
+    const line = lines[n]!;
+    const one = mathLine(line.text);
+    if (one !== null) return { blocks: [{ t: 'math', src: one.trim() }], next: n + 1 };
+    if (!MATH_FENCE.test(line.text)) return null;
+    let close = n + 1;
+    while (close < lines.length && !MATH_FENCE.test(lines[close]!.text)) close++;
+    if (close >= lines.length) this.fail('This formula is never closed. End it with a line containing only $$.', line.at);
+    const src = lines.slice(n + 1, close).map(inner => inner.text).join('\n').trim();
+    if (src === '') this.fail('A formula between $$ lines is empty.', line.at);
+    return { blocks: [{ t: 'math', src }], next: close + 1 };
+  }
+
+  private directive(lines: Line[], n: number): { blocks: Block[]; next: number } | null {
+    const line = lines[n]!;
+    const open = DIRECTIVE.exec(line.text);
+    if (!open) return null;
+    const name = open[1]!.toLowerCase();
+    // The innermost open directive ends at the next line holding only colons.
+    let depth = 1;
+    let close = n + 1;
+    for (; close < lines.length; close++) {
+      if (DIRECTIVE.test(lines[close]!.text)) depth++;
+      else if (/^ {0,3}:{3,}[ \t]*$/.test(lines[close]!.text) && --depth === 0) break;
+    }
+    if (close >= lines.length) this.fail(`This ::: ${name} block is never closed. End it with a line containing only :::.`, line.at);
+    const inner = lines.slice(n + 1, close);
+    const rest = open[2] ?? '';
+    const restAt = line.at + line.text.length - rest.length;
+    const bar = rest.indexOf('|');
+    const flags = (bar >= 0 ? rest.slice(0, bar) : '').trim().split(/\s+/).filter(Boolean).map(flag => flag.toLowerCase());
+    const raw = bar >= 0 ? rest.slice(bar + 1) : rest;
+    const lead = raw.length - raw.trimStart().length;
+    const text: Line = { text: raw.trim(), at: restAt + (bar >= 0 ? bar + 1 : 0) + lead };
+    const allow = (known: string[]): void => {
+      const stray = flags.find(flag => !known.includes(flag));
+      if (stray) this.fail(known.length ? `::: ${name} takes the flags ${known.join(', ')} before "|", not "${stray}".` : `::: ${name} takes no flags.`, restAt);
+    };
+    const words = (): Inline[] => (text.text === '' ? [] : this.inline([text]));
+    const next = close + 1;
+    const one = (what: string): Inline[] => {
+      const blocks = this.blocks(inner);
+      if (blocks.length !== 1 || blocks[0]!.t !== 'paragraph') this.fail(`::: ${name} holds one paragraph: ${what}.`, line.at);
+      return (blocks[0] as { text: Inline[] }).text;
+    };
+    switch (name) {
+      case 'details': {
+        allow(['open']);
+        if (text.text === '') this.fail('::: details needs a title after "|": ::: details | Title, or ::: details open | Title for one shown open.', line.at);
+        return { blocks: [{ t: 'details', title: words(), open: flags.includes('open'), blocks: this.blocks(inner) }], next };
+      }
+      case 'quote':
+        allow(['collapsed']);
+        return { blocks: [{ t: 'quote', blocks: this.blocks(inner), credit: words(), collapsed: flags.includes('collapsed') }], next };
+      case 'pullquote':
+        allow([]);
+        return { blocks: [{ t: 'pullquote', text: one('the quoted words'), credit: words() }], next };
+      case 'footer':
+        allow([]);
+        if (text.text !== '') this.fail('::: footer takes its words on the lines inside it.', line.at);
+        return { blocks: [{ t: 'footer', text: one('the words of the footer') }], next };
+      case 'table': {
+        allow(['bordered', 'striped', 'compact']);
+        const blocks = this.blocks(inner);
+        if (blocks.length !== 1 || blocks[0]!.t !== 'table') this.fail('::: table holds one pipe table.', line.at);
+        const table = blocks[0] as Extract<Block, { t: 'table' }>;
+        return { blocks: [{ ...table, caption: words(), bordered: flags.includes('bordered'), striped: flags.includes('striped'), compact: flags.includes('compact') }], next };
+      }
+      case 'json': {
+        allow([]);
+        let value: unknown;
+        try { value = JSON.parse(inner.map(item => item.text).join('\n')); } catch { this.fail('::: json holds one JSON block or an array of blocks.', line.at); }
+        const blocks = Array.isArray(value) ? value : [value];
+        try {
+          return { blocks: jsonBlocks(blocks, 'json', this.depth - 1), next };
+        } catch (err) {
+          if (err instanceof GatewayError) this.fail(err.message, line.at);
+          throw err;
+        }
+      }
+      default:
+        return this.fail(`Unknown directive ::: ${name}. Known: details, quote, pullquote, footer, table, json.`, line.at);
+    }
+  }
+
+  private quote(lines: Line[], n: number): { blocks: Block[]; next: number } | null {
+    if (!/^ {0,3}>/.test(lines[n]!.text)) return null;
+    const body: Line[] = [];
+    let at = n;
+    while (at < lines.length && /^ {0,3}>/.test(lines[at]!.text)) {
+      const { text, at: start } = lines[at]!;
+      const mark = text.indexOf('>');
+      const cut = mark + (text[mark + 1] === ' ' ? 2 : 1);
+      body.push({ text: text.slice(cut), at: start + cut });
+      at++;
+    }
+    const collapsed = /^\[!collapsed\][ \t]*$/i.test(body[0]!.text);
+    if (collapsed) body.shift();
+    return { blocks: [{ t: 'quote', blocks: this.blocks(body), credit: [], collapsed }], next: at };
+  }
+
+  private list(lines: Line[], n: number): { blocks: Block[]; next: number } | null {
+    const first = ITEM.exec(lines[n]!.text);
+    if (!first) return null;
+    const ordered = /\d/.test(first[2]!);
+    const items: ListItem[] = [];
+    const start = ordered ? Number.parseInt(first[2]!, 10) : 1;
+    let at = n;
+    while (at < lines.length) {
+      const marker = ITEM.exec(lines[at]!.text);
+      if (!marker || /\d/.test(marker[2]!) !== ordered) break;
+      const { text, at: lineAt } = lines[at]!;
+      const markerEnd = marker[1]!.length + marker[2]!.length;
+      const gap = marker[3]?.length ?? 0;
+      // The content of an item starts after its marker and up to four spaces; more spaces belong to the content.
+      const contentIndent = markerEnd + (gap === 0 || gap > 4 ? 1 : gap);
+      const firstText = text.slice(Math.min(text.length, contentIndent));
+      const body: Line[] = [{ text: firstText, at: lineAt + Math.min(text.length, contentIndent) }];
+      at++;
+      let blank = false;
+      while (at < lines.length) {
+        const next = lines[at]!;
+        if (next.text.trim() === '') { body.push({ text: '', at: next.at }); blank = true; at++; continue; }
+        const indent = indentOf(next.text);
+        if (indent >= contentIndent) {
+          const cut = cutAt(next.text, contentIndent);
+          body.push({ text: next.text.slice(cut), at: next.at + cut });
+          blank = false;
+          at++;
+          continue;
+        }
+        // A line that is not indented continues the last paragraph of the item when nothing else starts there.
+        const lastText = body[body.length - 1]!.text;
+        if (!blank && lastText.trim() !== '' && !ITEM.test(next.text) && !this.interrupts(lines, at)) {
+          const lead = next.text.length - next.text.trimStart().length;
+          body.push({ text: next.text.trimStart(), at: next.at + lead });
+          at++;
+          continue;
+        }
+        break;
+      }
+      while (body.length > 1 && body[body.length - 1]!.text.trim() === '') body.pop();
+      const check = /^\[( |x|X)\](?:[ \t]+|$)/.exec(body[0]!.text);
+      if (check) body[0] = { text: body[0]!.text.slice(check[0].length), at: body[0]!.at + check[0].length };
+      items.push({ blocks: this.blocks(body), ...(check ? { checked: check[1] !== ' ' } : {}) });
+      // A blank line ends the list unless the next line is another item of it.
+      if (at < lines.length && lines[at - 1]!.text.trim() === '' && !ITEM.test(lines[at]!.text)) break;
+    }
+    return { blocks: [{ t: 'list', ordered: ordered ? '1' : null, start, items }], next: at };
+  }
+
+  /** Whether a pipe table starts at line n: a row, then a delimiter row with as many columns. */
+  private tableAt(lines: Line[], n: number): boolean {
+    const head = lines[n]?.text;
+    const delimiter = lines[n + 1]?.text;
+    if (head === undefined || delimiter === undefined || !head.includes('|') || !DELIMITER_ROW.test(delimiter)) return false;
+    return splitRow(head).length === splitRow(delimiter).length;
+  }
+
+  private table(lines: Line[], n: number): { blocks: Block[]; next: number } | null {
+    if (!this.tableAt(lines, n)) return null;
+    const aligns: Align[] = splitRow(lines[n + 1]!.text).map(cell => {
+      const spec = cell.text.trim();
+      return spec.startsWith(':') && spec.endsWith(':') ? 'center' : spec.endsWith(':') ? 'right' : 'left';
+    });
+    const rows: Cell[][] = [];
+    const row = (line: Line, header: boolean): void => {
+      const cells = splitRow(line.text);
+      if (cells.length > aligns.length) this.fail(`This row has ${cells.length} cells; the header of the table has ${aligns.length}.`, line.at);
+      rows.push(aligns.map((align, index) => {
+        const cell = cells[index];
+        const raw = cell?.text ?? '';
+        const lead = raw.length - raw.trimStart().length;
+        const text = cell && raw.trim() !== '' ? this.inline([{ text: raw.trim(), at: line.at + cell.at + lead }]) : [];
+        return { text, header, align, valign: 'middle', colspan: 1, rowspan: 1 } satisfies Cell;
+      }));
+    };
+    row(lines[n]!, true);
+    let at = n + 2;
+    while (at < lines.length && lines[at]!.text.trim() !== '' && lines[at]!.text.includes('|') && !this.interruptsTable(lines[at]!.text)) row(lines[at++]!, false);
+    return { blocks: [{ t: 'table', caption: [], bordered: false, striped: false, compact: false, rows }], next: at };
+  }
+
+  private interruptsTable(text: string): boolean {
+    return FENCE.test(text) || DIRECTIVE.test(text) || /^ {0,3}>/.test(text) || /^ {0,3}#{1,6}(?:[ \t]|$)/.test(text);
+  }
+}
+
+const FENCE = /^( {0,3})(`{3,}|~{3,})[ \t]*([^\s`]*)(.*)$/;
+const MATH_FENCE = /^ {0,3}\$\$[ \t]*$/;
+const DIRECTIVE = /^ {0,3}:{3,}[ \t]*([A-Za-z][\w-]*)(.*)$/;
+const DIVIDER = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+const ANCHOR_LINE = /^ {0,3}\{#([\p{L}\p{N}_-]{1,64})\}[ \t]*$/u;
+/** A list item: indentation, marker, the spaces after it and its text. */
+const ITEM = /^( {0,3})([-*+]|\d{1,9}[.)])(?:([ \t]+)(?=\S)|[ \t]*$)/;
+const DELIMITER_ROW = /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
+
+/** Index after the spaces and tabs that end `text`. Linear, where a regular expression ending in [ \t]*$ is not on long runs of spaces. */
+function trimmedEnd(text: string, from = 0): number {
+  let end = text.length;
+  while (end > from && (text[end - 1] === ' ' || text[end - 1] === '\t')) end--;
+  return end;
+}
+
+/**
+ * A heading line: its level, its words and their place in the line. The words run from the first non-space after the # marks to the
+ * last one before a closing run of # marks that follows a space, as in "## Title ##".
+ */
+function headingOf(text: string): { level: number; text: string; at: number } | null {
+  const open = /^ {0,3}(#{1,6})(?=[ \t]|$)/.exec(text);
+  if (!open) return null;
+  let start = open[0].length;
+  while (start < text.length && (text[start] === ' ' || text[start] === '\t')) start++;
+  let end = trimmedEnd(text, start);
+  let marks = end;
+  while (marks > start && text[marks - 1] === '#') marks--;
+  if (marks < end && marks > start && (text[marks - 1] === ' ' || text[marks - 1] === '\t')) end = trimmedEnd(text.slice(0, marks), start);
+  return { level: open[1]!.length, text: text.slice(start, end), at: start };
+}
+
+/** The formula of a line "$$ formula $$", or null. */
+function mathLine(text: string): string | null {
+  const open = /^ {0,3}\$\$/.exec(text);
+  if (!open) return null;
+  const end = trimmedEnd(text);
+  if (end - open[0].length < 3 || text[end - 1] !== '$' || text[end - 2] !== '$') return null;
+  const inner = text.slice(open[0].length, end - 2);
+  return /\S/.test(inner) ? inner : null;
+}
+
+function indentOf(text: string): number {
+  let width = 0;
+  for (const ch of text) {
+    if (ch === ' ') width++;
+    else if (ch === '\t') width += 4 - (width % 4);
+    else break;
+  }
+  return width;
+}
+
+/** Index after the first `width` columns of indentation. */
+function cutAt(text: string, width: number): number {
+  let seen = 0;
+  let i = 0;
+  while (i < text.length && seen < width && (text[i] === ' ' || text[i] === '\t')) {
+    seen += text[i] === '\t' ? 4 - (seen % 4) : 1;
+    i++;
+  }
+  return i;
+}
+
+function dedent(text: string, width: number): string {
+  return text.slice(cutAt(text, width));
+}
+
+/** Cells of a table row, split at pipes that are not escaped, each with its index in the row's text. */
+function splitRow(text: string): Array<{ text: string; at: number }> {
+  const cells: Array<{ text: string; at: number }> = [];
+  let start = 0;
+  let i = 0;
+  const trimmed = text.trimEnd();
+  if (/^\s*\|/.test(trimmed)) { start = trimmed.indexOf('|') + 1; i = start; }
+  for (; i < trimmed.length; i++) {
+    if (trimmed[i] === '\\') { i++; continue; }
+    if (trimmed[i] === '|') { cells.push({ text: trimmed.slice(start, i), at: start }); start = i + 1; }
+  }
+  if (start < trimmed.length || !trimmed.endsWith('|')) cells.push({ text: trimmed.slice(start), at: start });
+  return cells;
+}
+
+/** The blocks of a rich message written in Markdown. Errors name their line and column. */
+export function parseRichMarkdown(source: string): Block[] {
+  const lines: Line[] = [];
+  let at = 0;
+  for (const text of source.split('\n')) { lines.push({ text: text.replace(/\r$/, ''), at }); at += text.length + 1; }
+  return new Parser(source).blocks(lines);
+}
+
+// ---------- JSON blocks ----------
+
+type Json = Record<string, unknown>;
+
+function object(value: unknown, path: string): Json {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) invalid(`${path} is a JSON object.`);
+  return value as Json;
+}
+
+function keys(value: Json, path: string, allowed: string[]): void {
+  const stray = Object.keys(value).find(key => !allowed.includes(key));
+  if (stray) invalid(`${path} has no key "${stray}". Its keys: ${allowed.join(', ')}.`);
+}
+
+function string(value: unknown, path: string, optional = false): string {
+  if (value === undefined && optional) return '';
+  if (typeof value !== 'string') return invalid(`${path} is a string.`);
+  return value;
+}
+
+function flag(value: unknown, path: string): boolean {
+  if (value === undefined) return false;
+  if (typeof value !== 'boolean') return invalid(`${path} is true or false.`);
+  return value;
+}
+
+function integer(value: unknown, path: string, min: number, max: number, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) return invalid(`${path} is a whole number from ${min} to ${max}.`);
+  return value;
+}
+
+/** A text of a JSON block: inline Markdown of a rich message. */
+function words(value: unknown, path: string, optional = false): Inline[] {
+  const text = string(value, path, optional);
+  try {
+    return inlineOf(markdownInline(text, 0, text.length, true));
+  } catch (err) {
+    if (err instanceof GatewayError) invalid(`${path}: ${err.message}`);
+    throw err;
+  }
+}
+
+function needWords(value: unknown, path: string): Inline[] {
+  const text = words(value, path);
+  if (plainText(text).trim() === '' && !shows(text)) invalid(`${path} is empty.`);
+  return text;
+}
+
+/** Whether a text without words still holds something: a custom emoji, a formula, code or an anchor, at any depth. */
+function shows(text: Inline[]): boolean {
+  return text.some(piece => piece.t === 'emoji' || piece.t === 'math' || piece.t === 'code' || piece.t === 'anchor' || ('c' in piece && shows(piece.c)));
+}
+
+const BLOCK_KEYS: Record<string, string[]> = {
+  heading: ['level', 'text'], paragraph: ['text'], code: ['text', 'language'], math: ['source'], footer: ['text'], divider: [], anchor: ['name'],
+  list: ['ordered', 'start', 'items'], quote: ['blocks', 'credit', 'collapsed'], pullquote: ['text', 'credit'], details: ['title', 'open', 'blocks'],
+  table: ['caption', 'bordered', 'striped', 'compact', 'rows'],
+};
+
+/** Blocks of a JSON array. Inside a quote, details or a list item it may be empty, as `>` alone is in Markdown; elsewhere it is not. */
+function blockList(value: unknown, path: string, depth: number, empty = true): Block[] {
+  if (!Array.isArray(value)) return invalid(`${path} is an array of blocks.`);
+  if (value.length === 0 && !empty) invalid(`${path} holds at least one block.`);
+  if (depth >= MAX_BLOCK_NESTING) invalid(`${path}: ${tooDeep}`);
+  return value.map((item, index) => jsonBlock(item, `${path}.${index}`, depth + 1));
+}
+
+/**
+ * Blocks written as JSON. `path` names the place of an error, such as request_json.rich.blocks; `depth` is how deep they already
+ * sit when a ::: json directive holds them.
+ */
+export function jsonBlocks(value: unknown[], path: string, depth = 0): Block[] {
+  return blockList(value, path, depth, false);
+}
+
+function jsonBlock(value: unknown, path: string, depth: number): Block {
+  const block = object(value, path);
+  const type = block.type;
+  if (typeof type !== 'string' || !Object.hasOwn(BLOCK_KEYS, type)) {
+    return invalid(`${path}.type is one of ${Object.keys(BLOCK_KEYS).join(', ')}.`);
+  }
+  keys(block, path, ['type', ...BLOCK_KEYS[type]!]);
+  switch (type) {
+    case 'heading': return { t: 'heading', level: integer(block.level, `${path}.level`, 1, 6, 1) as 1, text: needWords(block.text, `${path}.text`) };
+    case 'paragraph': return { t: 'paragraph', text: needWords(block.text, `${path}.text`) };
+    case 'code': {
+      const language = string(block.language, `${path}.language`, true);
+      if (!/^[A-Za-z0-9_+#.-]{0,32}$/.test(language)) invalid(`${path}.language is a word of up to 32 letters, digits or _ + # . -`);
+      return { t: 'code', text: string(block.text, `${path}.text`), language };
+    }
+    case 'math': {
+      const src = string(block.source, `${path}.source`);
+      if (src.trim() === '') invalid(`${path}.source is empty.`);
+      return { t: 'math', src };
+    }
+    case 'footer': return { t: 'footer', text: needWords(block.text, `${path}.text`) };
+    case 'divider': return { t: 'divider' };
+    case 'anchor': {
+      const name = string(block.name, `${path}.name`);
+      if (!ANCHOR_NAME.test(name)) invalid(`${path}.name is 1 to 64 letters, digits, "_" or "-".`);
+      return { t: 'anchor', name };
+    }
+    case 'list': {
+      const ordered = block.ordered === undefined || block.ordered === false ? null : block.ordered === true ? '1'
+        : typeof block.ordered === 'string' && ['1', 'a', 'A', 'i', 'I'].includes(block.ordered) ? block.ordered as ListType
+          : invalid(`${path}.ordered is false, true, or one of "1", "a", "A", "i", "I".`);
+      if (ordered === null && block.start !== undefined) invalid(`${path}.start numbers an ordered list: add "ordered":true.`);
+      if (!Array.isArray(block.items) || block.items.length === 0) invalid(`${path}.items is an array of at least one item.`);
+      const items = (block.items as unknown[]).map((item, index) => listItem(item, `${path}.items.${index}`, depth));
+      const start = integer(block.start, `${path}.start`, ordered === '1' || ordered === null ? 0 : 1, 999_999_999, 1);
+      const last = start + items.length - 1;
+      if ((ordered === 'i' || ordered === 'I') && last > MAX_ROMAN) invalid(`${path}: Roman numerals go up to ${MAX_ROMAN}, and this list would count to ${last}. Lower "start", or number it with "1".`);
+      return { t: 'list', ordered, start, items };
+    }
+    case 'quote': return { t: 'quote', blocks: blockList(block.blocks, `${path}.blocks`, depth), credit: words(block.credit, `${path}.credit`, true), collapsed: flag(block.collapsed, `${path}.collapsed`) };
+    case 'pullquote': return { t: 'pullquote', text: needWords(block.text, `${path}.text`), credit: words(block.credit, `${path}.credit`, true) };
+    case 'details': return { t: 'details', title: needWords(block.title, `${path}.title`), open: flag(block.open, `${path}.open`), blocks: blockList(block.blocks, `${path}.blocks`, depth) };
+    default: {
+      if (!Array.isArray(block.rows) || block.rows.length === 0) invalid(`${path}.rows is an array of at least one row.`);
+      const rows = (block.rows as unknown[]).map((row, r) => {
+        if (!Array.isArray(row) || row.length === 0) invalid(`${path}.rows.${r} is an array of at least one cell.`);
+        return (row as unknown[]).map((cell, c) => tableCell(cell, `${path}.rows.${r}.${c}`));
+      });
+      return { t: 'table', caption: words(block.caption, `${path}.caption`, true), bordered: flag(block.bordered, `${path}.bordered`),
+        striped: flag(block.striped, `${path}.striped`), compact: flag(block.compact, `${path}.compact`), rows };
+    }
+  }
+}
+
+function listItem(value: unknown, path: string, depth: number): ListItem {
+  // An item of words holds one paragraph, as deep as the blocks of an item of blocks.
+  if (depth >= MAX_BLOCK_NESTING) invalid(`${path}: ${tooDeep}`);
+  if (typeof value === 'string') return { blocks: [{ t: 'paragraph', text: needWords(value, path) }] };
+  const item = object(value, path);
+  keys(item, path, ['text', 'blocks', 'checked']);
+  if ((item.text === undefined) === (item.blocks === undefined)) invalid(`${path} has "text" or "blocks", one of them.`);
+  const blocks = item.text !== undefined ? [{ t: 'paragraph', text: needWords(item.text, `${path}.text`) } as Block] : blockList(item.blocks, `${path}.blocks`, depth);
+  return { blocks, ...(item.checked !== undefined ? { checked: flag(item.checked, `${path}.checked`) } : {}) };
+}
+
+function tableCell(value: unknown, path: string): Cell {
+  const plain = { header: false, align: 'left' as Align, valign: 'middle' as VAlign, colspan: 1, rowspan: 1 };
+  if (value === null) return { text: null, ...plain };
+  if (typeof value === 'string') return { text: words(value, path), ...plain };
+  const cell = object(value, path);
+  keys(cell, path, ['text', 'header', 'align', 'valign', 'colspan', 'rowspan']);
+  const align = cell.align === undefined ? 'left' : ['left', 'center', 'right'].includes(cell.align as string) ? cell.align as Align : invalid(`${path}.align is "left", "center" or "right".`);
+  const valign = cell.valign === undefined ? 'middle' : ['top', 'middle', 'bottom'].includes(cell.valign as string) ? cell.valign as VAlign : invalid(`${path}.valign is "top", "middle" or "bottom".`);
+  return { text: cell.text === null ? null : words(cell.text, `${path}.text`, true), header: flag(cell.header, `${path}.header`), align, valign,
+    colspan: integer(cell.colspan, `${path}.colspan`, 1, 1000, 1), rowspan: integer(cell.rowspan, `${path}.rowspan`, 1, 1000, 1) };
+}
+
+// ---------- rendering ----------
+
+/** Characters that always start or end markup in the text of a rich message. */
+const SPECIAL = new Set(['\\', '*', '_', '~', '|', '`', '[', ']', '^', '$']);
+
+/**
+ * How words are written beside markup. Each way reads back as the same words in most texts, and none in all of them, so a block is
+ * written each way in turn until one reads back as itself. Plainly, only what holds markup in the words themselves is escaped, and
+ * the closing punctuation of an address that markup follows. With `near`, the markup of the pieces beside the words counts too, and
+ * an address that would run into it is cut. With `italic`, italic also looks at the markup around its text, such as the stars of
+ * bold, to choose its marker. With `around`, words also look at the markup around their text, and an underscore that is markup at
+ * the edge of an italic's own text keeps its stars.
+ */
+interface Escaping { near: boolean; italic: boolean; around: boolean }
+const ESCAPINGS: readonly Escaping[] = [
+  { near: false, italic: false, around: false },
+  { near: true, italic: false, around: false },
+  { near: true, italic: true, around: false },
+  { near: true, italic: true, around: true },
+];
+/** The way of words that are not checked, such as those of a block a reading cannot state: the way that reads back most often. */
+let escaping: Escaping = ESCAPINGS[3]!;
+
+/** Whether parentheses in words are escaped too, as in the caption and credit of media: `[photo: caption (credit)]`. */
+let parens = false;
+
+function escaped<T>(mode: Escaping, render: () => T): T {
+  const was = escaping;
+  escaping = mode;
+  try {
+    return render();
+  } finally {
+    escaping = was;
+  }
+}
+
+/**
+ * Plain words written so that the inline Markdown of a rich message reads them back as the same words. `before` and `after` are the
+ * characters of markup written right before and after them, if any.
+ */
+function escapeText(value: string, before = '', after = ''): string {
+  const plain = !escaping.near;
+  let out = '';
+  const memo: AddressMemo = {};
+  // Markup right after the words: an address at their end would run into it, as only a space, < or > or a backslash ends a web
+  // address. A path runs over path characters only: written plainly, one before other markup is written as it is.
+  const followed = after !== '' && !/[\s<>\\]/.test(after);
+  const runs = !plain || after === '/' || PATH_CHAR.test(after);
+  const outBefore = plain ? '' : before;
+  const outAfter = plain ? '' : after;
+  for (let i = 0; i < value.length;) {
+    const ch = value[i]!;
+    // A web address or a path is read as written, markers and all: it is written as it is. A backslash ends it, so the escape of a
+    // marker right after it reads back as that marker.
+    if (WORD.test(ch) && !WORD.test(i > 0 ? charBefore(value, i) : outBefore)) {
+      const address = addressAt(value, i, memo, true);
+      if (address && followed && address.end === value.length && (address.web || runs) && (!plain || address.token < value.length)) {
+        // An address that ends the words, with markup right after that it would run into: a backslash ends it where it ended when
+        // it was read. After punctuation that closes it, the first such character is escaped. Unless written plainly, an address
+        // that runs to the very end is cut before its last punctuation: what comes before is written as words of its own, then that
+        // punctuation escaped, then letters, which neither start an address nor hold markers. The cut also ends a path that began
+        // before markup earlier on, as in a~~a/b, where a~~a would run on into a/b.
+        let cut = address.token;
+        if (cut === value.length) for (cut--; !PUNCTUATION.test(value[cut]!);) cut--;
+        out += `${cut === address.token ? value.slice(i, cut) : escapeText(value.slice(i, cut), i > 0 ? value[i - 1] : before, '\\')}\\${value[cut]}`;
+        i = cut + 1;
+        continue;
+      }
+      if (address) {
+        out += value.slice(i, address.token);
+        i = address.token;
+        continue;
+      }
+    }
+    const previous = i > 0 ? value[i - 1] : outBefore;
+    const next = i + 1 < value.length ? value[i + 1] : outAfter;
+    const escape = SPECIAL.has(ch) || (ch === '=' && (next === '=' || previous === '=')) || (ch === '!' && next === '[') || (ch === '{' && next === '#')
+      || (parens && (ch === '(' || ch === ')'));
+    out += escape ? `\\${ch}` : ch;
+    i++;
+  }
+  return out;
+}
+
+function escapeUrl(url: string): string {
+  return url.replace(/[\\()]/g, ch => `\\${ch}`);
+}
+
+const WRAP_MARKS: Record<string, string> = { b: '**', i: '*', u: '__', s: '~~', spoiler: '||', sub: '~', sup: '^', mark: '==' };
+const DATE_LETTER: Record<string, string> = { relative: 'r', shortTime: 't', longTime: 'T', shortDate: 'd', longDate: 'D', dayOfWeek: 'w' };
+
+/**
+ * A rich text as inline Markdown of a rich message. `before` and `after` are the characters of the markup it is written in, such as
+ * the stars of bold around it, if any.
+ */
+export function renderInline(text: Inline[], before = '', after = ''): string {
+  const pieces = canonicalText(text);
+  const shown = pieces.map(piece => (piece.t === 'i' || piece.t === 'text' ? '' : renderPiece(piece)));
+  // Words know the markup around them. An italic run starts and ends with a marker, * or _, chosen once its neighbours are written:
+  // it stands for _, which a path runs into. Two texts are never neighbours.
+  const edge = (index: number, last: boolean): string => {
+    if (index < 0) return before;
+    if (index >= pieces.length) return after;
+    if (pieces[index]!.t === 'i') return '_';
+    return (last ? shown[index]!.at(-1) : shown[index]![0]) ?? '';
+  };
+  const around = (index: number, last: boolean): string => (!escaping.around && (index < 0 || index >= pieces.length) ? '' : edge(index, last));
+  pieces.forEach((piece, index) => {
+    if (piece.t === 'text') shown[index] = escapeText(piece.v, around(index - 1, true), around(index + 1, false));
+  });
+  // Italic beside a star, or around one, is written with underscores: **bold***italic* and **italic** would read as other runs of
+  // stars, **bold**_italic_ and _*italic*_ do not. Only the pieces beside it count, unless italic looks around: then the markup
+  // around the text counts too, and an underscore that is markup beside it, or a letter or a digit, which would not let an underscore
+  // read as italic, keeps the stars; with `around`, so does one at the edge of its own text. Two italic runs are never neighbours, as
+  // canonicalText joins them.
+  const plain = !escaping.italic;
+  const bare = (written: string | undefined, last: boolean): boolean => (last ? written?.at(-1) === '_' && written.at(-2) !== '\\' : written?.[0] === '_');
+  return pieces.map((piece, index) => {
+    if (piece.t !== 'i') return shown[index]!;
+    const inner = renderInline(piece.c, '_', '_');
+    const left = plain ? shown[index - 1]?.at(-1) ?? '' : edge(index - 1, true);
+    const right = plain ? shown[index + 1]?.[0] ?? '' : edge(index + 1, false);
+    const star = [left, right, inner[0], inner.at(-1)].includes('*');
+    const underscore = bare(index > 0 ? shown[index - 1] : before, true) || bare(index + 1 < pieces.length ? shown[index + 1] : after, false) || WORD.test(left) || WORD.test(right)
+      || (escaping.around && (bare(inner, false) || bare(inner, true)));
+    const mark = star && (plain || !underscore) ? '_' : '*';
+    return `${mark}${inner}${mark}`;
+  }).join('');
+}
+
+function renderPiece(piece: Inline): string {
+  // A label is written inside brackets.
+  const label = (c: Inline[]): string => renderInline(c, '[', ']');
+  switch (piece.t) {
+    case 'text': return escapeText(piece.v);
+    case 'code': {
+      const value = plainText(piece.c);
+      const ticks = '`'.repeat(Math.max(0, ...[...value.matchAll(/`+/g)].map(run => run[0].length)) + 1);
+      return `${ticks}${value}${ticks}`;
+    }
+    case 'link': return `[${label(piece.c)}](${escapeUrl(piece.url)})`;
+    case 'email': return `[${label(piece.c)}](mailto:${escapeUrl(piece.email)})`;
+    case 'phone': return `[${label(piece.c)}](tel:${escapeUrl(piece.phone)})`;
+    case 'user': return `[${label(piece.c)}](tg://user?id=${piece.id})`;
+    case 'emoji': return `![${escaping.around ? escapeText(piece.alt, '[', ']') : escapeText(piece.alt)}](tg://emoji?id=${piece.id})`;
+    case 'date': {
+      const format = piece.flags.map(flag => DATE_LETTER[flag]).join('');
+      return `![${label(piece.c)}](tg://time?unix=${piece.date}${format ? `&format=${format}` : ''})`;
+    }
+    case 'math': return `$${piece.src}$`;
+    case 'anchor': return piece.c.length ? `[${label(piece.c)}]{#${piece.name}}` : `{#${piece.name}}`;
+    case 'auto': return renderInline(piece.c);
+    case 'other': return piece.c.length ? `[${piece.what}: ${renderInline(piece.c, ' ', ']')}]` : `[${piece.what}]`;
+    default: {
+      const mark = WRAP_MARKS[piece.t]!;
+      return `${mark}${renderInline(piece.c, mark[0], mark.at(-1))}${mark}`;
+    }
+  }
+}
+
+/** The JSON form of a block, as request_json rich.blocks and ::: json take it. */
+export function blockJson(block: Block): Json {
+  const words = (text: Inline[]): string => renderInline(text);
+  switch (block.t) {
+    case 'heading': return { type: 'heading', level: block.level, text: words(block.text) };
+    case 'paragraph': return { type: 'paragraph', text: words(block.text) };
+    case 'code': return { type: 'code', text: block.text, ...(block.language ? { language: block.language } : {}) };
+    case 'math': return { type: 'math', source: block.src };
+    case 'footer': return { type: 'footer', text: words(block.text) };
+    case 'divider': return { type: 'divider' };
+    case 'anchor': return { type: 'anchor', name: block.name };
+    case 'list': return { type: 'list', ...(block.ordered ? { ordered: block.ordered === '1' ? true : block.ordered } : {}), ...(block.ordered && block.start !== 1 ? { start: block.start } : {}),
+      // An item of one paragraph is written as its words: as a string, or as "text" beside "checked".
+      items: block.items.map(item => {
+        const only = item.blocks.length === 1 && item.blocks[0]!.t === 'paragraph' ? words((item.blocks[0] as { text: Inline[] }).text) : null;
+        if (only !== null && item.checked === undefined) return only;
+        return { ...(only !== null ? { text: only } : { blocks: item.blocks.map(blockJson) }), ...(item.checked !== undefined ? { checked: item.checked } : {}) };
+      }) };
+    case 'quote': return { type: 'quote', blocks: block.blocks.map(blockJson), ...(block.credit.length ? { credit: words(block.credit) } : {}), ...(block.collapsed ? { collapsed: true } : {}) };
+    case 'pullquote': return { type: 'pullquote', text: words(block.text), ...(block.credit.length ? { credit: words(block.credit) } : {}) };
+    case 'details': return { type: 'details', title: words(block.title), ...(block.open ? { open: true } : {}), blocks: block.blocks.map(blockJson) };
+    case 'table': return { type: 'table', ...(block.caption.length ? { caption: words(block.caption) } : {}), ...(block.bordered ? { bordered: true } : {}),
+      ...(block.striped ? { striped: true } : {}), ...(block.compact ? { compact: true } : {}),
+      rows: block.rows.map(row => row.map(cell => {
+        const options = { ...(cell.header ? { header: true } : {}), ...(cell.align !== 'left' ? { align: cell.align } : {}), ...(cell.valign !== 'middle' ? { valign: cell.valign } : {}),
+          ...(cell.colspan !== 1 ? { colspan: cell.colspan } : {}), ...(cell.rowspan !== 1 ? { rowspan: cell.rowspan } : {}) };
+        const text = cell.text === null ? null : words(cell.text);
+        // A cell without options is written as its words, or as null when it is empty.
+        return Object.keys(options).length ? { text, ...options } : text;
+      })) };
+    default: return { type: block.t };
+  }
+}
+
+/** A paragraph's words, with the start of each line escaped where it would start another block. */
+function paragraphLines(text: Inline[]): string {
+  return renderInline(text).split('\n').map(line => {
+    // A number that would start a numbered list keeps its digits: the mark after them is escaped.
+    if (/^\d{1,9}[.)](?:[ \t]|$)/.test(line)) return line.replace(/^(\d{1,9})([.)])/, '$1\\$2');
+    return /^(?:#{1,6}(?:[ \t]|$)|[-*+](?:[ \t]|$)|>|:::)/.test(line) || DIVIDER.test(line) ? `\\${line}` : line;
+  }).join('\n');
+}
+
+function indent(text: string, width: number): string {
+  return text.split('\n').map((line, index) => (index === 0 || line === '' ? line : ' '.repeat(width) + line)).join('\n');
+}
+
+/** Which list a list written in Markdown continues when another of its kind follows it: "-" items or numbered ones. */
+function listKind(block: Block): string | null {
+  return block.t !== 'list' ? null : block.ordered === null ? '-' : block.ordered === '1' ? '1' : null;
+}
+
+/**
+ * Blocks written around their leaves: the lists, quotes and details around them in the way of escaping of the moment, and each
+ * leaf, a block that holds no blocks Markdown can state, checked by itself once. `written` keeps the form of each leaf for every way
+ * the blocks around it are tried in; `markdown` says whether a leaf is written as Markdown, and `unverified` whether the JSON of one
+ * does not read back.
+ */
+interface Leaves { written: Map<Block, string>; markdown: boolean; unverified: boolean }
+
+/** How the blocks inside a block are written: unchecked (`false`), each checked to read back as itself (`true`), or around leaves. */
+type Check = boolean | Leaves;
+
+/** Blocks that hold blocks: when one of them cannot be written whole, it is written around its leaves, each checked by itself. */
+const CONTAINERS = new Set<Block['t']>(['list', 'quote', 'details']);
+
+/** Lists written around their leaves, with the length of the JSON their leaves are shown in: the list of their kind after them may be shown as Markdown instead of them. */
+const aroundLeaves = new WeakMap<Block, number>();
+
+/** How many times a reading has shown JSON that does not read back as its block. */
+let unverifiedJson = 0;
+
+/** Whether Markdown can state a block of this kind at all: a list numbered with letters or Roman numerals has no Markdown form. */
+function statable(block: Block): boolean {
+  return block.t !== 'list' || listKind(block) !== null;
+}
+
+/** Blocks as rich Markdown, each checked as `check` says. */
+function renderBlocks(blocks: Block[], reading: boolean, check: Check): string {
+  const out: string[] = [];
+  let after: string | null = null;
+  blocks.forEach((block, index) => {
+    const kind = listKind(block);
+    // Two lists of one kind in a row would read back as one list: the second is stated in JSON when it can be. What a reading
+    // shows but JSON cannot state is marked with "*" or "1)" instead, so a reader sees two lists; the gateway's own Markdown still
+    // reads them as one, which is no preview: a reading is never sent back as it is.
+    if (kind !== null && kind === after) {
+      after = null;
+      if (reading && containsReadOnly(block)) {
+        out.push(markdownOf(block, reading, check, true));
+        return;
+      }
+      const inside = check === true ? aroundLeaves.get(blocks[index - 1]!) : undefined;
+      const swapped = inside !== undefined ? swap(blocks[index - 1]!, inside, block, reading) : null;
+      if (swapped) {
+        out[out.length - 1] = swapped[0];
+        out.push(swapped[1]);
+        after = kind;
+        return;
+      }
+      out.push(typeof check === 'object' ? leafOf(block, reading, check, () => jsonOf(block, reading)) : jsonOf(block, reading));
+      return;
+    }
+    const written = renderBlock(block, reading, check);
+    after = written.startsWith('::: json\n') ? null : kind;
+    out.push(written);
+  });
+  return out.join('\n\n');
+}
+
+/**
+ * A list written around its leaves, `inside` characters of them JSON, and the list of its kind after it, which would be shown as
+ * ::: json: when the first as JSON is shorter than both JSON together, or the second has no JSON that reads back, the first is shown
+ * as JSON and the second as Markdown instead.
+ */
+function swap(first: Block, inside: number, second: Block, reading: boolean): [string, string] | null {
+  const whole = jsonForm(first);
+  if (whole === null) return null;
+  const own = renderBlock(second, reading, true);
+  if (own.startsWith('::: json\n')) return null;
+  const json = jsonForm(second);
+  return json === null || whole.length < inside + json.length ? [whole, own] : null;
+}
+
+/** A leaf written around by blocks tried in several ways: written once, by `make` or else checked by itself. */
+function leafOf(block: Block, reading: boolean, leaves: Leaves, make?: () => string): string {
+  let out = leaves.written.get(block);
+  if (out !== undefined) return out;
+  const before = unverifiedJson;
+  // A line of code or a formula that starts with ::: would end a directive around it: such a block is stated in JSON.
+  const closes = (block.t === 'code' && /^[ \t]*:::/m.test(block.text)) || (block.t === 'math' && /^[ \t]*:::/m.test(block.src));
+  out = make ? make() : closes ? jsonOf(block, reading) : renderBlock(block, reading, true);
+  if (unverifiedJson !== before) leaves.unverified = true;
+  if (!out.startsWith('::: json\n')) leaves.markdown = true;
+  leaves.written.set(block, out);
+  return out;
+}
+
+/** A shown list label read from a post: one short line whose characters read as themselves. */
+function labelOf(label: string): string {
+  const line = label.replace(/\s+/g, ' ').trim();
+  const chars = [...line];
+  const short = chars.length > 24 ? `${chars.slice(0, 23).join('')}\u2026` : line;
+  const escaped = escapeText(short);
+  return escaped === '' ? '-' : /^[#>+\-:=!{]/.test(escaped) ? `\\${escaped}` : escaped;
+}
+
+/** A block as rich Markdown, with the blocks it holds checked as `check` says. */
+function markdownOf(block: Block, reading: boolean, check: Check = false, second = false): string {
+  const inner = (list: Block[]): string => renderBlocks(list, reading, check);
+  switch (block.t) {
+    case 'heading': return `${'#'.repeat(block.level)} ${renderInline(block.text)}`;
+    case 'paragraph': return paragraphLines(block.text);
+    case 'code': {
+      const longest = Math.max(2, ...[...block.text.matchAll(/^ {0,3}(`{3,})/gm)].map(run => run[1]!.length));
+      const fence = '`'.repeat(longest + 1);
+      return `${fence}${block.language}\n${block.text}\n${fence}`;
+    }
+    case 'footer': return `::: footer\n${paragraphLines(block.text)}\n:::`;
+    case 'divider': return '---';
+    case 'anchor': return `{#${block.name}}`;
+    case 'math': return `$$\n${block.src}\n$$`;
+    case 'list':
+      return block.items.map((item, index) => {
+        const marker = item.label !== undefined ? labelOf(item.label) : block.ordered === null ? (second ? '*' : '-')
+          : `${listLabel(block.start + index, block.ordered).slice(0, second ? -1 : undefined)}${second ? ')' : ''}`;
+        const check = item.checked === undefined ? '' : item.checked ? '[x] ' : '[ ] ';
+        let body = inner(item.blocks);
+        if (item.checked === undefined && /^\[( |x|X)\]/.test(body)) body = `\\${body}`;
+        return `${marker} ${check}${indent(body, marker.length + 1)}`.trimEnd();
+      }).join('\n');
+    case 'quote': {
+      if (block.credit.length) return `::: quote${block.collapsed ? ' collapsed' : ''} | ${renderInline(block.credit)}\n${inner(block.blocks)}\n:::`;
+      const body = inner(block.blocks);
+      const lines = [...(block.collapsed ? ['[!collapsed]'] : []), ...(/^\[!collapsed\]/i.test(body) ? [`\\${body}`] : [body]).join('\n').split('\n')];
+      return lines.map(line => (line === '' ? '>' : `> ${line}`)).join('\n');
+    }
+    case 'pullquote': return `::: pullquote${block.credit.length ? ` | ${renderInline(block.credit)}` : ''}\n${paragraphLines(block.text)}\n:::`;
+    case 'details': return `::: details${block.open ? ' open' : ''} | ${renderInline(block.title)}\n${inner(block.blocks)}\n:::`;
+    case 'table': {
+      const cell = (value: Cell): string => (value.text === null ? '' : renderInline(value.text).replace(/(?<!\\)\|/g, '\\|'));
+      const columns = block.rows[0]?.length ?? 0;
+      const delimiter = (block.rows[0] ?? []).map(value => (value.align === 'center' ? ':---:' : value.align === 'right' ? '---:' : '---'));
+      const lines = [`| ${(block.rows[0] ?? []).map(cell).join(' | ')} |`, `| ${delimiter.join(' | ')} |`, ...block.rows.slice(1).map(row => `| ${row.map(cell).join(' | ')} |`)];
+      const flags = [block.bordered ? 'bordered' : '', block.striped ? 'striped' : '', block.compact ? 'compact' : ''].filter(Boolean).join(' ');
+      const wrapped = flags || block.caption.length;
+      return columns === 0 ? '' : wrapped ? `::: table${flags ? ` ${flags}` : ''}${block.caption.length ? ` | ${renderInline(block.caption)}` : ''}\n${lines.join('\n')}\n:::` : lines.join('\n');
+    }
+    case 'media': {
+      // With a credit in parentheses after the caption, parentheses in either are escaped, so that it is clear where each ends.
+      const credited = block.credit.length > 0;
+      return `[${block.what}${block.caption.length ? `: ${wordsOf(block.caption, credited)}` : ''}${credited ? ` (${wordsOf(block.credit, true)})` : ''}]${block.items?.length ? `\n${inner(block.items)}` : ''}`;
+    }
+    case 'buttons': return `[buttons: ${block.labels.map(label => wordsOf(label)).join(' | ')}]`;
+    case 'other': return [`[${block.what}]${block.text.length ? ` ${wordsOf(block.text)}` : ''}`, ...(block.blocks.length ? [inner(block.blocks)] : [])].join('\n');
+  }
+}
+
+/**
+ * Words a reading shows but cannot check in their place, such as a caption or a button label: written as a paragraph of them, in the
+ * first way that reads back as that paragraph, else in the way of words that are not checked. With `bracketed`, parentheses are
+ * escaped too.
+ */
+function wordsOf(text: Inline[], bracketed = false): string {
+  const paragraph: Block = { t: 'paragraph', text };
+  const write = (): string => {
+    const was = parens;
+    parens = bracketed;
+    try {
+      return markdownOf(paragraph, true);
+    } finally {
+      parens = was;
+    }
+  };
+  if (holdsReadOnly(text)) return write();
+  const expected = expectedOf([paragraph]);
+  let last: string | undefined;
+  for (const mode of ESCAPINGS) {
+    const markdown = escaped(mode, write);
+    if (markdown !== last && readsAs(markdown, expected)) return markdown;
+    last = markdown;
+  }
+  return write();
+}
+
+/** Blocks as the parser makes them, to compare a reading of Markdown or JSON with. */
+function expectedOf(blocks: Block[]): string {
+  return stableJson(blocks.map(normalized));
+}
+
+/** Whether `markdown` reads back as the blocks `expected` states. */
+function readsAs(markdown: string, expected: string): boolean {
+  try {
+    return stableJson(parseRichMarkdown(markdown)) === expected;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A block as ::: json, written each way of escaping in turn until one reads back as the block. A preview must show what is sent: a
+ * block whose JSON would not read back as itself is refused, so nothing is approved that its preview misstates.
+ */
+function jsonOf(block: Block, reading: boolean): string {
+  const form = jsonForm(block);
+  if (form !== null) return form;
+  const first = JSON.stringify(escaped(ESCAPINGS[0]!, () => blockJson(block)));
+  if (!reading) {
+    const start = [...first];
+    const shown = start.length > 120 ? `${start.slice(0, 119).join('')}\u2026` : first;
+    invalid(`A ${block.t} block of this message cannot be shown exactly as it would be sent, so it is not prepared: ${shown}. Write it in other words.`);
+  }
+  unverifiedJson++;
+  return `::: json\n${first}\n:::`;
+}
+
+/** A block as ::: json in the first way of escaping whose JSON reads back as the block, or null when none does. */
+function jsonForm(block: Block): string | null {
+  const expected = expectedOf([block]);
+  let last: string | undefined;
+  for (const mode of ESCAPINGS) {
+    const json = JSON.stringify(escaped(mode, () => blockJson(block)));
+    if (json === last) continue;
+    last = json;
+    let same = false;
+    try { same = stableJson(jsonBlocks([JSON.parse(json) as unknown], 'json')) === expected; } catch { same = false; }
+    if (same) return `::: json\n${json}\n:::`;
+  }
+  return null;
+}
+
+/**
+ * One block as rich Markdown, written each way of escaping in turn until one reads back as the block. A list, quote or details that
+ * no way writes whole is then written around its leaves, each checked by itself, in each way in turn, so that only a leaf Markdown
+ * cannot state is shown as ::: json; if that does not read back either, or every leaf would be JSON, the whole block is. The block
+ * is checked a few times as a whole and each leaf once, so the time stays linear however deep it is. A reading of a block that holds
+ * what Markdown cannot state, such as media, is never the same block: the blocks it holds are checked one by one.
+ */
+function renderBlock(block: Block, reading: boolean, check: Check = true): string {
+  if (!check) return markdownOf(block, reading);
+  if (block.t === 'media' || block.t === 'buttons' || block.t === 'other' || (reading && containsReadOnly(block))) return markdownOf(block, reading, true);
+  const container = CONTAINERS.has(block.t) && statable(block);
+  if (typeof check === 'object') return container ? markdownOf(block, reading, check) : leafOf(block, reading, check);
+  if (!statable(block)) return jsonOf(block, reading);
+  const expected = expectedOf([block]);
+  let last: string | undefined;
+  for (const mode of ESCAPINGS) {
+    const markdown = escaped(mode, () => markdownOf(block, reading));
+    if (markdown !== last && readsAs(markdown, expected)) return markdown;
+    last = markdown;
+  }
+  if (container) {
+    const leaves: Leaves = { written: new Map(), markdown: false, unverified: false };
+    for (const mode of ESCAPINGS) {
+      const markdown = escaped(mode, () => markdownOf(block, reading, leaves));
+      if (leaves.unverified) break;
+      if (markdown === last || !readsAs(markdown, expected)) {
+        last = markdown;
+        continue;
+      }
+      const whole = leaves.markdown ? null : jsonForm(block);
+      if (whole !== null && whole.length <= markdown.length) return whole;
+      if (block.t === 'list') aroundLeaves.set(block, [...leaves.written.values()].reduce((sum, leaf) => sum + (leaf.startsWith('::: json\n') ? leaf.length : 0), 0));
+      return markdown;
+    }
+  }
+  return jsonOf(block, reading);
+}
+
+const readOnly = new WeakMap<Block, boolean>();
+
+/** Whether words hold what a reading shows but Markdown cannot state. */
+function holdsReadOnly(text: Inline[]): boolean {
+  return text.some(piece => piece.t === 'auto' || piece.t === 'other' || ('c' in piece && holdsReadOnly(piece.c)));
+}
+
+/** Whether a block holds what a reading shows but Markdown cannot state. Each block is looked at once. */
+function containsReadOnly(block: Block): boolean {
+  const known = readOnly.get(block);
+  if (known !== undefined) return known;
+  const text = holdsReadOnly;
+  let found: boolean;
+  switch (block.t) {
+    case 'heading': case 'paragraph': case 'footer': found = text(block.text); break;
+    case 'list': found = block.items.some(item => item.label !== undefined || item.blocks.some(containsReadOnly)); break;
+    case 'quote': found = text(block.credit) || block.blocks.some(containsReadOnly); break;
+    case 'pullquote': found = text(block.text) || text(block.credit); break;
+    case 'details': found = text(block.title) || block.blocks.some(containsReadOnly); break;
+    case 'table': found = text(block.caption) || block.rows.some(row => row.some(cell => cell.text !== null && text(cell.text))); break;
+    default: found = block.t === 'media' || block.t === 'buttons' || block.t === 'other';
+  }
+  readOnly.set(block, found);
+  return found;
+}
+
+/** A block with canonical texts, as the parser makes it. */
+function normalized(block: Block): Block {
+  return JSON.parse(JSON.stringify(block, (key, value: unknown) => (Array.isArray(value) && (key === 'text' || key === 'c' || key === 'credit' || key === 'title' || key === 'caption')
+    && value.every(item => typeof item === 'object' && item !== null && 't' in item) ? canonicalText(value as Inline[]) : value))) as Block;
+}
+
+/**
+ * A document as rich Markdown: what the preview shows and what reading shows. Direction and detection are stated apart. A preview
+ * reads back as the document it shows; where its blocks together would not, the whole document is shown as ::: json.
+ */
+export function renderRich(doc: Pick<RichDoc, 'blocks'>, reading = false): string {
+  // What Telegram detected by itself (mentions, hashtags, addresses) is shown as the plain words it found it in: it is linked again when sent.
+  if (reading) return renderBlocks(comparable(doc.blocks), true, true);
+  const markdown = renderBlocks(doc.blocks, false, true);
+  return readsAs(markdown, expectedOf(doc.blocks)) ? markdown : `::: json\n[${doc.blocks.map(block => jsonOf(block, false).slice(9, -4)).join(',\n')}]\n:::`;
+}
+
+/** A rich document from Markdown or from JSON blocks, with its options. */
+export function richDocument(input: { markdown?: string; blocks?: unknown[]; rtl?: boolean; autolink?: boolean }): RichDoc {
+  const blocks = input.blocks !== undefined ? jsonBlocks(input.blocks, 'request_json.rich.blocks') : parseRichMarkdown(input.markdown ?? '');
+  if (blocks.length === 0) invalid('A rich message needs at least one block: write its Markdown in content.');
+  return { v: RICH_VERSION, rtl: input.rtl === true, autolink: input.autolink !== false, blocks };
+}
+

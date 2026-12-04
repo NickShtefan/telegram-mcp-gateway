@@ -20,7 +20,7 @@ import { compileMarkup, normalizeCompiled, renderHtml, type Compiled } from './s
 import { allowsCaption, companionSpec, describeMedia, mediaSpec, named, NO_LENGTH, uploadMinutes } from './sendMedia.js';
 import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, labelProblem, MAX_TEXT_CONTENT, partError, partsFingerprint, planAttachments, canonicalJson, planDigest, planMessages, requestFingerprint, resolveMoment, senderSpelling,
   pollContent, resolveSchedule, retainedSince, SEND_CONTRACT, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ChecklistSpec, type ContactSpec, type ForwardPlan, type PollAttachmentRequest, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
-  type DraftPlan, type PartPlan, type PartsPlan, type PrepareRequest, type QuoteSpec, type SendPlan, type SpecialPlan, type StagedFile, type TextPlan } from './sendPayload.js';
+  type DraftPlan, type PartPlan, type PartsPlan, type PrepareRequest, type QuoteSpec, type RichPlan, type SendPlan, type SpecialPlan, type StagedFile, type TextPlan } from './sendPayload.js';
 import { describeCancellation, type Cancellation } from './sendCancel.js';
 import { bytes, paginate } from './previewPages.js';
 import { breakingCharacters, describeForward, type SourceMessage, type SourceView } from './sendForward.js';
@@ -28,6 +28,8 @@ import { blank, describeSpecial, pollFileAdvice, span, specialTexts, timedFrom }
 import { locateQuote, nested, quoteTooLong, type QuoteSource } from './sendQuote.js';
 import { answeredDigest, checklistItemOf, pollOptionOf, protectedAnswer, savedPeerOf, shownWords, threadOf, type RouteSource } from './sendRoute.js';
 import { httpUrl, readCard, sameCardUrl, type Size } from './webPreview.js';
+import { renderRich, richDocument } from './richMarkdown.js';
+import { richStats, richTexts, type RichDoc } from './richMessage.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
@@ -39,6 +41,8 @@ const FORWARD_PAGES = 8;
 const CONTENT_RETENTION_MS = 7 * 86_400_000;
 /** Compact intent rows one profile may hold; new preparations are refused beyond it. */
 export const INTENT_QUOTA = 5000;
+/** Bound of a rich message as written, in Markdown or as JSON blocks: its texts are bounded by Telegram, and its markup by this. */
+const MAX_RICH_CONTENT = 131_072;
 /** Plans that never reached Telegram, or whose queue entries were all cancelled: their content may be prepared again. */
 const NEVER_SENT: IntentState[] = ['not_sent', 'rejected', 'expired', 'cancelled'];
 
@@ -77,6 +81,8 @@ interface Shape {
   staged: Staged[];
   seconds: Array<{ cover?: Staged; motion?: Staged }>;
   special: { spec: PollSpec | ChecklistSpec | ContactSpec | LocationSpec | string; notes: string[] } | null;
+  /** The document of a rich message, as it is approved. */
+  rich: { doc: RichDoc; notes: string[] } | null;
   fileOf(index: number): StagedFile;
 }
 
@@ -200,6 +206,13 @@ function quoteNotes(source: QuoteSource, id: number, quote: QuoteSpec): string[]
 
 /** Said of a reply whose target this profile may not read. */
 /** The message a reply answers, as the preview names it: a comment of the thread, the post itself, or a message. */
+/** The size and settings of a rich message, for its preview. */
+function describeRich(doc: RichDoc): string {
+  const stats = richStats(doc.blocks);
+  return `Rich message: ${stats.blocks} block${stats.blocks === 1 ? '' : 's'} (list items and table rows counted), nesting ${stats.depth} deep, ${stats.length} characters of text; `
+    + `${doc.rtl ? 'right to left' : 'left to right'}; ${doc.autolink ? 'Telegram links mentions, hashtags, web addresses and the like by itself' : 'automatic detection off, Telegram links nothing by itself'}.`;
+}
+
 function targetName(plan: Pick<TextPlan, 'reply_to' | 'thread'>): string {
   return !plan.thread ? `message ${plan.reply_to}` : plan.reply_to === plan.thread.root ? 'the post' : `comment ${plan.reply_to}`;
 }
@@ -279,7 +292,7 @@ export class SendPlans {
     const hidden = describeHidden(compiled.text);
     if (hidden) notes.push(hidden);
     if (format === 'markdown' && /^(?:#{1,6} \S|\|.+\|[ \t]*$)/m.test(compiled.text)) {
-      notes.push(`Heading and table syntax stays literal text in kind=${request.kind ?? 'text'}.`);
+      notes.push(`Heading and table syntax stays literal text in kind=${request.kind ?? 'text'}. "kind":"rich" shows headings, lists and tables (op=capabilities with {"kind":"rich"}).`);
     }
     notes.push(...dateNotes(compiled.spans));
     return { text: compiled.text, spans: compiled.spans, notes };
@@ -293,6 +306,8 @@ export class SendPlans {
       if (content !== undefined && content !== '') invalid('A forward carries no text of its own. Omit content; a comment is a message of its own.');
       return [{ text: '', spans: [], notes: [] }];
     }
+    // A rich message is its document, read by richSpec: it has no text of a classic message.
+    if (request.kind === 'rich') return [{ text: '', spans: [], notes: [] }];
     if ((specialKinds as readonly string[]).includes(request.kind!)) {
       // The question of a poll and the title of a checklist are their content and are taken as written; the other kinds carry no text at all.
       if (request.kind !== 'poll' && request.kind !== 'checklist') { if (content !== undefined && content !== '') invalid(`A ${request.kind} carries no text. Omit content.`); }
@@ -373,7 +388,9 @@ export class SendPlans {
     const files = attached.length > 1 ? 'files' : 'file';
     // Markers the text cannot contain: they are chosen after the text was written, and drawn again should the text hold one by chance.
     // The plan as JSON holds every text, link target, name and answer the preview shows.
-    const shownTexts = [input.content ?? '', JSON.stringify(plan), ...messages.map(message => message.text), ...sources.flatMap(source => [source.facts, source.text]), ...notes];
+    // A rich message is shown as its Markdown, rendered from the plan.
+    const markdown = plan.kind === 'rich' ? renderRich(plan.rich) : null;
+    const shownTexts = [input.content ?? '', JSON.stringify(plan), ...messages.map(message => message.text), ...sources.flatMap(source => [source.facts, source.text]), ...notes, markdown ?? ''];
     // The plan of a draft holds the draft it replaces: the marker is never one that draft holds.
     let mark = randomBytes(3).toString('hex');
     while (shownTexts.some(text => text.includes(mark))) mark = randomBytes(3).toString('hex');
@@ -404,6 +421,7 @@ export class SendPlans {
     // The vCard of a contact is free text that is sent as written: it is shown in full, like a caption.
     const vcard = special?.kind === 'contact' && special.contact.vcard !== '' ? special.contact.vcard : null;
     const result = plan.kind === 'album' ? `1 album of ${messages.length} messages, each with its own ID`
+      : plan.kind === 'rich' ? '1 rich message'
       : `1 message${plan.kind === 'media' ? ' with 1 attachment' : special ? ` with a ${special.kind === 'poll' && special.poll.quiz ? 'quiz' : special.kind}` : ''}`;
     const queued = plan.kind === 'album' ? `${messages.length} entries in the Telegram schedule queue, published together as one album at that time`
       : '1 entry in the Telegram schedule queue, published at that time';
@@ -420,7 +438,7 @@ export class SendPlans {
     const quote = plan.quote && quoted ? plan.quote : null;
     // Ranges another client wrote may cross: tags would then show other words than the quoted ones.
     const tagged = quote !== null && nested(quote.entities);
-    const section = special?.kind === 'poll' ? 'question' : special?.kind === 'checklist' ? 'title' : vcard ? 'vCard' : plan.kind === 'album' ? 'captions' : plan.kind === 'media' ? 'caption' : 'text';
+    const section = plan.kind === 'rich' ? 'message' : special?.kind === 'poll' ? 'question' : special?.kind === 'checklist' ? 'title' : vcard ? 'vCard' : plan.kind === 'album' ? 'captions' : plan.kind === 'media' ? 'caption' : 'text';
     const between = (many: boolean): string => (quote ? `${many ? 'They follow' : 'It follows'} the line "--- ${mark} ${section} ---" between the lines <<<${mark} and ${mark}>>>`
       : `${many ? 'They are' : 'It is'} everything between the lines <<<${mark} and ${mark}>>>`);
     const header = [
@@ -433,6 +451,7 @@ export class SendPlans {
       ...(special ? describeSpecial(special, utc, special.kind === 'poll' && special.poll.solution !== null
         ? { shown: special.poll.solution_entities.length ? renderHtml(special.poll.solution, special.poll.solution_entities) : special.poll.solution, ranges: special.poll.solution_entities.length } : null) : []),
       ...(special && attached.length ? [`The ${files} of the poll ${attached.length > 1 ? 'are' : 'is'} ${uploaded}`] : []),
+      ...(plan.kind === 'rich' ? [describeRich(plan.rich)] : []),
       `Options: ${options.length ? options.join('; ') : 'none'}.`,
       ...notes.map(note => `Note: ${note}`),
       ...(quote ? [`Quote: ${[...quote.text].length} of the ${quoted!.total} characters of message ${plan.reply_to}, from character ${quoted!.from}, ${
@@ -444,6 +463,7 @@ export class SendPlans {
         : `Question, ${[...special.poll.question].length} characters, as it is written, then the description shown with the poll. ${between(true)}; the line "--- ${mark} description: ... ---" opens the description:`]
         : special.kind === 'checklist' ? [`Title, ${[...special.checklist.title].length} characters, as it is written. ${between(false)}:`]
         : vcard ? [`vCard of the contact, ${[...vcard].length} characters, as it is written. ${between(false)}:`] : [])
+        : plan.kind === 'rich' ? [`Message in rich Markdown, as op=capabilities {"kind":"rich"} describes it; a ::: json block states what Markdown cannot. ${between(false)}:`]
         : plan.kind === 'album'
         ? [captioned.length === 0 ? 'No captions.'
           : `Captions of ${captioned.length} of ${messages.length} items. ${between(true)}; a line "--- ${mark} item N: ... ---" opens the caption of item N and says whether it is shown with HTML tags or as it is written:`]
@@ -451,7 +471,7 @@ export class SendPlans {
           `${plan.kind === 'media' ? 'Caption' : 'Text'}, ${shown(text)}. ${between(false)}:`]),
     ].join('\n');
     // What the request itself wrote, or null for a message that carries none of it.
-    const own = (special && special.kind !== 'poll' && special.kind !== 'checklist' && !vcard) || (!special && captioned.length === 0) ? null
+    const own = markdown !== null ? markdown : (special && special.kind !== 'poll' && special.kind !== 'checklist' && !vcard) || (!special && captioned.length === 0) ? null
       : special?.kind === 'checklist' ? special.checklist.title
       : special?.kind === 'poll' ? `${special.poll.question}${text.text === '' ? '' : `\n--- ${mark} description: ${shown(text)} ---\n${html(text)}`}` : vcard ? vcard : plan.kind === 'album' ? captioned.map(({ message, index }) => `--- ${mark} item ${index + 1}: ${shown(message)} ---\n${html(message)}`).join('\n') : html(text);
     if (!quote) return own === null ? [header] : this.paged(intentId, mark, header, own);
@@ -745,6 +765,26 @@ export class SendPlans {
     return { notes, spec: request.dice!.trim().replace(/\uFE0F/g, '') };
   }
 
+  /** The document of a rich message: its Markdown in content, or its blocks as JSON in request_json rich.blocks. */
+  private richSpec(input: PrepareInput): { doc: RichDoc; notes: string[] } {
+    const { content, request } = input;
+    const options = request.rich ?? {};
+    const written = content !== undefined && content !== '';
+    if (written && options.blocks) invalid('A rich message is written either in content, as Markdown, or as request_json rich.blocks, not both.');
+    if (!written && !options.blocks) invalid('op=prepare with "kind":"rich" needs "content": the message in rich Markdown. Exact blocks go in request_json rich.blocks instead.');
+    if (written && content.length > MAX_RICH_CONTENT) invalid(`content is ${content.length} characters; a rich message with its markup fits in ${MAX_RICH_CONTENT}.`);
+    const json = options.blocks ? JSON.stringify(options.blocks).length : 0;
+    if (json > MAX_RICH_CONTENT) invalid(`request_json rich.blocks is ${json} characters as JSON; a rich message with its markup fits in ${MAX_RICH_CONTENT}.`);
+    const doc = richDocument({ ...(written ? { markdown: content } : { blocks: options.blocks! }), rtl: options.direction === 'rtl', autolink: options.automatic_detection !== false });
+    const texts = richTexts(doc.blocks);
+    if (texts.some(text => /\p{Cs}/u.test(text))) invalid('The rich message contains an unpaired UTF-16 surrogate.');
+    if (texts.some(text => text.includes('\r'))) invalid('The rich message contains carriage returns. Use \\n line breaks.');
+    const notes: string[] = [];
+    const hidden = describeHidden(texts.join(''));
+    if (hidden) notes.push(hidden);
+    return { doc, notes };
+  }
+
   /** The attachments of an album form one group Telegram accepts, or the reason they do not. */
   private albumProblem(specs: MediaSpec[]): string | null {
     const rule = 'An album takes photos and videos together, or only documents, or only audio files.';
@@ -795,17 +835,19 @@ export class SendPlans {
     const fileOf = (index: number): StagedFile => ({ sha256: staged[index]!.sha256, bytes: staged[index]!.bytes, filename: staged[index]!.filename,
       ...(seconds[index]!.cover ? { cover: content(seconds[index]!.cover) } : {}), ...(seconds[index]!.motion ? { motion: content(seconds[index]!.motion) } : {}) });
     const special = (specialKinds as readonly string[]).includes(request.kind!) ? this.specialSpec(input) : null;
-    return { drafts, staged, seconds, special, fileOf };
+    const rich = request.kind === 'rich' ? this.richSpec(input) : null;
+    return { drafts, staged, seconds, special, rich, fileOf };
   }
 
   /** Identity of one request as it was written, by the content of its files. */
   private fingerprint(input: PrepareInput, shape: Shape, telegramUserId: string): string {
     const { request, chat } = input;
-    const { drafts, special, fileOf } = shape;
+    const { drafts, special, rich, fileOf } = shape;
     return requestFingerprint({ account: input.accountId, telegramUserId, chat: chat.peerKey, request,
       text: request.kind === 'album' ? '' : drafts[0]!.text, entities: request.kind === 'album' ? [] : drafts[0]!.spans,
       // The files of a poll are part of the request by their content, not by the handle they were staged under.
       ...(special ? { special: request.kind === 'poll' ? pollContent(special.spec as PollSpec) as PollSpec : special.spec } : {}),
+      ...(rich ? { rich: rich.doc } : {}),
       ...(request.kind === 'media' ? { file: fileOf(0) } : {}),
       ...(request.kind === 'forward' ? { forward: { source: this.source(input).chat.peerKey, ids: [...request.forward!.ids].sort((a, b) => a - b),
         copy: request.forward!.as === 'copy', drop_captions: request.forward!.drop_captions === true } } : {}),
@@ -822,7 +864,7 @@ export class SendPlans {
   private async planOf(input: PrepareInput, telegramUserId: string, shape: Shape, facts?: AccountFacts): Promise<Planned> {
     const { send } = this.deps;
     const { request, chat } = input;
-    const { drafts, staged, seconds, special } = shape;
+    const { drafts, staged, seconds, special, rich } = shape;
     /** What the text of the request is called where it was written: "content", or "text" in a part. */
     const named = input.part === undefined ? 'content' : 'text';
     // Checked before anything is asked of Telegram: each file fits its presentation and every option applies to it.
@@ -891,7 +933,8 @@ export class SendPlans {
         items: specs.map((spec, index) => ({ media: spec, text: drafts[index]!.text, entities: drafts[index]!.spans })) } satisfies AlbumPlan
       : request.kind === 'media' ? { ...common, ...single, kind: 'media', media: specs[0]!, caption_above: request.caption_above === true } satisfies MediaPlan
         : request.kind === 'draft' ? { ...common, ...single, kind: 'draft', no_webpage: request.link_preview !== 'auto', replaces: await send.readDraft(common, chat) } satisfies DraftPlan
-          : { ...common, ...single, kind: 'text', link_preview: null } satisfies TextPlan);
+          : rich ? { ...common, text: '', entities: [], kind: 'rich', rich: rich.doc } satisfies RichPlan
+            : { ...common, ...single, kind: 'text', link_preview: null } satisfies TextPlan);
     send.checkSchedule(plan, 'prepare');
     // Every file the plan uploads: the attachments of a message or an album, and the files of a poll.
     const files = planAttachments(plan);
@@ -903,7 +946,7 @@ export class SendPlans {
         invalid(`The upload of ${files.length > 1 ? 'these files' : 'this file'} takes about ${minutes} minutes after confirmation. Schedule the message at least ${Math.ceil(needed / 60) + 1} minutes ahead.`);
       }
     }
-    const notes = [...drafts.flatMap(draft => draft.notes), ...(special?.notes ?? []), ...attachments.flatMap((attachment, index) => (specs.length > 1 ? attachment.notes.map(note => `Item ${index + 1}: ${note}`) : attachment.notes))];
+    const notes = [...drafts.flatMap(draft => draft.notes), ...(special?.notes ?? []), ...(rich?.notes ?? []), ...attachments.flatMap((attachment, index) => (specs.length > 1 ? attachment.notes.map(note => `Item ${index + 1}: ${note}`) : attachment.notes))];
     for (const [index, spec] of specs.entries()) {
       const hidden = describeHidden([spec.filename, spec.title ?? '', spec.performer ?? ''].join(''));
       if (hidden) notes.push(`${specs.length > 1 ? `Item ${index + 1}: in` : 'In'} the file name or audio tags: ${hidden}`);
@@ -1364,7 +1407,7 @@ export class SendPlans {
       this.deps.store.keepUntil(intent.id, outcome.result.schedule_date * 1000);
     }
     // The files of a request that stopped part of the way are kept as long as any staged file: its rest may still need them.
-    if (intent.kind !== 'text' && !(intent.kind === 'parts' && outcome.state === 'partial') && ['verified', 'scheduled_verified', 'acknowledged_unverified', 'partial'].includes(outcome.state)) {
+    if (intent.kind !== 'text' && intent.kind !== 'rich' && !(intent.kind === 'parts' && outcome.state === 'partial') && ['verified', 'scheduled_verified', 'acknowledged_unverified', 'partial'].includes(outcome.state)) {
       try { this.deps.assetsDelivered(intent.id); } catch (err) {
         this.deps.log.warn('could not shorten the staging of a delivered file', { intent: intent.id, error: (err as Error).message });
       }

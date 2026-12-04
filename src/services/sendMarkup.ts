@@ -19,14 +19,25 @@ export interface Compiled {
   notes?: string[];
 }
 
-type Attrs = { url?: string; user_id?: string; document_id?: string; language?: string; collapsed?: boolean; date?: number; flags?: Span['flags'] };
-type Node = { type: 'text'; value: string } | { type: string; attrs?: Attrs; children: Node[] };
+export type Attrs = {
+  url?: string; user_id?: string; document_id?: string; language?: string; collapsed?: boolean; date?: number; flags?: Span['flags'];
+  /** Rich messages only: the name of an anchor or of the anchor a link leads to, an e-mail address, a phone number, a formula. */
+  name?: string; email?: string; phone?: string; source?: string;
+};
+export type Node = { type: 'text'; value: string } | { type: string; attrs?: Attrs; children: Node[] };
+
+/** A markup error, with the problem and its place in the text that was parsed: a caller that parsed a piece of a larger text names the place there. */
+export class MarkupError extends GatewayError {
+  constructor(readonly problem: string, readonly source: string, readonly index: number) {
+    const before = source.slice(0, index);
+    const line = before.split('\n').length;
+    const column = index - (before.lastIndexOf('\n') + 1) + 1;
+    super('INVALID_ARGUMENT', `Markup error at line ${line}, column ${column}: ${problem}`);
+  }
+}
 
 function fail(message: string, source: string, index: number): never {
-  const before = source.slice(0, index);
-  const line = before.split('\n').length;
-  const column = index - (before.lastIndexOf('\n') + 1) + 1;
-  throw new GatewayError('INVALID_ARGUMENT', `Markup error at line ${line}, column ${column}: ${message}`);
+  throw new MarkupError(message, source, index);
 }
 
 const DATE_FLAGS: Record<string, NonNullable<Span['flags']>[number]> = {
@@ -66,27 +77,125 @@ function specialLink(url: string, image: boolean, source: string, index: number)
     : 'Write a custom emoji as ![glyph](tg://emoji?id=...) and a date as ![label](tg://time?unix=...).', source, index);
 }
 
-function linkNode(url: string, image: boolean, children: Node[], source: string, index: number): Node {
+/** The name of an anchor in a rich message: letters, digits, "_" and "-". */
+export const ANCHOR_NAME = /^[\p{L}\p{N}_-]{1,64}$/u;
+
+/** Links that only a rich message has: to an anchor of the message, to an e-mail address and to a phone number. */
+function richLink(url: string, source: string, index: number): { type: string; attrs: Attrs } | null {
+  if (url.startsWith('#')) {
+    const name = url.slice(1);
+    if (!ANCHOR_NAME.test(name)) fail('A link to an anchor is [label](#name), with a name of 1 to 64 letters, digits, "_" or "-".', source, index);
+    return { type: 'anchor_link', attrs: { name } };
+  }
+  const mail = /^mailto:(.*)$/i.exec(url);
+  if (mail) {
+    if (!/^[^\s@<>()]{1,64}@[^\s@<>()]{1,253}$/.test(mail[1]!)) fail('An e-mail link is [label](mailto:name@example.org).', source, index);
+    return { type: 'email', attrs: { email: mail[1]! } };
+  }
+  const tel = /^tel:(.*)$/i.exec(url);
+  if (tel) {
+    if (!/^\+?[0-9][0-9 ()-]{2,30}$/.test(tel[1]!)) fail('A phone link is [label](tel:+15550100).', source, index);
+    return { type: 'phone', attrs: { phone: tel[1]! } };
+  }
+  return null;
+}
+
+function linkNode(url: string, image: boolean, children: Node[], source: string, index: number, rich = false): Node {
   const special = specialLink(url, image, source, index);
   if (special) return { ...special, children };
-  if (image) fail('Images are not part of a text message. Remove the image or write a plain link.', source, index);
+  if (image) fail(rich ? 'This build sends rich messages without images. Remove the image or write a plain link.'
+    : 'Images are not part of a text message. Remove the image or write a plain link.', source, index);
+  const own = rich ? richLink(url, source, index) : null;
+  if (own) return { ...own, children };
   try { validateUrl(url); } catch { fail('A link needs an absolute http, https or tg URL without spaces.', source, index); }
   return { type: 'text_url', attrs: { url }, children };
 }
 
 // ---------- Markdown ----------
 
-const PUNCTUATION = /[!-/:-@[-`{-~]/;
-const WORD = /[\p{L}\p{N}]/u;
-/**
- * A web address, a bare domain with a path, or a file path. Markers inside such a token are part of
- * it: https://example.org/__init__.py and src/__tests__/a.ts must arrive unchanged.
- */
-const ADDRESS = /(?:[a-z][a-z0-9+.-]{1,31}:\/\/|www\.)[^\s<>]+|[a-z0-9._~-]+(?:\/[a-z0-9._~%@+-]*)+/iy;
+export const PUNCTUATION = /[!-/:-@[-`{-~]/;
+export const WORD = /[\p{L}\p{N}]/u;
+/** Characters that end a web address. */
+const ADDRESS_STOP = /[\s<>]/;
+const SCHEME_CHAR = /[a-z0-9+.-]/i;
+const PATH_FIRST = /[a-z0-9._~-]/i;
+export const PATH_CHAR = /[a-z0-9._~%@+-]/i;
 /** Punctuation that ends a sentence or closes markup around an address rather than belonging to it. */
-const ADDRESS_TAIL = /[*_~|.,;:!?)\]}'"]+$/;
+const ADDRESS_TAIL = new Set([...'*_~|.,;:!?)]}\'"']);
 
-function charBefore(s: string, i: number): string {
+/** A run of an address found once: every later position inside it shares its end, its last "/" and its end without closing punctuation. */
+interface AddressRun { from: number; stop: number; end: number; token: number; slash: number }
+/**
+ * What the scan of one text learned about its address runs. Inside the "/" segments of a path run, `word` is the last stretch of
+ * path-start characters looked at, from `word[0]` to the first other character `word[1]`.
+ */
+export interface AddressMemo { web?: AddressRun; path?: AddressRun; word?: [number, number] }
+
+/** End of "scheme://" or "www." at i, or -1. */
+function schemeEnd(s: string, i: number): number {
+  if (/^www\./i.test(s.slice(i, i + 4))) return i + 4;
+  if (!/[a-z]/i.test(s[i] ?? '')) return -1;
+  let j = i + 1;
+  while (j < s.length && j - i - 1 < 32 && SCHEME_CHAR.test(s[j]!)) j++;
+  const length = j - i - 1;
+  return length >= 1 && length <= 31 && s.startsWith('://', j) ? j + 3 : -1;
+}
+
+/** End of an address from `from` to `end` without the punctuation that closes a sentence or markup after it. */
+function tokenEnd(s: string, from: number, end: number): number {
+  let at = end;
+  while (at > from && ADDRESS_TAIL.has(s[at - 1]!)) at--;
+  return at;
+}
+
+/**
+ * A web address, a bare domain with a path, or a file path starting at i. Markers inside such a token are part of it:
+ * https://example.org/__init__.py and src/__tests__/a.ts must arrive unchanged. `end` is where the match ends and `token` where the
+ * address ends without closing punctuation; `web` tells a web address, which runs to a space, from a path, which runs over path
+ * characters only; null when no address with a "/" starts at i. In a rich message a backslash ends an address, so an escaped marker
+ * after one reads as escaped. Calls at increasing positions of one text with one memo take linear time in all.
+ */
+export function addressAt(s: string, i: number, memo: AddressMemo, rich = false): { end: number; token: number; web: boolean } | null {
+  const scheme = schemeEnd(s, i);
+  if (scheme > 0) {
+    let web = memo.web;
+    if (!web || i < web.from || i >= web.end) {
+      let end = i;
+      let slash = -1;
+      while (end < s.length && !ADDRESS_STOP.test(s[end]!) && !(rich && s[end] === '\\')) { if (s[end] === '/') slash = end; end++; }
+      web = memo.web = { from: i, stop: end, end, token: tokenEnd(s, i, end), slash };
+    }
+    // A scheme with nothing after it is no address; one with words after it is, though only one with a "/" is taken as written.
+    if (web.end > scheme) return web.slash >= i ? { end: web.end, token: web.token, web: true } : null;
+  }
+  let path = memo.path;
+  if (path && i >= path.stop && i < path.end) {
+    // A start inside the "/" segments of a run reaches the same end when its first segment ends at one more "/" of the run.
+    if (!PATH_FIRST.test(s[i]!)) return null;
+    let word = memo.word;
+    if (!word || i < word[0] || i > word[1]) {
+      let stop = i;
+      while (stop < path.end && PATH_FIRST.test(s[stop]!)) stop++;
+      word = memo.word = [i, stop];
+    }
+    return word[1] < path.end && s[word[1]] === '/' ? { end: path.end, token: path.token, web: false } : null;
+  }
+  if (!path || i < path.from || i >= path.stop) {
+    let stop = i;
+    while (stop < s.length && PATH_FIRST.test(s[stop]!)) stop++;
+    let end = stop;
+    let slash = -1;
+    while (stop > i && end < s.length && s[end] === '/') {
+      slash = end++;
+      while (end < s.length && PATH_CHAR.test(s[end]!)) end++;
+    }
+    path = memo.path = { from: i, stop, end, token: tokenEnd(s, i, end), slash };
+    memo.word = undefined;
+  }
+  return path.slash >= 0 && path.stop > i ? { end: path.end, token: path.token, web: false } : null;
+}
+
+export function charBefore(s: string, i: number): string {
   if (i <= 0) return '';
   const low = s.charCodeAt(i - 1);
   return low >= 0xdc00 && low <= 0xdfff && i >= 2 ? s.slice(i - 2, i) : s[i - 1]!;
@@ -97,17 +206,56 @@ function charAfter(s: string, i: number): string {
 }
 
 /** Marker characters and the styles of a single and a doubled marker. */
-const MARKERS: Record<string, { one?: string; two: string; wordBound: boolean }> = {
+type Markers = Record<string, { one?: string; two: string; wordBound: boolean }>;
+const MARKERS: Markers = {
   '*': { one: 'italic', two: 'bold', wordBound: false },
   '_': { one: 'italic', two: 'underline', wordBound: true },
   '~': { two: 'strike', wordBound: false },
   '|': { two: 'spoiler', wordBound: false },
 };
+/** A rich message also marks text: ==marked==. Like __, it never pairs inside a word, so a==b stays as written. */
+const RICH_MARKERS: Markers = { ...MARKERS, '=': { two: 'marked', wordBound: true } };
 
-interface Run { ch: string; length: number; open: boolean; close: boolean; boundBefore: boolean; boundAfter: boolean }
+interface Run { ch: string; at: number; length: number; open: boolean; close: boolean; boundBefore: boolean; boundAfter: boolean }
 type Item = { node: Node } | { run: Run };
 /** Facts about one scanned range that keep repeated failed lookups from rescanning it. */
-interface Scan { unclosedTicks: Set<number>; lastLinkClose: number; lastParenClose: number }
+interface Scan {
+  start: number; unclosedTicks: Set<number>; lastLinkClose: number; lastParenClose: number; address: AddressMemo;
+  /** The "]" that closes each "[" of the range, and the ")" that closes each "(", found in one pass each over the whole range. */
+  closes?: Map<number, number>; parens?: Map<number, number>;
+}
+
+/**
+ * The "]" that closes the "[" at `open`, skipping escaped characters, or -1. One pass from the start of the range serves every bracket:
+ * whether a character is escaped depends only on the backslashes right before it, so this is the bracket a scan from `open` finds.
+ */
+function closeOf(s: string, open: number, end: number, scan: Scan): number {
+  if (!scan.closes) {
+    scan.closes = new Map();
+    const stack: number[] = [];
+    for (let j = scan.start; j < end; j++) {
+      if (s[j] === '\\' && j + 1 < end) { j++; continue; }
+      if (s[j] === '[') stack.push(j);
+      else if (s[j] === ']' && stack.length) scan.closes.set(stack.pop()!, j);
+    }
+  }
+  return scan.closes.get(open) ?? -1;
+}
+
+/** The ")" on the same line that closes the "(" at `open`, skipping escaped characters, or -1. */
+function parenOf(s: string, open: number, end: number, scan: Scan): number {
+  if (!scan.parens) {
+    scan.parens = new Map();
+    const stack: number[] = [];
+    for (let j = scan.start; j < end; j++) {
+      if (s[j] === '\\' && j + 1 < end) { j++; continue; }
+      if (s[j] === '\n') stack.length = 0;
+      else if (s[j] === '(') stack.push(j);
+      else if (s[j] === ')' && stack.length) scan.parens.set(stack.pop()!, j);
+    }
+  }
+  return scan.parens.get(open) ?? -1;
+}
 
 /** End of a backtick code span starting at `i`. */
 function codeSpanEnd(s: string, i: number, end: number, scan: Scan): { content: [number, number]; next: number } | null {
@@ -129,30 +277,26 @@ function codeSpanEnd(s: string, i: number, end: number, scan: Scan): { content: 
 /** `[label](target)` starting at the opening bracket. */
 function bracketLink(s: string, open: number, end: number, scan: Scan): { label: [number, number]; url: string; next: number } | null {
   if (open >= scan.lastLinkClose) return null;
-  let depth = 0;
-  let close = -1;
-  for (let j = open; j < end; j++) {
-    if (s[j] === '\\' && j + 1 < end) { j++; continue; }
-    if (s[j] === '[') depth++;
-    else if (s[j] === ']' && --depth === 0) { close = j; break; }
-  }
+  const close = closeOf(s, open, end, scan);
   if (close < 0 || close + 1 >= end || s[close + 1] !== '(' || close >= scan.lastParenClose) return null;
-  let paren = 0;
-  for (let j = close + 1; j < end; j++) {
-    if (s[j] === '\\' && j + 1 < end) { j++; continue; }
-    if (s[j] === '\n') return null;
-    if (s[j] === '(') paren++;
-    else if (s[j] === ')' && --paren === 0) {
-      const url = s.slice(close + 2, j).trim().replace(/\\([!-/:-@[-`{-~])/g, '$1');
-      return { label: [open + 1, close], url, next: j + 1 };
-    }
-  }
-  return null;
+  const paren = parenOf(s, close + 1, end, scan);
+  if (paren < 0) return null;
+  const url = s.slice(close + 2, paren).trim().replace(/\\([!-/:-@[-`{-~])/g, '$1');
+  return { label: [open + 1, close], url, next: paren + 1 };
+}
+
+/** `[label]{#name}` starting at the opening bracket (rich messages only). */
+function bracketAnchor(s: string, open: number, end: number, scan: Scan): { label: [number, number]; name: string; next: number } | null {
+  const close = closeOf(s, open, end, scan);
+  if (close < 0 || s[close + 1] !== '{' || s[close + 2] !== '#') return null;
+  ANCHOR_AT.lastIndex = close + 1;
+  const anchor = ANCHOR_AT.exec(s);
+  return anchor && close + 1 + anchor[0].length <= end ? { label: [open + 1, close], name: anchor[1]!, next: close + 1 + anchor[0].length } : null;
 }
 
 /** How many marker characters one pairing consumes: 2 for the doubled style, 1 for italic, 0 for no pairing. */
-function pairing(opener: Run, closer: Run): number {
-  const marker = MARKERS[opener.ch]!;
+function pairing(opener: Run, closer: Run, markers: Markers): number {
+  const marker = markers[opener.ch]!;
   // A word-bound marker never pairs inside a word: snake_case stays literal.
   const bounded = opener.boundBefore && closer.boundAfter;
   if (opener.length >= 2 && closer.length >= 2 && (!marker.wordBound || bounded)) return 2;
@@ -175,21 +319,109 @@ function hasText(nodes: Node[]): boolean {
   return nodes.some(node => (node.type === 'text' ? (node as { value: string }).value.trim() !== '' : hasText((node as { children: Node[] }).children)));
 }
 
-function markdownInline(s: string, start: number, end: number): Node[] {
+/**
+ * A run of text written between `open` at `i` and the same single character later on the line, with no whitespace inside:
+ * H~2~O and x^2^ (rich messages only). A doubled character is not such a marker.
+ */
+function tightSpan(s: string, i: number, end: number, ch: string): number {
+  if (s[i + 1] === ch || (i > 0 && s[i - 1] === ch)) return -1;
+  for (let j = i + 1; j < end; j++) {
+    if (s[j] === '\\' && j + 1 < end && s[j + 1] !== '\n') { j++; continue; }
+    if (/\s/.test(s[j]!)) return -1;
+    if (s[j] === ch) return j > i + 1 && s[j + 1] !== ch ? j : -1;
+  }
+  return -1;
+}
+
+/**
+ * Inline math $...$ (rich messages only), as Pandoc reads it: the opening $ is followed by a non-space, the closing one follows
+ * a non-space and is not followed by a digit, so "$5 and $10" stays as written. The formula is taken as written; \$ is a dollar sign in it.
+ */
+function mathSpan(s: string, i: number, end: number): number {
+  if (s[i + 1] === '$' || i + 1 >= end || /\s/.test(s[i + 1]!)) return -1;
+  for (let j = i + 1; j < end; j++) {
+    if (s[j] === '\n') return -1;
+    if (s[j] === '\\') { j++; continue; }
+    if (s[j] === '$') return !/\s/.test(s[j - 1]!) && !/[0-9]/.test(s[j + 1] ?? '') ? j : -1;
+  }
+  return -1;
+}
+
+const ANCHOR_AT = /\{#([\p{L}\p{N}_-]{1,64})\}/uy;
+
+/** Where `what` last starts and ends inside [start, end), or -1. Unlike lastIndexOf it never looks before `start`. */
+function lastAt(s: string, what: string, start: number, end: number): number {
+  for (let at = end - what.length; at >= start; at--) if (s.startsWith(what, at)) return at;
+  return -1;
+}
+
+/**
+ * How deep links, marks and anchors may nest inside each other: far beyond any real text, short of the stack. A classic message
+ * caps links only, as it always did; a rich message caps all of them, since reading and showing it goes down each level.
+ */
+export const MAX_INLINE_NESTING = 64;
+const tooDeep = `Links and marks are nested more than ${MAX_INLINE_NESTING} levels deep here.`;
+
+/** How many inline nodes of a rich message enclose its deepest text, the node itself included; text and nodes not listed have none. */
+const LEVELS = new WeakMap<Node, number>();
+/** `node` with `children` inside, refused at `at` when that nests deeper than a rich message may. */
+function nested(node: Node, children: Node[], rich: boolean, s: string, at: number): Node {
+  if (!rich) return node;
+  let deepest = 0;
+  for (const child of children) deepest = Math.max(deepest, LEVELS.get(child) ?? 0);
+  if (deepest >= MAX_INLINE_NESTING) fail(tooDeep, s, at);
+  LEVELS.set(node, deepest + 1);
+  return node;
+}
+
+/** Inline Markdown of a classic message, or with `rich` the larger inline set of a rich message. */
+export function markdownInline(s: string, start: number, end: number, rich = false, depth = 0): Node[] {
+  if (depth > MAX_INLINE_NESTING) fail(tooDeep, s, start);
+  const markers = rich ? RICH_MARKERS : MARKERS;
   const items: Item[] = [];
-  const scan: Scan = { unclosedTicks: new Set(), lastLinkClose: s.lastIndexOf('](', end - 2), lastParenClose: s.lastIndexOf(')', end - 1) };
-  if (scan.lastLinkClose < start) scan.lastLinkClose = -1;
+  const scan: Scan = { start, unclosedTicks: new Set(), lastLinkClose: lastAt(s, '](', start, end), lastParenClose: lastAt(s, ')', start, end), address: {} };
   let text = '';
   const flush = () => { if (text) { items.push({ node: { type: 'text', value: text } }); text = ''; } };
   let i = start;
   while (i < end) {
     const ch = s[i]!;
     if (ch === '\\' && i + 1 < end && PUNCTUATION.test(s[i + 1]!)) { text += s[i + 1]; i += 2; continue; }
+    if (rich && (ch === '~' || ch === '^')) {
+      const close = tightSpan(s, i, end, ch);
+      if (close > 0) {
+        flush();
+        const children = markdownInline(s, i + 1, close, rich, depth + 1);
+        items.push({ node: nested({ type: ch === '~' ? 'sub' : 'sup', children }, children, rich, s, i) });
+        i = close + 1;
+        continue;
+      }
+      if (ch === '^') { text += ch; i++; continue; }
+    }
+    if (rich && ch === '$') {
+      const close = mathSpan(s, i, end);
+      if (close > 0) {
+        flush();
+        items.push({ node: nested({ type: 'math', attrs: { source: s.slice(i + 1, close) }, children: [] }, [], rich, s, i) });
+        i = close + 1;
+        continue;
+      }
+    }
+    if (rich && ch === '{' && s[i + 1] === '#') {
+      ANCHOR_AT.lastIndex = i;
+      const anchor = ANCHOR_AT.exec(s);
+      if (anchor && i + anchor[0].length <= end) {
+        flush();
+        items.push({ node: nested({ type: 'anchor', attrs: { name: anchor[1]! }, children: [] }, [], rich, s, i) });
+        i += anchor[0].length;
+        continue;
+      }
+      fail('An anchor is {#name}, with a name of 1 to 64 letters, digits, "_" or "-". Write \\{ for a literal brace.', s, i);
+    }
     if (ch === '`') {
       const code = codeSpanEnd(s, i, end, scan);
       if (code && code.content[1] > code.content[0]) {
         flush();
-        items.push({ node: { type: 'code', children: [{ type: 'text', value: s.slice(...code.content) }] } });
+        items.push({ node: nested({ type: 'code', children: [{ type: 'text', value: s.slice(...code.content) }] }, [], rich, s, i) });
         i = code.next;
         continue;
       }
@@ -201,32 +433,37 @@ function markdownInline(s: string, start: number, end: number): Node[] {
     if (ch === '[' || image) {
       const link = bracketLink(s, image ? i + 1 : i, end, scan);
       if (link) {
-        const label = markdownInline(s, link.label[0], link.label[1]);
+        const label = markdownInline(s, link.label[0], link.label[1], rich, depth + 1);
         if (!hasText(label)) fail('A link needs a visible label between the brackets.', s, i);
         flush();
-        items.push({ node: linkNode(link.url, image, label, s, i) });
+        items.push({ node: nested(linkNode(link.url, image, label, s, i, rich), label, rich, s, i) });
         i = link.next;
+        continue;
+      }
+      // [words]{#name} names a place of a rich message by the words written there.
+      const named = rich && !image ? bracketAnchor(s, i, end, scan) : null;
+      if (named) {
+        flush();
+        const children = markdownInline(s, named.label[0], named.label[1], rich, depth + 1);
+        items.push({ node: nested({ type: 'anchor', attrs: { name: named.name }, children }, children, rich, s, i) });
+        i = named.next;
         continue;
       }
     }
     if (WORD.test(ch) && !WORD.test(i > start ? charBefore(s, i) : '')) {
-      ADDRESS.lastIndex = i;
-      const address = ADDRESS.exec(s);
-      if (address && address.index === i && i + address[0].length <= end) {
-        const token = address[0].replace(ADDRESS_TAIL, '');
-        if (token.includes('/')) { text += token; i += token.length; continue; }
-      }
+      const address = addressAt(s, i, scan.address, rich);
+      if (address && address.end <= end) { text += s.slice(i, address.token); i = address.token; continue; }
     }
-    if (Object.hasOwn(MARKERS, ch)) {
+    if (Object.hasOwn(markers, ch)) {
       let length = 1;
       while (i + length < end && s[i + length] === ch) length++;
       const before = i > start ? charBefore(s, i) : '';
       const after = i + length < end ? charAfter(s, i + length) : '';
       // A lone ~ or | is ordinary punctuation, and four or more markers in a row are a separator.
-      const usable = length <= 3 && (length >= 2 || MARKERS[ch]!.one !== undefined);
+      const usable = length <= 3 && (length >= 2 || markers[ch]!.one !== undefined);
       if (usable) {
         flush();
-        items.push({ run: { ch, length, open: after !== '' && !/\s/.test(after), close: before !== '' && !/\s/.test(before),
+        items.push({ run: { ch, at: i, length, open: after !== '' && !/\s/.test(after), close: before !== '' && !/\s/.test(before),
           boundBefore: !WORD.test(before), boundAfter: !WORD.test(after) } });
         i += length;
         continue;
@@ -255,17 +492,18 @@ function markdownInline(s: string, start: number, end: number): Node[] {
       for (let o = out.length - 1; o >= floor && found < 0; o--) {
         const candidate = out[o]!;
         if (!('run' in candidate) || !candidate.run.open || candidate.run.length <= 0 || candidate.run.ch !== closer.ch) continue;
-        use = pairing(candidate.run, closer);
+        use = pairing(candidate.run, closer, markers);
         if (use) found = o;
       }
       if (found < 0) { floors.set(kind, out.length); break; }
       const opener = (out[found] as { run: Run }).run;
-      const marker = MARKERS[closer.ch]!;
+      const marker = markers[closer.ch]!;
       const inner = out.splice(found + 1);
       opener.length -= use;
       closer.length -= use;
       if (opener.length === 0) out.pop();
-      out.push({ node: { type: use === 2 ? marker.two : marker.one!, children: literal(inner) } });
+      const children = literal(inner);
+      out.push({ node: nested({ type: use === 2 ? marker.two : marker.one!, children }, children, rich, s, opener.at) });
       // Everything above the opener collapsed into one node: floors that pointed there move onto it.
       for (const [key, index] of floors) if (index > found) floors.set(key, out.length - 1);
     }

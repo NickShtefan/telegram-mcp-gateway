@@ -147,7 +147,9 @@ export class ExportService {
   }
 
   toRow(message: MessageDto, chat: EntityRecord, includeContacts: boolean): ExportRow {
-    const clean = sanitizeText(message.text);
+    // A rich message is written as its Markdown, the words readers see; a long one Telegram returned in part says so.
+    const words = message.rich ? `${message.rich.markdown}${message.rich.part ? '\n\n[start only: tg_get_message reads the whole message]' : ''}` : message.text;
+    const clean = sanitizeText(words);
     return {
       id: message.id,
       date: new Date(message.date * 1000).toISOString(),
@@ -157,7 +159,7 @@ export class ExportService {
       views: message.views,
       replies: message.replies,
       reactions: totalReactions(message.reactions),
-      media: message.media?.kind ?? null,
+      media: message.media?.kind ?? (message.rich ? 'rich' : null),
       album_id: message.groupedId,
       link: messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: message.id, topicId: message.topicId ?? undefined }),
       photo_path: null,
@@ -219,7 +221,7 @@ export class ExportService {
 
         const lines: string[] = [];
         for (const message of page.messages) {
-          if (message.service !== null || (message.text === '' && message.media === null)) continue;
+          if (message.service !== null || (message.text === '' && message.media === null && !message.rich)) continue;
           if (rows >= maxRows) {
             truncated = true;
             break;

@@ -9,6 +9,7 @@ import { sha256Hex } from '../core/crypto.js';
 import { GatewayError } from '../core/errors.js';
 import { cardPositions, type Position, type Size } from './webPreview.js';
 import type { Span } from './postEntities.js';
+import type { RichDoc } from './richMessage.js';
 
 export const SEND_CONTRACT = 1;
 /** Approval kind of a structured send. Its payload carries identifiers only, never content. */
@@ -19,7 +20,7 @@ export const SEND_CANCEL = 'send_cancel';
 export const SEND_CHECKLIST = 'send_checklist';
 export const sendOps = ['prepare', 'preview', 'status', 'resume', 'cancel_scheduled', 'checklist', 'capabilities', 'upload_status', 'upload_abort'] as const;
 export type SendOp = typeof sendOps[number];
-export const sendKinds = ['text', 'media', 'album', 'poll', 'checklist', 'contact', 'location', 'dice', 'forward', 'parts', 'draft'] as const;
+export const sendKinds = ['text', 'rich', 'media', 'album', 'poll', 'checklist', 'contact', 'location', 'dice', 'forward', 'parts', 'draft'] as const;
 export type SendKind = typeof sendKinds[number];
 /** How one attachment is presented in Telegram. `document` delivers the original file. */
 export const mediaPresentations = ['photo', 'video', 'animation', 'document', 'audio', 'voice', 'video_note', 'sticker'] as const;
@@ -155,6 +156,9 @@ const ALBUM_ITEM_KEYS: string[] = [];
 /** Keys of the objects that hold a poll, a contact or a location, by the key they stand under. */
 const NESTED_KEYS: Record<string, string[]> = {};
 
+/** Arguments of tg_send itself that a request_json never holds at its top. */
+const TOOL_ARGUMENTS = ['op', 'chat', 'content', 'account', 'response_format'];
+
 /** One compact line a model can act on: where the problem is and which keys exist. */
 function check<T extends z.ZodType>(schema: T, data: unknown, what: string, keys?: string[]): z.infer<T> {
   const result = schema.safeParse(data);
@@ -168,8 +172,11 @@ function check<T extends z.ZodType>(schema: T, data: unknown, what: string, keys
     const nested = issue.path.length === 1 ? NESTED_KEYS[String(issue.path[0])] : undefined;
     const attachment = issue.path[0] === 'poll' && ['media', 'solution_media', 'answer_media'].includes(String(issue.path[1]));
     const shape = item ? ALBUM_ITEM_KEYS : attachment ? POLL_ATTACHMENT_KEYS : nested ?? (!issue.path.length ? keys ?? (schema instanceof z.ZodObject ? Object.keys(schema.shape) : []) : []);
+    // An argument of the tool written into request_json is named as such: the likeliest first mistake with op=capabilities and a chat.
+    const argument = !issue.path.length ? issue.keys.find(key => TOOL_ARGUMENTS.includes(key)) : undefined;
     // The likeliest first mistake with a poll is to write its question next to its answers.
-    const hint = issue.path[0] === 'poll' && issue.keys.includes('question') ? ' The question of a poll is the "content" of the request.'
+    const hint = argument ? ` "${argument}" is an argument of tg_send beside op, not a key of request_json.`
+      : issue.path[0] === 'poll' && issue.keys.includes('question') ? ' The question of a poll is the "content" of the request.'
       : attachment && issue.keys.includes('spoiler') ? ' Telegram shows the files of a poll openly: it keeps no spoiler there.'
         : item && issue.keys.includes('motion') ? ' A Live Photo is sent on its own, not in an album.' : '';
     invalid(`${path}: unknown key ${issue.keys.map(k => `"${k}"`).join(', ')}.${shape.length ? ` Keys: ${shape.join(', ')}.` : ''}${hint}`);
@@ -260,6 +267,15 @@ const checklistSchema = z.strictObject({
   others_can_add: z.boolean().optional(),
   others_can_mark: z.boolean().optional(),
 });
+/**
+ * Options of a rich message. Its content is Markdown in "content", or JSON blocks here. The bounds here only keep a request sane:
+ * the limits that hold are the ones Telegram's configuration gives the account, checked when the request is prepared.
+ */
+const richSchema = z.strictObject({
+  direction: z.enum(['ltr', 'rtl']).optional(),
+  automatic_detection: z.boolean().optional(),
+  blocks: z.array(z.unknown()).min(1, 'a rich message has at least 1 block').max(500).optional(),
+});
 const contactSchema = z.strictObject({
   phone: z.string().regex(/^\+[0-9][0-9 ()-]{3,30}$/, 'expected a phone number in international form with its plus sign, such as "+15550100"')
     .refine(value => { const digits = value.replace(/\D/g, '').length; return digits >= 5 && digits <= 15; }, 'expected a phone number of 5 to 15 digits, such as "+15550100"'),
@@ -290,6 +306,7 @@ const forwardSchema = z.strictObject({
 NESTED_KEYS.forward = Object.keys(forwardSchema.shape);
 NESTED_KEYS.poll = Object.keys(pollSchema.shape);
 NESTED_KEYS.checklist = Object.keys(checklistSchema.shape);
+NESTED_KEYS.rich = Object.keys(richSchema.shape);
 NESTED_KEYS.contact = Object.keys(contactSchema.shape);
 NESTED_KEYS.location = Object.keys(locationSchema.shape);
 
@@ -332,6 +349,8 @@ const prepareSchema = z.strictObject({
   ttl_seconds: z.number().int().min(1).max(60).optional(),
   // kind=album
   album: z.array(albumItemSchema).min(ALBUM_MIN, `an album has ${ALBUM_MIN} to ${ALBUM_MAX} items`).max(ALBUM_MAX, `an album has ${ALBUM_MIN} to ${ALBUM_MAX} items`).optional(),
+  // kind=rich: blocks, headings, lists, quotes, tables and the like; the key selects the kind
+  rich: richSchema.optional(),
   // kinds without a file: each key selects its kind
   poll: pollSchema.optional(),
   checklist: checklistSchema.optional(),
@@ -477,6 +496,17 @@ function checkDraft(request: PrepareRequest): PrepareRequest {
   return { ...request, kind: 'draft', draft: true };
 }
 
+/** Rules of a rich message that need no network. Its formatting is its own: it takes no format, entities, link card or file. */
+function checkRich(request: PrepareRequest): PrepareRequest {
+  const stray = [...MEDIA_KEYS, 'album' as const, 'format' as const, 'entities' as const, 'link_preview' as const, 'preview_size' as const, 'preview_position' as const]
+    .find(key => request[key] !== undefined);
+  if (stray) {
+    invalid(`request_json.${stray} does not apply to "kind":"rich". ${stray === 'format' || stray === 'entities' ? 'A rich message is written in its own Markdown in content, or as request_json rich.blocks.'
+      : stray === 'link_preview' || stray === 'preview_size' || stray === 'preview_position' ? 'A rich message carries no link card.' : 'This build sends rich messages without files.'}`);
+  }
+  return request;
+}
+
 /** Rules of a forward that need no network. A forward sends messages that exist: it takes nothing that would write a new one. */
 function checkForward(request: PrepareRequest): PrepareRequest {
   const forward = request.forward;
@@ -526,7 +556,7 @@ function readParts(request: PrepareRequest): PrepareRequest {
   }
   if (request.kind !== undefined && request.kind !== 'parts') invalid('request_json.parts belongs to "kind":"parts".');
   if (request.schedule) invalid('A request of several parts is sent at once, one part after another: it takes no "schedule". Schedule each message with a request of its own.');
-  const alone = [...specialKinds, 'forward' as const, 'draft' as const].find(key => request[key] !== undefined);
+  const alone = [...specialKinds, 'forward' as const, 'rich' as const, 'draft' as const].find(key => request[key] !== undefined);
   if (alone) invalid(`request_json.${alone}: a ${alone} is ${alone === 'draft' ? 'saved' : 'sent'} with a request of its own, not next to "parts".`);
   const kept: string[] = ['schema_version', 'kind', 'parts', ...SHARED_KEYS];
   const stray = Object.keys(request).find(key => request[key as keyof PrepareRequest] !== undefined && !kept.includes(key));
@@ -539,7 +569,7 @@ function readParts(request: PrepareRequest): PrepareRequest {
     const shared = [...SHARED_KEYS, 'schema_version'].find(key => rest[key] !== undefined);
     if (shared) invalid(`${where}.${shared} holds for the whole request: write it next to "parts".`);
     if (rest.schedule !== undefined) invalid(`${where}.schedule: a request of several parts is sent at once and takes no schedule.`);
-    const other = [...specialKinds, 'forward', 'draft'].find(key => rest[key] !== undefined)
+    const other = [...specialKinds, 'forward', 'rich', 'draft'].find(key => rest[key] !== undefined)
       ?? (typeof rest.kind === 'string' && (sendKinds as readonly string[]).includes(rest.kind) && !(partKinds as readonly string[]).includes(rest.kind) ? rest.kind : undefined);
     if (rest.parts !== undefined || other === 'parts') invalid(`${where}: a part holds no parts of its own. List every part in the one "parts" of the request.`);
     if (other) invalid(`${where}: a part is a text, a media message or an album. A ${other} is ${other === 'draft' ? 'saved' : 'sent'} with a request of its own.`);
@@ -636,7 +666,7 @@ function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequ
   if (request.parts !== undefined || request.kind === 'parts') return readParts(request);
   if (request.draft !== undefined || request.kind === 'draft') return checkDraft(request);
   // Each of these keys selects its kind.
-  const keyed = [...specialKinds, 'forward' as const];
+  const keyed = [...specialKinds, 'forward' as const, 'rich' as const];
   const special = keyed.filter(key => request[key] !== undefined);
   if (special.length > 1) invalid(`request_json names ${special.map(key => `"${key}"`).join(' and ')}: a message is one of them.`);
   const kind = request.kind ?? special[0] ?? (request.album !== undefined ? 'album' : request.media !== undefined ? 'media' : 'text');
@@ -648,6 +678,7 @@ function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequ
   if (kind !== 'forward' && request.quote_occurrence !== undefined && request.quote === undefined) invalid('request_json.quote_occurrence picks one of several equal places of "quote". Omit it, or add "quote".');
   if ((specialKinds as readonly string[]).includes(kind)) return { ...checkSpecial(request, kind as SpecialKind), kind };
   if (kind === 'forward') return { ...checkForward(request), kind };
+  if (kind === 'rich') return { ...checkRich(request), kind };
   if (request.entities && request.format !== 'plain') invalid('request_json.entities needs "format":"plain". Markdown and HTML carry their own formatting.');
   if (request.link_preview === undefined || request.link_preview === 'off') {
     if (request.preview_size || request.preview_position) invalid('preview_size and preview_position need link_preview set to "auto" or a URL.');
@@ -944,6 +975,9 @@ export interface LocationSpec {
   heading: number | null;
   proximity_radius: number | null;
 }
+/** A rich message: its document as it is sent. It has no text and no entities of a classic message. */
+export interface RichPlan extends Omit<TextPlan, 'kind' | 'link_preview'> { kind: 'rich'; rich: RichDoc }
+
 /** One message without text of its own: its content is the poll, checklist, contact, location or dice. */
 type SpecialBase = Omit<TextPlan, 'kind' | 'link_preview'>;
 export interface PollPlan extends SpecialBase { kind: 'poll'; poll: PollSpec }
@@ -1018,7 +1052,7 @@ export interface DraftPlan extends Omit<TextPlan, 'kind' | 'link_preview'> {
   replaces: DraftView | null;
 }
 
-export type SendPlan = TextPlan | MediaPlan | AlbumPlan | SpecialPlan | ForwardPlan | PartsPlan | DraftPlan;
+export type SendPlan = TextPlan | RichPlan | MediaPlan | AlbumPlan | SpecialPlan | ForwardPlan | PartsPlan | DraftPlan;
 
 /** The messages a plan creates, in order: one for text and media, one per item for an album. */
 export function planMessages(plan: SendPlan): Array<{ text: string; entities: Span[]; media: MediaSpec | null }> {
@@ -1100,6 +1134,8 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
   album?: Array<{ file: StagedFile; text: string; entities: Span[] }>;
   /** The poll, checklist, contact, location or dice in its approved form: two spellings of one message are one request. */
   special?: PollSpec | ChecklistSpec | ContactSpec | LocationSpec | string;
+  /** The document of a rich message: Markdown and JSON that compile to one document are one request. */
+  rich?: RichDoc;
   /** The source chat by its numeric key and the messages in the order of that chat. */
   forward?: { source: string; ids: number[]; copy: boolean; drop_captions: boolean };
   /** The chat of the answered message by its canonical key, when it is another chat than the destination. */
@@ -1110,7 +1146,7 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
   direct?: { channel: string; reader: string | null } }): string {
   const r = input.request;
   return sha256Hex(canonicalJson({
-    contract: SEND_CONTRACT, kind: r.kind ?? specialKinds.find(key => r[key] !== undefined) ?? (r.forward !== undefined ? 'forward' : r.album !== undefined ? 'album' : r.media !== undefined ? 'media' : 'text'), account: input.account, telegram_user_id: input.telegramUserId, chat: input.chat,
+    contract: SEND_CONTRACT, kind: r.kind ?? specialKinds.find(key => r[key] !== undefined) ?? (r.forward !== undefined ? 'forward' : r.rich !== undefined ? 'rich' : r.album !== undefined ? 'album' : r.media !== undefined ? 'media' : 'text'), account: input.account, telegram_user_id: input.telegramUserId, chat: input.chat,
     text: input.text, entities: input.entities, link_preview: r.link_preview ?? 'off', preview_size: r.preview_size ?? null,
     preview_position: r.preview_position ?? null, reply_to: r.reply_to ?? null, topic: r.topic ?? null, silent: r.silent === true,
     // Present only for a request that quotes, so the fingerprint of every other request is what it was.
@@ -1131,6 +1167,8 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
     special: input.special,
     // Present only for a forward, for the same reason.
     forward: input.forward,
+    // Present only for a rich message, for the same reason.
+    rich: input.rich,
     album: !r.album ? null : { caption_above: r.caption_above === true, items: r.album.map((item, index) => {
       const staged = input.album?.[index];
       return { sha256: staged?.file.sha256 ?? null, bytes: staged?.file.bytes ?? null, text: staged?.text ?? '', entities: staged?.entities ?? [], as: item.as ?? null,
