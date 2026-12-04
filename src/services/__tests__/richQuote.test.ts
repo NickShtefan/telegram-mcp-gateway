@@ -97,14 +97,54 @@ describe('a quote of a rich message', () => {
     expect(richQuoteText(files, 7)).toBe('Photo caption\nPhoto credit\nMore\nHidden\nInner\nGallery\nQuoted\nCredit\nBig\ncode()\nFine print\nfirst');
   });
 
+  it('reads covers, authors, embedded posts, maps, audio, documents, slideshows, table titles, related articles and ordered items of blocks', () => {
+    const blocks = rich(
+      new Api.PageBlockCover({ cover: new Api.PageBlockPhoto({ photoId: bigInt(1), caption: caption(plain('Cover caption')) }) }),
+      new Api.PageBlockAuthorDate({ author: plain('Ann Lee'), publishedDate: 0 }),
+      new Api.PageBlockEmbedPost({ url: 'https://example.org', webpageId: bigInt.zero, authorPhotoId: bigInt.zero, author: 'x', date: 0,
+        blocks: [paragraph(plain('Embedded'))], caption: caption(plain('Post caption'), plain('Post credit')) }),
+      new Api.PageBlockEmbed({ caption: caption(plain('Embed caption')) }),
+      new Api.PageBlockMap({ geo: new Api.GeoPointEmpty(), zoom: 1, w: 1, h: 1, caption: caption(plain('Map caption')) }),
+      new Api.PageBlockAudio({ audioId: bigInt(3), caption: caption(plain('Audio caption')) }),
+      new Api.PageBlockDocument({ documentId: bigInt(4), caption: caption(plain('Document caption')) }),
+      new Api.PageBlockSlideshow({ items: [new Api.PageBlockPhoto({ photoId: bigInt(5), caption: caption(plain('Slide')) })], caption: caption(plain('Show')) }),
+      new Api.PageBlockTable({ title: plain('Table title'), rows: [] }),
+      new Api.PageBlockRelatedArticles({ title: plain('Related'), articles: [] }),
+      new Api.PageBlockOrderedList({ items: [new Api.PageListOrderedItemBlocks({ num: '1', blocks: [paragraph(plain('Ordered block'))] })] }),
+    );
+    expect(richQuoteText(blocks, 7)).toBe(['Cover caption', 'Ann Lee', 'Embedded', 'Post caption', 'Post credit', 'Embed caption', 'Map caption', 'Audio caption',
+      'Document caption', 'Slide', 'Show', 'Table title', 'Related', 'Ordered block'].join('\n'));
+  });
+
+  it('counts the place in UTF-16 units and the characters a reader sees in code points', () => {
+    const emoji = rich(paragraph(plain('😀 smile')), paragraph(plain('next')));
+    expect(locateRichQuote(emoji, 7, 'next', undefined)).toMatchObject({ quote: { offset: '😀 smile\n'.length, pieces: [[{ t: 'text', v: 'next' }]] }, from: 9, total: 12 });
+    expect(locateRichQuote(emoji, 7, 'smile next', undefined).quote.pieces).toEqual([[{ t: 'text', v: 'smile' }], [{ t: 'text', v: 'next' }]]);
+  });
+
+  it('keeps whole characters: a letter with its marks, and an invisible joiner after the last letter', () => {
+    expect(failure(() => locateRichQuote(rich(paragraph(plain('café ok'))), 7, 'cafe', undefined))).toContain('The quote splits a character of message 7');
+    expect(locateRichQuote(rich(paragraph(plain('ab‍c'))), 7, 'ab', undefined).quote.pieces).toEqual([[{ t: 'text', v: 'ab‍' }]]);
+  });
+
+  it('leaves an image out with a note, and quotes a custom emoji whole or not at all', () => {
+    const image = rich(paragraph(concat(plain('a '), new Api.TextImage({ documentId: bigInt(9), w: 1, h: 1 }), plain(' b'))));
+    expect(locateRichQuote(image, 7, 'a b', undefined)).toMatchObject({ quote: { pieces: [[{ t: 'text', v: 'a  b' }]] }, notes: [expect.stringContaining('or an image')] });
+    const emoji = rich(paragraph(concat(plain('x '), new Api.TextCustomEmoji({ documentId: bigInt(8), alt: '👍👍' }))));
+    expect(failure(() => locateRichQuote(emoji, 7, 'x 👍', undefined))).toBe('INVALID_ARGUMENT: The quote cuts the custom emoji 👍👍 of message 7: quote it whole or leave it out.');
+    expect(locateRichQuote(emoji, 7, 'x 👍👍', undefined).quote.pieces).toEqual([[{ t: 'text', v: 'x ' }, { t: 'emoji', id: '8', alt: '👍👍' }]]);
+  });
+
   it('refuses what it cannot quote: no texts, too many texts, words not in the texts, and a message it cannot read', () => {
     expect(failure(() => locateRichQuote(rich(new Api.PageBlockDivider()), 7, 'x', undefined))).toBe('INVALID_ARGUMENT: Message 7 has no text to quote. Omit "quote".');
     const many = rich(...Array.from({ length: 33 }, (_, index) => paragraph(plain(`p${index}`))));
     expect(locateRichQuote(many, 7, Array.from({ length: 32 }, (_, index) => `p${index}`).join(' '), undefined).quote.pieces).toHaveLength(32);
     expect(failure(() => locateRichQuote(many, 7, Array.from({ length: 33 }, (_, index) => `p${index}`).join(' '), undefined)))
       .toBe('INVALID_ARGUMENT: The quote runs over 33 texts of message 7, such as paragraphs, list items and table cells; Telegram quotes up to 32. Quote fewer words.');
-    expect(failure(() => locateRichQuote(message, 7, '**sync**', undefined))).toContain('The quote is not a part of the texts of message 7. Quote the words without Markdown');
-    expect(failure(() => locateRichQuote(message, 7, 'faster SYNC', undefined))).toContain('It differs from the text in upper and lower case.');
+    expect(failure(() => locateRichQuote(message, 7, '**sync**', undefined))).toContain('The quote is not a part of the texts of message 7. Quote its words without the Markdown');
+    // Any words not found are told the markers of a reading are no part of the texts: italic, subscript and marks as well.
+    for (const marked of ['and *soft* and', 'H~2~O', '==marked==']) expect(failure(() => locateRichQuote(message, 7, marked, undefined))).toContain('without the Markdown tg_get_message shows them in');
+    expect(failure(() => locateRichQuote(message, 7, 'faster SYNC', undefined))).toBe('INVALID_ARGUMENT: The quote is not a part of the texts of message 7. It differs from the text in upper and lower case.');
     expect(failure(() => locateRichQuote({}, 7, 'x', undefined))).toContain('Message 7 holds a rich message this build cannot read, so it cannot be quoted.');
     expect(failure(() => locateRichQuote(rich({ className: 'PageBlockFuture' } as unknown as Api.TypePageBlock), 7, 'x', undefined))).toContain('holds a block this build cannot quote around (Future)');
     // A backslash a reading wrote before a marker is no part of the words.
@@ -114,6 +154,7 @@ describe('a quote of a rich message', () => {
     const twice = rich(paragraph(plain('same')), paragraph(plain('same')));
     expect(failure(() => locateRichQuote(twice, 7, 'same', undefined))).toContain('The quote stands 2 times in message 7.');
     expect(locateRichQuote(twice, 7, 'same', 2).quote.offset).toBe(5);
+    expect(failure(() => locateRichQuote(twice, 7, 'same', 3))).toBe('INVALID_ARGUMENT: The quote stands 2 times in message 7; "quote_occurrence":3 names none of them.');
   });
 
   it('refuses a message nested deeper than the gateway reads', () => {

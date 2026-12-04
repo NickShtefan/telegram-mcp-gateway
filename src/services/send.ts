@@ -129,7 +129,7 @@ type RequestPlan = Exclude<SendPlan, PartsPlan | DraftPlan>;
 type SendRequest = Api.messages.SendMessage | Api.messages.SendMedia | Api.messages.SendMultiMedia | Api.messages.ForwardMessages;
 
 /** The messages the parts of one request quote: read together for the first part that needs one of them. */
-interface QuotedSources { ids: number[]; read?: Delivered[] }
+interface QuotedSources { ids: number[]; read?: Delivered[]; /** Long rich messages read whole, by ID. */ wholes?: Map<number, Delivered> }
 
 /** What one pass over the parts of a request has read of the account and the chat: read for the first part that needs it, used for every other. */
 export interface AccountFacts {
@@ -260,8 +260,8 @@ export function draftView(draft: unknown): DraftView | null {
   const reply = found.replyTo ?? null;
   const card = found.media?.url ?? found.media?.webpage?.url ?? null;
   const extras = [
-    ...(reply?.quoteText != null ? [`it quotes ${[...reply.quoteText].length} characters of message ${reply.replyToMsgId ?? 'unknown'}`]
-      : reply?.quoteRich?.length ? [`it quotes ${richQuoteLength(readQuotePieces(reply.quoteRich))} characters of the rich message ${reply.replyToMsgId ?? 'unknown'}`] : []),
+    ...(reply?.quoteRich?.length ? [`it quotes ${richQuoteLength(readQuotePieces(reply.quoteRich))} characters of the rich message ${reply.replyToMsgId ?? 'unknown'}`]
+      : reply?.quoteText != null ? [`it quotes ${[...reply.quoteText].length} characters of message ${reply.replyToMsgId ?? 'unknown'}`] : []),
     ...(found.media ? [card ? `a link card for ${card}${found.invertMedia ? ', shown above the text' : ''}` : `an attachment (${found.media.className ?? 'unknown'})`] : []),
     ...(found.effect != null ? ['a message effect'] : []),
     ...(found.richMessage == null ? [] : [rich ? `a rich message of ${rich.doc.blocks.length} blocks` : 'a rich message this build cannot read']),
@@ -587,11 +587,13 @@ export class SendService {
 
   /**
    * A message with the whole of its rich message: Telegram returns a long one as its start, and a quote stands in all of its texts.
-   * Any other message, and one Telegram no longer returns whole, is returned as it was read.
+   * Any other message is returned as it was read. A start Telegram does not complete is refused: a quote is never looked for in a part.
    */
   async wholeSource<T extends { id?: number; richMessage?: unknown }>(account: string, chat: EntityRecord, message: T, options: TgCallOptions): Promise<T> {
     if (!readRich(message.richMessage)?.part || typeof message.id !== 'number') return message;
-    return ((await this.deps.history.richWhole(account, chat, message.id, options))?.raw as T | undefined) ?? message;
+    const whole = await this.deps.history.richWhole(account, chat, message.id, options);
+    if (!whole) throw new GatewayError('UNAVAILABLE', `Telegram returned only the start of message ${message.id} and not the whole of it, so the quote cannot be checked against it. Try again later.`);
+    return whole.raw as T;
   }
 
   /** Posting to a broadcast channel needs the creator or an admin with the post right. Editing rights are a different right. */
@@ -1035,7 +1037,8 @@ export class SendService {
     const takes = plan.quote ? 'quotes' : route.poll_option ? 'is about an answer of' : route.checklist_item ? 'is about an item of' : 'answers';
     if (!found) throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${plan.reply_to}, which the reply ${takes}, no longer exists. Prepare the request again, or answer another message.`);
     // A quote of a long rich message is checked against the whole of it, as it was found there; the read rights are checked again after that read.
-    const source = plan.quote?.rich ? await this.wholeSource(plan.account, chat, found, { expectedTelegramUserId: plan.telegram_user_id }) : found;
+    const source = plan.quote?.rich ? shared?.wholes?.get(plan.reply_to) ?? await this.wholeSource(plan.account, chat, found, { expectedTelegramUserId: plan.telegram_user_id }) : found;
+    if (shared && source !== found) (shared.wholes ??= new Map()).set(plan.reply_to, source);
     if (source !== found) this.deps.chat(userId, plan.account, key, 'read');
     if (route.reply_chat !== undefined) {
       const refused = protectedAnswer(source, now.meta.noforwards, plan.reply_to, `chat ${route.reply_chat}`);

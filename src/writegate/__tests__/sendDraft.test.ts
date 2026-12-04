@@ -183,6 +183,13 @@ describe('a draft of a chat', () => {
       expect((await confirm(asked)).text).toContain('The draft of this chat changed since the preview, so it was left as it is.');
       draft = kept;
     }
+    // A draft that quotes a rich message says how much it quotes, also beside an empty quote text, and a change of its pieces is noticed.
+    const quoting = (words: string) => stored('Answer', { replyTo: new Api.InputReplyToMessage({ replyToMsgId: 41, quoteText: '', quoteRich: [new Api.TextBold({ text: new Api.TextPlain({ text: words }) })], quoteOffset: 2 }) });
+    draft = quoting('older');
+    const rich = await prepare('Over the quote', { idempotency_key: 'k-rich' });
+    expect(rich.text).toContain('it quotes 5 characters of the rich message 41');
+    draft = quoting('other');
+    expect((await confirm(rich)).text).toContain('The draft of this chat changed since the preview, so it was left as it is.');
     // A draft of only a card, or only a reply, is a draft too.
     draft = stored('', { media: new Api.MessageMediaWebPage({ webpage: new Api.WebPagePending({ id: bigInt(1), url: 'https://example.org/', date: 1 }) }) });
     expect((await prepare('Over it', { idempotency_key: 'k3' })).text).toContain('with a link card for https://example.org/');

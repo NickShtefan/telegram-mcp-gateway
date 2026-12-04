@@ -262,9 +262,9 @@ export function locateRichQuote(rich: unknown, id: number, wanted: string, occur
     if (places(view.clean, plain).length > 0) { part = plain; found = places(view.clean, plain); }
   }
   if (found.length === 0) {
-    const near = view.clean.toLowerCase().includes(part.toLowerCase()) ? ' It differs from the text in upper and lower case.'
-      : /\*\*|__|~~|\|\||`|\$|\]\(|^[-*+>|] |^\d+[.)] /m.test(trimmed) ? ' Quote the words without Markdown: no style markers, link targets, list markers or table bars, and a formula as its source.' : '';
-    invalid(`The quote is not a part of the texts of message ${id}.${near} Quote the words as tg_get_message shows them.`);
+    // The reading shows a rich message in Markdown, whose markers are no part of its texts.
+    invalid(`The quote is not a part of the texts of message ${id}. ${view.clean.toLowerCase().includes(part.toLowerCase()) ? 'It differs from the text in upper and lower case.'
+      : 'Quote its words without the Markdown tg_get_message shows them in: no style markers (such as ** _ ~ ^ == ||), link targets, list markers, heading marks, table bars or labels in brackets, and a formula as its source.'}`);
   }
   const whole = boundaries(text);
   const candidates = found.map(place => {

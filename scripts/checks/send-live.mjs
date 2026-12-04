@@ -159,6 +159,9 @@ function schemaVersion() {
 process.umask(0o077);
 check(process.getuid && [3, 4].includes(process.argv.length) && /^[a-f0-9]{40}$/.test(sha ?? '') && selected.every(name => SECTIONS.includes(name) || MEDIA_ROWS.includes(name) || PART_ROWS.includes(name) || RICH_ROWS.includes(name) || name === 'limits'),
   'Usage: node scripts/checks/send-live.mjs FULL_COMMIT_SHA [' + ['limits', ...SECTIONS, ...MEDIA_ROWS, ...PART_ROWS, ...RICH_ROWS].join(',') + ']');
+// The quote rows answer the posts of three other rows of the run.
+check(!selected.includes('rich_quote') || selected.includes('rich') || ['rich_markdown', 'rich_json', 'rich_long'].every(row => selected.includes(row)),
+  'rich_quote quotes the posts of rich_markdown, rich_json and rich_long: select them in the same run.');
 for (const dir of [root, state]) privatePath(dir, true);
 for (const file of ['.env', 'session.key', 'gateway.sqlite', 'approval.json']) privatePath(join(state, file), false);
 check(!existsSync(journalPath), 'A previous run was interrupted. Inspect ' + journalPath + ' and the channel before sending anything new.');
@@ -1779,7 +1782,10 @@ try {
       expect(prepared.text.includes('reply to message ' + target + ' with a quote of it') && prepared.text.includes(' of the rich message in its Markdown')
         && prepared.text.includes(' quote ---\n'), row + ': the preview does not show the quote of the rich message.');
       expect(header?.quote === true && (header.quoteOffset ?? 0) === place, row + ': the delivered reply does not carry the approved quote at its place: ' + JSON.stringify(result));
+      expect(result.stored_differs === null, row + ': Telegram stored other pieces than the request carried: ' + JSON.stringify(result.stored_differs));
     };
+    // A post that failed to publish leaves its quotes unchecked: that is a failure, not a pass.
+    expect(full?.message_id && exact?.message_id && longPost?.message_id, 'rich_quote: a rich post it quotes was not published, so its quotes were not checked.');
     if (full?.message_id) {
       const intro = 'Intro with bold, italic, underline, strike, spoiler, code, marked, H2O, x2, E=mc^2 and the notes.\nSecond line, ' + channel.handle + ' and #release, mail us, call.';
       // The heading keeps the space before its anchor, as the Markdown writes it.
@@ -1795,6 +1801,8 @@ try {
         'sync\nDark theme\nnested item\nplain\nthird');
       // After a quote block without a credit: the empty credit is no text of a quote.
       await richQuoting('rich_quote_after_empty', full.message_id, joined, 'Big words', [p('Big words')]);
+      // From a heading that ends in a space: the first piece keeps it, and the preview shows that piece as JSON.
+      await richQuoting('rich_quote_edges', full.message_id, joined, 'Changes\n\nFaster', ['Changes ', 'Faster'].map(p), 'Changes \nFaster');
     }
     // After an empty table cell, which Telegram keeps as an empty text.
     if (exact?.message_id) {
