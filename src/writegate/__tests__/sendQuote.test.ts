@@ -545,17 +545,18 @@ describe('a quote of a rich message', () => {
     post(72, '', [], { richMessage: richOf(tail.slice(0, 2), true) });
     // At preparation: the words may stand after the start, so not finding them there says nothing.
     const early = await prepare('Yes.', { reply_to: 72, quote: 'Faster sync' });
-    expect(early.text).toContain('Error: UNAVAILABLE\nTelegram did not return message 72 whole, so the quote cannot be checked against it: the message may have been edited or deleted meanwhile. Try again, or omit "quote".');
+    expect(early.text).toContain('Error: UNAVAILABLE\nTelegram did not return message 72 whole, so the quote cannot be checked against it: the message may have been edited or deleted meanwhile. Try again, or prepare the reply without "quote".');
     // Returned as its start again: the quote is not looked for in it either.
     whole.set(72, posts.get(72)!);
-    expect((await prepare('Yes.', { reply_to: 72, quote: 'Faster sync' })).text).toContain('Error: UNAVAILABLE\nTelegram returned only the start of message 72 and not the whole of it, so the quote cannot be checked against it. Try again later, or omit "quote".');
+    expect((await prepare('Yes.', { reply_to: 72, quote: 'Faster sync' })).text).toContain('Error: UNAVAILABLE\nTelegram returned only the start of message 72 and not the whole of it, so the quote cannot be checked against it. Try again later, or prepare the reply without "quote".');
     // At confirmation: the message did not change, Telegram did not return it.
     whole.set(72, new Api.Message({ id: 72, peerId: channelPeer(), date: 1, message: '', post: true, richMessage: richOf(tail) } as ConstructorParameters<typeof Api.Message>[0]));
     const reply = await prepare('Yes.', { reply_to: 72, quote: 'last words' });
     expect(reply.isError, reply.text).toBe(false);
     whole.delete(72);
     const done = await confirm(reply);
-    expect(done.text).toContain('Error: UNAVAILABLE\nNothing was sent: Telegram did not return message 72 whole');
+    // The approved reply cannot drop its quote: another one is prepared without it.
+    expect(done.text).toContain('Error: UNAVAILABLE\nNothing was sent: Telegram did not return message 72 whole, so the quote cannot be checked against it: the message may have been edited or deleted meanwhile. Try again, or prepare the reply without "quote".');
     expect(done.text).not.toContain('changed since the preview');
     expect(sends()).toHaveLength(0);
   });

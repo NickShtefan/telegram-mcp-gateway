@@ -593,8 +593,8 @@ export class SendService {
     if (!readRich(message.richMessage)?.part || typeof message.id !== 'number') return message;
     const whole = await this.deps.history.richWhole(account, chat, message.id, options);
     // Not returned as a rich message at all: it may have been edited or deleted meanwhile, which another reading tells.
-    if (!whole) throw new GatewayError('UNAVAILABLE', `Telegram did not return message ${message.id} whole, so the quote cannot be checked against it: the message may have been edited or deleted meanwhile. Try again, or omit "quote".`);
-    if (readRich((whole.raw as T).richMessage)?.part) throw new GatewayError('UNAVAILABLE', `Telegram returned only the start of message ${message.id} and not the whole of it, so the quote cannot be checked against it. Try again later, or omit "quote".`);
+    if (!whole) throw new GatewayError('UNAVAILABLE', `Telegram did not return message ${message.id} whole, so the quote cannot be checked against it: the message may have been edited or deleted meanwhile. Try again, or prepare the reply without "quote".`);
+    if (readRich((whole.raw as T).richMessage)?.part) throw new GatewayError('UNAVAILABLE', `Telegram returned only the start of message ${message.id} and not the whole of it, so the quote cannot be checked against it. Try again later, or prepare the reply without "quote".`);
     return whole.raw as T;
   }
 

@@ -1350,7 +1350,7 @@ export class SendPlans {
         } catch (err) {
           if (!isGatewayError(err)) throw err;
           // The rest is approved with its quote: it is read again, or sent as a new request.
-          throw new GatewayError(err.code, own + err.message.replace(', or omit "quote".', '.'), { retryAfter: err.retryAfter, outcomeUnknown: err.outcomeUnknown, telegramCode: err.telegramCode, cause: err });
+          throw new GatewayError(err.code, own + err.message.replace(', or prepare the reply without "quote".', '.'), { retryAfter: err.retryAfter, outcomeUnknown: err.outcomeUnknown, telegramCode: err.telegramCode, cause: err });
         }
         wholes.set(part.reply_to, message);
       }

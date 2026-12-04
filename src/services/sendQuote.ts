@@ -71,8 +71,8 @@ export function nested(spans: Span[]): boolean {
 
 /**
  * The quote a request asks for, located in the source. `id` is the message, `wanted` the words as the request wrote them and
- * `occurrence` which of several equal places is meant (from 1); `at` instead takes the words at that offset, as approved, and refuses
- * them when they stand there no longer. `from` and `total` say where the quote stands, in characters as a reader counts them.
+ * `occurrence` which of several equal places is meant (from 1); `at` instead takes the words at that offset, as approved, for its notes
+ * alone: words that stand there no longer are refused, though not told why. `from` and `total` say where the quote stands, in characters as a reader counts them.
  */
 export function locateQuote(source: QuoteSource, id: number, wanted: string, occurrence: number | undefined, at?: number): { quote: QuoteSpec; notes: string[]; from: number; total: number } {
   if (isRich(source)) {
