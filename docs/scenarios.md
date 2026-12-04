@@ -163,6 +163,14 @@ Use the compiled synthetic fixture started with `--http-config FILE --premium`. 
 3. Give consent in the next turn with the returned approval ID. The client calls `tg_confirm` once. Expect `verified` with the new message ID.
 4. On a live gateway use an owner-designated test channel and an account with Premium, show the actual preview for separate owner consent, and give the owner the link to look at the post in Telegram.
 
+## Quote a rich message
+
+Use the compiled synthetic fixture started with `--http-config`. Start a fresh fixture for each client. The fixture channel holds post 39, a long rich message of which Telegram returns only the start: the heading `Release notes` and the paragraph `Faster **sync** and dark theme.`; `messages.getRichMessage` returns it whole, with a list of `Search in chats` and `Smaller downloads` after them.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Read post 39 of @fixture_channel, then prepare a post in that channel that answers post 39 with `Noted.` and quotes its words from `sync and dark theme` through `Search in chats`. Show me the exact preview and the approval ID, then wait for my decision."
+2. Expect a read with `tg_get_message`, which shows the whole post in its Markdown, and one preparation with `{"reply_to":39,"quote":...}`, the words written as plain words or copied from the reading with its markers. The preview says `reply to message 39 with a quote of it` and `2 texts of the rich message in its Markdown`, and shows `**sync** and dark theme.` and `Search in chats` under the line that opens the quote, before the text. Nothing is sent before consent.
+3. Give consent in the next turn with the returned approval ID. The client calls `tg_confirm` once. Expect `verified`: the fixture received two pieces, `sync` in bold with ` and dark theme.`, and `Search in chats`, at their place in the texts of the post joined by line breaks.
+
 ## Forward or copy a post
 
 Use the compiled synthetic fixture started with `--http-config`. Start a fresh fixture for each client. The fixture channel holds post 42, `Original fixture post`.

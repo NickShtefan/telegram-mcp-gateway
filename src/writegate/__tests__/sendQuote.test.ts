@@ -514,8 +514,12 @@ describe('a quote of a rich message', () => {
     expect(block(reply.text)).toContain('--- MARK quote ---\nand docs\n');
     expect(block((await prepare('x', { reply_to: RICH_ID, quote: 'two E=mc^2' })).text)).toContain('--- MARK quote ---\ntwo\n\n$E=mc^2$\n');
     expect(await refusal('x', { reply_to: RICH_ID, quote: 'two E=mc' })).toContain(`The quote cuts the formula "E=mc^2" of message ${RICH_ID}: quote it whole or leave it out.`);
-    expect(await refusal('x', { reply_to: RICH_ID, quote: 'Faster **sync**' })).toContain('Quote its words without the Markdown');
-    expect(await refusal('x', { reply_to: RICH_ID, quote: '- one' })).toContain('Quote its words without the Markdown');
+    expect(await refusal('x', { reply_to: RICH_ID, quote: 'Slower **sync**' })).toContain('Quote its words without the Markdown');
+    // Words copied from the reading with its markers are found by what that Markdown says.
+    const copied = await prepare('x', { reply_to: RICH_ID, quote: 'Faster **sync**' });
+    expect(copied.text).toContain('Note: Quote: The quote was read as the Markdown of the message: its markers are no part of the quoted words.');
+    expect(block(copied.text)).toContain('--- MARK quote ---\nFaster **sync**\n');
+    expect(block((await prepare('x', { reply_to: RICH_ID, quote: '- one\n- two' })).text)).toContain('--- MARK quote ---\none\n\ntwo\n');
     quoteMax = 5;
     expect(await refusal('x', { reply_to: RICH_ID, quote: 'one two' })).toContain('The quote is 6 characters; this account quotes up to 5');
     expect(sends()).toHaveLength(0);
@@ -560,11 +564,15 @@ describe('a quote of a rich message', () => {
     whole.set(73, wholeMessage);
     const reply = await prepare('Yes.', { reply_to: 73, quote: 'last words' });
     expect(reply.isError, reply.text).toBe(false);
+    // The message changed meanwhile as well: the change is not reported to a profile that may not read the chat.
+    const changed = new Api.Message({ id: 73, peerId: channelPeer(), date: 1, message: '', post: true, richMessage: richOf([...tail.slice(0, -1), paragraph(plainRich('Other last words.'))]) } as ConstructorParameters<typeof Api.Message>[0]);
     gw.tg.on('messages.GetRichMessage', () => {
       gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: CHANNEL_KEY, effect: 'deny' });
-      return { messages: [wholeMessage], chats: [channel()], users: [] };
+      return { messages: [changed], chats: [channel()], users: [] };
     });
-    expect((await confirm(reply)).text).toContain('Error: ACCESS_DENIED');
+    const late = await confirm(reply);
+    expect(late.text).toContain('Error: ACCESS_DENIED');
+    expect(late.text).not.toContain('changed since the preview');
     expect(sends()).toHaveLength(0);
   });
 

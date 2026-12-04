@@ -10,7 +10,8 @@ import { createHash } from 'node:crypto';
 import { GatewayError } from '../core/errors.js';
 import { sanitizeText } from '../policy/envelope.js';
 import { boundaries } from './postEntities.js';
-import { canonicalText, DATE_FLAGS, MAX_BLOCK_NESTING, plainText, readText, stableJson, type Inline, type Wrap } from './richMessage.js';
+import { parseRichMarkdown } from './richMarkdown.js';
+import { canonicalText, DATE_FLAGS, MAX_BLOCK_NESTING, plainText, readText, stableJson, type Block, type Inline, type Wrap } from './richMessage.js';
 import { MAX_INLINE_NESTING } from './sendMarkup.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
@@ -208,7 +209,7 @@ function flattened(text: string): { clean: string; start: number[]; end: number[
     for (let index = 0; index < kept.length; index++) {
       const at = unit + Math.min(index, character.length - 1);
       if (/\s/.test(kept[index]!)) {
-        if (space) { end[end.length - 1] = unit + character.length; continue; }
+        if (space) continue;
         space = true;
         clean += ' ';
       } else {
@@ -221,6 +222,36 @@ function flattened(text: string): { clean: string; start: number[]; end: number[
     unit += character.length;
   }
   return { clean, start, end };
+}
+
+/**
+ * The words of a quote written in the Markdown of a reading, as the texts of a quote hold them: each text on a line of its own, in the
+ * order a quote counts them (the credit of a quote block after its words). null when it is no Markdown the gateway reads.
+ */
+function markdownWords(markdown: string): string | null {
+  let blocks: Block[];
+  try { blocks = parseRichMarkdown(markdown); } catch { return null; }
+  const out: string[] = [];
+  const text = (inline: Inline[]): void => { out.push(plainText(inline)); };
+  const walk = (list: Block[]): void => { for (const block of list) one(block); };
+  const one = (block: Block): void => {
+    switch (block.t) {
+      case 'heading': case 'paragraph': case 'footer': text(block.text); return;
+      case 'code': out.push(block.text); return;
+      case 'math': out.push(block.src); return;
+      case 'list': for (const item of block.items) walk(item.blocks); return;
+      case 'quote': walk(block.blocks); text(block.credit); return;
+      case 'pullquote': text(block.text); text(block.credit); return;
+      case 'details': text(block.title); walk(block.blocks); return;
+      case 'table': text(block.caption); for (const row of block.rows) for (const cell of row) text(cell.text ?? []); return;
+      case 'file': case 'map': case 'media': text(block.caption); text(block.credit); return;
+      case 'gallery': walk(block.items); text(block.caption); text(block.credit); return;
+      case 'other': text(block.text); walk(block.blocks); return;
+      default: return;
+    }
+  };
+  walk(blocks);
+  return out.join('\n');
 }
 
 /** Every place a text stands in another, also where two places overlap. */
@@ -260,6 +291,16 @@ export function locateRichQuote(rich: unknown, id: number, wanted: string, occur
   if (found.length === 0 && /\\[!-/:-@[-`{-~]/.test(part)) {
     const plain = part.replace(/\\([!-/:-@[-`{-~])/g, '$1');
     if (places(view.clean, plain).length > 0) { part = plain; found = places(view.clean, plain); }
+  }
+  // Words copied with the markup of the reading: the words that Markdown says are looked for.
+  if (found.length === 0) {
+    const written = markdownWords(trimmed);
+    const plain = written === null ? '' : words(written);
+    if (plain !== '' && plain !== part && places(view.clean, plain).length > 0) {
+      part = plain;
+      found = places(view.clean, plain);
+      notes.push('The quote was read as the Markdown of the message: its markers are no part of the quoted words.');
+    }
   }
   if (found.length === 0) {
     // The reading shows a rich message in Markdown, whose markers are no part of its texts.

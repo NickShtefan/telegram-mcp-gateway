@@ -141,7 +141,7 @@ describe('a quote of a rich message', () => {
     expect(locateRichQuote(many, 7, Array.from({ length: 32 }, (_, index) => `p${index}`).join(' '), undefined).quote.pieces).toHaveLength(32);
     expect(failure(() => locateRichQuote(many, 7, Array.from({ length: 33 }, (_, index) => `p${index}`).join(' '), undefined)))
       .toBe('INVALID_ARGUMENT: The quote runs over 33 texts of message 7, such as paragraphs, list items and table cells; Telegram quotes up to 32. Quote fewer words.');
-    expect(failure(() => locateRichQuote(message, 7, '**sync**', undefined))).toContain('The quote is not a part of the texts of message 7. Quote its words without the Markdown');
+    expect(failure(() => locateRichQuote(message, 7, 'Slower **sync**', undefined))).toContain('The quote is not a part of the texts of message 7. Quote its words without the Markdown');
     // Any words not found are told the markers of a reading are no part of the texts: italic, subscript and marks as well.
     for (const marked of ['and *soft* and', 'H~2~O', '==marked==']) expect(failure(() => locateRichQuote(message, 7, marked, undefined))).toContain('without the Markdown tg_get_message shows them in');
     expect(failure(() => locateRichQuote(message, 7, 'faster SYNC', undefined))).toBe('INVALID_ARGUMENT: The quote is not a part of the texts of message 7. It differs from the text in upper and lower case.');
@@ -157,10 +157,23 @@ describe('a quote of a rich message', () => {
     expect(failure(() => locateRichQuote(twice, 7, 'same', 3))).toBe('INVALID_ARGUMENT: The quote stands 2 times in message 7; "quote_occurrence":3 names none of them.');
   });
 
+  it('finds words copied with the Markdown of a reading: its styles, links, code, list markers, formulas and quote blocks', () => {
+    const copied = locateRichQuote(message, 7, '**sync** and [docs](https://example.org) with `npm i`.\n\n- one', undefined);
+    expect(copied.quote.pieces).toEqual([[{ t: 'b', c: [{ t: 'text', v: 'sync' }] }, { t: 'text', v: ' and docs with npm i.' }], [{ t: 'text', v: 'one' }]]);
+    expect(copied.notes).toContain('The quote was read as the Markdown of the message: its markers are no part of the quoted words.');
+    for (const formula of ['$E=mc^2$', '$$E=mc^2$$']) expect(locateRichQuote(message, 7, formula, undefined).quote.pieces).toEqual([[{ t: 'math', src: 'E=mc^2' }]]);
+    // A reading shows the credit of a quote block first; a quote counts it after the words, and so does the Markdown read back.
+    expect(locateRichQuote(message, 7, '::: quote | Ann\nWise words\n:::', undefined).quote.pieces).toEqual([[{ t: 'text', v: 'Wise words' }], [{ t: 'text', v: 'Ann' }]]);
+    // Words found as written are taken as written.
+    expect(locateRichQuote(rich(paragraph(plain('a **literal** b'))), 7, 'a **literal** b', undefined)).toMatchObject({ notes: [], quote: { pieces: [[{ t: 'text', v: 'a **literal** b' }]] } });
+  });
+
   it('refuses a message nested deeper than the gateway reads', () => {
     let deep: Api.TypeRichText = plain('core');
     for (let level = 0; level < 70; level++) deep = new Api.TextBold({ text: deep });
     expect(failure(() => locateRichQuote(rich(paragraph(deep)), 7, 'core', undefined))).toContain('nests its blocks or styles deeper than the gateway reads');
+    // Also when the quote covers another text of it.
+    expect(failure(() => locateRichQuote(rich(paragraph(plain('other')), paragraph(deep)), 7, 'other', undefined))).toContain('nests its blocks or styles deeper than the gateway reads');
     let blocks: Api.TypePageBlock = paragraph(plain('core'));
     for (let level = 0; level < 70; level++) blocks = new Api.PageBlockBlockquoteBlocks({ blocks: [blocks], caption: new Api.TextEmpty() });
     expect(failure(() => locateRichQuote(rich(blocks), 7, 'core', undefined))).toContain('nests its blocks or styles deeper than the gateway reads');
@@ -174,6 +187,7 @@ describe('a quote of a rich message', () => {
     expect(pieces.map(quoteRichText)).toEqual([plain('notes'), concat(plain('Faster '), new Api.TextBold({ text: plain('sync') }))]);
     // The words of the pieces count, not the line between them.
     expect(richQuoteLength(pieces)).toBe(16);
+    expect(richQuoteLength([[{ t: 'text', v: '😀ab' }], [{ t: 'math', src: 'x' }]])).toBe(4);
     expect(quoteTooLong(located.quote, 16)).toBeNull();
     expect(quoteTooLong(located.quote, 15)).toBe('The quote is 16 characters; this account quotes up to 15 (Telegram configuration, quote_length_max).');
     expect(quotePlace(source, 7, located.quote)).toEqual({ from: 9, total: 88 });
@@ -181,6 +195,8 @@ describe('a quote of a rich message', () => {
     const header = (extra: Record<string, unknown>) => new Api.MessageReplyHeader({ replyToMsgId: 7, quote: true, quoteOffset: 8, quoteRich: pieces.map(quoteRichText), ...extra });
     expect(quoteDifferences(located.quote, header({}), [])).toEqual([]);
     expect(readQuotePieces(header({}).quoteRich)).toEqual(pieces);
+    // Texts Telegram returns split are compared as one.
+    expect(readQuotePieces([concat(plain('Fast'), plain('er'))])).toEqual([[{ t: 'text', v: 'Faster' }]]);
     expect(quoteDifferences(located.quote, header({ quoteOffset: 9 }), [])).toEqual(['quote_offset']);
     expect(quoteDifferences(located.quote, header({ quoteRich: [plain('notes'), plain('Faster sync')] }), [])).toEqual(['quote_formatting']);
     expect(quoteDifferences(located.quote, header({ quoteRich: [plain('notes')] }), [])).toEqual(['quote']);
@@ -194,5 +210,8 @@ describe('a quote of a rich message', () => {
     expect(richQuoteDigest(rich(...message.blocks.slice(1)))).not.toBe(base);
     expect(richQuoteDigest({})).toBe(richQuoteDigest({ className: 'Other' }));
     expect(richQuoteDigest({})).not.toBe(base);
+    // The formatting of the words is bound, and a message without texts is not one the gateway could not read.
+    expect(richQuoteDigest(rich(paragraph(new Api.TextBold({ text: plain('sync') }))))).not.toBe(richQuoteDigest(rich(paragraph(new Api.TextItalic({ text: plain('sync') })))));
+    expect(richQuoteDigest(rich(new Api.PageBlockDivider()))).not.toBe(richQuoteDigest({}));
   });
 });
