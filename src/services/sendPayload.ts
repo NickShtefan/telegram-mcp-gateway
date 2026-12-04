@@ -1080,7 +1080,8 @@ export function planAttachments(plan: SendPlan): MediaSpec[] {
   if (plan.kind === 'media') return withCompanions(plan.media);
   if (plan.kind === 'album') return plan.items.flatMap(item => withCompanions(item.media));
   if (plan.kind === 'poll') return [plan.poll.media, plan.poll.solution_media, ...(plan.poll.answer_media ?? [])].filter((file): file is MediaSpec => !!file);
-  if (plan.kind === 'rich') return plan.files ?? [];
+  // A file of a rich message that stands in several places is uploaded once for each presentation it has.
+  if (plan.kind === 'rich') return (plan.files ?? []).filter((file, index, all) => all.findIndex(other => other.asset === file.asset && other.as === file.as) === index);
   return [];
 }
 

@@ -1681,10 +1681,13 @@ try {
     const content = ['## Gallery ' + marker, '', '::: collage | Two pictures', '![](' + one + ')', '![Second](' + two + ')', ':::', '', '::: slideshow | Slides', '![](' + three + ')', '![](' + four + ')', ':::', '',
       '::: json', JSON.stringify([{ type: 'map', lat: 52.520008, lon: 13.404954, zoom: 14, width: 640, height: 320, caption: 'Brandenburg Gate', credit: 'Test' },
         // Telegram draws a narrow map wider, keeping its proportions: these sizes show how it rounds the height.
-        ...[[700, 333], [750, 101], [600, 301], [2000, 1000]].map(([width, height]) => ({ type: 'map', lat: 48.8584, lon: 2.2945, zoom: 15, width, height, caption: width + 'x' + height }))]), ':::'].join('\n');
-    await richRow('rich_gallery', 'channel', content, { kind: 'rich' }, ['Heading2', 'Collage', 'Slideshow', ...Array(5).fill('InputPageBlockMap')],
+        // 640x34 is drawn 42.5 pixels high: the rounding of a half.
+        ...[[700, 333], [750, 101], [600, 301], [640, 34], [2000, 1000]].map(([width, height]) => ({ type: 'map', lat: 48.8584, lon: 2.2945, zoom: 15, width, height, caption: width + 'x' + height })),
+        // The bounds of the zoom.
+        { type: 'map', lat: 0, lon: 0, zoom: 0, caption: 'zoom 0' }, { type: 'map', lat: 35.6586, lon: 139.7454, zoom: 24, caption: 'zoom 24' }]), ':::'].join('\n');
+    await richRow('rich_gallery', 'channel', content, { kind: 'rich' }, ['Heading2', 'Collage', 'Slideshow', ...Array(8).fill('InputPageBlockMap')],
       rich => rich.blocks[1].items.length === 2 && rich.blocks[2].items.length === 2 && rich.blocks[3].geo?.className === 'InputGeoPoint' && rich.blocks[3].w === 640,
-      ['Files: 4, in the order of the message.', '::: collage | Two pictures', '"type":"map"', 'Map 1: Telegram draws a map at least 800 pixels wide and at most 800 high, so it shows this one at 800x400, not 640x320.'], [marker, '[collage: Two pictures]', '[photo: Second]', '[slideshow: Slides]', '[GIF]', '"type":"map"'],
+      ['Files: 4, in the order of the message.', '::: collage | Two pictures', '"type":"map"', 'Map 1: Telegram draws a map at least 800 pixels wide and at most 800 high, so it shows this one at 800x400, not 640x320.'], [marker, '::: collage | Two pictures', '[photo: Second]', '::: slideshow | Slides', '[GIF]', '"type":"map"', '"zoom":24'],
       ['photo', 'photo', 'photo', 'animation']);
   }
   for (const id of richAssets) await assets.abort(userId, id).catch(() => {});

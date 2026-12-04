@@ -313,7 +313,8 @@ function nearMaps(approved: Block[], read: Block[]): Block[] {
   return mapLeaves(approved, block => {
     if (block.t !== 'map') return block;
     const point = kept[index++];
-    const drawn = { ...block, ...keptMapSize(block.width, block.height) };
+    // A map Telegram returns at the size it was sent, as it may in the queue of scheduled messages, is kept at that size.
+    const drawn = point?.width === block.width && point.height === block.height ? block : { ...block, ...keptMapSize(block.width, block.height) };
     return point && metersBetween(block, point) <= GEO_TOLERANCE_METERS ? { ...drawn, lat: point.lat, lon: point.lon } : drawn;
   });
 }
@@ -415,6 +416,8 @@ function tableColumns(rows: Cell[][]): number {
 export function richStats(blocks: Block[]): RichStats {
   const stats: RichStats = { blocks: 0, depth: 0, length: 0, columns: 0, media: 0, users: [], emoji: [] };
   const users = new Set<string>();
+  // A file that stands in several places is one file of the message.
+  const files = new Set<string>();
   const emoji = new Map<string, { id: string; alt: string }>();
   const text = (pieces: Inline[], depth: number): void => {
     for (const piece of pieces) {
@@ -448,7 +451,7 @@ export function richStats(blocks: Block[]): RichStats {
             for (const cell of row) if (cell.text) text(cell.text, depth + 1);
           }
           break;
-        case 'file': stats.media++; text(block.caption, depth); text(block.credit, depth); break;
+        case 'file': files.add(`${block.media}\n${block.as ?? ''}`); stats.media = files.size; text(block.caption, depth); text(block.credit, depth); break;
         case 'gallery': walk(block.items, depth + 1); text(block.caption, depth); text(block.credit, depth); break;
         case 'map': text(block.caption, depth); text(block.credit, depth); break;
         default: break;
@@ -641,8 +644,6 @@ export function richMaps(blocks: Block[]): MapBlock[] {
   return out;
 }
 
-
-
 function wireBlocks(blocks: Block[], wire: Wire): Api.TypePageBlock[] {
   return blocks.map(block => wireBlock(block, wire));
 }
@@ -724,7 +725,9 @@ export function inputRichMessage(doc: RichDoc, users: InputUserOf, files: HeldRi
   const file = (block: FileBlock): Api.TypePageBlock => {
     const held = files[next++];
     if (!held) throw new GatewayError('UNAVAILABLE', 'A file of the rich message was not uploaded. Nothing was sent.');
-    if (held.held instanceof Api.InputPhoto) photos.push(held.held); else documents.push(held.held);
+    // Each photo and document is named once, however many blocks show it.
+    const list: Array<Api.InputPhoto | Api.InputDocument> = held.held instanceof Api.InputPhoto ? photos : documents;
+    if (!list.some(known => known.id.equals(held.held.id))) list.push(held.held);
     return fileBlock(block, held, collect);
   };
   const blocks = wireBlocks(doc.blocks, { users: collect, file });
@@ -860,9 +863,9 @@ function readFile(node: Raw, cls: string, kinds: DocumentKinds): Block {
   if (cls === 'PageBlockPhoto') return { t: 'file', media: `photo:${String(node.photoId ?? '')}`, as: 'photo', ...caption, spoiler: node.spoiler === true };
   const id = String((cls === 'PageBlockVideo' ? node.videoId : cls === 'PageBlockAudio' ? node.audioId : node.documentId) ?? '');
   const kind = kinds.get(id);
-  // A video block shows a video or, playing by itself in a loop, a GIF animation; an audio block music or a voice message.
+  // A video block shows a video or, playing by itself in a loop, a GIF animation, whatever file it holds; an audio block music or a voice message.
   const as: RichFileKind = cls === 'PageBlockDocument' ? 'document'
-    : cls === 'PageBlockVideo' ? (kind === 'animation' || kind === 'video' ? kind : node.autoplay === true && node.loop === true ? 'animation' : 'video')
+    : cls === 'PageBlockVideo' ? (node.autoplay === true && node.loop === true ? 'animation' : 'video')
       : kind === 'voice' ? 'voice' : 'audio';
   return { t: 'file', media: `document:${id}`, as, ...caption, spoiler: cls === 'PageBlockVideo' && node.spoiler === true };
 }
@@ -958,7 +961,7 @@ function readBlock(raw: unknown, depth: number, kinds: DocumentKinds): Block {
 }
 
 /** A rich message Telegram returned. `part` is true when the message holds only its first part: messages.getRichMessage returns the rest. */
-export function readRich(raw: unknown): { doc: RichDoc; part: boolean; photos: number; documents: number } | null {
+export function readRich(raw: unknown): { doc: RichDoc; part: boolean } | null {
   const rich = raw as Raw | null | undefined;
   if (rich?.className !== 'RichMessage') return null;
   const kinds = new Map<string, RichFileKind>();
@@ -968,19 +971,14 @@ export function readRich(raw: unknown): { doc: RichDoc; part: boolean; photos: n
   return {
     doc: { v: RICH_VERSION, rtl: rich.rtl === true, autolink: true, blocks: readBlocks(rich.blocks, 0, kinds) },
     part: rich.part === true,
-    photos: Array.isArray(rich.photos) ? rich.photos.length : 0,
-    documents: Array.isArray(rich.documents) ? rich.documents.length : 0,
   };
 }
 
-/** A file a rich message shows, with the photo or document Telegram holds for it: null when the message does not carry that file. */
-export interface RichFileSource { kind: RichFileKind; caption: string; held: Raw | null }
-
 /**
- * The files of a rich message Telegram returned, in the order a reading shows them, each with the photo or document to download it
- * from. null when the message holds no rich message.
+ * The files of a rich message Telegram returned, in the order a reading shows them: for each the photo or document to download it
+ * from, or null when the message does not carry it. null when the message holds no rich message.
  */
-export function richFileSources(raw: unknown): RichFileSource[] | null {
+export function richFileSources(raw: unknown): Array<Raw | null> | null {
   const read = readRich(raw);
   if (!read) return null;
   const rich = raw as Raw;
@@ -990,6 +988,6 @@ export function richFileSources(raw: unknown): RichFileSource[] | null {
   const documents = byId(rich.documents, 'Document');
   return richFiles(read.doc.blocks).map(block => {
     const [where, id] = [block.media.slice(0, block.media.indexOf(':')), block.media.slice(block.media.indexOf(':') + 1)];
-    return { kind: block.as ?? 'document', caption: plainText(block.caption).trim(), held: (where === 'photo' ? photos : documents).get(id) ?? null };
+    return (where === 'photo' ? photos : documents).get(id) ?? null;
   });
 }

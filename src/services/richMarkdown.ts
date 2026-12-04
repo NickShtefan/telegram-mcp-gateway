@@ -301,7 +301,8 @@ class Parser {
     const rows: Cell[][] = [];
     const row = (line: Line, header: boolean): void => {
       const cells = splitRow(line.text);
-      if (cells.length > aligns.length) this.fail(`This row has ${cells.length} cells; the header of the table has ${aligns.length}.`, line.at);
+      // A file right after a table, with "|" in its caption, reads as a row: Markdown ends a table at a blank line.
+      if (cells.length > aligns.length) this.fail(`This row has ${cells.length} cells; the header of the table has ${aligns.length}.${!header && FILE_START.test(line.text) && fileLine(line.text) ? ' A file after a table needs a blank line before it.' : ''}`, line.at);
       rows.push(aligns.map((align, index) => {
         const cell = cells[index];
         const raw = cell?.text ?? '';
@@ -327,7 +328,7 @@ const DIRECTIVE = /^ {0,3}:{3,}[ \t]*([A-Za-z][\w-]*)(.*)$/;
 const DIVIDER = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
 const ANCHOR_LINE = /^ {0,3}\{#([\p{L}\p{N}_-]{1,64})\}[ \t]*$/u;
 /** How a line that may be a file starts: the line is a file only when all of it is one, which fileLine finds out. */
-const FILE_START = /^[ \t]*!\[/;
+const FILE_START = /^\s*!\[/;
 /** A list item: indentation, marker, the spaces after it and its text. */
 const ITEM = /^( {0,3})([-*+]|\d{1,9}[.)])(?:([ \t]+)(?=\S)|[ \t]*$)/;
 const DELIMITER_ROW = /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
@@ -451,7 +452,8 @@ function words(value: unknown, path: string, optional = false): Inline[] {
   try {
     return inlineOf(markdownInline(text, 0, text.length, true));
   } catch (err) {
-    if (err instanceof GatewayError) invalid(`${path}: ${err.message}`);
+    // In JSON a file is a block of its own, not a line of a text.
+    if (err instanceof GatewayError) invalid(`${path}: ${err.message.replace(/A file of a rich message stands on a line of its own: !\[caption\]\(as_\.\.\.\), not inside other words\./, 'A file of a rich message is a block of its own: {"type":"media","media":"as_..."}.')}`);
     throw err;
   }
 }
@@ -789,6 +791,8 @@ export function blockJson(block: Block): Json {
       ...(block.credit.length ? { credit: words(block.credit) } : {}) };
     case 'map': return { type: 'map', lat: block.lat, lon: block.lon, zoom: block.zoom, width: block.width, height: block.height,
       ...(block.caption.length ? { caption: words(block.caption) } : {}), ...(block.credit.length ? { credit: words(block.credit) } : {}) };
+    // What this build does not author is named by what it is: an embedded page is no file.
+    case 'media': return { type: block.what.replace(/ /g, '_') };
     default: return { type: block.t };
   }
 }
@@ -954,8 +958,13 @@ function markdownOf(block: Block, reading: boolean, check: Check = false, second
     }
     case 'media': return `${shownMedia(block.what, block.caption, block.credit)}${block.items?.length ? `\n${inner(block.items)}` : ''}`;
     case 'gallery':
-      // A gallery a message holds is shown by what it is, with its files inside; a gallery of staged files is written as it is sent.
-      if (reading && containsReadOnly(block)) return `${shownMedia(block.layout, block.caption, block.credit)}\n${inner(block.items)}`;
+      // A gallery a message holds is shown with its words, the credit in parentheses, around the files it shows; a gallery of staged files
+      // is written as it is sent.
+      if (reading && containsReadOnly(block)) {
+        const credited = block.credit.length > 0;
+        const words = block.caption.length || credited ? ` | ${[block.caption.length ? wordsOf(block.caption, credited) : '', credited ? `(${wordsOf(block.credit, true)})` : ''].filter(Boolean).join(' ')}` : '';
+        return `::: ${block.layout}${words}\n${inner(block.items)}\n:::`;
+      }
       return `::: ${block.layout}${block.caption.length ? ` | ${renderInline(block.caption)}` : ''}\n${inner(block.items)}\n:::`;
     case 'map': return shownMedia(`map: ${block.lat.toFixed(6)}, ${block.lon.toFixed(6)}, zoom ${block.zoom}, ${block.width}x${block.height}`, block.caption, block.credit);
     case 'file': {

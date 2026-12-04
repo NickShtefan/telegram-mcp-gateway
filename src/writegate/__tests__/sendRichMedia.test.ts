@@ -2,9 +2,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PART_BYTES } from '../../services/sendMedia.js';
 import { rawChannel } from '../../__tests__/helpers/fakeTg.js';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
 import { gif, mp3, mp4, opus, png } from '../../__tests__/helpers/mediaFiles.js';
+import { GatewayError } from '../../core/errors.js';
 import { keptMapSize } from '../../services/richMessage.js';
 
 const CHANNEL = 500;
@@ -15,6 +17,8 @@ let gw: TestGateway;
 let agent: TestClient;
 let clock: number;
 let posts: Map<number, Api.Message>;
+/** The queue of scheduled messages of the channel. */
+let queue: Map<number, Api.Message>;
 let uploaded: Map<string, Buffer[]>;
 /** Media Telegram stored for an uploaded file, by the ID it gave it. */
 let stored: Map<string, Api.TypeMessageMedia>;
@@ -61,9 +65,12 @@ function deliver(req: any) {
   const photos = (input.photos ?? []).map(photo => (stored.get((photo as Api.InputPhoto).id.toString()) as Api.MessageMediaPhoto).photo!);
   const documents = (input.documents ?? []).map(document => (stored.get((document as Api.InputDocument).id.toString()) as Api.MessageMediaDocument).document!);
   const rich = server(new Api.RichMessage({ rtl: input.rtl, blocks: input.blocks, photos, documents }));
-  const message = msg({ id, peerId: new Api.PeerChannel({ channelId: bigInt(CHANNEL) }), date: Math.floor(clock / 1000), message: '', out: true, post: true, silent: req.silent, richMessage: rich });
-  posts.set(id, message);
-  return { className: 'Updates', chats: [], users: [], updates: [{ className: 'UpdateMessageID', id, randomId: req.randomId }, { className: 'UpdateNewChannelMessage', message }] };
+  const scheduled = req.scheduleDate !== undefined;
+  const message = msg({ id, peerId: new Api.PeerChannel({ channelId: bigInt(CHANNEL) }), date: scheduled ? req.scheduleDate : Math.floor(clock / 1000), message: '', out: true, post: true,
+    silent: req.silent, fromScheduled: scheduled || undefined, richMessage: rich });
+  (scheduled ? queue : posts).set(id, message);
+  return { className: 'Updates', chats: [], users: [], updates: [{ className: 'UpdateMessageID', id, randomId: req.randomId },
+    { className: scheduled ? 'UpdateNewScheduledMessage' : 'UpdateNewChannelMessage', message }] };
 }
 
 const savePart = (req: { fileId: { toString(): string }; filePart: number; bytes: Buffer }) => {
@@ -76,6 +83,7 @@ const savePart = (req: { fileId: { toString(): string }; filePart: number; bytes
 beforeEach(async () => {
   clock = START;
   posts = new Map();
+  queue = new Map();
   uploaded = new Map();
   stored = new Map();
   nextId = 100;
@@ -96,6 +104,7 @@ beforeEach(async () => {
   gw.tg.on('messages.UploadMedia', (req: { media: unknown }) => keep(req.media));
   gw.tg.on('messages.SendMessage', req => deliver(req));
   gw.tg.on('channels.GetMessages', (req: { id: Array<{ id: number }> }) => ({ messages: req.id.flatMap(i => (posts.has(i.id) ? [posts.get(i.id)!] : [])), chats: [channel()], users: [] }));
+  gw.tg.on('messages.GetScheduledMessages', (req: { id: number[] }) => ({ messages: req.id.flatMap(id => (queue.has(id) ? [queue.get(id)!] : [])), chats: [channel()], users: [] }));
 });
 
 afterEach(async () => {
@@ -170,14 +179,20 @@ describe('a rich message with files', () => {
     server = rich => new Api.RichMessage({ ...rich, blocks: [new Api.PageBlockPhoto({ photoId: bigInt(1), caption: (rich.blocks[0] as Api.PageBlockPhoto).caption })] });
     const done = await confirm(await prepare({ kind: 'rich' }, `![x](${file})`));
     expect(done.structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['rich_content'] });
+    // A GIF that Telegram keeps without playing by itself in a loop is shown as a video.
+    server = rich => new Api.RichMessage({ ...rich, blocks: rich.blocks.map(block => (block instanceof Api.PageBlockVideo ? new Api.PageBlockVideo({ videoId: block.videoId, caption: block.caption }) : block)) });
+    const still = await confirm(await prepare({ kind: 'rich' }, `![](${await stage(gif(2), 'loop.gif')})`));
+    expect(still.structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['rich_content'] });
   });
 
   it('refuses before approval a file that is not one Telegram shows in a rich message', async () => {
     const file = await chart();
     const song = await stage(mp3(100, { id3: 130 }), 'song.mp3');
     expect(await refused(prepare({ kind: 'rich' }, `See ![x](${file})`))).toContain('A file of a rich message stands on a line of its own: ![caption](as_...), not inside other words.');
-    expect(await refused(prepare({ kind: 'rich' }, `![x](${file})\n\n![y](${file})`))).toContain(`The rich message names asset ${file} twice.`);
     expect(await refused(prepare({ kind: 'rich' }, '![x](as_00000000000f)'))).toMatch(/as_00000000000f/);
+    // In JSON a file is a block of its own: the refusal says so, not where a line of Markdown puts it.
+    expect(await refused(prepare({ rich: { blocks: [{ type: 'paragraph', text: `![x](${file})` }] } })))
+      .toContain('request_json.rich.blocks.0.text: Markup error at line 1, column 1: A file of a rich message is a block of its own: {"type":"media","media":"as_..."}.');
     expect(await refused(prepare({ rich: { blocks: [{ type: 'media', media: song, spoiler: true }] } }))).toContain(`File 1 of the message (${song}): spoiler applies to a photo, video or animation.`);
     expect(await refused(prepare({ rich: { blocks: [{ type: 'media', media: song, as: 'photo' }] } })))
       .toContain(`File 1 of the message (${song}): "as":"photo" needs a JPEG or PNG image; asset ${song} is MP3. Use "as":"document" to send the file as it is.`);
@@ -225,6 +240,71 @@ describe('a rich message with files', () => {
     expect((await confirm(narrow)).structured).toMatchObject({ state: 'verified', differences: [] });
   });
 
+  it('uploads a file that stands in several places once, and names that one photo in each of its blocks', async () => {
+    const file = await chart();
+    const reply = await prepare({ kind: 'rich' }, `![Before](${file})\n\n::: collage | Again\n![](${file})\n:::`);
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('Rich message: 3 blocks (list items and table rows counted), nesting 2 deep, 11 characters of text, 1 file;');
+    const done = await confirm(reply);
+    expect(done.structured).toMatchObject({ state: 'verified', differences: [] });
+    expect(callsOf('messages.UploadMedia')).toHaveLength(1);
+    const rich = sent().richMessage;
+    expect(rich.photos).toHaveLength(1);
+    expect((rich.blocks[0] as Api.PageBlockPhoto).photoId.toString()).toBe('9000');
+    expect(((rich.blocks[1] as Api.PageBlockCollage).items[0] as Api.PageBlockPhoto).photoId.toString()).toBe('9000');
+    // A reader counts its places, as file=N of tg_get_media does.
+    gw.tg.on('messages.GetHistory', () => ({ messages: [...posts.values()].reverse(), chats: [channel()], users: [] }));
+    expect((await agent.call('tg_read_history', { chat: '@fixture_channel', limit: 1 })).text).toContain('| [rich, 2 blocks, 2 media] |');
+  });
+
+  it('sends nothing when a file is stored as something else, was replaced, or is over the upload limit at confirmation', async () => {
+    const photo = await chart();
+    // Telegram decides what an upload becomes: a photo it kept as a file is not the approved photo.
+    gw.tg.on('messages.UploadMedia', () => new Api.MessageMediaDocument({ document: new Api.Document({ id: bigInt(1), accessHash: bigInt(1), fileReference: Buffer.from('r'), date: 1, dcId: 2, mimeType: 'image/png', size: bigInt(10), attributes: [] }) }));
+    expect((await confirm(await prepare({ kind: 'rich' }, `![x](${photo})`))).text).toContain(`File 1 of the message (${photo}): Telegram stored this file as a file, not as the approved photo. Nothing was sent.`);
+    expect(callsOf('messages.SendMessage')).toHaveLength(0);
+    gw.tg.on('messages.UploadMedia', (req: { media: unknown }) => keep(req.media));
+    // The record of the file names other bytes than the approved ones: refused before anything is uploaded.
+    const second = await prepare({ kind: 'rich' }, `# Replaced?\n\n![x](${photo})`);
+    const uploads = callsOf('upload.').length;
+    const resolve = assets().resolve.bind(assets());
+    const changed = vi.spyOn(assets(), 'resolve').mockImplementation((...args: Parameters<typeof resolve>) => resolve(...args).map(record => (record.id === photo ? { ...record, sha256: 'f'.repeat(64) } : record)));
+    expect((await confirm(second)).text).toContain(`File 1 of the message (${photo}): the staged file is not the approved one. Prepare the request again.`);
+    changed.mockRestore();
+    // The upload limit of the account is read again at confirmation.
+    const heavy = await stage(Buffer.concat([png(800, 600), randomBytes(2 * PART_BYTES + 100)]), 'heavy.png');
+    const third = await prepare({ kind: 'rich' }, `![x](${heavy})`);
+    expect(third.isError, third.text).toBe(false);
+    config.push({ key: 'upload_max_fileparts_premium', value: new Api.JsonNumber({ value: 2 }) });
+    expect((await confirm(third)).text).toContain(`File 1 of the message (${heavy}) has ${assets().status('user_a', heavy).record.bytes} bytes; this account may upload up to ${2 * PART_BYTES} bytes.`);
+    expect(callsOf('upload.')).toHaveLength(uploads);
+    expect(callsOf('messages.SendMessage')).toHaveLength(0);
+  });
+
+  it('queues a rich message with files after their upload and verifies it in the queue, and refuses a date the upload would miss', async () => {
+    const photo = await chart();
+    const reply = await prepare({ kind: 'rich', schedule: { in: '3h' } }, `## Later\n\n![x](${photo})`);
+    expect(reply.isError, reply.text).toBe(false);
+    expect((await confirm(reply)).structured).toMatchObject({ state: 'scheduled_verified', namespace: 'scheduled', differences: [] });
+    expect(queue.size).toBe(1);
+    // The files are uploaded between confirmation and the request: a date inside that time is refused before approval.
+    const heavy = await stage(Buffer.concat([png(800, 600), randomBytes(150 * PART_BYTES)]), 'big.png');
+    expect(await refused(prepare({ rich: { blocks: [{ type: 'media', media: heavy, as: 'document' }] }, schedule: { in: '4m' } })))
+      .toMatch(/The upload of this file takes about 4 minutes after confirmation\. Schedule the message at least \d+ minutes ahead\./);
+  });
+
+  it('verifies a message it could not read at first from the files it recorded, when the owner asks for its status', async () => {
+    const photo = await chart();
+    const song = await stage(mp3(100, { id3: 150 }), 'song.mp3');
+    let hidden = true;
+    gw.tg.on('channels.GetMessages', (req: { id: Array<{ id: number }> }) => ({ messages: hidden ? [] : req.id.flatMap(i => (posts.has(i.id) ? [posts.get(i.id)!] : [])), chats: [channel()], users: [] }));
+    const reply = await prepare({ kind: 'rich' }, `![x](${photo})\n\n![y](${song})`);
+    expect((await confirm(reply)).structured).toMatchObject({ state: 'acknowledged_unverified' });
+    hidden = false;
+    const status = await agent.call('tg_send', { op: 'status', request_json: json({ intent_id: reply.structured!.intent_id }) });
+    expect(status.structured).toMatchObject({ state: 'verified', differences: [] });
+  });
+
   it('refuses a file in a collage that is not a photo, video or GIF', async () => {
     const photo = await chart();
     const song = await stage(mp3(100, { id3: 140 }), 'song.mp3');
@@ -237,7 +317,10 @@ describe('a rich message with files', () => {
     const first = await stage(bytes, 'chart.png');
     const reply = await prepare({ kind: 'rich' }, `![x](${first})`);
     expect(reply.isError, reply.text).toBe(false);
-    const again = await prepare({ kind: 'rich' }, `![x](${first})`);
+    // Staged again, the same bytes under the same name are the same file.
+    const restaged = await assets().begin('user_a', 'agent', { filename: 'chart.png', bytes: bytes.length, sha256: sha(bytes) });
+    expect(restaged).toMatchObject({ reused: true, record: { id: first } });
+    const again = await prepare({ kind: 'rich' }, `![x](${restaged.record.id})`);
     expect(again.structured).toMatchObject({ intent_id: reply.structured!.intent_id });
   });
 });
@@ -262,6 +345,10 @@ describe('the files of a rich message a reader asks for', () => {
     expect(thumbs.text).toMatch(new RegExp(`#${id} file 1 \\| photo \\| thumb \\| 4 B \\| .*${id}-1-thumb\\.jpg\\n#${id} file 2 \\| photo \\| thumb`));
     expect(thumbs.text).toContain(`#${id} file 3 skipped: no preview available; size=full downloads the file`);
     expect(downloadMedia.mock.calls.map(call => (call[0] as Api.Photo).className)).toEqual(['Photo', 'Photo']);
+    // The previews of its photos can come as images in the answer, from the files already saved.
+    const inline = await agent.call('tg_get_media', { chat: '@fixture_channel', id, inline: true });
+    expect(inline.images).toBe(2);
+    expect(downloadMedia).toHaveBeenCalledTimes(2);
 
     const full = await agent.call('tg_get_media', { chat: '@fixture_channel', id, file: 3, size: 'full' });
     expect(full.isError, full.text).toBe(false);
@@ -281,5 +368,16 @@ describe('the files of a rich message a reader asks for', () => {
     const last = await agent.call('tg_get_media', { chat: '@fixture_channel', id, file: 3, size: 'full' });
     expect(last.text).toContain(`#${id} file 3 | audio | full`);
     expect(callsOf('messages.GetRichMessage')).toHaveLength(1);
+    // A wait Telegram asks for reaches the model with its time; another refusal says that only the start was read, and why.
+    gw.tg.on('messages.GetRichMessage', () => { throw new GatewayError('FLOOD_WAIT', 'Telegram asks to wait 30 seconds.', { retryAfter: 30 }); });
+    const waited = await agent.call('tg_get_media', { chat: '@fixture_channel', id, file: 3, size: 'full' });
+    expect(waited.isError).toBe(true);
+    expect(waited.text).toContain('FLOOD_WAIT');
+    expect(waited.text).toContain('30');
+    gw.tg.on('messages.GetRichMessage', () => { throw new GatewayError('UNAVAILABLE', 'Telegram did not answer.'); });
+    expect(await refused(agent.call('tg_get_media', { chat: '@fixture_channel', id, file: 3 })))
+      .toContain(`Telegram returned only the start of message ${id}, which shows 0 files; reading it whole failed: Telegram did not answer. Try again later.`);
+    const start = await agent.call('tg_get_media', { chat: '@fixture_channel', id });
+    expect(start.text).toContain('Nothing was downloaded.\nTelegram returned only the start of this rich message; reading it whole failed: Telegram did not answer.');
   });
 });

@@ -9,7 +9,7 @@ import { normalizeReactions, type ReactionCount } from '../core/reactions.js';
 import { normalizeButtons, type ButtonDto } from './buttons.js';
 import { shownEditDate } from './editDate.js';
 import { renderRich } from './richMarkdown.js';
-import { plainText, readRich, type Block } from './richMessage.js';
+import { plainText, readRich, richFiles, type Block } from './richMessage.js';
 
 export type AuthorKind = 'user' | 'channel' | 'chat' | 'anonymous';
 
@@ -69,7 +69,7 @@ export interface RichDto {
   markdown: string;
   /** Blocks at the top of the document. */
   blocks: number;
-  /** Photos and files the message holds. */
+  /** The places of files in the message, in reading order: what file=N of tg_get_media counts. */
   media: number;
   /** The words of its first heading or paragraph. */
   title: string;
@@ -425,7 +425,7 @@ function richTitle(blocks: Block[]): string {
 function richOf(raw: unknown): { rich: RichDto } | Record<string, never> {
   const read = readRich(raw);
   if (!read) return {};
-  const rich = { blocks: read.doc.blocks.length, media: read.photos + read.documents, title: richTitle(read.doc.blocks), rtl: read.doc.rtl, part: read.part } as RichDto;
+  const rich = { blocks: read.doc.blocks.length, media: richFiles(read.doc.blocks).length, title: richTitle(read.doc.blocks), rtl: read.doc.rtl, part: read.part } as RichDto;
   // A brief list shows only the title, so the document is rendered the first time a reader asks for it.
   let markdown: string | undefined;
   Object.defineProperty(rich, 'markdown', { enumerable: true, get: () => (markdown ??= renderRich(read.doc, true)) });

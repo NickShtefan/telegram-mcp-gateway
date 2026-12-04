@@ -138,7 +138,7 @@ function targetsOf(raw: RawMessage, messageId: number, rich: RichPick | undefine
   return files.flatMap((found, index): Target[] => {
     const file = index + 1;
     if (rich?.file !== undefined && rich.file !== file) return [];
-    const held = found.held as { className?: string; sizes?: unknown; thumbs?: unknown } | null;
+    const held = found as { className?: string; sizes?: unknown; thumbs?: unknown } | null;
     const media = held === null ? null : normalizeMedia(held.className === 'Photo' ? { className: 'MessageMediaPhoto', photo: held } : { className: 'MessageMediaDocument', document: held });
     return [{ messageId, file, media, sizes: held?.className === 'Photo' ? held.sizes : held?.thumbs, source: held }];
   });

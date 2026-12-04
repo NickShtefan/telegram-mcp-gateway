@@ -905,9 +905,15 @@ const tgGetMedia = defineTool({
     const page = await services.history.withWholeRich(where.accountId, where.chat, read, where.messageId);
     const rich = page.messages.find(m => m.id === where.messageId)?.rich;
     if (args.file !== undefined && !rich) throw new GatewayError('INVALID_ARGUMENT', `Message ${where.messageId} is not a rich message: "file" picks a file of a rich message. Omit it.`);
+    // A wait Telegram asks for is passed on with its time: the files after the start are numbered only once the message is read whole.
+    if (rich?.part && page.wholeRichCause?.retryAfter !== undefined) throw page.wholeRichCause;
 
     const files = rich ? richFileSources((page.raw.find(m => (m as { id?: number }).id === where.messageId) as { richMessage?: unknown } | undefined)?.richMessage)?.length ?? 0 : 0;
-    if (args.file !== undefined && args.file > files) throw new GatewayError('INVALID_ARGUMENT', `Message ${where.messageId} shows ${files} file${files === 1 ? '' : 's'}${files ? `: "file" is from 1 to ${files}` : ''}.`);
+    if (args.file !== undefined && args.file > files) {
+      throw new GatewayError(rich?.part ? 'UNAVAILABLE' : 'INVALID_ARGUMENT', rich?.part
+        ? `Telegram returned only the start of message ${where.messageId}, which shows ${files} file${files === 1 ? '' : 's'}${page.wholeRichError ? `; reading it whole failed: ${page.wholeRichError.replace(/\.$/, '')}` : ''}. Try again later.`
+        : `Message ${where.messageId} shows ${files} file${files === 1 ? '' : 's'}${files ? `: "file" is from 1 to ${files}` : ''}.`);
+    }
     const result = await services.media.download(where.accountId, where.chat.peerKey, page.raw, size, undefined, rich ? { file: args.file } : undefined);
     const lines = [
       `Media of message #${where.messageId} in ${chatLabel(where.chat)}: ${result.files.length} file(s)${page.messages.length > 1 ? ` from an album of ${page.messages.length}` : ''}${rich && args.file === undefined ? ` of the ${files} its rich message shows` : ''}`,

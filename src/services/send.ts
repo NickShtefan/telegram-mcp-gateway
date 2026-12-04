@@ -1156,8 +1156,12 @@ export class SendService {
       // The files of a rich message are stored first, in the order of their blocks: the message names each by the photo or document Telegram made of it.
       const held: HeldRichFile[] = [];
       const ids: Array<string | null> = [];
-      for (const [index, file] of attachments.entries()) {
-        const kept = await hold(file, `File ${index + 1} of the message (${file.asset})`);
+      // A file that stands in several places is stored once, as each presentation it has: every block of it names that one.
+      const stored = new Map<string, Awaited<ReturnType<typeof hold>>>();
+      for (const [index, file] of (plan.files ?? []).entries()) {
+        const key = `${file.asset}\n${file.as}`;
+        const kept = stored.get(key) ?? await hold(file, `File ${index + 1} of the message (${file.asset})`);
+        stored.set(key, kept);
         const input = kept.input as Api.InputMediaPhoto | Api.InputMediaDocument;
         held.push({ as: file.as as RichFileKind, held: input.id as Api.InputPhoto | Api.InputDocument });
         ids.push(kept.id);

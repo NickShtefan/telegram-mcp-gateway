@@ -785,9 +785,6 @@ export class SendPlans {
     const texts = richTexts(doc.blocks);
     if (texts.some(text => /\p{Cs}/u.test(text))) invalid('The rich message contains an unpaired UTF-16 surrogate.');
     if (texts.some(text => text.includes('\r'))) invalid('The rich message contains carriage returns. Use \\n line breaks.');
-    const assets = richFiles(doc.blocks).map(block => block.media);
-    const twice = assets.find((asset, index) => assets.indexOf(asset) !== index);
-    if (twice) invalid(`The rich message names asset ${twice} twice. A staged file is shown once; for the same picture in two places, stage a copy of it under another name.`);
     const notes: string[] = [];
     const hidden = describeHidden(texts.join(''));
     if (hidden) notes.push(hidden);
@@ -813,7 +810,8 @@ export class SendPlans {
         if (layout && !GALLERY_KINDS.includes(made.spec.as as RichFileKind)) {
           invalid(`A ${layout} shows photos, videos and GIFs; this file is ${named(made.spec.as)}. Put it after the ${layout} as a block of its own.`);
         }
-        notes.push(...made.notes.map(note => `${where}: ${note}`));
+        // A file of a rich message takes its length from the file: the advice to add it to the request does not apply.
+        notes.push(...made.notes.map(note => `${where}: ${note === NO_LENGTH ? NO_LENGTH.replace(/ Add .*$/, ' To show it, stage a file that states it.') : note}`));
         const hidden = describeHidden(made.spec.filename);
         if (hidden) notes.push(`${where}, in the file name: ${hidden}`);
         return made.spec;
