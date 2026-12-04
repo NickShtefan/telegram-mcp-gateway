@@ -864,6 +864,11 @@ function statable(block: Block): boolean {
 
 /** Blocks as rich Markdown, each checked as `check` says. */
 function renderBlocks(blocks: Block[], reading: boolean, check: Check): string {
+  return renderedBlocks(blocks, reading, check).join('\n\n');
+}
+
+/** The blocks as rich Markdown, one part for each, as renderBlocks joins them. */
+function renderedBlocks(blocks: Block[], reading: boolean, check: Check): string[] {
   const out: string[] = [];
   let after: string | null = null;
   blocks.forEach((block, index) => {
@@ -892,7 +897,7 @@ function renderBlocks(blocks: Block[], reading: boolean, check: Check): string {
     after = written.startsWith('::: json\n') ? null : kind;
     out.push(written);
   });
-  return out.join('\n\n');
+  return out;
 }
 
 /**
@@ -1187,19 +1192,22 @@ function normalized(block: Block): Block {
  * reads back as the document it shows; where its blocks together would not, the whole document is shown as ::: json.
  */
 export function renderRich(doc: Pick<RichDoc, 'blocks'>, reading = false): string {
-  // What Telegram detected by itself (mentions, hashtags, addresses) is shown as the plain words it found it in: it is linked again when sent.
-  if (reading) {
-    const blocks = comparable(doc.blocks);
-    // Each file a message holds is shown with its place among them, which tg_get_media takes as file=N.
-    filePlaces = new Map(richFiles(blocks).map((file, index) => [file, index + 1]));
-    try {
-      return renderBlocks(blocks, true, true);
-    } finally {
-      filePlaces = null;
-    }
-  }
+  if (reading) return readingParts(doc).join('\n\n');
   const markdown = renderBlocks(doc.blocks, false, true);
   return readsAs(markdown, expectedOf(doc.blocks)) ? markdown : `::: json\n[${doc.blocks.map(block => jsonOf(block, false).slice(9, -4)).join(',\n')}]\n:::`;
+}
+
+/** What a reading shows of a document, one part for each of its blocks: joined by empty lines, they are the reading. */
+export function readingParts(doc: Pick<RichDoc, 'blocks'>): string[] {
+  // What Telegram detected by itself (mentions, hashtags, addresses) is shown as the plain words it found it in: it is linked again when sent.
+  const blocks = comparable(doc.blocks);
+  // Each file a message holds is shown with its place among them, which tg_get_media takes as file=N.
+  filePlaces = new Map(richFiles(blocks).map((file, index) => [file, index + 1]));
+  try {
+    return renderedBlocks(blocks, true, true);
+  } finally {
+    filePlaces = null;
+  }
 }
 
 /** A rich document from Markdown, from JSON blocks or from blocks parsed already (HTML, richHtml.ts), with its options. */
