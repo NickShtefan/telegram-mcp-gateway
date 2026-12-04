@@ -228,7 +228,7 @@ describe('rich Markdown', () => {
     expect(problem(() => parseRichMarkdown('Look ![x](as_0123456789ab) here'))).toBe('Markup error at line 1, column 6: A file of a rich message stands on a line of its own: ![caption](as_...), not inside other words.');
     expect(problem(() => parseRichMarkdown('# ![x](as_0123456789ab)'))).toMatch(/^Markup error at line 1, column 3: A file of a rich message stands on a line of its own/);
     expect(problem(() => parseRichMarkdown('one\ntwo {#bad name}'))).toMatch(/^Markup error at line 2, column 5: An anchor is \{#name\}/);
-    expect(problem(() => richDocument({ markdown: '\n\n' }))).toBe('A rich message needs at least one block: write its Markdown in content.');
+    expect(problem(() => richDocument({ markdown: '\n\n' }))).toBe('A rich message needs at least one block: write its Markdown or HTML in content.');
   });
 
   it('names the path of a mistake in JSON blocks', () => {

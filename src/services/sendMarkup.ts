@@ -45,7 +45,7 @@ const DATE_FLAGS: Record<string, NonNullable<Span['flags']>[number]> = {
 };
 const DATE_LETTERS = Object.fromEntries(Object.entries(DATE_FLAGS).map(([letter, flag]) => [flag, letter]));
 
-function dateFlags(format: string | null, source: string, index: number): NonNullable<Span['flags']> {
+export function dateFlags(format: string | null, source: string, index: number): NonNullable<Span['flags']> {
   const flags: NonNullable<Span['flags']> = [];
   for (const letter of format ?? '') {
     const flag = DATE_FLAGS[letter];
@@ -100,7 +100,7 @@ function richLink(url: string, source: string, index: number): { type: string; a
   return null;
 }
 
-function linkNode(url: string, image: boolean, children: Node[], source: string, index: number, rich = false): Node {
+export function linkNode(url: string, image: boolean, children: Node[], source: string, index: number, rich = false): Node {
   const special = specialLink(url, image, source, index);
   if (special) return { ...special, children };
   if (image) {

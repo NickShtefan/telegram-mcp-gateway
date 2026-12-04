@@ -23,7 +23,8 @@ const invalid = (message: string): never => { throw new GatewayError('INVALID_AR
 /** One line of the source: its text and the index of its first character in the whole source. */
 interface Line { text: string; at: number }
 
-const tooDeep = `Blocks are nested more than ${MAX_BLOCK_NESTING} levels deep here.`;
+export const BLOCKS_TOO_DEEP = `Blocks are nested more than ${MAX_BLOCK_NESTING} levels deep here.`;
+const tooDeep = BLOCKS_TOO_DEEP;
 
 class Parser {
   private depth = 0;
@@ -465,7 +466,7 @@ function needWords(value: unknown, path: string): Inline[] {
 }
 
 /** Whether a text without words still holds something: a custom emoji, a formula, code or an anchor, at any depth. */
-function shows(text: Inline[]): boolean {
+export function shows(text: Inline[]): boolean {
   return text.some(piece => piece.t === 'emoji' || piece.t === 'math' || piece.t === 'code' || piece.t === 'anchor' || ('c' in piece && shows(piece.c)));
 }
 
@@ -526,10 +527,7 @@ function jsonBlock(value: unknown, path: string, depth: number): Block {
       if (ordered === null && block.start !== undefined) invalid(`${path}.start numbers an ordered list: add "ordered":true.`);
       if (!Array.isArray(block.items) || block.items.length === 0) invalid(`${path}.items is an array of at least one item.`);
       const items = (block.items as unknown[]).map((item, index) => listItem(item, `${path}.items.${index}`, depth));
-      const start = integer(block.start, `${path}.start`, ordered === '1' || ordered === null ? 0 : 1, 999_999_999, 1);
-      const last = start + items.length - 1;
-      if ((ordered === 'i' || ordered === 'I') && last > MAX_ROMAN) invalid(`${path}: Roman numerals go up to ${MAX_ROMAN}, and this list would count to ${last}. Lower "start", or number it with "1".`);
-      return { t: 'list', ordered, start, items };
+      return listOf(ordered, block.start, items, key => (key ? `${path}.${key}` : path));
     }
     case 'quote': return { t: 'quote', blocks: blockList(block.blocks, `${path}.blocks`, depth), credit: words(block.credit, `${path}.credit`, true), collapsed: flag(block.collapsed, `${path}.collapsed`) };
     case 'pullquote': return { t: 'pullquote', text: needWords(block.text, `${path}.text`), credit: words(block.credit, `${path}.credit`, true) };
@@ -548,18 +546,8 @@ function jsonBlock(value: unknown, path: string, depth: number): Block {
       if (stray >= 0) invalid(`${path}.items.${stray} is a file: {"type":"media","media":"as_..."}. A ${type} holds files only.`);
       return { t: 'gallery', layout: type, items, caption: words(block.caption, `${path}.caption`, true), credit: words(block.credit, `${path}.credit`, true) };
     }
-    case 'map': {
-      const degrees = (value: unknown, key: string, limit: number): number => (typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= limit ? value
-        : invalid(`${path}.${key} is a number of degrees from -${limit} to ${limit}.`));
-      const lat = degrees(block.lat, 'lat', 90);
-      const lon = degrees(block.lon, 'lon', 180);
-      const width = integer(block.width, `${path}.width`, 1, MAP_SIDES_MAX, 800);
-      const height = integer(block.height, `${path}.height`, 1, MAP_SIDES_MAX, 400);
-      if (width + height > MAP_SIDES_MAX) invalid(`${path}: width and height are ${MAP_SIDES_MAX} pixels together at most.`);
-      if (width > height * MAP_RATIO_MAX || height > width * MAP_RATIO_MAX) invalid(`${path}: the longer side of a map is at most ${MAP_RATIO_MAX} times the shorter one.`);
-      return { t: 'map', lat, lon, zoom: integer(block.zoom, `${path}.zoom`, 0, MAP_ZOOM_MAX, 15), width, height,
-        caption: words(block.caption, `${path}.caption`, true), credit: words(block.credit, `${path}.credit`, true) };
-    }
+    case 'map':
+      return mapOf(block, key => (key ? `${path}.${key}` : path), words(block.caption, `${path}.caption`, true), words(block.credit, `${path}.credit`, true));
     default: {
       if (!Array.isArray(block.rows) || block.rows.length === 0) invalid(`${path}.rows is an array of at least one row.`);
       const rows = (block.rows as unknown[]).map((row, r) => {
@@ -570,6 +558,33 @@ function jsonBlock(value: unknown, path: string, depth: number): Block {
         striped: flag(block.striped, `${path}.striped`), compact: flag(block.compact, `${path}.compact`), rows };
     }
   }
+}
+
+/** Says where a value was written: `name("start")` for one value, `name("")` for the block. */
+type Naming = (key: string) => string;
+
+/**
+ * A numbered or bulleted list of `items`, counting from `start`: from 0 with digits, from 1 with letters and Roman numerals, which
+ * go up to MAX_ROMAN. Shared by JSON blocks and HTML.
+ */
+export function listOf(ordered: ListType | null, start: unknown, items: ListItem[], name: Naming): Block {
+  const first = integer(start, name('start'), ordered === '1' || ordered === null ? 0 : 1, 999_999_999, 1);
+  const last = first + items.length - 1;
+  if ((ordered === 'i' || ordered === 'I') && last > MAX_ROMAN) invalid(`${name('')}: Roman numerals go up to ${MAX_ROMAN}, and this list would count to ${last}. Lower "start", or number it with "1".`);
+  return { t: 'list', ordered, start: first, items };
+}
+
+/** A map around a point, each value within Telegram's bounds. Shared by JSON blocks and HTML. */
+export function mapOf(values: { lat?: unknown; lon?: unknown; zoom?: unknown; width?: unknown; height?: unknown }, name: Naming, caption: Inline[], credit: Inline[]): Block {
+  const degrees = (value: unknown, key: string, limit: number): number => (typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= limit ? value
+    : invalid(`${name(key)} is a number of degrees from -${limit} to ${limit}.`));
+  const lat = degrees(values.lat, 'lat', 90);
+  const lon = degrees(values.lon, 'lon', 180);
+  const width = integer(values.width, name('width'), 1, MAP_SIDES_MAX, 800);
+  const height = integer(values.height, name('height'), 1, MAP_SIDES_MAX, 400);
+  if (width + height > MAP_SIDES_MAX) invalid(`${name('')}: width and height are ${MAP_SIDES_MAX} pixels together at most.`);
+  if (width > height * MAP_RATIO_MAX || height > width * MAP_RATIO_MAX) invalid(`${name('')}: the longer side of a map is at most ${MAP_RATIO_MAX} times the shorter one.`);
+  return { t: 'map', lat, lon, zoom: integer(values.zoom, name('zoom'), 0, MAP_ZOOM_MAX, 15), width, height, caption, credit };
 }
 
 function listItem(value: unknown, path: string, depth: number): ListItem {
@@ -1185,10 +1200,10 @@ export function renderRich(doc: Pick<RichDoc, 'blocks'>, reading = false): strin
   return readsAs(markdown, expectedOf(doc.blocks)) ? markdown : `::: json\n[${doc.blocks.map(block => jsonOf(block, false).slice(9, -4)).join(',\n')}]\n:::`;
 }
 
-/** A rich document from Markdown or from JSON blocks, with its options. */
-export function richDocument(input: { markdown?: string; blocks?: unknown[]; rtl?: boolean; autolink?: boolean }): RichDoc {
-  const blocks = input.blocks !== undefined ? jsonBlocks(input.blocks, 'request_json.rich.blocks') : parseRichMarkdown(input.markdown ?? '');
-  if (blocks.length === 0) invalid('A rich message needs at least one block: write its Markdown in content.');
+/** A rich document from Markdown, from JSON blocks or from blocks parsed already (HTML, richHtml.ts), with its options. */
+export function richDocument(input: { markdown?: string; blocks?: unknown[]; parsed?: Block[]; rtl?: boolean; autolink?: boolean }): RichDoc {
+  const blocks = input.parsed ?? (input.blocks !== undefined ? jsonBlocks(input.blocks, 'request_json.rich.blocks') : parseRichMarkdown(input.markdown ?? ''));
+  if (blocks.length === 0) invalid('A rich message needs at least one block: write its Markdown or HTML in content.');
   return { v: RICH_VERSION, rtl: input.rtl === true, autolink: input.autolink !== false, blocks };
 }
 

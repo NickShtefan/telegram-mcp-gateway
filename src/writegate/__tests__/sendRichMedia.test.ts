@@ -348,6 +348,49 @@ describe('a rich message with files', () => {
   });
 });
 
+describe('a rich message with files written in HTML', () => {
+  it('shows each file as its tag says, with its caption and credit, and sends it as the same blocks', async () => {
+    const photo = await chart('market.png');
+    const clip = await stage(mp4({ video: [640, 360], seconds: 4, audio: true }), 'clip.mp4');
+    const loop = await stage(gif(3), 'loop.gif');
+    const memo = await stage(opus(3), 'memo.ogg');
+    const song = await stage(mp3(100, { id3: 140 }), 'song.mp3');
+    const report = await stage(Buffer.concat([png(800, 600), randomBytes(64)]), 'report.png');
+    const reply = await prepare({ kind: 'rich', format: 'html' }, `<h1>One year</h1>
+<figure><img src="${photo}"/><figcaption>Market vs <b>bot</b><cite>Data: exchange</cite></figcaption></figure>
+<tg-collage><video src="${clip}" tg-spoiler></video><video src="${loop}"/></tg-collage>
+<audio src="${memo}" as="voice"/>
+<audio src="${song}"></audio>
+<figure><tg-document src="${report}"/><figcaption>The original</figcaption></figure>
+<tg-map lat="41.9" long="12.5" zoom="14"/>`);
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toMatch(/\n1\. photo, "market\.png".*\n2\. video, "clip\.mp4".*hidden behind a spoiler.*\n3\. animation, "loop\.gif".*\n4\. voice, "memo\.ogg".*\n5\. audio, "song\.mp3".*\n6\. document, "report\.png"/s);
+    expect(reply.text).toContain(`\n![Market vs **bot**](${photo} "Data: exchange")\n`);
+    const done = await confirm(reply);
+    expect(done.isError, done.text).toBe(false);
+    expect(done.structured).toMatchObject({ state: 'verified', differences: [] });
+    expect(sent().richMessage.blocks.map(block => block.className)).toEqual(['PageBlockHeading1', 'PageBlockPhoto', 'PageBlockCollage', 'PageBlockAudio', 'PageBlockAudio', 'PageBlockDocument', 'InputPageBlockMap']);
+    expect((sent().richMessage.blocks[2] as Api.PageBlockCollage).items[1]).toMatchObject({ autoplay: true, loop: true });
+  });
+
+  it('refuses a file its tag does not show, saying which tag shows it', async () => {
+    const photo = await chart();
+    const loop = await stage(gif(2), 'loop.gif');
+    const blob = await stage(randomBytes(4096), 'data.bin');
+    const song = await stage(mp3(100, { id3: 150 }), 'song.mp3');
+    const bare = await stage(mp4({ video: [0, 0], seconds: 3 }), 'bare.mp4');
+    const html = (body: string) => prepare({ kind: 'rich', format: 'html' }, body);
+    expect(await refused(html(`<img src="${loop}">`))).toContain(`File 1 of the message (${loop}): <img> shows a photo, and this file is an animation. Write it as <video src="${loop}">, or as <tg-document src="${loop}"> to send the file as it is.`);
+    expect(await refused(html(`<p>x</p><video src="${photo}"/>`))).toContain(`File 1 of the message (${photo}): <video> shows a video or an animation, and this file is a photo. Write it as <img src="${photo}">, or as`);
+    expect(await refused(html(`<audio src="${blob}"/>`))).toContain(`File 1 of the message (${blob}): <audio> shows an audio file or a voice message, and this file is a document. Write it as <tg-document src="${blob}">.`);
+    // A refusal of the file itself speaks of tags and attributes, not of JSON.
+    expect(await refused(html(`<audio src="${song}" as="voice"/>`))).toContain(`File 1 of the message (${song}): as="voice" needs an OGG file with Opus audio; asset ${song} is MP3. Write it as <tg-document src="${song}"> to send the file as it is.`);
+    expect(await refused(html(`<video src="${bare}" as="video"/>`))).toContain(`A file of a rich message takes them from the file: send it as <tg-document src="${bare}">, or a file that states them.`);
+    expect(await refused(html(`<tg-collage><img src="${photo}"><video src="${bare}" as="animation"/></tg-collage>`))).toContain('File 2 of the message');
+    expect(callsOf('upload.SaveFilePart')).toHaveLength(0);
+  });
+});
+
 describe('the files of a rich message a reader asks for', () => {
   it('downloads them in the order the message shows them, one by its number, and reads a long message whole first', async () => {
     const first = await chart('a.png');

@@ -28,8 +28,9 @@ import { blank, describeSpecial, pollFileAdvice, span, specialTexts, timedFrom }
 import { locateQuote, nested, quoteTooLong, type QuoteSource } from './sendQuote.js';
 import { answeredDigest, checklistItemOf, pollOptionOf, protectedAnswer, savedPeerOf, shownWords, threadOf, type RouteSource } from './sendRoute.js';
 import { httpUrl, readCard, sameCardUrl, type Size } from './webPreview.js';
+import { parseRichHtml, type FileTag } from './richHtml.js';
 import { renderRich, richDocument } from './richMarkdown.js';
-import { GALLERY_KINDS, galleryFiles, keptMapSize, MAP_KEPT_SIDE, richFiles, richMaps, richStats, richTexts, type RichDoc, type RichFileKind } from './richMessage.js';
+import { GALLERY_KINDS, galleryFiles, keptMapSize, MAP_KEPT_SIDE, richFiles, richMaps, richStats, richTexts, type FileBlock, type RichDoc, type RichFileKind } from './richMessage.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
@@ -76,13 +77,16 @@ export interface PrepareInput {
 type Staged = ReturnType<SendService['asset']>;
 
 /** A request before anything is asked of Telegram: its texts, its staged files by content and the approved form of a poll, contact, location or dice. */
+/** The document of a rich message as preparation reads it, with how it was written and the files an HTML tag leaves to their content. */
+interface RichSource { doc: RichDoc; notes: string[]; html: boolean; tags: Map<FileBlock, FileTag> }
+
 interface Shape {
   drafts: Draft[];
   staged: Staged[];
   seconds: Array<{ cover?: Staged; motion?: Staged }>;
   special: { spec: PollSpec | ChecklistSpec | ContactSpec | LocationSpec | string; notes: string[] } | null;
   /** The document of a rich message, as it is approved. */
-  rich: { doc: RichDoc; notes: string[] } | null;
+  rich: RichSource | null;
   /** The staged files a rich message names, in the order of their blocks. */
   richStaged: Staged[];
   fileOf(index: number): StagedFile;
@@ -209,6 +213,12 @@ function quoteNotes(source: QuoteSource, id: number, quote: QuoteSpec): string[]
 /** Said of a reply whose target this profile may not read. */
 /** The message a reply answers, as the preview names it: a comment of the thread, the post itself, or a message. */
 /** The size and settings of a rich message, for its preview. */
+/** The HTML tag that shows a staged file as `kind`. */
+function htmlTagOf(kind: RichFileKind, media: string): string {
+  const tag = kind === 'photo' ? 'img' : kind === 'video' || kind === 'animation' ? 'video' : kind === 'audio' || kind === 'voice' ? 'audio' : 'tg-document';
+  return `<${tag} src="${media}"${kind === 'voice' ? ' as="voice"' : ''}>`;
+}
+
 function describeRich(doc: RichDoc): string {
   const stats = richStats(doc.blocks);
   return `Rich message: ${stats.blocks} block${stats.blocks === 1 ? '' : 's'} (list items and table rows counted), nesting ${stats.depth} deep, ${stats.length} characters of text`
@@ -776,17 +786,20 @@ export class SendPlans {
     return { notes, spec: request.dice!.trim().replace(/\uFE0F/g, '') };
   }
 
-  /** The document of a rich message: its Markdown in content, or its blocks as JSON in request_json rich.blocks. */
-  private richSpec(input: PrepareInput): { doc: RichDoc; notes: string[] } {
+  /** The document of a rich message: its Markdown or HTML in content, or its blocks as JSON in request_json rich.blocks. */
+  private richSpec(input: PrepareInput): RichSource {
     const { content, request } = input;
     const options = request.rich ?? {};
     const written = content !== undefined && content !== '';
-    if (written && options.blocks) invalid('A rich message is written either in content, as Markdown, or as request_json rich.blocks, not both.');
-    if (!written && !options.blocks) invalid('op=prepare with "kind":"rich" needs "content": the message in rich Markdown. Exact blocks go in request_json rich.blocks instead.');
+    const html = request.format === 'html';
+    if (written && options.blocks) invalid('A rich message is written either in content, as Markdown or HTML, or as request_json rich.blocks, not both.');
+    if (!written && !options.blocks) invalid('op=prepare with "kind":"rich" needs "content": the message in rich Markdown, or in HTML with "format":"html". Exact blocks go in request_json rich.blocks instead.');
+    if (!written && request.format !== undefined) invalid('request_json.format says how content is written; rich.blocks are JSON. Omit format.');
     if (written && content.length > MAX_RICH_CONTENT) invalid(`content is ${content.length} characters; a rich message with its markup fits in ${MAX_RICH_CONTENT}.`);
     const json = options.blocks ? JSON.stringify(options.blocks).length : 0;
     if (json > MAX_RICH_CONTENT) invalid(`request_json rich.blocks is ${json} characters as JSON; a rich message with its markup fits in ${MAX_RICH_CONTENT}.`);
-    const doc = richDocument({ ...(written ? { markdown: content } : { blocks: options.blocks! }), rtl: options.direction === 'rtl', autolink: options.automatic_detection !== false });
+    const parsed = written && html ? parseRichHtml(content) : null;
+    const doc = richDocument({ ...(parsed ? { parsed: parsed.blocks } : written ? { markdown: content } : { blocks: options.blocks! }), rtl: options.direction === 'rtl', autolink: options.automatic_detection !== false });
     const texts = richTexts(doc.blocks);
     if (texts.some(text => /\p{Cs}/u.test(text))) invalid('The rich message contains an unpaired UTF-16 surrogate.');
     if (texts.some(text => text.includes('\r'))) invalid('The rich message contains carriage returns. Use \\n line breaks.');
@@ -800,17 +813,24 @@ export class SendPlans {
         notes.push(`Map ${index + 1}: Telegram draws a map at least ${MAP_KEPT_SIDE} pixels wide and at most ${MAP_KEPT_SIDE} high, so it shows this one at ${kept.width}x${kept.height}, not ${map.width}x${map.height}.`);
       }
     }
-    return { doc, notes };
+    return { doc, notes, html: parsed !== null, tags: parsed?.tags ?? new Map() };
   }
 
   /** The files of a rich message, each checked as what it is shown as. A refusal says which file it is about. */
-  private richFileSpecs(doc: RichDoc, staged: Staged[]): { specs: MediaSpec[]; notes: string[] } {
+  private richFileSpecs(rich: RichSource, staged: Staged[]): { specs: MediaSpec[]; notes: string[] } {
+    const { doc, html, tags } = rich;
     const notes: string[] = [];
     const galleries = galleryFiles(doc.blocks);
     const specs = richFiles(doc.blocks).map((block, index) => {
       const where = `File ${index + 1} of the message (${block.media})`;
       try {
         const made = mediaSpec(staged[index]!, { ...(block.as ? { as: block.as } : {}), ...(block.spoiler ? { spoiler: true } : {}) }, { privateChat: false, caption: false });
+        // The tag of an HTML file says what it shows; the file decides only within that.
+        const tag = tags.get(block);
+        if (tag && !tag.kinds.includes(made.spec.as as RichFileKind)) {
+          const kind = made.spec.as as RichFileKind;
+          invalid(`<${tag.tag}> shows ${tag.kinds.map(shown => named(shown)).join(' or ')}, and this file is ${named(kind)}. Write it as ${htmlTagOf(kind, block.media)}${kind === 'document' ? '' : `, or as ${htmlTagOf('document', block.media)} to send the file as it is`}.`);
+        }
         const layout = galleries.get(block);
         if (layout && !GALLERY_KINDS.includes(made.spec.as as RichFileKind)) {
           invalid(`A ${layout} shows photos, videos and GIFs; this file is ${named(made.spec.as)}. Put it after the ${layout} as a block of its own.`);
@@ -825,6 +845,11 @@ export class SendPlans {
         // A file of rich Markdown is shown as what it holds: another presentation is a JSON block.
         // A file of a rich message takes its size and length from the file: the advice to add them to the request does not apply.
         const message = err.message.replace(/ Add ("(?:width|height|duration)"(?:, )?)+ to request_json\./, ' A file of a rich message takes them from the file: send it with "as":"document", or a file that states them.');
+        // In HTML a presentation is a tag: <tg-document> sends the file as it is.
+        if (html) {
+          const document = `<tg-document src="${block.media}">`;
+          throw new GatewayError('INVALID_ARGUMENT', `${where}: ${message.replace('Use "as":"document"', `Write it as ${document}`).replace('send it with "as":"document"', `send it as ${document}`).replace(/"as":"(\w+)"/g, 'as="$1"')}`);
+        }
         const how = block.as === null && message.includes('"as":') ? ` A file shown as something else is written as {"type":"media","media":"${block.media}","as":"document"} in ::: json or in rich.blocks.` : '';
         throw new GatewayError('INVALID_ARGUMENT', `${where}: ${message}${how}`);
       }
@@ -944,7 +969,7 @@ export class SendPlans {
     for (const [index, spec] of specs.entries()) {
       if (drafts[index]!.text !== '' && !allowsCaption(spec.as)) invalid(`A ${spec.as.replace('_', ' ')} takes no caption. Omit ${named}.`);
     }
-    const shown = rich ? this.richFileSpecs(rich.doc, richStaged) : { specs: [], notes: [] };
+    const shown = rich ? this.richFileSpecs(rich, richStaged) : { specs: [], notes: [] };
     if (request.kind === 'album') {
       const problem = this.albumProblem(specs);
       if (problem) invalid(problem);

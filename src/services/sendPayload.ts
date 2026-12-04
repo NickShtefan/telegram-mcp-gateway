@@ -496,12 +496,13 @@ function checkDraft(request: PrepareRequest): PrepareRequest {
   return { ...request, kind: 'draft', draft: true };
 }
 
-/** Rules of a rich message that need no network. Its formatting is its own: it takes no format, entities, link card or file. */
+/** Rules of a rich message that need no network. Its formatting is its own: it takes rich Markdown or HTML, and no entities, link card or file. */
 function checkRich(request: PrepareRequest): PrepareRequest {
-  const stray = [...MEDIA_KEYS, 'album' as const, 'format' as const, 'entities' as const, 'link_preview' as const, 'preview_size' as const, 'preview_position' as const]
+  const stray = [...MEDIA_KEYS, 'album' as const, 'entities' as const, 'link_preview' as const, 'preview_size' as const, 'preview_position' as const]
     .find(key => request[key] !== undefined);
+  if (request.format === 'plain') invalid('A rich message is written in rich Markdown (the default) or in HTML with "format":"html"; plain text has no blocks.');
   if (stray) {
-    invalid(`request_json.${stray} does not apply to "kind":"rich". ${stray === 'format' || stray === 'entities' ? 'A rich message is written in its own Markdown in content, or as request_json rich.blocks.'
+    invalid(`request_json.${stray} does not apply to "kind":"rich". ${stray === 'entities' ? 'A rich message is written in its own Markdown or HTML in content, or as request_json rich.blocks.'
       : stray === 'link_preview' || stray === 'preview_size' || stray === 'preview_position' ? 'A rich message carries no link card.'
         : 'A rich message names its files in its blocks: ![caption](as_...) on a line of its own, or {"type":"media","media":"as_..."} in rich.blocks.'}`);
   }

@@ -126,6 +126,22 @@ describe('a rich message', () => {
     expect(gw.tg.last('messages.SendMessage').options).toMatchObject({ write: true, singleAttempt: true });
   });
 
+  it('takes the message in HTML, previews it as the Markdown of the same blocks and sends those blocks', async () => {
+    const html = await prepare({ kind: 'rich', format: 'html' }, `<h1>Release 1.2</h1>
+<ul>
+  <li><input type="checkbox" checked><b>Faster</b> sync</li>
+  <li><input type="checkbox"> Dark theme</li>
+</ul>
+<table><tr><th>Platform</th><th align="right">Size</th></tr><tr><td>macOS</td><td align="right">41 MB</td></tr></table>`);
+    expect(html.isError, html.text).toBe(false);
+    expect(html.text).toContain('\n# Release 1.2\n\n- [x] **Faster** sync\n- [ ] Dark theme\n\n| Platform | Size |\n| --- | ---: |\n| macOS | 41 MB |\n');
+    // The same message in Markdown is the same request: it returns this intent rather than a second message.
+    expect((await prepare({ kind: 'rich' }, POST)).structured!.intent_id).toBe(html.structured!.intent_id);
+    const done = await confirm(html);
+    expect(done.structured).toMatchObject({ state: 'verified', differences: [] });
+    expect((sent().richMessage as Api.InputRichMessage).blocks.map(block => block.className)).toEqual(['PageBlockHeading1', 'PageBlockList', 'PageBlockTable']);
+  });
+
   it('verifies the forms Telegram stores: list numbers without a dot, empty cells as empty texts, web addresses in standard form', async () => {
     const reply = await prepare({ rich: { blocks: [{ type: 'list', ordered: 'i', start: 3, items: ['three', 'four'] }, { type: 'paragraph', text: 'See [the site](https://example.org).' },
       { type: 'table', rows: [['a', null]] }] } });
@@ -172,9 +188,12 @@ describe('a rich message', () => {
   });
 
   it('refuses before approval what does not make one rich message', async () => {
-    expect(await refused(prepare({ kind: 'rich' }))).toContain('op=prepare with "kind":"rich" needs "content": the message in rich Markdown.');
-    expect(await refused(prepare({ rich: { blocks: POST_JSON } }, POST))).toContain('A rich message is written either in content, as Markdown, or as request_json rich.blocks, not both.');
-    expect(await refused(prepare({ kind: 'rich', format: 'html' }, POST))).toContain('request_json.format does not apply to "kind":"rich". A rich message is written in its own Markdown in content');
+    expect(await refused(prepare({ kind: 'rich' }))).toContain('op=prepare with "kind":"rich" needs "content": the message in rich Markdown, or in HTML with "format":"html".');
+    expect(await refused(prepare({ rich: { blocks: POST_JSON } }, POST))).toContain('A rich message is written either in content, as Markdown or HTML, or as request_json rich.blocks, not both.');
+    expect(await refused(prepare({ kind: 'rich', format: 'plain' }, POST))).toContain('A rich message is written in rich Markdown (the default) or in HTML with "format":"html"; plain text has no blocks.');
+    expect(await refused(prepare({ rich: { blocks: POST_JSON }, format: 'html' }))).toContain('request_json.format says how content is written; rich.blocks are JSON. Omit format.');
+    expect(await refused(prepare({ kind: 'rich', entities: [] }, POST))).toContain('request_json.entities does not apply to "kind":"rich". A rich message is written in its own Markdown or HTML in content, or as request_json rich.blocks.');
+    expect(await refused(prepare({ kind: 'rich', format: 'html' }, '<h1>Title</h1>\n<p>open <b>bold</p>'))).toContain('Markup error at line 2, column 16: Unexpected </p>: <b> is still open.');
     expect(await refused(prepare({ kind: 'rich', link_preview: 'auto' }, POST))).toContain('A rich message carries no link card.');
     expect(await refused(prepare({ kind: 'rich', media: 'as_1a2b3c4d5e6f' }, POST))).toContain('request_json.media does not apply to "kind":"rich". A rich message names its files in its blocks: ![caption](as_...) on a line of its own, or {"type":"media","media":"as_..."} in rich.blocks.');
     expect(await refused(prepare({ rich: { blocks: [] } }))).toContain('a rich message has at least 1 block');
