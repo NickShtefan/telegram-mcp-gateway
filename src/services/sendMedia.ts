@@ -51,7 +51,7 @@ export function named(as: MediaPresentation): string {
 }
 
 /** The presentation a file gets when the request names none. Stated in the preview, never applied silently. */
-function defaultPresentation(record: AssetRecord): MediaPresentation {
+export function defaultPresentation(record: AssetRecord): MediaPresentation {
   const sniffed = record.sniffed;
   switch (sniffed?.type) {
     case 'jpeg': case 'png': return 'photo';

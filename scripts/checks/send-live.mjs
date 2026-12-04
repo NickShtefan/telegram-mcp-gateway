@@ -28,6 +28,7 @@ import { createLogger } from '../../dist/core/log.js';
 import { createMcpServer } from '../../dist/mcp/server.js';
 import { createRuntime } from '../../dist/runtime.js';
 import { buildServices } from '../../dist/services/index.js';
+import { parseRichHtml } from '../../dist/services/richHtml.js';
 import { richDocument } from '../../dist/services/richMarkdown.js';
 import { inputRichMessage } from '../../dist/services/richMessage.js';
 import { MIGRATIONS } from '../../dist/storage/migrations.js';
@@ -40,7 +41,7 @@ const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audi
 /** Rows of a section that can also run on their own. */
 const PART_ROWS = ['parts_resume'];
 /** Rows of the rich section, each of which can also run on its own. */
-const RICH_ROWS = ['rich_markdown', 'rich_json', 'rich_rtl', 'rich_long', 'rich_group', 'rich_files', 'rich_gallery'];
+const RICH_ROWS = ['rich_markdown', 'rich_json', 'rich_rtl', 'rich_long', 'rich_group', 'rich_files', 'rich_gallery', 'rich_html'];
 const selected = only === '' ? SECTIONS : only.split(',');
 /** Whether a section runs, or one named row of it. */
 const section = (name, row) => selected.includes(name) || (row !== undefined && selected.includes(row));
@@ -51,7 +52,7 @@ const accountId = 'devwip_test';
 /** The Premium test account the owner logged in to this profile; it owns the discussion group and speaks there as the channel or as the group. */
 const premiumId = 'devwip_premium';
 const userId = 'live_owner';
-const scenario = 'send-text-media-album-special-parts-forward-sendas-routes-checklist-direct-rich-v20';
+const scenario = 'send-text-media-album-special-parts-forward-sendas-routes-checklist-direct-rich-v21';
 const consent = { policy: 'devwip-channel-tests-v3', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 // A run that only reads the limits keeps the record of the last run that published.
 const receiptPath = join(state, only === 'limits' ? 'send-limits.json' : 'send-result.json');
@@ -1577,7 +1578,8 @@ try {
     const target = where === 'group' ? discussion.numeric : channel.id.slice(1);
     // The message the request must carry: what was written, compiled apart from the run by the build under test. The harness mentions nobody by ID.
     const options = request.rich ?? {};
-    const written = richDocument({ ...(content === null ? { blocks: options.blocks } : { markdown: content }), rtl: options.direction === 'rtl', autolink: options.automatic_detection !== false });
+    const source = content === null ? { blocks: options.blocks } : request.format === 'html' ? { parsed: parseRichHtml(content).blocks } : { markdown: content };
+    const written = richDocument({ ...source, rtl: options.direction === 'rtl', autolink: options.automatic_detection !== false });
     const nobody = id => { throw new Error('The harness mentions nobody by ID, not ' + id + '.'); };
     // A message with files names the photos and documents Telegram stored for them during this step, each as it is shown.
     const wantedOf = () => inputRichMessage(written, nobody, files.map((as, index) => ({ as, held: storedHeld[index] })));
@@ -1614,7 +1616,8 @@ try {
     // Telegram keeps a map that was sent with a point as a map of its own.
     const kept = expected.map(kind => (kind === 'InputPageBlockMap' ? 'Map' : kind));
     expect(whole !== null && JSON.stringify(result.top) === JSON.stringify(kept), row + ': Telegram does not hold the blocks of the request: ' + JSON.stringify(result.top));
-    expect(!shown.error && reads.every(text => shown.text.includes(text)), row + ': tg_get_message does not show the message whole: ' + shown.text.slice(0, 600));
+    const missing = reads.filter(text => !shown.text.includes(text));
+    expect(!shown.error && missing.length === 0, row + ': tg_get_message does not show ' + JSON.stringify(missing) + ' of the message: ' + shown.text.slice(-1200));
     return result;
   };
 
@@ -1689,6 +1692,53 @@ try {
       rich => rich.blocks[1].items.length === 2 && rich.blocks[2].items.length === 2 && rich.blocks[3].geo?.className === 'InputGeoPoint' && rich.blocks[3].w === 640,
       ['Files: 4, in the order of the message.', '::: collage | Two pictures', '"type":"map"', 'Map 1: Telegram draws a map at least 800 pixels wide and at most 800 high, so it shows this one at 800x400, not 640x320.'], [marker, '::: collage | Two pictures', '[photo 2: Second]', '::: slideshow | Slides', '[GIF 4]', '"type":"map"', '"zoom":24'],
       ['photo', 'photo', 'photo', 'animation']);
+  }
+  // The same blocks written in Telegram's rich HTML: compiled by the gateway, previewed as rich Markdown and sent as blocks; files take their presentation from the tag.
+  const htmlVoice = section('rich', 'rich_html') ? encoded(['-f', 'lavfi', '-i', 'sine=frequency=330:duration=3', '-c:a', 'libopus', '-b:a', '24k', '-ac', '1'], 'html-voice.ogg', tag + ' html voice') : null;
+  if (section('rich', 'rich_html') && !htmlVoice) receipt.rows.push({ row: 'rich_html', skipped: 'ffmpeg with the needed encoder is not available' });
+  else if (section('rich', 'rich_html')) {
+    const photo = await richStage('html-photo.png', pngImage(640, 400, tag + ' html photo'), 'png');
+    const first = await richStage('html-collage.png', pngImage(400, 640, tag + ' html collage'), 'png');
+    const loop = await richStage('html-loop.gif', gifImage(96, 64, 3, tag + ' html gif'), 'gif');
+    const song = await richStage('html-tone.mp3', mp3Audio(200, tag + ' html audio'), 'mp3');
+    // An OGG with Opus in <audio> is a voice message, as Telegram reads its rich HTML.
+    const voice = await richStage('html-voice.ogg', htmlVoice, 'ogg');
+    const original = await richStage('html-original.png', pngImage(320, 200, tag + ' html document'), 'png');
+    const content = ['<h1>Rich HTML ' + marker + '</h1>',
+      '<p>Intro with <b>bold</b>, <i>italic</i>, <u>underline</u>, <s>strike</s>, <tg-spoiler>spoiler</tg-spoiler>, <code>code</code>, <mark>marked</mark>,',
+      '   H<sub>2</sub>O, x<sup>2</sup>, <tg-math>E=mc^2</tg-math>, &lt;tags&gt; &amp;&nbsp;entities and <a href="#notes">the notes</a>.<br>',
+      '   Second line with <a href="https://example.org">a web page</a>.</p>',
+      // Spaces at the edges of a style stand between the words, and a subscript holds a space.
+      '<p><b>Note: </b>salt dissolves <sub>in water</sub>.</p>',
+      '<h2>Checklist</h2>',
+      '<ul>', '  <li><input type="checkbox" checked> Faster sync</li>', '  <li><input type="checkbox"> Dark theme', '    <ul><li>nested item</li></ul>', '  </li>', '</ul>',
+      '<ol start="3" type="a"><li>third</li><li>fourth</li></ol>',
+      '<blockquote expandable><p>A quoted <strong>line</strong></p><p>second paragraph</p></blockquote>',
+      '<blockquote>Quoted words.<cite>Ann Lee</cite></blockquote>',
+      '<details><summary>More</summary><p>Hidden text.</p></details>',
+      '<aside>Big words.<cite>Credit</cite></aside>',
+      '<pre><code class="language-ts">', 'const x = 1;', 'const y = x &lt; 2;</code></pre>',
+      '<tg-math-block>\\int_0^1 x\\,dx</tg-math-block>',
+      '<hr>',
+      '<a name="notes"></a>',
+      '<table bordered striped><caption>Sizes</caption>', '  <tr><th>Platform</th><th align="right">Size</th></tr>', '  <tr><td>macOS</td><td align="right">41 MB</td></tr>',
+      '  <tr><td colspan="2">wide</td></tr>', '</table>',
+      '<figure><img src="' + photo + '"><figcaption>A <b>photo</b><cite>Credit (test)</cite></figcaption></figure>',
+      '<tg-collage><img src="' + first + '"><video src="' + loop + '"></video><figcaption>Two pictures</figcaption></tg-collage>',
+      '<audio src="' + song + '"></audio>',
+      '<audio src="' + voice + '"/>',
+      '<tg-document src="' + original + '"></tg-document>',
+      '<tg-map lat="52.520008" long="13.404954" zoom="14"/>',
+      '<footer>Fine print.</footer>'].join('\n');
+    await richRow('rich_html', 'channel', content, { kind: 'rich', format: 'html' },
+      ['Heading1', 'Paragraph', 'Paragraph', 'Heading2', 'List', 'OrderedList', 'BlockquoteBlocks', 'BlockquoteBlocks', 'Details', 'Pullquote', 'Preformatted', 'Math', 'Divider', 'Anchor', 'Table',
+        'Photo', 'Collage', 'Audio', 'Audio', 'Document', 'InputPageBlockMap', 'Footer'],
+      rich => rich.blocks[5].items.map(item => item.num + item.type).join() === 'ca,da' && rich.blocks[16].items.length === 2 && rich.photos?.length === 2 && rich.documents?.length === 4,
+      ['Files: 6, in the order of the message.', '5. voice, ', '# Rich HTML ' + marker, '**Note:** salt dissolves ~in\\ water~.', '- [x] Faster sync', '<tags> &', '![A **photo**](', '::: collage | Two pictures',
+        '"as":"voice"', '"type":"map"'],
+      [marker, '**Note:** salt dissolves ~in\\ water~.', '- [x] Faster sync', '{"text":"41 MB","align":"right"}', '[photo 1: A **photo** (Credit \\(test\\))]', '::: collage | Two pictures', '[GIF 3]',
+        '[audio 4]', '[voice message 5]', '[file 6]', '::: footer'],
+      ['photo', 'photo', 'animation', 'audio', 'voice', 'document']);
   }
   for (const id of richAssets) await assets.abort(userId, id).catch(() => {});
 

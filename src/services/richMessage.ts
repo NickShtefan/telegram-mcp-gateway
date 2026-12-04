@@ -2,7 +2,7 @@
  * Rich messages: the gateway's own document tree, what it becomes on the wire and what Telegram returns.
  *
  * A rich message is a tree of blocks (headings, paragraphs, lists, quotes, tables...) whose texts are trees of styles. The gateway
- * compiles the author's Markdown or JSON into this tree locally, so that the approved tree is exactly what is sent: Telegram's own
+ * compiles the author's Markdown, HTML or JSON into this tree locally, so that the approved tree is exactly what is sent: Telegram's own
  * Markdown and HTML sources of a rich message are for bots only. The tree is versioned; the plan stores it as it is.
  *
  * Mentions, hashtags, cashtags, bot commands, card numbers and TON addresses are not written by the sender: with automatic

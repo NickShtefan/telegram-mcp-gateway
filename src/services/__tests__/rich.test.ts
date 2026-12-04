@@ -91,6 +91,14 @@ describe('rich Markdown', () => {
     // The line break of a paragraph stays; mentions and hashtags are plain words that Telegram links itself.
     expect(JSON.stringify(blocks[1])).toContain('.\\nSecond line, @someone and #tag, mail ');
     expect(blocks[2]).toEqual({ t: 'heading', level: 2, text: [{ t: 'text', v: 'Changes ' }, { t: 'anchor', name: 'changes', c: [] }] });
+    // A space inside ~sub~ or ^sup^ is written \ , as Pandoc writes it, and the preview writes it so.
+    const spaced = parseRichMarkdown('salt ~in\\ water~, x^n\\ +\\ 1^ and ~[a\\ b](https://example.org)~ ~[c\\ d]{#n}~, but ~not this~');
+    expect(spaced).toEqual([{ t: 'paragraph', text: [{ t: 'text', v: 'salt ' }, { t: 'sub', c: [{ t: 'text', v: 'in water' }] }, { t: 'text', v: ', x' },
+      { t: 'sup', c: [{ t: 'text', v: 'n + 1' }] }, { t: 'text', v: ' and ' }, { t: 'sub', c: [{ t: 'link', url: 'https://example.org', c: [{ t: 'text', v: 'a b' }] }] },
+      { t: 'text', v: ' ' }, { t: 'sub', c: [{ t: 'anchor', name: 'n', c: [{ t: 'text', v: 'c d' }] }] }, { t: 'text', v: ', but ~not this~' }] }]);
+    expect(renderRich({ blocks: spaced })).toBe('salt ~in\\ water~, x^n\\ +\\ 1^ and ~[a\\ b](https://example.org)~ ~[c\\ d]{#n}~, but \\~not this\\~');
+    // Elsewhere a backslash before a space stays as written.
+    expect(parseRichMarkdown('a\\ b')).toEqual([{ t: 'paragraph', text: [{ t: 'text', v: 'a\\ b' }] }]);
     const list = blocks[3] as Extract<Block, { t: 'list' }>;
     expect(list.items.map(item => item.checked)).toEqual([true, false, undefined]);
     expect(list.items[1]!.blocks.map(block => block.t)).toEqual(['paragraph', 'list']);
@@ -228,7 +236,7 @@ describe('rich Markdown', () => {
     expect(problem(() => parseRichMarkdown('Look ![x](as_0123456789ab) here'))).toBe('Markup error at line 1, column 6: A file of a rich message stands on a line of its own: ![caption](as_...), not inside other words.');
     expect(problem(() => parseRichMarkdown('# ![x](as_0123456789ab)'))).toMatch(/^Markup error at line 1, column 3: A file of a rich message stands on a line of its own/);
     expect(problem(() => parseRichMarkdown('one\ntwo {#bad name}'))).toMatch(/^Markup error at line 2, column 5: An anchor is \{#name\}/);
-    expect(problem(() => richDocument({ markdown: '\n\n' }))).toBe('A rich message needs at least one block: write its Markdown in content.');
+    expect(problem(() => richDocument({ markdown: '\n\n' }))).toBe('A rich message needs at least one block: write its Markdown or HTML in content.');
   });
 
   it('names the path of a mistake in JSON blocks', () => {
