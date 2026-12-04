@@ -16,7 +16,7 @@
  */
 import { GatewayError } from '../core/errors.js';
 import { addressAt, ANCHOR_NAME, charBefore, fileLine, markdownInline, MarkupError, PATH_CHAR, PUNCTUATION, WORD, type AddressMemo } from './sendMarkup.js';
-import { ASSET_ID, canonicalText, comparable, inlineOf, listLabel, MAP_RATIO_MAX, MAP_SIDES_MAX, MAP_ZOOM_MAX, MAX_BLOCK_NESTING, MAX_ROMAN, plainText, RICH_FILE_KINDS, RICH_VERSION, stableJson, type Align, type Block, type Cell, type FileBlock, type GalleryLayout, type Inline, type ListItem, type ListType, type RichDoc, type RichFileKind, type VAlign } from './richMessage.js';
+import { ASSET_ID, canonicalText, comparable, inlineOf, listLabel, MAP_RATIO_MAX, MAP_SIDES_MAX, MAP_ZOOM_MAX, MAX_BLOCK_NESTING, MAX_ROMAN, plainText, RICH_FILE_KINDS, RICH_VERSION, richFiles, stableJson, type Align, type Block, type Cell, type FileBlock, type GalleryLayout, type Inline, type ListItem, type ListType, type RichDoc, type RichFileKind, type VAlign } from './richMessage.js';
 
 const invalid = (message: string): never => { throw new GatewayError('INVALID_ARGUMENT', message); };
 
@@ -969,7 +969,10 @@ function markdownOf(block: Block, reading: boolean, check: Check = false, second
     case 'map': return shownMedia(`map: ${block.lat.toFixed(6)}, ${block.lon.toFixed(6)}, zoom ${block.zoom}, ${block.width}x${block.height}`, block.caption, block.credit);
     case 'file': {
       // A file a message holds is shown by what it is: only a staged file is sent.
-      if (!ASSET_ID.test(block.media)) return shownMedia(`${block.spoiler ? 'hidden ' : ''}${FILE_WORDS[block.as ?? 'document']}`, block.caption, block.credit);
+      if (!ASSET_ID.test(block.media)) {
+        const place = filePlaces?.get(block);
+        return shownMedia(`${block.spoiler ? 'hidden ' : ''}${FILE_WORDS[block.as ?? 'document']}${place === undefined ? '' : ` ${place}`}`, block.caption, block.credit);
+      }
       // The credit is written in quotes. Its parentheses are escaped unless they pair up: one left open, or a closing one alone, would
       // take the place of the parenthesis that closes the file.
       const plain = block.credit.length ? renderInline(block.credit, '"', '"') : '';
@@ -981,10 +984,13 @@ function markdownOf(block: Block, reading: boolean, check: Check = false, second
   }
 }
 
+/** The place of each file of the message a reading renders, in reading order. */
+let filePlaces: Map<Block, number> | null = null;
+
 /** What a reading calls a file of each presentation. */
 const FILE_WORDS: Record<RichFileKind, string> = { photo: 'photo', video: 'video', animation: 'GIF', audio: 'audio', voice: 'voice message', document: 'file' };
 
-/** Media a reading shows by what it is, with its caption and its credit: `[photo: caption (credit)]`. */
+/** Media a reading shows by what it is, with its caption and its credit: `[photo 1: caption (credit)]`. */
 function shownMedia(what: string, caption: Inline[], credit: Inline[]): string {
   // With a credit in parentheses after the caption, parentheses in either are escaped, so that it is clear where each ends.
   const credited = credit.length > 0;
@@ -1165,7 +1171,16 @@ function normalized(block: Block): Block {
  */
 export function renderRich(doc: Pick<RichDoc, 'blocks'>, reading = false): string {
   // What Telegram detected by itself (mentions, hashtags, addresses) is shown as the plain words it found it in: it is linked again when sent.
-  if (reading) return renderBlocks(comparable(doc.blocks), true, true);
+  if (reading) {
+    const blocks = comparable(doc.blocks);
+    // Each file a message holds is shown with its place among them, which tg_get_media takes as file=N.
+    filePlaces = new Map(richFiles(blocks).map((file, index) => [file, index + 1]));
+    try {
+      return renderBlocks(blocks, true, true);
+    } finally {
+      filePlaces = null;
+    }
+  }
   const markdown = renderBlocks(doc.blocks, false, true);
   return readsAs(markdown, expectedOf(doc.blocks)) ? markdown : `::: json\n[${doc.blocks.map(block => jsonOf(block, false).slice(9, -4)).join(',\n')}]\n:::`;
 }

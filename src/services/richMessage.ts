@@ -374,7 +374,7 @@ export interface RichStats {
   length: number;
   /** Most columns of one table: the columns its cells span in a row, and those a cell above still covers. */
   columns: number;
-  /** Photos, videos, audio files and documents. */
+  /** The places of photos, videos, audio files and documents; the limit of the account counts the files stored for them. */
   media: number;
   /** IDs of the users the message mentions by ID. */
   users: string[];
@@ -416,8 +416,6 @@ function tableColumns(rows: Cell[][]): number {
 export function richStats(blocks: Block[]): RichStats {
   const stats: RichStats = { blocks: 0, depth: 0, length: 0, columns: 0, media: 0, users: [], emoji: [] };
   const users = new Set<string>();
-  // A file that stands in several places is one file of the message.
-  const files = new Set<string>();
   const emoji = new Map<string, { id: string; alt: string }>();
   const text = (pieces: Inline[], depth: number): void => {
     for (const piece of pieces) {
@@ -451,7 +449,7 @@ export function richStats(blocks: Block[]): RichStats {
             for (const cell of row) if (cell.text) text(cell.text, depth + 1);
           }
           break;
-        case 'file': files.add(`${block.media}\n${block.as ?? ''}`); stats.media = files.size; text(block.caption, depth); text(block.credit, depth); break;
+        case 'file': stats.media++; text(block.caption, depth); text(block.credit, depth); break;
         case 'gallery': walk(block.items, depth + 1); text(block.caption, depth); text(block.credit, depth); break;
         case 'map': text(block.caption, depth); text(block.credit, depth); break;
         default: break;
@@ -500,7 +498,7 @@ export function richLimitProblem(stats: RichStats, limits: RichLimits): string |
     [stats.depth, known(limits.depth, 'rich_message_max_depth'), 'levels of nested blocks and styles'],
     [stats.columns, known(limits.columns, 'rich_message_max_table_cols'), 'columns in one table'],
     // A message without files is not held to a number of files the configuration may not give.
-    ...(stats.media > 0 ? [[stats.media, known(limits.media, 'rich_message_max_media'), 'photos, videos, audio files and documents'] as [number, number, string]] : []),
+    ...(stats.media > 0 ? [[stats.media, known(limits.media, 'rich_message_max_media'), 'photos, videos, audio files and documents (a file in several places counted once)'] as [number, number, string]] : []),
   ];
   const over = checks.find(([value, limit]) => value > limit);
   return over ? `The rich message has ${over[0]} ${over[2]}; this account's limit is ${over[1]} (Telegram configuration).` : null;
@@ -913,7 +911,9 @@ function readBlock(raw: unknown, depth: number, kinds: DocumentKinds): Block {
     return { t: 'map', lat: number(geo.lat), lon: number(geo.long), zoom: number(node.zoom), width: number(node.w), height: number(node.h), ...readCaption(node.caption) };
   }
   if (Object.hasOwn(MEDIA_BLOCKS, cls)) {
-    const items = Array.isArray(node.items) ? { items: inner(node.items) } : {};
+    // An embedded post holds its own blocks, the files among them.
+    const held = Array.isArray(node.blocks) ? node.blocks : Array.isArray(node.items) ? node.items : null;
+    const items = held ? { items: inner(held) } : {};
     return { t: 'media', what: MEDIA_BLOCKS[cls]!, ...readCaption(node.caption), ...items };
   }
   switch (cls) {

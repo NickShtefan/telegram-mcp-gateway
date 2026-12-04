@@ -1515,7 +1515,8 @@ export class SendService {
     const config = app ?? await this.deps.write.appConfig(plan.account, plan.telegram_user_id);
     const limits = richLimits(config);
     const stats = richStats(plan.rich.blocks);
-    const problem = richLimitProblem(stats, limits);
+    // Telegram's limit holds the photos and documents the message names: a file in several places is stored once for each presentation.
+    const problem = richLimitProblem({ ...stats, media: planAttachments(plan).length }, limits);
     if (problem) throw new GatewayError('INVALID_ARGUMENT', problem);
     // Telegram's configuration says who posts rich messages; "premium" means accounts with Telegram Premium.
     const premium = limits.posting === 'premium' || stats.emoji.length ? await this.accountPremium(plan) : null;

@@ -201,7 +201,11 @@ describe('a rich message with files', () => {
       .toMatch(/File 2 of the message \(as_[0-9a-f]{12}\): The file does not state its width, height\. A file of a rich message takes them from the file: send it with "as":"document", or a file that states them\. A file shown as something else is written as \{"type":"media","media":"as_[0-9a-f]{12}","as":"document"\} in ::: json or in rich\.blocks\./);
     config.push({ key: 'rich_message_max_media', value: new Api.JsonNumber({ value: 1 }) });
     const other = await chart('other.png');
-    expect(await refused(prepare({ kind: 'rich' }, `![x](${file})\n\n![y](${other})`))).toContain('The rich message has 2 photos, videos, audio files and documents; this account\'s limit is 1 (Telegram configuration).');
+    expect(await refused(prepare({ kind: 'rich' }, `![x](${file})\n\n![y](${other})`))).toContain('The rich message has 2 photos, videos, audio files and documents (a file in several places counted once); this account\'s limit is 1 (Telegram configuration).');
+    // One file in two places, once without "as" and once with the presentation it has anyway, is one photo of the message.
+    const twice = await prepare({ rich: { blocks: [{ type: 'media', media: file }, { type: 'media', media: file, as: 'photo' }] } });
+    expect(twice.isError, twice.text).toBe(false);
+    expect(twice.text).toContain('Files: 2, in the order of the message; 1 to upload, as a file that stands in several places is uploaded once.');
     expect(callsOf('upload.SaveFilePart')).toHaveLength(0);
   });
 
@@ -244,7 +248,10 @@ describe('a rich message with files', () => {
     const file = await chart();
     const reply = await prepare({ kind: 'rich' }, `![Before](${file})\n\n::: collage | Again\n![](${file})\n:::`);
     expect(reply.isError, reply.text).toBe(false);
-    expect(reply.text).toContain('Rich message: 3 blocks (list items and table rows counted), nesting 2 deep, 11 characters of text, 1 file;');
+    expect(reply.text).toContain('Rich message: 3 blocks (list items and table rows counted), nesting 2 deep, 11 characters of text, 2 files;');
+    // The preview numbers the files by place, as refusals, a reading and tg_get_media do.
+    expect(reply.text).toContain('Result: 1 rich message with 2 files.');
+    expect(reply.text).toMatch(/Files: 2, in the order of the message; 1 to upload, as a file that stands in several places is uploaded once\. The file is uploaded to Telegram only after confirmation\.\n1\. photo, .*\n2\. the same file as 1\n/);
     const done = await confirm(reply);
     expect(done.structured).toMatchObject({ state: 'verified', differences: [] });
     expect(callsOf('messages.UploadMedia')).toHaveLength(1);
@@ -338,11 +345,11 @@ describe('the files of a rich message a reader asks for', () => {
     gw.tg.on('messages.GetHistory', () => ({ messages: [...posts.values()].reverse(), chats: [channel()], users: [] }));
 
     const read = await agent.call('tg_get_message', { chat: '@fixture_channel', id });
-    expect(read.text).toContain('tg_get_media downloads the files of this rich message; file=N takes the Nth one shown.');
+    expect(read.text).toContain('tg_get_media downloads the files of this rich message; file=N takes the one numbered N.');
     const thumbs = await agent.call('tg_get_media', { chat: '@fixture_channel', id });
     expect(thumbs.isError, thumbs.text).toBe(false);
     expect(thumbs.text).toContain(`Media of message #${id} in @fixture_channel: 2 file(s) of the 3 its rich message shows`);
-    expect(thumbs.text).toMatch(new RegExp(`#${id} file 1 \\| photo \\| thumb \\| 4 B \\| .*${id}-1-thumb\\.jpg\\n#${id} file 2 \\| photo \\| thumb`));
+    expect(thumbs.text).toMatch(new RegExp(`#${id} file 1 \\| photo \\| thumb \\| 4 B \\| .*${id}-\\d+-1-thumb\\.jpg\\n#${id} file 2 \\| photo \\| thumb`));
     expect(thumbs.text).toContain(`#${id} file 3 skipped: no preview available; size=full downloads the file`);
     expect(downloadMedia.mock.calls.map(call => (call[0] as Api.Photo).className)).toEqual(['Photo', 'Photo']);
     // The previews of its photos can come as images in the answer, from the files already saved.
@@ -353,7 +360,7 @@ describe('the files of a rich message a reader asks for', () => {
     const full = await agent.call('tg_get_media', { chat: '@fixture_channel', id, file: 3, size: 'full' });
     expect(full.isError, full.text).toBe(false);
     expect(full.text).toContain(`Media of message #${id} in @fixture_channel: 1 file(s)\n#${id} file 3 | audio | full | 4 B | `);
-    expect(full.text).toMatch(new RegExp(`${id}-3-full\\.mp3`));
+    expect(full.text).toMatch(new RegExp(`${id}-\\d+-3-full\\.mp3`));
     expect(downloadMedia.mock.calls[2]![0]).toBeInstanceOf(Api.Document);
 
     expect(await refused(agent.call('tg_get_media', { chat: '@fixture_channel', id, file: 4 }))).toContain(`Message ${id} shows 3 files: "file" is from 1 to 3.`);

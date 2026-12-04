@@ -571,7 +571,16 @@ describe('rich messages on the wire', () => {
       { t: 'list', ordered: null, start: 1, items: [{ blocks: [{ t: 'paragraph', text: [{ t: 'text', v: 'item' }] }] }] },
       { t: 'quote', blocks: [{ t: 'paragraph', text: [{ t: 'text', v: 'said' }] }], credit: [], collapsed: false },
     ]);
-    expect(renderRich(read.doc, true)).toBe('- item\n\n> said\n\n[photo: a cat]');
+    expect(renderRich(read.doc, true)).toBe('- item\n\n> said\n\n[photo 1: a cat]');
+    // An embedded post holds blocks of its own: its words are shown, and its files are numbered with the others.
+    const post = readRich(new Api.RichMessage({ blocks: [
+      new Api.PageBlockEmbedPost({ url: 'https://example.org/p', webpageId: bigInt(1), authorPhotoId: bigInt(0), author: 'Author', date: 1,
+        blocks: [new Api.PageBlockParagraph({ text: new Api.TextPlain({ text: 'inner words' }) }), new Api.PageBlockPhoto({ photoId: bigInt(2), caption: new Api.PageCaption({ text: new Api.TextEmpty(), credit: new Api.TextEmpty() }) })],
+        caption: new Api.PageCaption({ text: new Api.TextPlain({ text: 'Post caption' }), credit: new Api.TextEmpty() }) }),
+      new Api.PageBlockPhoto({ photoId: bigInt(3), caption: new Api.PageCaption({ text: new Api.TextEmpty(), credit: new Api.TextEmpty() }) }),
+    ], photos: [], documents: [] }))!;
+    expect(renderRich(post.doc, true)).toBe('[embedded post: Post caption]\ninner words\n\n[photo 1]\n\n[photo 2]');
+    expect(richFiles(post.doc.blocks).map(block => block.media)).toEqual(['photo:2', 'photo:3']);
   });
 });
 
@@ -716,7 +725,7 @@ describe('files of a rich message', () => {
     const read = readRich(raw)!;
     expect(read.doc.blocks.slice(0, 5)).toEqual([file('photo:5', words('Chart'), words('Bank (2026)'), { as: 'photo', spoiler: true }), file('document:6', [], [], { as: 'animation' }),
       file('document:7', words('Clip'), [], { as: 'video' }), file('document:8', [], [], { as: 'voice' }), file('document:9', words('Report'), [], { as: 'document' })]);
-    expect(renderRich(read.doc, true)).toBe('[hidden photo: Chart (Bank \\(2026\\))]\n\n[GIF]\n\n[video: Clip]\n\n[voice message]\n\n[file: Report]\n\n::: collage | Both\n[photo]\n:::');
+    expect(renderRich(read.doc, true)).toBe('[hidden photo 1: Chart (Bank \\(2026\\))]\n\n[GIF 2]\n\n[video 3: Clip]\n\n[voice message 4]\n\n[file 5: Report]\n\n::: collage | Both\n[photo 6]\n:::');
     // A video block is a GIF when it plays by itself in a loop, whatever file it holds: a GIF that does not is shown as a video.
     // An audio block without its document is music.
     const bare = readRich(new Api.RichMessage({ blocks: [new Api.PageBlockVideo({ videoId: bigInt(1), autoplay: true, loop: true, caption: caption('') }),
@@ -742,7 +751,7 @@ describe('files of a rich message', () => {
     expect(stats).toMatchObject({ blocks: 2, length: 4, media: 2 });
     expect(richTexts(doc.blocks)).toEqual(['ab', 'cd']);
     const set = { length: 100, blocks: 10, depth: 16, columns: 20, posting: 'premium' };
-    expect(richLimitProblem(stats, { ...set, media: 1 })).toBe('The rich message has 2 photos, videos, audio files and documents; this account\'s limit is 1 (Telegram configuration).');
+    expect(richLimitProblem(stats, { ...set, media: 1 })).toBe('The rich message has 2 photos, videos, audio files and documents (a file in several places counted once); this account\'s limit is 1 (Telegram configuration).');
     expect(richLimitProblem(stats, { ...set, media: 2 })).toBeNull();
     // A message without files is not held to a number of files the configuration does not give.
     expect(richLimitProblem(richStats(richDocument({ markdown: 'x' }).blocks), { ...set, media: null })).toBeNull();
@@ -825,12 +834,12 @@ describe('collages, slideshows and maps of a rich message', () => {
       new Api.PageBlockMap({ geo: new Api.GeoPoint({ lat: 52.520004, long: 13.405006, accessHash: bigInt(1) }), zoom: 15, w: 800, h: 400, caption: caption('Office') })]);
     expect(doc.blocks).toEqual([{ t: 'gallery', layout: 'slideshow', items: [file('photo:5', words('a'), { as: 'photo' })], caption: words('Trip'), credit: [] },
       map({ lat: 52.520004, lon: 13.405006, caption: words('Office') })]);
-    expect(renderRich(doc, true)).toBe('::: slideshow | Trip\n[photo: a]\n:::\n\n::: json\n{"type":"map","lat":52.520004,"lon":13.405006,"zoom":15,"width":800,"height":400,"caption":"Office"}\n:::');
+    expect(renderRich(doc, true)).toBe('::: slideshow | Trip\n[photo 1: a]\n:::\n\n::: json\n{"type":"map","lat":52.520004,"lon":13.405006,"zoom":15,"width":800,"height":400,"caption":"Office"}\n:::');
     // Where a collage ends is plain: a collage of two photos reads otherwise than one of one photo followed by another.
     const photoOf = (id: number) => new Api.PageBlockPhoto({ photoId: bigInt(id), caption: caption() });
     const credited = new Api.PageCaption({ text: new Api.TextPlain({ text: 'C' }), credit: new Api.TextPlain({ text: 'OSM (2026)' }) });
-    expect(renderRich(read([new Api.PageBlockCollage({ items: [photoOf(5), photoOf(6)], caption: credited })]), true)).toBe('::: collage | C (OSM \\(2026\\))\n[photo]\n\n[photo]\n:::');
-    expect(renderRich(read([new Api.PageBlockCollage({ items: [photoOf(5)], caption: caption('C') }), photoOf(6)]), true)).toBe('::: collage | C\n[photo]\n:::\n\n[photo]');
+    expect(renderRich(read([new Api.PageBlockCollage({ items: [photoOf(5), photoOf(6)], caption: credited })]), true)).toBe('::: collage | C (OSM \\(2026\\))\n[photo 1]\n\n[photo 2]\n:::');
+    expect(renderRich(read([new Api.PageBlockCollage({ items: [photoOf(5)], caption: caption('C') }), photoOf(6)]), true)).toBe('::: collage | C\n[photo 1]\n:::\n\n[photo 2]');
     expect(read([new Api.PageBlockMap({ geo: new Api.GeoPointEmpty(), zoom: 1, w: 1, h: 1, caption: caption('Gone') })]).blocks).toEqual([{ t: 'media', what: 'map', caption: words('Gone'), credit: [] }]);
     const approved = (lat: number): RichDoc => ({ v: 1, rtl: false, autolink: true, blocks: [map({ lat, caption: words('Office') })] });
     const delivered = read([new Api.PageBlockMap({ geo: new Api.GeoPoint({ lat: 52.520004, long: 13.405, accessHash: bigInt(1) }), zoom: 15, w: 800, h: 400, caption: caption('Office') })]);

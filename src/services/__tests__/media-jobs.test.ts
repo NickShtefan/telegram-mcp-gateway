@@ -130,7 +130,7 @@ describe('MediaService', () => {
     expect((await media.download('agent', '42', [rich(50)], 'thumb')).skipped).toEqual([{ messageId: 50, reason: 'no media' }]);
 
     const thumbs = await media.download('agent', '42', [rich(50)], 'thumb', undefined, {});
-    expect(thumbs.files.map(f => [f.file, f.kind, basename(f.path)])).toEqual([[1, 'photo', '50-1-thumb.jpg'], [3, 'document', '50-3-thumb.jpg']]);
+    expect(thumbs.files.map(f => [f.file, f.kind, basename(f.path)])).toEqual([[1, 'photo', '50-31-1-thumb.jpg'], [3, 'document', '50-33-3-thumb.jpg']]);
     expect(thumbs.skipped).toEqual([
       { messageId: 50, file: 2, reason: 'no preview available; size=full downloads the file' },
       { messageId: 50, file: 4, reason: 'Telegram did not return this file with the message' },
@@ -141,13 +141,22 @@ describe('MediaService', () => {
     const one = await media.download('agent', '42', [rich(50)], 'full', undefined, { file: 3 });
     expect(one.skipped).toEqual([]);
     expect(one.files).toEqual([expect.objectContaining({ messageId: 50, file: 3, kind: 'document', size: 'full', mime: 'application/pdf', cached: false })]);
-    expect(one.files[0]!.path).toBe(join(dir, 'media', 'agent', 'u42', '50-3-full.pdf'));
+    expect(one.files[0]!.path).toBe(join(dir, 'media', 'agent', 'u42', '50-33-3-full.pdf'));
     expect(downloadMedia).toHaveBeenCalledTimes(3);
     expect(downloadMedia.mock.calls[2]![0]).toBe(pdf);
     // The voice message has no preview, so a model asks for the file itself.
     const spoken = await media.download('agent', '42', [rich(50)], 'full', undefined, { file: 2 });
     expect(spoken.files[0]).toMatchObject({ file: 2, kind: 'voice', mime: 'audio/ogg' });
-    expect(spoken.files[0]!.path.endsWith('50-2-full.ogg')).toBe(true);
+    expect(spoken.files[0]!.path.endsWith('50-32-2-full.ogg')).toBe(true);
+    // Edited, the message holds another file at place 3: the file saved for the earlier one is not taken for it.
+    const other = { ...pdf, id: 34n };
+    const edited = rich(50);
+    edited.richMessage.documents = [voice, other];
+    (edited.richMessage.blocks[3] as { documentId: bigint }).documentId = 34n;
+    const again = await media.download('agent', '42', [edited], 'full', undefined, { file: 3 });
+    expect(again.files).toEqual([expect.objectContaining({ file: 3, cached: false, path: join(dir, 'media', 'agent', 'u42', '50-34-3-full.pdf') })]);
+    expect(downloadMedia.mock.calls.at(-1)![0]).toBe(other);
+    expect((await media.download('agent', '42', [rich(50)], 'full', undefined, { file: 3 })).files[0]).toMatchObject({ cached: true });
   });
 
   it.each(['photo', 'unknown document'])('checks actual full-size bytes for %s before saving', async kind => {

@@ -1668,7 +1668,7 @@ try {
         '::: json', JSON.stringify([{ type: 'media', media: voice, as: 'voice' }, { type: 'media', media: original, as: 'document', caption: 'The original' }]), ':::'].join('\n');
       await richRow('rich_files', 'channel', content, { kind: 'rich' }, ['Heading2', 'Photo', 'Video', 'Video', 'Audio', 'Audio', 'Document'],
         rich => rich.photos?.length === 1 && rich.documents?.length === 5 && rich.blocks[3].autoplay === true && rich.blocks[3].loop === true,
-        ['Files: 6, in the order of the message.', '4. audio, ', '5. voice, ', '6. document, '], [marker, '[photo: A **photo** with a caption (Credit \\(test\\))]', '[video: A video]', '[GIF]', '[audio: Music (Gateway check)]', '[voice message]', '[file: The original]'],
+        ['Files: 6, in the order of the message.', '4. audio, ', '5. voice, ', '6. document, '], [marker, '[photo 1: A **photo** with a caption (Credit \\(test\\))]', '[video 2: A video]', '[GIF 3]', '[audio 4: Music (Gateway check)]', '[voice message 5]', '[file 6: The original]'],
         ['photo', 'video', 'animation', 'audio', 'voice', 'document']);
     } else receipt.rows.push({ row: 'rich_files', skipped: 'ffmpeg with the needed encoder is not available' });
   }
@@ -1687,7 +1687,7 @@ try {
         { type: 'map', lat: 0, lon: 0, zoom: 0, caption: 'zoom 0' }, { type: 'map', lat: 35.6586, lon: 139.7454, zoom: 24, caption: 'zoom 24' }]), ':::'].join('\n');
     await richRow('rich_gallery', 'channel', content, { kind: 'rich' }, ['Heading2', 'Collage', 'Slideshow', ...Array(8).fill('InputPageBlockMap')],
       rich => rich.blocks[1].items.length === 2 && rich.blocks[2].items.length === 2 && rich.blocks[3].geo?.className === 'InputGeoPoint' && rich.blocks[3].w === 640,
-      ['Files: 4, in the order of the message.', '::: collage | Two pictures', '"type":"map"', 'Map 1: Telegram draws a map at least 800 pixels wide and at most 800 high, so it shows this one at 800x400, not 640x320.'], [marker, '::: collage | Two pictures', '[photo: Second]', '::: slideshow | Slides', '[GIF]', '"type":"map"', '"zoom":24'],
+      ['Files: 4, in the order of the message.', '::: collage | Two pictures', '"type":"map"', 'Map 1: Telegram draws a map at least 800 pixels wide and at most 800 high, so it shows this one at 800x400, not 640x320.'], [marker, '::: collage | Two pictures', '[photo 2: Second]', '::: slideshow | Slides', '[GIF 4]', '"type":"map"', '"zoom":24'],
       ['photo', 'photo', 'photo', 'animation']);
   }
   for (const id of richAssets) await assets.abort(userId, id).catch(() => {});

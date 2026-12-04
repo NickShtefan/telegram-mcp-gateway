@@ -213,7 +213,9 @@ export class MediaService {
         ext = /^\.[a-z0-9]{1,8}$/.test(named) ? named : (MIME_EXT[mime] ?? '.bin');
       }
 
-      const path = join(chatDir, `${messageId}-${file === undefined ? '' : `${file}-`}${thumb ? 'thumb' : 'full'}${ext}`);
+      // A file of a rich message is named with the ID of its photo or document too: after an edit, another file can stand at its place.
+      const held = file === undefined ? '' : `${String((source as { id?: unknown } | null)?.id ?? '').replace(/[^0-9]/g, '')}-`;
+      const path = join(chatDir, `${messageId}-${file === undefined ? '' : `${held}${file}-`}${thumb ? 'thumb' : 'full'}${ext}`);
       const found = (bytes: number, cached: boolean): MediaFile => ({ messageId, ...(file === undefined ? {} : { file }), kind: media.kind, size: thumb ? 'thumb' : 'full', path, bytes, mime, cached });
       // Only owned regular files count as cache hits; never follow planted symlinks.
       if ((await this.files.isOwnRegularFile(path)) && lstatSync(path).size > 0) {

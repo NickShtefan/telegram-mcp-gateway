@@ -387,6 +387,7 @@ export class SendPlans {
       ...(plan.verify === 'receipt_only' ? ['no read-back (receipt only)'] : []),
     ];
     const attached = planAttachments(plan);
+    const places = plan.kind === 'rich' ? plan.files ?? [] : [];
     const upload = uploadMinutes(attached.map(file => file.bytes));
     const files = attached.length > 1 ? 'files' : 'file';
     // Markers the text cannot contain: they are chosen after the text was written, and drawn again should the text hold one by chance.
@@ -424,7 +425,7 @@ export class SendPlans {
     // The vCard of a contact is free text that is sent as written: it is shown in full, like a caption.
     const vcard = special?.kind === 'contact' && special.contact.vcard !== '' ? special.contact.vcard : null;
     const result = plan.kind === 'album' ? `1 album of ${messages.length} messages, each with its own ID`
-      : plan.kind === 'rich' ? `1 rich message${attached.length ? ` with ${attached.length} ${files}` : ''}`
+      : plan.kind === 'rich' ? `1 rich message${places.length ? ` with ${places.length} file${places.length > 1 ? 's' : ''}` : ''}`
       : `1 message${plan.kind === 'media' ? ' with 1 attachment' : special ? ` with a ${special.kind === 'poll' && special.poll.quiz ? 'quiz' : special.kind}` : ''}`;
     const queued = plan.kind === 'album' ? `${messages.length} entries in the Telegram schedule queue, published together as one album at that time`
       : '1 entry in the Telegram schedule queue, published at that time';
@@ -455,9 +456,13 @@ export class SendPlans {
         ? { shown: special.poll.solution_entities.length ? renderHtml(special.poll.solution, special.poll.solution_entities) : special.poll.solution, ranges: special.poll.solution_entities.length } : null) : []),
       ...(special && attached.length ? [`The ${files} of the poll ${attached.length > 1 ? 'are' : 'is'} ${uploaded}`] : []),
       ...(plan.kind === 'rich' ? [describeRich(plan.rich)] : []),
-      // A file of a rich message is named in the message by its asset, which each line names too.
-      ...(plan.kind === 'rich' && attached.length ? [`Files: ${attached.length}, in the order of the message. The ${files} ${attached.length > 1 ? 'are' : 'is'} ${uploaded}`,
-        ...attached.map((file, index) => `${index + 1}. ${describeMedia(file)}`)] : []),
+      // A file of a rich message is named in the message by its asset, which each line names too. The files are numbered by place, as
+      // refusals, a reading and tg_get_media number them; a file that stands again is uploaded once.
+      ...(places.length ? [`Files: ${places.length}, in the order of the message${attached.length < places.length ? `; ${attached.length} to upload, as a file that stands in several places is uploaded once` : ''}. `
+        + `The ${files} ${attached.length > 1 ? 'are' : 'is'} ${uploaded}`, ...places.map((file, index, all) => {
+        const first = all.findIndex(other => other.asset === file.asset && other.as === file.as);
+        return `${index + 1}. ${first < index ? `the same file as ${first + 1}` : describeMedia(file)}`;
+      })] : []),
       `Options: ${options.length ? options.join('; ') : 'none'}.`,
       ...notes.map(note => `Note: ${note}`),
       ...(quote ? [`Quote: ${[...quote.text].length} of the ${quoted!.total} characters of message ${plan.reply_to}, from character ${quoted!.from}, ${

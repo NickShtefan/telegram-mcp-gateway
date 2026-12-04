@@ -662,7 +662,7 @@ const tgGetMessage = defineTool({
     if (wantContext) hints.push(`The requested message is #${where.messageId}; the rest is context, oldest first.`);
     if (target.groupedId !== null) hints.push('This message is part of an album: tg_get_media with album=true downloads all its photos.');
     if (target.hasComments && target.replies) hints.push(`${target.replies} comments: read them with tg_get_comments.`);
-    if (target.rich?.media) hints.push('tg_get_media downloads the files of this rich message; file=N takes the Nth one shown.');
+    if (target.rich?.media) hints.push('tg_get_media downloads the files of this rich message; file=N takes the one numbered N.');
     if (target.rich?.part) hints.push(`Telegram returned only the start of this rich message${page.wholeRichError ? `; reading it whole failed: ${page.wholeRichError}` : ''}.`);
 
     return {
@@ -884,7 +884,7 @@ const tgGetMedia = defineTool({
     chat: z.string().optional().describe('Chat, when "link" is not given.'),
     id: z.number().int().positive().max(2_147_483_647).optional().describe('Message id, when "link" is not given.'),
     album: z.boolean().optional().describe('Every item of the album of the message. Default true.'),
-    file: z.number().int().positive().max(999).optional().describe('Only the Nth file of a rich message, in reading order.'),
+    file: z.number().int().positive().max(999).optional().describe('Only file N of a rich message, as a reading numbers it.'),
     size: z.enum(['thumb', 'full']).optional().describe('thumb (default) or full.'),
     inline: z.boolean().optional().describe('Also return up to 4 thumb previews as images.'),
     account: accountArg,
