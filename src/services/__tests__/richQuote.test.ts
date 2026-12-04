@@ -261,6 +261,17 @@ describe('a quote of a rich message', () => {
     expect(locateRichQuote(apart, 7, '**b**', undefined).quote.offset).toBe(2);
     const formulas = rich(paragraph(concat(new Api.TextMath({ source: 'x' }), plain(' '), new Api.TextMath({ source: 'y' }))));
     expect(locateRichQuote(formulas, 7, '$y$', undefined).quote.offset).toBe(2);
+    // Bold over a line break is shown as one; the next text shows its own.
+    const lines = rich(paragraph(bold('x\nsync')), paragraph(bold('x ')), paragraph(bold('sync')), paragraph(concat(plain('y '), bold('sync'))));
+    expect(renderRich(readRich(lines)!.doc, true)).toContain('**x\nsync**');
+    expect(failure(() => locateRichQuote(lines, 7, '**sync**', undefined))).toContain('The quote stands 2 times in message 7.');
+    expect(locateRichQuote(lines, 7, '**sync**', 1).quote.offset).toBe('x\nsync\nx \n'.length);
+    // Bold that ends with the space after the words ends there; custom emoji side by side are each shown whole.
+    const spaced = rich(paragraph(concat(bold('sync '), plain('now'))), paragraph(bold('sync now')));
+    expect(locateRichQuote(spaced, 7, '**sync**', undefined).quote.offset).toBe(0);
+    const emoji = () => new Api.TextCustomEmoji({ documentId: bigInt(1), alt: '😀' });
+    const smiles = rich(paragraph(concat(emoji(), emoji())), paragraph(concat(plain('x '), emoji())));
+    expect(failure(() => locateRichQuote(smiles, 7, '![😀](tg://emoji?id=1)', undefined))).toContain('The quote stands 3 times in message 7.');
     // Without a place shown exactly so, the places with at least the formatting stated are counted.
     expect(locateRichQuote(faster, 7, '**sync** today', undefined).quote.offset).toBe('Faster '.length);
     // An item in a quote block is shown as "> - Install", which holds "- Install" as well.
@@ -342,6 +353,9 @@ describe('a quote of a rich message', () => {
     const lines = rich(new Api.PageBlockBlockquote({ text: plain('line one\nline two'), caption: new Api.TextEmpty() }), paragraph(plain('line two')));
     expect(renderRich(readRich(lines)!.doc, true)).toBe('> line one\n> line two\n\nline two');
     expect(locateRichQuote(lines, 7, '> line two', undefined).quote.offset).toBe('line one\n'.length);
+    // Lines of a quote block copied together stand where its lines start so, not in an item that goes on a line.
+    const quoted = rich(new Api.PageBlockList({ items: [new Api.PageListItemText({ text: plain('line zero\nline one\nline two') })] }), new Api.PageBlockBlockquote({ text: plain('line one\nline two'), caption: new Api.TextEmpty() }));
+    expect(locateRichQuote(quoted, 7, '> line one\n> line two', undefined).quote.offset).toBe('line zero\nline one\nline two\n'.length);
     // A reading shows a credit on the ::: line before the words; copied so without that line, the words are told where it stands.
     const credited = rich(new Api.PageBlockBlockquote({ text: plain('Wise words'), caption: plain('Ann') }));
     expect(failure(() => locateRichQuote(credited, 7, 'Ann\n\nWise words', undefined))).toBe('INVALID_ARGUMENT: The quote is not a part of the texts of message 7. '

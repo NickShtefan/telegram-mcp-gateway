@@ -225,7 +225,7 @@ function flattened(runs: Run[]): View {
         view.text.push(visible ? run.text : -1);
         const first = visible && run.text >= 0 && run.text !== last;
         view.first.push(first);
-        view.line.push(first || (visible && run.text >= 0 && broken));
+        view.line.push(first || (visible && broken));
         if (visible) { last = run.text; broken = false; }
         view.start.push(unit + Math.min(index, character.length - 1));
         view.end.push(unit + character.length);
@@ -240,8 +240,7 @@ function flattened(runs: Run[]): View {
 function trimmedView(view: View): View {
   const from = view.clean.length - view.clean.trimStart().length;
   const to = view.clean.trimEnd().length;
-  return { clean: view.clean.slice(from, to), start: view.start.slice(from, to), end: view.end.slice(from, to), style: view.style.slice(from, to),
-    around: view.around.slice(from, to), text: view.text.slice(from, to), first: view.first.slice(from, to), line: view.line.slice(from, to) };
+  return Object.fromEntries(Object.entries(view).map(([key, value]) => [key, (value as string | unknown[]).slice(from, to)])) as unknown as View;
 }
 
 /** A text of blocks: where it stands, such as an item of a numbered list or a cell of a table, and its words. */
@@ -512,14 +511,15 @@ export function locateRichQuote(rich: unknown, id: number, wanted: string, occur
     const own = ownAt(place + index);
     return shape === 'paragraph' || own === shape || own?.endsWith(`/${shape}`) === true;
   }) && (sameAt(place) || runs.every(run => holds(place, run)));
-  // A style the copy opens at its first character or closes at its last that goes on in the message past it, on the same line, over
-  // whitespace that carries it as well: the reading shows its markers elsewhere. A formula and a custom emoji go on in nothing.
+  // A style the copy opens at its first character or closes at its last that goes on in the message past it, in the same text, over
+  // whitespace that carries it as well: the reading shows its markers elsewhere, also over a line break. A formula and a custom emoji
+  // go on in nothing.
   const aroundStyles = read ? coded(view.around) : new Int32Array(0);
   const shares = (index: number, code: number): boolean => [...setOf(aroundStyles[index]!)].some(style => style !== 'math' && !style.startsWith('emoji ') && setOf(code).has(style));
   const goesOn = (edge: number, step: -1 | 1, code: number): boolean => {
     const next = view.clean[edge] === ' ' ? edge + step : edge;
-    // Past a line start the formatting is shown again.
-    const starting = view.line[step === 1 ? next : edge + 1];
+    // Another text shows its formatting again.
+    const starting = view.first[step === 1 ? next : edge + 1];
     return next >= 0 && next < view.clean.length && !starting && shares(edge, code) && shares(next, code);
   };
   /** A place where the reading shows what the copy shows: the same formatting with markers at the same characters, and texts and lines starting at the same characters. */
@@ -548,7 +548,7 @@ export function locateRichQuote(rich: unknown, id: number, wanted: string, occur
     // the words of a credit.
     const words = (value: string): string => sanitizeText(value).replace(/\s+/g, ' ').trim();
     const credits = (shown ?? []).filter(item => item.shape.endsWith(' credit')).map(item => words(plainText(item.text)));
-    const credited = credits.some(credit => [part, read?.clean ?? ''].some(value => value.includes(credit))) ? ' A credit that a ::: line shows before the words of a quote stands after them in the message.' : '';
+    const credited = credits.some(credit => part.includes(credit)) ? ' A credit that a ::: line shows before the words of a quote stands after them in the message.' : '';
     // The reading shows a rich message in Markdown, whose markers are no part of its texts.
     invalid(`The quote is not a part of the texts of message ${id}. ${otherCase ? 'It differs from the text in upper and lower case.'
       : near.length > 0 ? 'Its words stand there, but tg_get_message shows them with other formatting or in another block: quote the words alone, without Markdown.'
