@@ -1742,29 +1742,43 @@ try {
   }
   for (const id of richAssets) await assets.abort(userId, id).catch(() => {});
 
-  // Replies of the test account that quote the rich posts of this run. A quote of a rich message is one piece of each text it covers,
+  // Replies of the Premium account that quote the rich posts of this run. A quote of a rich message is one piece of each text it covers,
   // with the formatting a quote keeps, placed in the texts of the message joined by line breaks; texts without words count for nothing.
   // The harness writes the pieces and the joined texts it expects itself, requires the request to carry exactly those, and reads the
   // delivered reply: what Telegram stored is recorded, and the gateway has to verify it.
   if (section('rich', 'rich_quote')) {
-    speaker = accountId;
     const p = text => new Api.TextPlain({ text });
     const richQuoteIs = (reply, target, pieces, place) => reply?.className === 'InputReplyToMessage' && reply.replyToMsgId === target && reply.quoteText === undefined
       && reply.quoteEntities === undefined && reply.quoteOffset === place && firstDifference(pieces, reply.quoteRich ?? null, 'quote') === null
       && [reply.topMsgId, reply.replyToPeerId, reply.monoforumPeerId, reply.todoItemId, reply.pollOption].every(value => value === undefined);
     const richQuoting = async (row, target, joined, quote, pieces, at = quote) => {
+      receipt.stage = row;
       const place = joined.indexOf(at);
       if (place < 0) { failures.push(row + ': the harness does not find ' + JSON.stringify(at) + ' in its own texts of the post.'); return; }
+      await room(premiumId);
       const content = tag + ' ' + row.replace(/_/g, ' ');
-      const sent = await publish(row, content, { reply_to: target, quote, silent: true }, content, 'messages.SendMessage', r => richQuoteIs(r.replyTo, target, pieces, place));
-      const header = sent.result.message_id ? (await postsOf([sent.result.message_id]))[0]?.replyTo : null;
-      Object.assign(sent.result, { place, stored_quote: header?.quote === true, stored_text: header?.quoteText ?? null, stored_offset: header?.quoteOffset ?? null,
+      const prepared = await ok('tg_send', { op: 'prepare', account: premiumId, chat: channel.handle, content, request_json: JSON.stringify({ reply_to: target, quote, silent: true }) });
+      check(prepared.data.operation === 'prepare' && prepared.data.kind === 'text' && prepared.data.approval_id, row + ': the preparation lacks the contract markers or its approval.');
+      check(prepared.text.includes('To: ' + channel.handle + ' (channel, ID ' + channel.id + ')') && prepared.text.includes('Telegram ID ' + premium.tgUserId), row + ': the preview names another destination or sender.');
+      console.log(JSON.stringify({ row, intent: prepared.data.intent_id, digest: prepared.data.digest, preview_bytes: Buffer.byteLength(prepared.text), authorization: consent.policy }));
+      save(journalPath, { sha, marker, row, intent_id: prepared.data.intent_id });
+      permit('messages.SendMessage', r => r.message === content && r.silent === true && r.scheduleDate === undefined && r.sendAs === undefined && channelOf(r.peer) === channel.id.slice(1)
+        && richQuoteIs(r.replyTo, target, pieces, place));
+      const done = await call('tg_confirm', { approval_id: prepared.data.approval_id });
+      permitted = null;
+      unlinkSync(journalPath);
+      const id = done.data.message_id ?? null;
+      const result = { row, state: done.data.state ?? 'error', message_id: id, link: done.data.link ?? null, differences: done.data.differences ?? null, place,
+        ...(done.error ? { error: done.text.replace(/\s+/g, ' ').slice(0, 400) } : {}) };
+      receipt.rows.push(result);
+      const header = id === null ? null : (await richAt('channel', id)).message?.replyTo ?? null;
+      Object.assign(result, { stored_quote: header?.quote === true, stored_text: header?.quoteText ?? null, stored_entities: shape(header?.quoteEntities), stored_offset: header?.quoteOffset ?? null,
         stored_differs: header ? firstDifference(pieces, header.quoteRich ?? null, 'quote') : 'unread' });
       save(receiptPath, receipt);
-      expect(sent.result.state === 'verified' && sent.result.differences?.length === 0, row + ' was not verified: ' + JSON.stringify(sent.result));
-      expect(sent.prepared.text.includes('reply to message ' + target + ' with a quote of it') && sent.prepared.text.includes(' of the rich message in its Markdown')
-        && sent.prepared.text.includes(' quote ---\n'), row + ': the preview does not show the quote of the rich message.');
-      expect(header?.quote === true && (header.quoteOffset ?? 0) === place, row + ': the delivered reply does not carry the approved quote at its place: ' + JSON.stringify(sent.result));
+      expect(result.state === 'verified' && result.differences?.length === 0, row + ' was not verified: ' + JSON.stringify(result));
+      expect(prepared.text.includes('reply to message ' + target + ' with a quote of it') && prepared.text.includes(' of the rich message in its Markdown')
+        && prepared.text.includes(' quote ---\n'), row + ': the preview does not show the quote of the rich message.');
+      expect(header?.quote === true && (header.quoteOffset ?? 0) === place, row + ': the delivered reply does not carry the approved quote at its place: ' + JSON.stringify(result));
     };
     if (full?.message_id) {
       const intro = 'Intro with bold, italic, underline, strike, spoiler, code, marked, H2O, x2, E=mc^2 and the notes.\nSecond line, ' + channel.handle + ' and #release, mail us, call.';
@@ -1793,7 +1807,6 @@ try {
         ...Array.from({ length: 200 }, (_, index) => 'item ' + (index + 1))].join('\n');
       await richQuoting('rich_quote_long', longPost.message_id, joined, 'item 199 item 200', ['item 199', 'item 200'].map(p), 'item 199\nitem 200');
     }
-    speaker = premiumId;
   }
 
   // Reading: the history names a rich post with its title and size; a forward of it is refused before anything is approved.
