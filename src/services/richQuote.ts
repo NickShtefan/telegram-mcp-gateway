@@ -239,7 +239,7 @@ function trimmedView(view: View): View {
 }
 
 /** A text of blocks: where it stands, such as an item of a numbered list or a cell of a table, and its words. */
-interface Placed { shape: string; text: Inline[]; code: boolean }
+interface Placed { shape: string; text: Inline[] }
 
 /**
  * The texts of blocks in the order a quote counts them, each with where it stands: the same walk for a message as a reading shows it
@@ -247,13 +247,14 @@ interface Placed { shape: string; text: Inline[]; code: boolean }
  */
 function placedTexts(blocks: Block[]): Placed[] {
   const out: Placed[] = [];
-  const text = (shape: string, inline: Inline[]): void => { out.push({ shape, text: inline, code: false }); };
+  const text = (shape: string, inline: Inline[]): void => { out.push({ shape, text: inline }); };
   const walk = (list: Block[], at: string): void => { for (const block of list) one(block, at); };
   const one = (block: Block, at: string): void => {
     switch (block.t) {
       case 'heading': text(`${at}h${block.level}`, block.text); return;
       case 'paragraph': case 'footer': text(at + block.t, block.text); return;
-      case 'code': out.push({ shape: `${at}code`, text: [{ t: 'text', v: block.text }], code: true }); return;
+      // A code block shows its characters as they are: where it stands tells it from other words.
+      case 'code': text(`${at}code`, [{ t: 'text', v: block.text }]); return;
       case 'math': text(`${at}math`, [{ t: 'math', src: block.src }]); return;
       case 'list':
         block.items.forEach((item, index) => {
@@ -310,8 +311,7 @@ function styledRuns(text: Inline[], styles: string[], index: number, out: Run[])
 
 /** Texts as runs of words, a line break between them. */
 function textRuns(texts: Placed[]): Run[] {
-  return texts.flatMap((item, index) => [...(index > 0 ? [{ v: '\n', style: '', text: -1 }] : []),
-    ...(item.code ? [{ v: plainText(item.text), style: 'code block', text: index }] : styledRuns(item.text, [], index, []))]);
+  return texts.flatMap((item, index) => [...(index > 0 ? [{ v: '\n', style: '', text: -1 }] : []), ...styledRuns(item.text, [], index, [])]);
 }
 
 /** A text without words is no place of a quote. */

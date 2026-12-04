@@ -45,6 +45,9 @@ describe('a quote of a rich message', () => {
       + 'italic, underline, strikethrough, spoilers, subscript, superscript, dates, custom emoji and formulas.']);
     // A part of a style keeps the style.
     expect(locateRichQuote(message, 7, 'ync', undefined).quote.pieces).toEqual([[{ t: 'b', c: [{ t: 'text', v: 'ync' }] }]]);
+    // A link beside the quoted words, outside them, gives no note; a style that starts where the quote ends is no part of it.
+    expect(locateRichQuote(message, 7, 'Faster sync', undefined)).toMatchObject({ notes: [], quote: { pieces: [[{ t: 'text', v: 'Faster ' }, { t: 'b', c: [{ t: 'text', v: 'sync' }] }]] } });
+    expect(locateRichQuote(rich(paragraph(concat(plain('Faster'), new Api.TextBold({ text: plain(' sync') })))), 7, 'Faster', undefined).quote.pieces).toEqual([[{ t: 'text', v: 'Faster' }]]);
   });
 
   it('runs across texts: the first and the last in part, those between whole, whatever whitespace stands between them', () => {
@@ -188,6 +191,16 @@ describe('a quote of a rich message', () => {
     const elsewhere = 'Its words stand there, but tg_get_message shows them with other formatting or in another block: quote the words alone, without Markdown.';
     for (const copy of ['8. Install', '- [x] Ship it', '## Configure', '> Configure']) expect(failure(() => locateRichQuote(steps, 7, copy, undefined))).toContain(elsewhere);
     expect(locateRichQuote(steps, 7, '- [ ] Ship it', undefined).quote.text).toBe('Ship it');
+    // A heading of another level, and a text the Markdown places that starts amid a text of the message, stand nowhere.
+    const headed = rich(new Api.PageBlockHeading2({ text: plain('Configure') }), new Api.PageBlockHeading2({ text: plain('Install and configure') }));
+    expect(locateRichQuote(headed, 7, '## Configure', undefined).quote.offset).toBe(0);
+    expect(failure(() => locateRichQuote(headed, 7, '# Configure', undefined))).toContain(elsewhere);
+    expect(failure(() => locateRichQuote(headed, 7, '## configure', undefined))).toContain(elsewhere);
+    // A formula stated stands only where the message holds one.
+    expect(failure(() => locateRichQuote(rich(paragraph(plain('E=mc^2 holds'))), 7, '$E=mc^2$', undefined))).toContain(elsewhere);
+    // A code block copied with its fences: its own whitespace is no part of the quoted words.
+    expect(at(locateRichQuote(rich(paragraph(plain('x')), new Api.PageBlockPreformatted({ text: plain('  indented'), language: '' })), 7, '```\n  indented\n```', undefined)))
+      .toEqual({ text: 'indented', offset: 4, pieces: [[{ t: 'text', v: 'indented' }]] });
     // A link to another place, and bold where the words are plain, are other formatting.
     const linked = rich(paragraph(concat(new Api.TextUrl({ text: plain('docs'), url: 'https://b.example', webpageId: bigInt.zero }), plain(' sync now'))));
     expect(failure(() => locateRichQuote(linked, 7, '[docs](https://a.example)', undefined))).toContain(elsewhere);
@@ -228,6 +241,9 @@ describe('a quote of a rich message', () => {
   it('reads no Markdown in a message whose texts a reading shows another way', () => {
     const dated = rich(new Api.PageBlockAuthorDate({ author: plain('Ann'), publishedDate: 0 }), paragraph(new Api.TextBold({ text: plain('sync') })));
     expect(failure(() => locateRichQuote(dated, 7, '**sync**', undefined))).toContain('Quote its words without the Markdown tg_get_message shows them in');
+    // Also when that text comes last, after the texts both walk the same way.
+    const signed = rich(paragraph(new Api.TextBold({ text: plain('sync') })), new Api.PageBlockAuthorDate({ author: plain('Ann'), publishedDate: 0 }));
+    expect(failure(() => locateRichQuote(signed, 7, '**sync**', undefined))).toContain('Quote its words without the Markdown tg_get_message shows them in');
     expect(locateRichQuote(dated, 7, 'Ann sync', undefined).quote.pieces).toEqual([[{ t: 'text', v: 'Ann' }], [{ t: 'b', c: [{ t: 'text', v: 'sync' }] }]]);
   });
 
@@ -260,6 +276,9 @@ describe('a quote of a rich message', () => {
     expect(readQuotePieces(header({}).quoteRich)).toEqual(pieces);
     // Texts Telegram returns split are compared as one.
     expect(readQuotePieces([concat(plain('Fast'), plain('er'))])).toEqual([[{ t: 'text', v: 'Faster' }]]);
+    // A style around nothing shows nothing.
+    expect(readQuotePieces([concat(plain('Fast'), new Api.TextBold({ text: new Api.TextEmpty() }), plain('er')), new Api.TextItalic({ text: new Api.TextBold({ text: new Api.TextEmpty() }) })]))
+      .toEqual([[{ t: 'text', v: 'Faster' }], []]);
     expect(quoteDifferences(located.quote, header({ quoteOffset: 9 }), [])).toEqual(['quote_offset']);
     expect(quoteDifferences(located.quote, header({ quoteRich: [plain('notes'), plain('Faster sync')] }), [])).toEqual(['quote_formatting']);
     expect(quoteDifferences(located.quote, header({ quoteRich: [plain('notes')] }), [])).toEqual(['quote']);
