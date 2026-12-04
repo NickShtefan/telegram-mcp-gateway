@@ -167,6 +167,13 @@ describe('rich HTML', () => {
     // A space that shows nothing does not keep a line break inside: the break still moves out.
     same('<p>x<b><br>a</b> c <i> <br>d</i></p>', 'x\n**a** c\n*d*');
     same('<ul><li><b>Size: </b>smaller</li></ul>', '- **Size:** smaller');
+    // So does a no-break or other Unicode space, kept as written.
+    same('<p><b>Note:&nbsp;</b>text <i>x&#x2003;</i>y</p>', '**Note:**\u00a0text *x*\u2003y');
+    // A <br> at the start or end of a block's text shows nothing, as at the end of a block in a browser.
+    same('<p>Line one<br>\nLine two<br>\n</p><blockquote>Quote<br><cite>Ann</cite></blockquote><ul><li>a<br></li></ul><h2><br>Title</h2><p>a</p><br>text',
+      'Line one\nLine two\n\n::: quote | Ann\nQuote\n:::\n\n- a\n\n## Title\n\na\n\ntext');
+    // The glyph of a custom emoji is an attribute: the spaces around it are not words of the message.
+    same('<p>a<img src="tg://emoji?id=1" alt=" x ">b</p>', 'a![x](tg://emoji?id=1)b');
     same('<p>\n <tg-emoji emoji-id="123">\n 👍\n </tg-emoji>\n Great\n</p>', '![👍](tg://emoji?id=123) Great');
     same('<p>Starts <tg-time unix="1790000000" format="t"> noon </tg-time> sharp</p>', 'Starts ![noon](tg://time?unix=1790000000&format=t) sharp');
     // Code keeps its spaces.
@@ -210,7 +217,7 @@ describe('rich HTML', () => {
     expect(problem('<p>\n<a href="https://x.org/&foo;">y</a></p>')).toContain('line 2, column 24: Unknown reference &foo;.');
     // Names of the properties every object has are not references, nor tags.
     expect(problem('<p>a &constructor; b</p>')).toContain('Unknown reference &constructor;.');
-    expect(problem('<constructor>x</constructor>')).toContain('Unsupported tag <constructor>. Rich HTML takes');
+    expect(problem('<constructor>x</constructor>')).toContain('Unsupported tag <constructor>. A literal "<" is written as &lt;; the tags of rich HTML are');
   });
 
   it('makes anchors of empty anchors between blocks, and keeps an anchor with words in its text', () => {
@@ -241,13 +248,17 @@ describe('rich HTML', () => {
     expect(problem('<p/>')).toContain('<p/> does not close itself: write <p>...</p>.');
     expect(problem('<!-- note --><p>x</p>')).toContain('Comments (<!-- -->) are not part of a message.');
     expect(problem('<!DOCTYPE html><p>x</p>')).toContain('Declarations such as <!DOCTYPE>');
-    expect(problem('<div>x</div>')).toContain('Unsupported tag <div>. Rich HTML takes p, h1-h6,');
+    expect(problem('<div>x</div>')).toContain('Unsupported tag <div>. A literal "<" is written as &lt;; the tags of rich HTML are p, h1-h6,');
     expect(problem('<p onclick="x">y</p>')).toContain('<p> takes no attributes, not "onclick".');
     expect(problem('<a href="https://example.org" href="https://example.org">y</a>')).toContain('<a> names "href" twice.');
     expect(problem('<td colspan=2 =>x</td>')).toContain('The attributes of <td> are malformed');
     expect(problem('<p><a href="x>y</a></p>')).toBe('Markup error at line 1, column 4: This tag does not end: close the quotes of its attributes and end it with ">". A literal "<" is written as &lt;.');
-    // What the preview cannot show exactly is refused where its block starts.
-    expect(problem('<p>x</p>\n<p>a <sub>b<br>c</sub></p>')).toBe('Markup error at line 2, column 1: The preview cannot show this block exactly as it would be sent, so it is not prepared. Write it in other words.');
+    // What the preview cannot show exactly, and no rule below names, is refused where its block starts.
+    expect(problem('<p>x</p>\n<details><summary><code>`></code>a</summary><p>b</p></details>')).toBe('Markup error at line 2, column 1: The preview, written in rich Markdown, cannot show '
+      + 'this block exactly as it would be sent, so it is not prepared. Most often two styles, or a style and a sign, touch so that their marks run together: put a space between them, '
+      + 'or write it in other words.');
+    // Loose text is named where its words start, not at the layout before them.
+    expect(problem('<p>x</p>\n\n   word <u>a</u>b')).toContain('line 3, column 9: <u> stands inside a word');
   });
 
   it('refuses what Telegram rich HTML has and this build does not write, saying what to write', () => {
@@ -306,23 +317,39 @@ describe('rich HTML', () => {
     expect(problem('<h1> <b> </b> </h1>')).toContain('<h1> holds no words.');
     expect(problem('<p></p>')).toContain('<p> holds no words.');
     expect(problem('<b> </b><br>')).toContain('These tags hold no words, and a paragraph needs some.');
-    expect(problem('<pre><b>x</b></pre>')).toContain('<pre> holds code as text, without tags such as <b>.');
+    expect(problem('<pre><b>x</b></pre>')).toContain('<pre> holds code as text, without tags such as <b>: a literal "<" is written as &lt;.');
     expect(problem('<pre><code class="lang-ts">x</code></pre>')).toContain('The class of <code> in <pre> is language-x');
     expect(problem('<pre language="py">x</pre>')).toContain('<pre> takes no attributes, not "language".');
-    expect(problem('<p><code>a<b>b</b></code></p>')).toContain('<code> holds plain text: put <b> around the <code>, not inside it.');
-    expect(problem('<p><code><a href="https://example.org">x</a></code></p>')).toContain('<code> holds plain text: put <a> around the <code>, not inside it.');
+    expect(problem('<p><code>a<b>b</b></code></p>')).toContain('<code> holds plain text: a literal "<" in it is written &lt;, and <b> goes around the <code>, not inside it.');
+    expect(problem('<p><code><a href="https://example.org">x</a></code></p>')).toContain('and <a> goes around the <code>, not inside it.');
+    // Code inside code is code once, as a style inside the same style.
+    same('<p><code><code>x</code></code></p>', '`x`');
+    // An unknown tag in code is most likely a "<" of the code.
+    expect(problem('<pre><code class="language-java">List<String> xs</code></pre>')).toBe('Markup error at line 1, column 38: In code a literal "<" is written as &lt;: here <String> reads as a tag.');
+    expect(problem('<p><code>Map<K, V></code></p>')).toContain('In code a literal "<" is written as &lt;: here <K> reads as a tag.');
+    expect(problem('<p>Map<K, V></p>')).toContain('Unsupported tag <k>. A literal "<" is written as &lt;;');
     same('<p><code>a<br>b</code> <a href="https://example.org"><code>x</code></a></p>', '`a\nb` [`x`](https://example.org)');
     same('<p><tg-math> a^2 </tg-math> <tg-math>a\\$b</tg-math></p>', '$a^2$ $a\\$b$');
     expect(problem('<p><tg-math>a$b</tg-math></p>')).toContain('A formula inside a text writes a dollar sign as \\$, as LaTeX does');
     expect(problem('<p><code class="language-ts">x</code></p>')).toContain('class="language-..." belongs to a <code> directly inside <pre>.');
     expect(problem('<tg-math-block> </tg-math-block>')).toContain('<tg-math-block> is empty');
     expect(problem('<p><tg-math></tg-math></p>')).toContain('<tg-math> is empty');
-    expect(problem('<p><tg-math>a<b>b</b></tg-math></p>')).toContain('<tg-math> holds the source of a formula as text, without tags such as <b>.');
+    expect(problem('<p><tg-math>a<b>b</b></tg-math></p>')).toContain('<tg-math> holds the source of a formula as text, without tags such as <b>: a literal "<" is written as &lt;.');
   });
 
   it('checks inline tags', () => {
     expect(problem('<p><span>x</span></p>')).toContain('<span> is taken only as <span class="tg-spoiler">.');
     expect(problem('<p><a>x</a></p>')).toContain('<a> needs href, or name for an anchor.');
+    expect(problem('<p>x</p><a></a>')).toBe('Markup error at line 1, column 9: <a> needs href, or name for an anchor.');
+    // A link, a date and a custom emoji need words inside, as their Markdown needs a label.
+    expect(problem('<p>Visit <a href="https://x.org"></a> now</p>')).toBe('Markup error at line 1, column 10: A link needs words inside <a>: they are what people tap.');
+    expect(problem('<p><a href="https://x.org"> &nbsp;</a></p>')).toContain('A link needs words inside <a>');
+    expect(problem('<p>at <tg-time unix="1700000000"> </tg-time> ok</p>')).toBe('Markup error at line 1, column 7: <tg-time> needs words inside, shown where the date cannot be: '
+      + '<tg-time unix="..." format="w">Friday</tg-time>.');
+    expect(problem('<p><tg-emoji emoji-id="5"><b> </b></tg-emoji></p>')).toBe('Markup error at line 1, column 4: A custom emoji needs its fallback glyph inside: <tg-emoji emoji-id="...">🙂</tg-emoji>.');
+    expect(problem('<p><img src="tg://emoji?id=5" alt="&nbsp;"></p>')).toContain('A custom emoji needs its fallback glyph as alt');
+    // An emoji ID that is not a number is named as such, wherever the emoji stands.
+    for (const id of ['0', 'abc']) expect(problem(`<p>x</p><img src="tg://emoji?id=${id}" alt="x">`)).toBe('Markup error at line 1, column 9: The ID of a custom emoji is its decimal number: <img src="tg://emoji?id=5368324170671202286" alt="🙂">.');
     expect(problem('<p><a href="#x" name="y">x</a></p>')).toContain('An <a> is a link (href) or an anchor (name), not both.');
     expect(problem('<p><a name="a b">x</a></p>')).toContain('The name of an anchor is 1 to 64 letters');
     expect(problem('<p><a href="javascript:alert(1)">x</a></p>')).toContain('A link needs an absolute http, https or tg URL');
@@ -334,6 +361,36 @@ describe('rich HTML', () => {
     expect(problem('<p><img src="tg://emoji?id=5" alt="🙂" tg-spoiler></p>')).toContain('tg-spoiler hides a file');
     expect(problem('<p><tg-time unix="soon">x</tg-time></p>')).toContain('<tg-time> needs unix, a date in Unix seconds.');
     expect(problem('<p><tg-time unix="5" format="rr">x</tg-time></p>')).toContain('date format accepts each of r, w, d, D, t, T once.');
+  });
+
+  it('refuses what rich Markdown, in which the preview is written, cannot say, with what to write instead', () => {
+    // Italic, underline and a highlight do not touch a letter or digit outside them; bold, strikethrough, code, spoilers, sub and sup may.
+    expect(problem('<p>a<i>b</i>c</p>')).toBe('Markup error at line 1, column 5: <i> stands inside a word here, beside "a": the preview, written in rich Markdown, cannot show italic, '
+      + 'underline or a highlight within a word. Put a space between, or take the whole word into the <i>.');
+    expect(problem('<p>Привет<em>мир</em></p>')).toContain('column 10: <em> stands inside a word here, beside "т"');
+    expect(problem('<p><b>a<u>b</u>c</b></p>')).toContain('column 8: <u> stands inside a word here, beside "a"');
+    expect(problem('<p><ins>a</ins>1</p>')).toContain('<ins> stands inside a word here, beside "1"');
+    expect(problem('<p><mark>e</mark>s</p>')).toContain('<mark> stands inside a word here, beside "s"');
+    expect(problem('<p>x<mark>e</mark></p>')).toContain('<mark> stands inside a word here, beside "x"');
+    expect(problem('<p><i>a_b</i>c</p>')).toContain('<i> stands inside a word here, beside "c"');
+    same('<p>x<b>y</b>z <s>a</s>1 <code>c</code>d <tg-spoiler>e</tg-spoiler>f H<sub>2</sub>O x<sup>2</sup> <i>a</i>, <b>a</b><i>b</i></p>', 'x**y**z ~~a~~1 `c`d ||e||f H~2~O x^2^ *a*, **a**_b_');
+    // A subscript holds one line, and code or a formula in it holds no spaces.
+    expect(problem('<p><sub>a<br>b</sub></p>')).toBe('Markup error at line 1, column 4: <sub> holds one line: close it before the <br>.');
+    same('<p><sub>a<br></sub>b</p>', '~a~\nb');
+    expect(problem('<p>x<sub><code>a b</code></sub></p>')).toBe('Markup error at line 1, column 10: Code inside <sub> holds no spaces, which the preview cannot show there: write it without them, or outside the <sub>.');
+    expect(problem('<p><sup><tg-math>a b</tg-math></sup></p>')).toContain('column 9: A formula inside <sup> holds no spaces, which the preview cannot show there: write it without them, or outside the <sup>.');
+    same('<p>x<sup><tg-math>n+1</tg-math></sup> y<sub><code>i</code></sub></p>', 'x^$n+1$^ y~`i`~');
+    // Marks that would run together: ~ of a subscript with ~~ of a strikethrough or a "~", ^ of a superscript after a "^".
+    for (const [source, column] of [['<s>a</s><sub>b</sub>', 12], ['<sub>a</sub><s>b</s>', 4], ['<s><sub>a</sub>b</s>', 7], ['<s>b<sub>a</sub></s>', 8], ['<sub><s>a</s></sub>', 4], ['<sub>x<s>a</s></sub>', 4], ['~<sub>a</sub>', 5]] as const) {
+      expect(problem(`<p>${source}</p>`)).toBe(`Markup error at line 1, column ${column}: <sub> stands right beside a strikethrough or a "~" here: rich Markdown writes both with ~, `
+        + 'so the preview cannot show them together. Put a space or other words between them.');
+    }
+    same('<p><s>a</s> <sub>b</sub> <sub>a</sub>~ <s>a</s><sup>b</sup></p>', '~~a~~ ~b~ ~a~\\~ ~~a~~^b^');
+    expect(problem('<p>x^<sup>a</sup></p>')).toBe('Markup error at line 1, column 6: <sup> stands right after a "^" here: rich Markdown writes a superscript with ^, so the preview cannot show it. Put a space between them.');
+    // A formula does not stand right before a digit, where $ would not end it.
+    expect(problem('<p>Sum <tg-math>x</tg-math>1</p>')).toBe('Markup error at line 1, column 8: A formula (<tg-math>) does not stand right before a digit: rich Markdown, in which the preview is written, '
+      + 'would not end it there. Put a space between them.');
+    same('<p><tg-math>x</tg-math> 1, <tg-math>y</tg-math>.</p>', '$x$ 1, $y$.');
   });
 
   it('checks files, figures, galleries and maps', () => {

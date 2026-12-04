@@ -394,7 +394,16 @@ describe('a rich message with files written in HTML', () => {
     // A refusal of the file itself speaks of tags and attributes, not of JSON.
     expect(await refused(html(`<audio src="${song}" as="voice"/>`))).toContain(`File 1 of the message (${song}): as="voice" needs an OGG file with Opus audio; asset ${song} is MP3. Write it as <tg-document src="${song}"> to send the file as it is.`);
     expect(await refused(html(`<video src="${bare}" as="video"/>`))).toContain(`A file of a rich message takes them from the file: send it as <tg-document src="${bare}">, or a file that states them.`);
-    expect(await refused(html(`<tg-collage><img src="${photo}"><video src="${bare}" as="animation"/></tg-collage>`))).toContain('File 2 of the message');
+    // A gallery holds photos, videos and GIFs: a file of another kind, or sent as it is, goes after it.
+    expect(await refused(html(`<tg-collage><img src="${photo}"><video src="${bare}" as="animation"/></tg-collage>`)))
+      .toContain(`File 2 of the message (${bare}): `);
+    expect(await refused(html(`<tg-collage><img src="${photo}"><video src="${bare}" as="animation"/></tg-collage>`)))
+      .toContain(`A file of a rich message takes them from the file: send it after the <tg-collage> as <tg-document src="${bare}">, or a file that states them.`);
+    expect(await refused(html(`<tg-collage><img src="${photo}"><img src="${song}"></tg-collage>`))).toContain(`File 2 of the message (${song}): <img> shows a photo, and this file is an audio file. `
+      + `A <tg-collage> holds photos, videos and GIFs: put this file after it as <audio src="${song}">.`);
+    expect(await refused(html(`<tg-slideshow><img src="${photo}"><img src="${loop}"></tg-slideshow>`))).toContain(`File 2 of the message (${loop}): <img> shows a photo, and this file is an animation. Write it as <video src="${loop}">.`);
+    expect(await refused(prepare({ rich: { blocks: [{ type: 'collage', items: [{ type: 'media', media: photo }, { type: 'media', media: bare, as: 'video' }] }] } })))
+      .toContain('send it after the collage with "as":"document", or a file that states them.');
     expect(callsOf('upload.SaveFilePart')).toHaveLength(0);
   });
 

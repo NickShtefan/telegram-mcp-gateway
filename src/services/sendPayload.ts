@@ -504,7 +504,8 @@ function checkRich(request: PrepareRequest): PrepareRequest {
   if (stray) {
     invalid(`request_json.${stray} does not apply to "kind":"rich". ${stray === 'entities' ? 'A rich message is written in its own Markdown or HTML in content, or as request_json rich.blocks.'
       : stray === 'link_preview' || stray === 'preview_size' || stray === 'preview_position' ? 'A rich message carries no link card.'
-        : 'A rich message names its files in its blocks: ![caption](as_...) on a line of its own, or {"type":"media","media":"as_..."} in rich.blocks.'}`);
+        : request.format === 'html' ? 'A rich message names its files in its blocks: <img src="as_..."> (or <video>, <audio>, <tg-document>) between blocks, in a <figure> for a caption.'
+          : 'A rich message names its files in its blocks: ![caption](as_...) on a line of its own, or {"type":"media","media":"as_..."} in rich.blocks.'}`);
   }
   return request;
 }

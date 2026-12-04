@@ -152,6 +152,10 @@ describe('a rich message', () => {
     const words = await prepare({ kind: 'rich' }, '<h1>Release</h1>');
     expect(words.text).toContain('content is read as rich Markdown, where tags such as <p> are words of the message. For rich HTML add "format":"html".');
     expect((await prepare({ kind: 'rich' }, 'a <b> b'))?.text).not.toContain('For rich HTML');
+    // Styles count with their end tag; tags in code, and Markdown said to be Markdown, are words.
+    expect((await prepare({ kind: 'rich' }, 'Hello <b>world</b>'))?.text).toContain('For rich HTML add "format":"html".');
+    expect((await prepare({ kind: 'rich' }, 'Use `<pre>` here.\n\n```html\n<p>x</p>\n```'))?.text).not.toContain('For rich HTML');
+    expect((await prepare({ kind: 'rich', format: 'markdown' }, '<h1>Release</h1> as words'))?.text).not.toContain('For rich HTML');
   });
 
   it('verifies the forms Telegram stores: list numbers without a dot, empty cells as empty texts, web addresses in standard form', async () => {
@@ -208,6 +212,8 @@ describe('a rich message', () => {
     expect(await refused(prepare({ kind: 'rich', format: 'html' }, '<h1>Title</h1>\n<p>open <b>bold</p>'))).toContain('Markup error at line 2, column 16: Unexpected </p>: <b> is still open.');
     expect(await refused(prepare({ kind: 'rich', link_preview: 'auto' }, POST))).toContain('A rich message carries no link card.');
     expect(await refused(prepare({ kind: 'rich', media: 'as_1a2b3c4d5e6f' }, POST))).toContain('request_json.media does not apply to "kind":"rich". A rich message names its files in its blocks: ![caption](as_...) on a line of its own, or {"type":"media","media":"as_..."} in rich.blocks.');
+    expect(await refused(prepare({ kind: 'rich', format: 'html', media: 'as_1a2b3c4d5e6f' }, '<p>x</p>'))).toContain('request_json.media does not apply to "kind":"rich". A rich message names its files in its blocks: '
+      + '<img src="as_..."> (or <video>, <audio>, <tg-document>) between blocks, in a <figure> for a caption.');
     expect(await refused(prepare({ rich: { blocks: [] } }))).toContain('a rich message has at least 1 block');
     expect(await refused(prepare({ rich: { dir: 'rtl' } }, POST))).toContain('Keys: direction, automatic_detection, blocks.');
     expect(await refused(prepare({ parts: [{ text: 'a' }, { text: 'b' }], rich: {} }))).toContain('a rich is sent with a request of its own');

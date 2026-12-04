@@ -809,8 +809,12 @@ export class SendPlans {
     const notes: string[] = [];
     const hidden = describeHidden(texts.join(''));
     if (hidden) notes.push(hidden);
-    // Tags of rich HTML in Markdown are words of the message: the preview says how to have them read as HTML.
-    if (written && !html && /<(?:p|h[1-6]|ul|ol|li|table|figure|blockquote|aside|details|pre|footer|tg-[a-z-]+)[\s>/]/i.test(content)) {
+    // Tags of rich HTML in Markdown without a format are words of the message: the preview says how to have them read as HTML. Code
+    // in the Markdown may show tags as they are.
+    const prose = written && request.format === undefined ? content.replace(/^(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1[ \t]*$/gm, '').replace(/(`+)[\s\S]*?\1/g, '') : '';
+    // A block tag is one when it opens; a style is one with its end tag, so that "a <b> b" stays words.
+    if (/<(?:p|h[1-6]|ul|ol|li|table|figure|blockquote|aside|details|pre|footer|tg-[a-z-]+)[\s>/]/i.test(prose)
+      || /<(b|strong|i|em|u|s|code|a|sub|sup|mark)(?:\s[^<>]*)?>[^<>]*<\/\1>|<br\s*\/?>|<(?:img|video|audio)\s[^<>]*src=/i.test(prose)) {
       notes.push('content is read as rich Markdown, where tags such as <p> are words of the message. For rich HTML add "format":"html".');
     }
     // Telegram redraws a map at a size of its own: the preview says so, and read-back expects that size.
@@ -829,13 +833,18 @@ export class SendPlans {
    * rich Markdown would take (a voice message) is written into its block, and the preview shows it.
    */
   private richTags(rich: RichSource, staged: Staged[]): void {
+    const galleries = galleryFiles(rich.doc.blocks);
     for (const [index, block] of richFiles(rich.doc.blocks).entries()) {
       const tag = rich.tags.get(block);
       if (!tag || block.as !== null) continue;
       const kind = htmlKindOf(staged[index]!);
       if (!tag.kinds.includes(kind)) {
-        invalid(`File ${index + 1} of the message (${block.media}): <${tag.tag}> shows ${tag.kinds.map(shown => named(shown)).join(' or ')}, and this file is ${named(kind)}. `
-          + `Write it as ${htmlTagOf(kind, block.media)}${kind === 'document' ? '' : `, or as ${htmlTagOf('document', block.media)} to send the file as it is`}.`);
+        // A gallery holds photos, videos and GIFs: another file goes after it, as a block of its own.
+        const layout = galleries.get(block);
+        const advice = !layout ? `Write it as ${htmlTagOf(kind, block.media)}${kind === 'document' ? '' : `, or as ${htmlTagOf('document', block.media)} to send the file as it is`}`
+          : GALLERY_KINDS.includes(kind) ? `Write it as ${htmlTagOf(kind, block.media)}`
+            : `A <tg-${layout}> holds photos, videos and GIFs: put this file after it as ${htmlTagOf(kind, block.media)}`;
+        invalid(`File ${index + 1} of the message (${block.media}): <${tag.tag}> shows ${tag.kinds.map(shown => named(shown)).join(' or ')}, and this file is ${named(kind)}. ${advice}.`);
       }
       if (kind !== defaultPresentation(staged[index]!)) block.as = kind;
     }
@@ -848,9 +857,9 @@ export class SendPlans {
     const galleries = galleryFiles(doc.blocks);
     const specs = richFiles(doc.blocks).map((block, index) => {
       const where = `File ${index + 1} of the message (${block.media})`;
+      const layout = galleries.get(block);
       try {
         const made = mediaSpec(staged[index]!, { ...(block.as ? { as: block.as } : {}), ...(block.spoiler ? { spoiler: true } : {}) }, { privateChat: false, caption: false });
-        const layout = galleries.get(block);
         if (layout && !GALLERY_KINDS.includes(made.spec.as as RichFileKind)) {
           invalid(`A ${layout} shows photos, videos and GIFs; this file is ${named(made.spec.as)}. Put it after the ${layout} as a block of its own.`);
         }
@@ -863,7 +872,9 @@ export class SendPlans {
         if (!(err instanceof GatewayError) || err.code !== 'INVALID_ARGUMENT') throw err;
         // A file of rich Markdown is shown as what it holds: another presentation is a JSON block.
         // A file of a rich message takes its size and length from the file: the advice to add them to the request does not apply.
-        const message = err.message.replace(/ Add ("(?:width|height|duration)"(?:, )?)+ to request_json\./, ' A file of a rich message takes them from the file: send it with "as":"document", or a file that states them.');
+        let message = err.message.replace(/ Add ("(?:width|height|duration)"(?:, )?)+ to request_json\./, ' A file of a rich message takes them from the file: send it with "as":"document", or a file that states them.');
+        // A gallery holds no file sent as it is: such a file goes after it.
+        if (layout) message = message.replace('Use "as":"document"', `Put it after the ${layout} with "as":"document"`).replace('send it with "as":"document"', `send it after the ${layout} with "as":"document"`);
         // In HTML a presentation is a tag: <tg-document> sends the file as it is.
         if (html) {
           const document = `<tg-document src="${block.media}">`;
@@ -871,7 +882,9 @@ export class SendPlans {
           const tag = tags.get(block);
           const own = htmlKindOf(staged[index]!);
           const bare = tag && block.as !== null && block.as !== own && tag.kinds.includes(own) ? ` Without as, <${tag.tag} src="${block.media}"> shows this file as ${named(own)}.` : '';
-          throw new GatewayError('INVALID_ARGUMENT', `${where}: ${message.replace('Use "as":"document"', `Write it as ${document}`).replace('send it with "as":"document"', `send it as ${document}`).replace(/"as":"(\w+)"/g, 'as="$1"')}${bare}`);
+          const written = message.replace('Use "as":"document"', `Write it as ${document}`).replace('send it with "as":"document"', `send it as ${document}`)
+            .replace(`the ${layout} with "as":"document"`, `the <tg-${layout}> as ${document}`).replace(/"as":"(\w+)"/g, 'as="$1"');
+          throw new GatewayError('INVALID_ARGUMENT', `${where}: ${written}${bare}`);
         }
         const how = block.as === null && message.includes('"as":') ? ` A file shown as something else is written as {"type":"media","media":"${block.media}","as":"document"} in ::: json or in rich.blocks.` : '';
         throw new GatewayError('INVALID_ARGUMENT', `${where}: ${message}${how}`);

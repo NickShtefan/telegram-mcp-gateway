@@ -4,15 +4,16 @@
  * gateway reads it itself, and the preview shows the result in its rich Markdown.
  *
  * Whitespace is read as HTML reads it: a run of spaces, tabs and line breaks is one space, and none stands at the edges of a block or
- * beside <br>, which breaks a line. A space at the edge of a style, link or date stands between words, outside it, and a style inside
- * the same style adds nothing: rich Markdown says no more, and the preview shows exactly what is sent. <pre> keeps its text as written,
- * without a line break right after its start tag or right before its end. Text outside a block tag forms a paragraph; spaces and <br>
- * between blocks are layout. Files are staged files, named by the asset ID tg-mcp upload printed.
+ * beside <br>, which breaks a line, nor does a <br> at the edges of a block. Whitespace at the edge of a style, link or date stands
+ * between words, outside it, and a style inside the same style adds nothing: rich Markdown says no more, and the preview shows exactly
+ * what is sent. What rich Markdown cannot say, such as italic inside a word, is refused at its tag with what to write instead. <pre>
+ * keeps its text as written, without a line break right after its start tag or right before its end. Text outside a block tag forms a
+ * paragraph; spaces and <br> between blocks are layout. Files are staged files, named by the asset ID tg-mcp upload printed.
  */
 import { GatewayError } from '../core/errors.js';
 import { BLOCKS_TOO_DEEP, listOf, mapOf, renderRich, shows } from './richMarkdown.js';
 import { ASSET_ID, inlineOf, MAX_BLOCK_NESTING, plainText, type Align, type Block, type Cell, type FileBlock, type Inline, type ListItem, type ListType, type RichFileKind, type VAlign } from './richMessage.js';
-import { ANCHOR_NAME, dateFlags, linkNode, MarkupError, MAX_INLINE_NESTING, type Node } from './sendMarkup.js';
+import { ANCHOR_NAME, dateFlags, linkNode, MarkupError, MAX_INLINE_NESTING, WORD, type Node } from './sendMarkup.js';
 
 interface Element { tag: string; attrs: Map<string, string>; children: Item[]; at: number }
 interface Text { text: string; at: number }
@@ -129,7 +130,12 @@ function tree(source: string): Item[] {
     const [whole, closing, raw, rawAttrs, selfClosing] = m;
     const name = raw!.toLowerCase();
     flush(i);
-    if (!Object.hasOwn(ATTRS, name)) fail(Object.hasOwn(REFUSED, name) ? REFUSED[name]! : `Unsupported tag <${name}>. Rich HTML takes ${KNOWN}.`, source, i);
+    if (!Object.hasOwn(ATTRS, name)) {
+      // In code, an unknown tag is most likely a "<" of the code itself: List<String>.
+      const code = stack.some(open => open.tag === 'pre' || open.tag === 'code');
+      fail(code ? `In code a literal "<" is written as &lt;: here <${raw}> reads as a tag.`
+        : Object.hasOwn(REFUSED, name) ? REFUSED[name]! : `Unsupported tag <${name}>. A literal "<" is written as &lt;; the tags of rich HTML are ${KNOWN}.`, source, i);
+    }
     if (closing) {
       if (VOID.has(name)) fail(`<${name}> has no end tag.`, source, i);
       const top = stack.pop();
@@ -152,18 +158,24 @@ function tree(source: string): Item[] {
   return root;
 }
 
-/** Leaves of a text in order: its words, a line break of <br>, or a formula, which is neither. */
-type Leaf = { node: { type: 'text'; value: string } } | 'break' | 'formula';
+/** Leaves of a text in order: its words or a line break of <br>, or a formula, which is neither. */
+type Leaf = { node: TextNode; br: boolean } | 'formula';
 
 /** A line break written as <br>, as opposed to one of the source, which is whitespace. */
 const BREAKS = new WeakSet<Node>();
 
-/** Collapses whitespace in a text as HTML does: one space for a run, none at its edges or beside a <br>. Changes the nodes in place. */
+/** Where each style of a text was written, and as which tag: a refusal about a style names its place. */
+const PLACES = new WeakMap<Node, { tag: string; at: number }>();
+
+/**
+ * Collapses whitespace in a text as HTML does: one space for a run, none at its edges or beside a <br>, and no <br> at its edges, which
+ * a browser draws as nothing at the end and rich Markdown cannot write at either. Changes the nodes in place.
+ */
 function collapse(nodes: Node[]): void {
   const leaves: Leaf[] = [];
   const walk = (list: Node[]): void => {
     for (const node of list) {
-      if (node.type === 'text') leaves.push(BREAKS.has(node) ? 'break' : { node: node as { type: 'text'; value: string } });
+      if (isTextNode(node)) leaves.push({ node, br: BREAKS.has(node) });
       else if (node.type === 'math') leaves.push('formula');
       else walk((node as { children: Node[] }).children);
     }
@@ -172,7 +184,7 @@ function collapse(nodes: Node[]): void {
   // A space after a space, a line break or the start shows nothing.
   let after = true;
   for (const leaf of leaves) {
-    if (leaf === 'break' || leaf === 'formula') { after = leaf === 'break'; continue; }
+    if (leaf === 'formula' || leaf.br) { after = leaf !== 'formula'; continue; }
     let value = leaf.node.value.replace(SPACE, ' ');
     if (after && value.startsWith(' ')) value = value.slice(1);
     if (value !== '') after = value.endsWith(' ');
@@ -182,9 +194,16 @@ function collapse(nodes: Node[]): void {
   let before = true;
   for (let index = leaves.length - 1; index >= 0; index--) {
     const leaf = leaves[index]!;
-    if (leaf === 'break' || leaf === 'formula') { before = leaf === 'break'; continue; }
+    if (leaf === 'formula' || leaf.br) { before = leaf !== 'formula'; continue; }
     if (before && leaf.node.value.endsWith(' ')) leaf.node.value = leaf.node.value.slice(0, -1);
     if (leaf.node.value !== '') before = false;
+  }
+  // Nor a line break before the first words or after the last.
+  for (const order of [leaves, [...leaves].reverse()]) {
+    for (const leaf of order) {
+      if (leaf === 'formula' || (!leaf.br && leaf.node.value !== '')) break;
+      leaf.node.value = '';
+    }
   }
 }
 
@@ -192,8 +211,9 @@ type TextNode = { type: 'text'; value: string };
 const isTextNode = (node: Node): node is TextNode => node.type === 'text';
 
 /**
- * Moves a space or line break at the edge of a style, link, anchor, custom emoji or date out of it, between the words it separates:
- * <b>Note: </b>text is **Note:** text. A style left without words is dropped. Runs after collapse(), so no two spaces meet.
+ * Moves whitespace or a line break at the edge of a style, link, anchor, custom emoji or date out of it, between the words it
+ * separates: <b>Note: </b>text is **Note:** text, and so is <b>Note:&nbsp;</b>text with its no-break space. A style left without words
+ * is dropped. Runs after collapse(), so no two spaces of the source meet.
  */
 function hoisted(nodes: Node[]): Node[] {
   const out: Node[] = [];
@@ -209,26 +229,45 @@ function hoisted(nodes: Node[]): Node[] {
       const first = children[0];
       if (!first || !isTextNode(first)) break;
       if (BREAKS.has(first)) { before.push(children.shift()!); continue; }
-      if (!first.value.startsWith(' ')) break;
-      before.push({ type: 'text', value: ' ' });
-      if (first.value === ' ') children.shift(); else children[0] = { type: 'text', value: first.value.slice(1) };
+      const space = /^[^\S\n]+/.exec(first.value)?.[0];
+      if (!space) break;
+      before.push({ type: 'text', value: space });
+      if (first.value === space) children.shift(); else children[0] = { type: 'text', value: first.value.slice(space.length) };
     }
     for (;;) {
       const last = children[children.length - 1];
       if (!last || !isTextNode(last)) break;
       if (BREAKS.has(last)) { after.unshift(children.pop()!); continue; }
-      if (!last.value.endsWith(' ')) break;
-      after.unshift({ type: 'text', value: ' ' });
-      if (last.value === ' ') children.pop(); else children[children.length - 1] = { type: 'text', value: last.value.slice(0, -1) };
+      const space = /[^\S\n]+$/.exec(last.value)?.[0];
+      if (!space) break;
+      after.unshift({ type: 'text', value: space });
+      if (last.value === space) children.pop(); else children[children.length - 1] = { type: 'text', value: last.value.slice(0, -space.length) };
     }
     if (children.length === 0 && !STYLES.has(node.type)) {
-      // An anchor, link or label of nothing but spaces keeps them: it says what it says.
+      // An anchor of nothing but spaces keeps them: it says what it says.
       out.push(node);
       continue;
     }
-    out.push(...before, ...(children.length ? [{ ...node, children }] : []), ...after);
+    if (children.length) {
+      const kept = { ...node, children } as Node;
+      const place = PLACES.get(node);
+      if (place) PLACES.set(kept, place);
+      out.push(...before, kept, ...after);
+    } else {
+      out.push(...before, ...after);
+    }
   }
   return out;
+}
+
+/** Styles rich Markdown cannot write inside a word, as its markers would not read as markup there: *, __ and ==. */
+const WORDLESS_EDGES = new Set(['italic', 'underline', 'marked']);
+
+/**
+ * Whether a text has no words: only whitespace, as JavaScript trims it, and styles of it. A custom emoji or a formula is not that.
+ */
+function wordless(nodes: Node[]): boolean {
+  return nodes.every(node => (isTextNode(node) ? node.value.trim() === '' : node.type !== 'math' && node.type !== 'custom_emoji' && wordless((node as { children: Node[] }).children)));
 }
 
 /** The tag of a file and what it may be shown as: within that, a file without as is shown as what it holds. */
@@ -270,7 +309,7 @@ class Builder {
         out.push(...blocks);
       };
       const end = (): void => {
-        if (run.length) add(this.paragraph(run), run[0]!.at);
+        if (run.length) add(this.paragraph(run), (run.find(item => !spacer(item)) ?? run[0]!).at);
         run = [];
       };
       for (const item of items) {
@@ -290,7 +329,10 @@ class Builder {
     try {
       renderRich({ blocks: [block] });
     } catch (err) {
-      if (err instanceof GatewayError && err.code === 'INVALID_ARGUMENT') this.fail('The preview cannot show this block exactly as it would be sent, so it is not prepared. Write it in other words.', at);
+      if (err instanceof GatewayError && err.code === 'INVALID_ARGUMENT') {
+        this.fail('The preview, written in rich Markdown, cannot show this block exactly as it would be sent, so it is not prepared. Most often two styles, or a style and a sign, '
+          + 'touch so that their marks run together: put a space between them, or write it in other words.', at);
+      }
       throw err;
     }
   }
@@ -308,7 +350,8 @@ class Builder {
   }
 
   private anchorName(element: Element): string {
-    const name = element.attrs.get('name') ?? '';
+    if (!element.attrs.has('name')) this.fail('<a> needs href, or name for an anchor.', element.at);
+    const name = element.attrs.get('name')!;
     if (!ANCHOR_NAME.test(name)) this.fail('The name of an anchor is 1 to 64 letters, digits, "_" or "-".', element.at);
     return name;
   }
@@ -317,7 +360,56 @@ class Builder {
   private inline(items: Item[], inside?: string): Inline[] {
     const nodes = this.nodes(items, 0, inside);
     collapse(nodes);
-    return this.at(items[0]?.at ?? 0, () => inlineOf(hoisted(nodes)));
+    return this.at((items.find(item => !spacer(item)) ?? items[0])?.at ?? 0, () => {
+      const kept = hoisted(nodes);
+      this.writable(kept);
+      return inlineOf(kept);
+    });
+  }
+
+  /**
+   * Refuses what HTML can say and rich Markdown, in which the preview is written, cannot, with what to write instead: italic,
+   * underline or a highlight inside a word; a line break, or code or a formula with spaces, in a subscript or superscript; and a
+   * subscript beside a strikethrough or a "~", or a superscript after a "^", whose markers would run together; and a formula right
+   * before a digit, where $ would not end it. `parent` is the type of the node that holds `nodes`, if any.
+   */
+  private writable(nodes: Node[], script?: { tag: string; at: number }, parent?: string): void {
+    nodes.forEach((node, index) => {
+      if (isTextNode(node)) {
+        if (script && BREAKS.has(node) && node.value !== '') this.fail(`<${script.tag}> holds one line: close it before the <br>.`, script.at);
+        return;
+      }
+      const place = PLACES.get(node);
+      const next = nodes[index + 1];
+      if (place && node.type === 'math' && next && isTextNode(next) && /^[0-9]/.test(next.value)) {
+        this.fail('A formula (<tg-math>) does not stand right before a digit: rich Markdown, in which the preview is written, would not end it there. Put a space between them.', place.at);
+      }
+      if (script && place && (node.type === 'code' || node.type === 'math')) {
+        const text = node.type === 'math' ? node.attrs!.source! : plainText(inlineOf(node.children));
+        if (/\s/.test(text)) this.fail(`${node.type === 'math' ? 'A formula' : 'Code'} inside <${script.tag}> holds no spaces, which the preview cannot show there: write it without them, or outside the <${script.tag}>.`, place.at);
+      }
+      if (!('children' in node)) return;
+      this.writable(node.children, script ?? (place && (node.type === 'sub' || node.type === 'sup') ? place : undefined), node.type);
+      if (!place) return;
+      const before = nodes[index - 1];
+      const after = nodes[index + 1];
+      const strike = (beside: Node | undefined): boolean => beside?.type === 'strike';
+      if (node.type === 'sub' && (strike(before) || strike(after) || strike(node.children[0]) || strike(node.children.at(-1))
+        || (parent === 'strike' && (index === 0 || index === nodes.length - 1)) || (before && isTextNode(before) && before.value.endsWith('~')))) {
+        this.fail(`<${place.tag}> stands right beside a strikethrough or a "~" here: rich Markdown writes both with ~, so the preview cannot show them together. Put a space or other words between them.`, place.at);
+      }
+      if (node.type === 'sup' && before && isTextNode(before) && before.value.endsWith('^')) {
+        this.fail(`<${place.tag}> stands right after a "^" here: rich Markdown writes a superscript with ^, so the preview cannot show it. Put a space between them.`, place.at);
+      }
+      if (!WORDLESS_EDGES.has(node.type)) return;
+      const left = before && isTextNode(before) ? [...before.value.slice(-2)].at(-1) ?? '' : '';
+      const right = after && isTextNode(after) ? [...after.value.slice(0, 2)][0] ?? '' : '';
+      const touched = WORD.test(left) ? left : WORD.test(right) ? right : null;
+      if (touched !== null) {
+        this.fail(`<${place.tag}> stands inside a word here, beside "${touched}": the preview, written in rich Markdown, cannot show italic, underline or a highlight within a word. `
+          + `Put a space between, or take the whole word into the <${place.tag}>.`, place.at);
+      }
+    });
   }
 
   /** The text of a block tag, which needs words. */
@@ -334,14 +426,19 @@ class Builder {
       if (isText(item)) { out.push({ type: 'text', value: item.text }); continue; }
       const { tag, attrs, at } = item;
       if (level >= MAX_INLINE_NESTING) this.fail(`Links and marks are nested more than ${MAX_INLINE_NESTING} levels deep here.`, at);
-      if (styles.has('code') && tag !== 'br') this.fail(`<code> holds plain text: put <${tag}> around the <code>, not inside it.`, at);
+      if (styles.has('code') && tag !== 'br' && tag !== 'code') this.fail(`<code> holds plain text: a literal "<" in it is written &lt;, and <${tag}> goes around the <code>, not inside it.`, at);
       const children = (within = styles): Node[] => this.nodes(item.children, level + 1, inside, within);
       const wrap = WRAP_TAGS[tag];
       if (wrap) {
         if (tag === 'code' && attrs.has('class')) this.fail('class="language-..." belongs to a <code> directly inside <pre>.', at);
         // A style inside the same style adds nothing: <s><del>x</del></s> is struck once.
-        if (styles.has(wrap)) out.push(...children());
-        else out.push({ type: wrap, children: children(new Set([...styles, wrap])) });
+        if (styles.has(wrap)) {
+          out.push(...children());
+        } else {
+          const node = { type: wrap, children: children(new Set([...styles, wrap])) } as Node;
+          PLACES.set(node, { tag, at });
+          out.push(node);
+        }
         continue;
       }
       switch (tag) {
@@ -360,16 +457,20 @@ class Builder {
         case 'tg-emoji': {
           const id = attrs.get('emoji-id') ?? '';
           if (!/^[1-9]\d{0,18}$/.test(id)) this.fail('<tg-emoji> needs emoji-id, the decimal ID of the custom emoji.', at);
-          if (item.children.every(blank)) this.fail('A custom emoji needs its fallback glyph inside: <tg-emoji emoji-id="...">🙂</tg-emoji>.', at);
-          out.push({ type: 'custom_emoji', attrs: { document_id: id }, children: children() });
+          const glyph = children();
+          if (wordless(glyph)) this.fail('A custom emoji needs its fallback glyph inside: <tg-emoji emoji-id="...">🙂</tg-emoji>.', at);
+          out.push({ type: 'custom_emoji', attrs: { document_id: id }, children: glyph });
           break;
         }
         case 'img': {
           // Inside a text, an image is a custom emoji: <img src="tg://emoji?id=..." alt="🙂">.
-          const emoji = /^tg:\/\/emoji\?id=([1-9]\d{0,18})$/i.exec(attrs.get('src') ?? '');
+          const src = attrs.get('src') ?? '';
+          const emoji = /^tg:\/\/emoji\?id=([1-9]\d{0,18})$/i.exec(src);
+          if (!emoji && /^tg:\/\/emoji/i.test(src)) this.fail('The ID of a custom emoji is its decimal number: <img src="tg://emoji?id=5368324170671202286" alt="🙂">.', at);
           if (!emoji) this.fail(`A file of a rich message is a block of its own: <img> cannot stand inside ${inside ? `<${inside}>` : 'a text'}. Put it between blocks, in a <figure> for a caption.`, at);
-          const alt = attrs.get('alt') ?? '';
-          if (alt.replace(SPACE, '') === '') this.fail('A custom emoji needs its fallback glyph as alt: <img src="tg://emoji?id=..." alt="🙂">.', at);
+          // The glyph is the value of an attribute: the whitespace around it is not text of the message.
+          const alt = (attrs.get('alt') ?? '').replace(/^[ \t\n\r\f]+|[ \t\n\r\f]+$/g, '');
+          if (alt.trim() === '') this.fail('A custom emoji needs its fallback glyph as alt: <img src="tg://emoji?id=..." alt="🙂">.', at);
           if (attrs.has('tg-spoiler')) this.fail('tg-spoiler hides a file; a custom emoji goes inside <tg-spoiler> instead.', at);
           out.push({ type: 'custom_emoji', attrs: { document_id: emoji[1]! }, children: [{ type: 'text', value: alt }] });
           break;
@@ -377,14 +478,18 @@ class Builder {
         case 'tg-time': {
           const unix = attrs.get('unix') ?? '';
           if (!/^-?\d{1,10}$/.test(unix)) this.fail('<tg-time> needs unix, a date in Unix seconds.', at);
-          out.push({ type: 'formatted_date', attrs: { date: Number(unix), flags: dateFlags(attrs.get('format') ?? null, this.source, at) }, children: children() });
+          const label = children();
+          if (wordless(label)) this.fail('<tg-time> needs words inside, shown where the date cannot be: <tg-time unix="..." format="w">Friday</tg-time>.', at);
+          out.push({ type: 'formatted_date', attrs: { date: Number(unix), flags: dateFlags(attrs.get('format') ?? null, this.source, at) }, children: label });
           break;
         }
         case 'tg-math': {
           const source = this.raw(item, 'the source of a formula').trim();
           if (source === '') this.fail('<tg-math> is empty: it holds the source of a formula.', at);
           if (/(?<!\\)\$/.test(source)) this.fail('A formula inside a text writes a dollar sign as \\$, as LaTeX does: a bare "$" would end it.', at);
-          out.push({ type: 'math', attrs: { source }, children: [] });
+          const formula: Node = { type: 'math', attrs: { source }, children: [] };
+          PLACES.set(formula, { tag, at });
+          out.push(formula);
           break;
         }
         default:
@@ -408,8 +513,10 @@ class Builder {
     }
     if (/^tg:\/\/emoji/i.test(href)) this.fail('A custom emoji is <tg-emoji emoji-id="...">🙂</tg-emoji>, not a link.', at);
     if (/^tg:\/\/time/i.test(href)) this.fail('A date is <tg-time unix="..." format="...">label</tg-time>, not a link.', at);
+    const label = children();
+    if (wordless(label)) this.fail('A link needs words inside <a>: they are what people tap.', at);
     try {
-      return linkNode(href, false, children(), this.source, at, true);
+      return linkNode(href, false, label, this.source, at, true);
     } catch (err) {
       // The rules of links are those of rich Markdown; their advice is given in HTML.
       if (err instanceof MarkupError) this.fail(err.problem.replace(/\[label\]\(([^)]*)\)/g, '<a href="$1">label</a>'), err.index);
@@ -420,7 +527,7 @@ class Builder {
   /** The text of a tag that holds text only: a formula or code. */
   private raw(element: Element, what: string): string {
     const tag = element.children.find(child => !isText(child)) as Element | undefined;
-    if (tag) this.fail(`<${element.tag}> holds ${what} as text, without tags such as <${tag.tag}>.`, tag.at);
+    if (tag) this.fail(`<${element.tag}> holds ${what} as text, without tags such as <${tag.tag}>: a literal "<" is written as &lt;.`, tag.at);
     return element.children.map(child => (child as Text).text).join('');
   }
 
