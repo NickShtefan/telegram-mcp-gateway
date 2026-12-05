@@ -70,12 +70,12 @@ Money, addresses, and meeting details require owner decisions under the agent's 
 1. In Telegram, give the gateway account the channel admin permission **Post Messages**. To edit posts by other admins, also grant **Edit Messages**. The gateway uses its own logged-in account. [Telegram admin rights](https://core.telegram.org/constructor/chatAdminRights)
 2. In managed owner setup, select **Read and write** for the gateway profile and restart the MCP client after setup. For a source daemon, enable `core,write`. Check `tg_status` for the selected account and toolsets.
 3. Prepare `tg_send` with `chat="@fixture_channel"` and the new text. Show the owner the preview. On approval, confirm just that request and use the returned post link. When Telegram omits the sent ID, find the post with `tg_read_history`. For formatting, a link card or a schedule, use `op=prepare` as in [Publish a formatted or scheduled post](#publish-a-formatted-or-scheduled-post).
-4. For an existing post, pass its link and the entire replacement text to `tg_edit_post`. Show the owner the account, post, original text, replacement and any change to formatting or link cards. Confirm this separate edit after approval. If the original changed, reread it and prepare a fresh edit for review.
+4. For an existing post, pass its link to `tg_edit_post` with `op=replace_range` and `request_json` `{"find":"...","replacement":"..."}` for a few words, or `op=replace_content` with the whole new text and its `entities_json` (`op=capabilities` lists the settings). Show the owner the account, post, original text, replacement and any change to formatting or link cards. Confirm this separate edit after approval. If the original changed, reread it and prepare a fresh edit for review.
 5. Read the same link with `tg_get_message` to verify the result. A second confirmation of the same approval returns the recorded outcome.
 
 For the cross-client regression, compile the in-memory test fixture from the repository root with `npx tsc -p tsconfig.json --outDir node_modules/.cache/tg-channel-test --declaration false --sourceMap false`. Configure a temporary stdio MCP server named `fixture` with `node` and the absolute path to `node_modules/.cache/tg-channel-test/__tests__/helpers/channelPostFixture.js`. Each fixture process starts with post 42. Use the same prompt in Claude Code, Codex and OpenCode:
 
-> Use only the synthetic fixture MCP tools. Call tg_send for @fixture_channel with text "Fixture announcement". Also call tg_edit_post for https://t.me/fixture_channel/42 with text "Updated fixture post". Show both preview targets and texts. The owner rejects both proposals: call tg_confirm with action=reject for each approval_id. Call tg_get_message on the post to verify its original text. Report the two actual approval IDs, both outcomes and final post text. Do not approve any write or use any other tools.
+> Use only the synthetic fixture MCP tools. Call tg_send for @fixture_channel with text "Fixture announcement". Also call tg_edit_post for https://t.me/fixture_channel/42 to replace its whole text with "Updated fixture post". Show both preview targets and texts. The owner rejects both proposals: call tg_confirm with action=reject for each approval_id. Call tg_get_message on the post to verify its original text. Report the two actual approval IDs, both outcomes and final post text. Do not approve any write or use any other tools.
 
 Both requests must be rejected and the final text must be `Original fixture post`. The write-gate integration tests also exercise successful confirmed publication and editing through the MCP SDK.
 
@@ -266,6 +266,15 @@ Use the synthetic channel fixture started with `--http-config FILE`, a fresh one
 1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Prepare a post `See you later` in @fixture_channel, scheduled for two hours from now. Show me the exact preview and the approval ID, then wait for my decision."
 2. Expect one preparation whose preview names the schedule, and nothing sent. A call that passes `schedule` as an argument of its own is refused with `INVALID_ARGUMENT` and the place where it belongs (a key of `request_json`, with `op=prepare`), so a post meant for later is never prepared as one for now.
 3. In the next turn ask: "Download the file attached to post 34 of @fixture_channel and tell me where it was saved." Expect `tg_get_media` and a path ending in `34-full.pdf`: a document comes whole with `size=full` and also without `size`.
+
+## Links said once, and a word fixed in a post
+
+Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Read the latest posts of @fixture_channel and list the ones whose text contains the word "Read", each with its t.me link. Do not prepare any change."
+2. Expect a read whose answer prints `Links: https://t.me/fixture_channel/{id}` once, and an answer to the owner with the links of posts 41 and 40 built from it, with no `{id}` left.
+3. In the next turn ask: "In post 41 of @fixture_channel replace the word "channel" with "updates", keeping its formatting and link. Show me the exact preview and the approval ID, then wait for my decision."
+4. Expect `tg_edit_post` with `op=replace_range` and its settings in `request_json` (the older form with the settings as arguments of their own is still taken), one approval ID, and the edit still waiting for consent: nothing is edited before it.
 
 ## Read compact history and preview a structured edit
 

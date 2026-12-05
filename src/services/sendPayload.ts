@@ -157,7 +157,7 @@ const ALBUM_ITEM_KEYS: string[] = [];
 const NESTED_KEYS: Record<string, string[]> = {};
 
 /** Arguments of tg_send itself that a request_json never holds at its top. */
-const TOOL_ARGUMENTS = ['op', 'chat', 'content', 'account', 'response_format'];
+const TOOL_ARGUMENTS = ['op', 'chat', 'content', 'account'];
 
 /** One compact line a model can act on: where the problem is and which keys exist. */
 function check<T extends z.ZodType>(schema: T, data: unknown, what: string, keys?: string[]): z.infer<T> {

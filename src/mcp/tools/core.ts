@@ -414,19 +414,23 @@ const tgReadHistory = defineTool({
     const topicId = args.topic ?? parsed.topicId;
 
     let offsetId = 0;
+    // Whether an earlier page gave the export hint: the cursor carries it, so that paging on gives it once.
+    let hinted = false;
     if (args.cursor) {
-      const cursor = decodeCursor<{ c: string; o: number; t: number }>('history', args.cursor);
+      const cursor = decodeCursor<{ c: string; o: number; t: number; h?: number }>('history', args.cursor);
       if (cursor.c !== chat.peerKey || cursor.t !== (topicId ?? 0)) {
         throw new GatewayError('INVALID_ARGUMENT', 'This cursor belongs to another chat or topic. Omit it to start over.');
       }
       offsetId = cursor.o;
+      hinted = cursor.h === 1;
     }
 
     const page = await ctx.services.history.page(accountId, chat, { limit, offsetId, topicId, ...window });
     const hints: string[] = [];
-    // Paging on through a large chat: one export reads it at a fraction of the context.
-    if (page.total !== null && page.total > 300 && args.cursor) {
+    // Paging on through a large chat: one export reads it at a fraction of the context. Said on the second page, not on every one.
+    if (page.total !== null && page.total > 300 && args.cursor && !hinted) {
       hints.push(`This chat has about ${compactNumber(page.total)} messages. For analysis over many messages use tg_export.`);
+      hinted = true;
     }
     return {
       accountId,
@@ -439,7 +443,7 @@ const tgReadHistory = defineTool({
         linkFor: linkBuilder(chat, topicId),
         showAuthor: authorShown(chat),
         richWhole: () => true,
-        nextCursor: page.nextOffsetId !== null ? encodeCursor('history', { c: chat.peerKey, o: page.nextOffsetId, t: topicId ?? 0 }) : null,
+        nextCursor: page.nextOffsetId !== null ? encodeCursor('history', { c: chat.peerKey, o: page.nextOffsetId, t: topicId ?? 0, ...(hinted ? { h: 1 } : {}) }) : null,
         hints,
       }),
     };
@@ -472,18 +476,21 @@ const tgSearchChat = defineTool({
     const from = args.from ? (await ctx.services.resolver.resolve(accountId, args.from)).chat : undefined;
 
     let offsetId = 0;
+    let hinted = false;
     if (args.cursor) {
-      const cursor = decodeCursor<{ c: string; o: number; q: string }>('chatsearch', args.cursor);
+      const cursor = decodeCursor<{ c: string; o: number; q: string; h?: number }>('chatsearch', args.cursor);
       if (cursor.c !== chat.peerKey || cursor.q !== args.query) {
         throw new GatewayError('INVALID_ARGUMENT', 'This cursor belongs to another chat or query. Omit it to start over.');
       }
       offsetId = cursor.o;
+      hinted = cursor.h === 1;
     }
 
     const page = await ctx.services.search.inChat(accountId, chat, { query: args.query, limit, offsetId, topicId, from, ...window });
     const hints: string[] = [];
-    if (page.total !== null && page.total > limit * 3 && args.cursor) {
+    if (page.total !== null && page.total > limit * 3 && args.cursor && !hinted) {
       hints.push(`To analyze all ${page.total} matches (prices, counts) use tg_export with the same filters.`);
+      hinted = true;
     }
     return {
       accountId,
@@ -496,7 +503,7 @@ const tgSearchChat = defineTool({
         envelope: createEnvelope(),
         linkFor: linkBuilder(chat, topicId),
         showAuthor: authorShown(chat),
-        nextCursor: page.nextOffsetId !== null ? encodeCursor('chatsearch', { c: chat.peerKey, o: page.nextOffsetId, q: args.query }) : null,
+        nextCursor: page.nextOffsetId !== null ? encodeCursor('chatsearch', { c: chat.peerKey, o: page.nextOffsetId, q: args.query, ...(hinted ? { h: 1 } : {}) }) : null,
         hints,
       }),
     };

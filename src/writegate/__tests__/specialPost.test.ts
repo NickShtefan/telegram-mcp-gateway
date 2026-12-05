@@ -63,6 +63,21 @@ beforeEach(async()=>{
 afterEach(async()=>{await client.close();gateway.cleanup();});
 
 describe('scheduled channel entries',()=>{
+  it('takes the options as an object in request_json, under either name, as the older string takes them',async()=>{
+    const flat=await schedule({replacement:'Edited text',entities_json:'[]',...options({schedule_date:initial+7200})});
+    for (const key of ['special_options','special_options_json']) {
+      const json=await schedule({request_json:JSON.stringify({replacement:'Edited text',entities_json:[],[key]:{schedule_date:initial+7200}})});
+      expect(json.structured?.status,json.text).toBe('preview');
+      const {approval_id:_json,...shown}=json.structured!;
+      const {approval_id:_flat,...flatShown}=flat.structured!;
+      expect(shown).toEqual(flatShown);
+    }
+    // The alias given beside the same setting as an argument of its own is refused, not merged.
+    expect((await schedule({...options({schedule_date:initial+7200}),request_json:JSON.stringify({special_options:{schedule_date:initial+9000}})})).text)
+      .toContain('special_options_json is given both as an argument and in request_json');
+    expect((await schedule({request_json:JSON.stringify({special_options:null})})).isError).toBe(true);
+  });
+
   it('uses the queue for discovery, approval and read-back despite a colliding published ID',async()=>{
     expect((await queueRead()).structured).toMatchObject({view:'scheduled',total:1,items:[{id:42,preview:'Queued text'}]});
     const old=await queueRead(42);

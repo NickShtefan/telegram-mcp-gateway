@@ -215,6 +215,7 @@ const tgEditPost = defineTool({
   name: 'tg_edit_post',
   toolset: 'write',
   title: 'Edit a published channel post',
+  strictInputHint: 'The settings of an op are keys of request_json; op=capabilities lists them.',
   description:
     'Prepares an edit of a published channel post in place and returns a preview; nothing changes until tg_confirm, called after the owner agrees. op names the edit (replace_range fixes words and keeps the formatting), request_json holds its settings; op=capabilities lists them.',
   input: {
@@ -252,7 +253,10 @@ const tgEditPost = defineTool({
       throw new GatewayError('INVALID_ARGUMENT', 'Card settings require op=set_link_preview.');
     }
     if (op !== undefined) {
-      if (args.text !== undefined || args.link_preview !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Omit legacy text and link_preview when using op.');
+      if (args.text !== undefined || args.link_preview !== undefined) {
+        // Not "omit op": without it the plain text replaces the whole text of the post and removes its formatting.
+        throw new GatewayError('INVALID_ARGUMENT', 'With op, new words go in request_json "replacement" (replace_range for a fragment, replace_content for the whole text), and op=set_link_preview changes the link card; text and link_preview are not taken with op.');
+      }
       if (special) {
         const {link,chat,id,account,op:_op,replacement,entities_json,...others}=rest;
         if (Object.values(others).some(v=>v!==undefined)) throw new GatewayError('INVALID_ARGUMENT','Use only arguments for the selected special post operation.');

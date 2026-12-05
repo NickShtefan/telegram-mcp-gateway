@@ -432,9 +432,18 @@ describe('the settings of an edit in request_json', () => {
       [settings('replace_range', { op: 'replace_range', find: 'hello', replacement: 'Hi' }), '"op" is an argument of tg_edit_post of its own, not a key of request_json.'],
       [settings('replace_range', { find: 'hello', replacement: 'Hi' }, { find: 'world' }), 'find is given both as an argument and in request_json'],
       [settings('replace_content', { replacement: 'Hi', entities: [], entities_json: '[]' }), 'request_json gives entities_json twice.'],
-      [settings('replace_range', { find: 'hello', occurrence: 0 }), 'request_json key "occurrence"'],
+      [settings('replace_range', { find: 'hello', occurrence: 0, all: 'yes' }), 'request_json key "occurrence": Too small: expected number to be >0. request_json key "all"'],
       [settings('add_format', { find: 'hello', style: 'loud' }), 'request_json key "style"'],
       [client.call('tg_edit_post', { link, request_json: '{"find":"hello","replacement":"Hi"}' }), 'request_json holds the settings of op: pass op too.'],
+      // The older plain text is never the way pointed to: it would replace the whole text and remove its formatting.
+      [settings('replace_range', { find: 'hello', text: 'Hi' }), '"text" is not a key of request_json: new words go in "replacement"'],
+      [draft('replace_range', { find: 'hello', text: 'Hi' }), 'With op, new words go in request_json "replacement"'],
+      [settings('replace_range', { find: 'hello', link_preview: true }), 'op=set_link_preview changes the link card'],
+      [settings('replace_range', { find: 'hello', replacement: 'Hi', response_format: 'structured' }), 'request_json has no key "response_format"'],
+      // Hidden arguments of the older form are checked by their schemas, every wrong one named.
+      [draft('replace_range', { find: 'hello', occurrence: 0, all: 'yes' }), 'Invalid argument "occurrence": Too small: expected number to be >0. Invalid argument "all"'],
+      // A setting invented beside op is refused with where settings belong.
+      [draft('replace_range', { schedule_date: 5 }), 'Unknown argument "schedule_date": tg_edit_post takes link, chat, id, op, request_json, account. The settings of an op are keys of request_json; op=capabilities lists them.'],
       // A setting of another op is refused by the op, as an argument of its own is.
       [settings('replace_range', { find: 'hello', replacement: 'Hi', preview_size: 'large' }), 'Card settings require op=set_link_preview.'],
     ];

@@ -5,6 +5,8 @@ import { writePrivateMode } from '../../policy/scopes.js';
 import { makeTestGateway, type TestClient, type TestGateway } from '../../__tests__/helpers/gateway.js';
 import { rawChannel, rawMessage, rawUser } from '../../__tests__/helpers/fakeTg.js';
 import { GatewayError } from '../../core/errors.js';
+import { Api } from 'teleproto';
+import bigInt from 'big-integer';
 
 let gw: TestGateway;
 let user_a: TestClient;
@@ -251,6 +253,10 @@ describe('case 2: channel summary', () => {
     const next = await user_a.call('tg_read_history', { chat: '@fixture_channel', limit: 3, since: '2026-09-01', cursor });
     expect(gw.tg.last('messages.GetHistory').request.offsetId).toBe(28);
     expect(next.text).toContain('This chat has about 900 messages. For analysis over many messages use tg_export.');
+    // Once: the pages after it do not repeat it.
+    const third = await user_a.call('tg_read_history', { chat: '@fixture_channel', limit: 3, since: '2026-09-01', cursor: next.text.match(/next_cursor: (\S+)/)![1]! });
+    expect(third.isError).toBe(false);
+    expect(third.text).not.toContain('tg_export');
 
     const wrong = await user_a.call('tg_read_history', { chat: '@fixture_market', cursor });
     expect(wrong.isError).toBe(true);
@@ -426,6 +432,25 @@ describe('security', () => {
     expect(reply.text).not.toMatch(/hidden/);
     await user_a.call('tg_search_messages', { query: 'bicycle', where: 'groups' });
     expect(gw.tg.last('messages.SearchGlobal').request.groupsOnly).toBe(true);
+  });
+
+  it('gives a message of a chat without links no link of another chat in a search across chats', async () => {
+    const scam = rawChannel(810, { username: 'scamgroup', title: 'Scam', broadcast: false, megagroup: true });
+    gw.tg.on('messages.SearchGlobal', () => ({
+      messages: [
+        rawMessage(810, 10, { message: 'bicycle one', fromId: { className: 'PeerUser', userId: 42n } }),
+        rawMessage(810, 11, { message: 'bicycle two', fromId: { className: 'PeerUser', userId: 42n } }),
+        { className: 'Message', id: 55, peerId: new Api.PeerChat({ chatId: bigInt(321) }), fromId: { className: 'PeerUser', userId: 42n }, date: 1_790_000_000, message: 'family bicycle' },
+      ],
+      chats: [scam, { className: 'Chat', id: 321n, title: 'Family', participantsCount: 3 }],
+      users: [rawUser(42, { username: 'seller' })],
+    }));
+    const reply = await user_a.call('tg_search_messages', { query: 'bicycle', where: 'groups' });
+    expect(reply.text).toContain('family bicycle');
+    expect(reply.text).not.toContain('Links:');
+    expect(reply.text).toMatch(/\n#10 [^\n]*\| https:\/\/t\.me\/scamgroup\/10\n/);
+    expect(reply.text).toMatch(/\n#55 [^\n]*in "Family"[^\n]*\n> family bicycle/);
+    expect(reply.text).not.toMatch(/\n#55 [^\n]*https:/);
   });
 
   it('reads a comment link only within its own post thread', async () => {

@@ -487,6 +487,19 @@ describe('index toolset: local indexing and search', () => {
     expect(gw.tg.calls.length).toBe(before);
   });
 
+  it('does not name a broadcast channel as the author of its own posts in a local search', async () => {
+    const news = () => rawChannel(500, { username: 'fixture_channel', title: 'Fixture Channel' });
+    gw.tg.on('messages.GetHistory', () => ({
+      messages: [rawMessage(500, 71, { post: true, date: at(1), message: 'Bicycle news' }), rawMessage(500, 70, { post: true, date: at(2), message: 'Bicycle review' })],
+      chats: [news()],
+      users: [],
+    }));
+    expect((await agent.call('tg_index', { chat: '@fixture_channel', since: '30d' })).isError).toBe(false);
+    const found = await agent.call('tg_local_search', { query: 'bicycle' });
+    expect(found.text).toContain('#71');
+    expect(found.text).not.toMatch(/\n#7[01] [^\n]*@fixture_channel/);
+  });
+
   it('handles short query words and punctuation safely', async () => {
     await agent.call('tg_index', { chat: '@fixture_market' });
     const short = await agent.call('tg_local_search', { query: 'iphone us' });

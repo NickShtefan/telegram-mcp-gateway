@@ -100,27 +100,35 @@ export function defineTool<S extends ToolShape, H extends ToolShape = Record<nev
 /** Account choice: advertised only to a profile with more than one account, since with one there is nothing to choose. */
 const ACCOUNT = 'account';
 
+/** Whether an argument may be left out with nothing put in its place: only such an argument can be left out of the schema. */
+const omissible = (schema: z.ZodTypeAny): boolean => {
+  const empty = schema.safeParse(undefined);
+  return empty.success && empty.data === undefined;
+};
+
 /** The schema a model reads, and the arguments taken besides it. */
 function advertised(tool: ToolDef, principal: Principal): { shown: ToolShape; hidden: ToolShape } {
   const hidden: ToolShape = { ...(tool.hiddenInput ?? {}) };
   const shown: ToolShape = { ...tool.input };
-  if (principal.accounts.length <= 1 && Object.hasOwn(shown, ACCOUNT)) {
+  if (principal.accounts.length <= 1 && Object.hasOwn(shown, ACCOUNT) && omissible(shown[ACCOUNT]!)) {
     hidden[ACCOUNT] = shown[ACCOUNT]!;
     delete shown[ACCOUNT];
   }
   return { shown, hidden };
 }
 
-/** Checks the hidden arguments of a call, which the SDK does not see in the schema, as it checks the others. */
+/**
+ * Checks the hidden arguments of a call, which the SDK does not see in the schema, by their own schemas: types, bounds, defaults and
+ * required ones hold as for the others. A wrong one is refused by the tool with INVALID_ARGUMENT, where the SDK refuses a wrong
+ * advertised one with a protocol error before the tool runs.
+ */
 function checkHidden(hidden: ToolShape, args: Record<string, unknown>): Record<string, unknown> {
-  const given = Object.keys(args).filter(key => Object.hasOwn(hidden, key));
-  if (given.length === 0) return args;
-  const parsed = z.object(Object.fromEntries(given.map(key => [key, hidden[key]!]))).safeParse(args);
+  if (Object.keys(hidden).length === 0) return args;
+  const parsed = z.looseObject(hidden).safeParse(args);
   if (!parsed.success) {
-    const issue = parsed.error.issues[0]!;
-    throw new GatewayError('INVALID_ARGUMENT', `Invalid argument "${issue.path.join('.')}": ${issue.message}.`);
+    throw new GatewayError('INVALID_ARGUMENT', parsed.error.issues.slice(0, 3).map(issue => `Invalid argument "${issue.path.join('.')}": ${issue.message}.`).join(' '));
   }
-  return { ...args, ...parsed.data };
+  return parsed.data;
 }
 
 /** Names the arguments a tool does not take and the ones it does, as its schema shows them. */

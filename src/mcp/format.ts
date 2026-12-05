@@ -312,14 +312,16 @@ function linkStem(link: string, id: number): string | null {
 
 /**
  * Most messages of a list share their link but for the ID (`https://t.me/name/{id}`): the list says it once, and only a message
- * whose link differs carries its own.
+ * whose link differs carries its own. Only where every message has a link: one without, such as a message of a basic group among
+ * the results of a search, would otherwise pass for one under the link of another chat.
  */
 function sharedLinks(messages: MessageDto[], linkFor: FormatOptions['linkFor']): { stem: string; linkFor: FormatOptions['linkFor'] } | null {
   if (!linkFor || messages.length < 2) return null;
   const counts = new Map<string, number>();
   for (const m of messages) {
     const link = linkFor(m);
-    const stem = link ? linkStem(link, m.id) : null;
+    if (!link) return null;
+    const stem = linkStem(link, m.id);
     if (stem) counts.set(stem, (counts.get(stem) ?? 0) + 1);
   }
   const [stem, count] = [...counts].sort((a, b) => b[1] - a[1])[0] ?? ['', 0];
