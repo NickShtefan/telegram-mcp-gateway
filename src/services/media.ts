@@ -16,6 +16,11 @@ import { normalizeMedia, type MediaDto, type MediaKind } from './messages.js';
 import { richFileSources } from './richMessage.js';
 
 export type MediaSize = 'thumb' | 'full';
+/** What a call asks for: one size for every file, or `auto`, a preview of a picture and the whole of a file that is not one. */
+export type MediaRequest = MediaSize | 'auto';
+
+/** Kinds that are useless as a preview: under `auto` they are downloaded whole, up to the size limit. */
+const WHOLE_KINDS: ReadonlySet<MediaKind> = new Set(['document', 'audio', 'voice']);
 
 export interface MediaFile {
   messageId: number;
@@ -28,6 +33,8 @@ export interface MediaFile {
   mime: string;
   /** File already existed on disk; no Telegram call was made. */
   cached: boolean;
+  /** Why this file is a preview though the call asked for it whole. */
+  note?: string;
 }
 
 export interface MediaSkip {
@@ -174,7 +181,7 @@ export class MediaService {
    * full images consume model context and require an explicit request.
    * With `rich`, a rich message is downloaded as the files it shows, numbered in their order.
    */
-  async download(accountId: string, chatKey: string, rawMessages: unknown[], size: MediaSize, options?: TgCallOptions, rich?: RichPick): Promise<MediaResult> {
+  async download(accountId: string, chatKey: string, rawMessages: unknown[], size: MediaRequest, options?: TgCallOptions, rich?: RichPick): Promise<MediaResult> {
     const result: MediaResult = { files: [], skipped: [] };
     // Private message IDs are account-specific, so their caches must be separate; one call writes one chat directory.
     const chatDir = join(this.root, accountId, chatDirName(chatKey));
@@ -194,17 +201,21 @@ export class MediaService {
       let thumb: string | undefined;
       let ext = '.jpg';
       let mime = 'image/jpeg';
+      // Under auto a document, a song or a voice message comes whole; one over the size limit comes as its preview when it has one.
+      const tooLarge = media.sizeBytes !== undefined && media.sizeBytes > this.maxFullBytes;
+      const whole = size === 'auto' ? WHOLE_KINDS.has(media.kind) && !(tooLarge && pickThumbType(sizes)) : size === 'full';
+      const note = size === 'auto' && WHOLE_KINDS.has(media.kind) && !whole ? `${this.overLimit(media.sizeBytes!)}: this is its preview` : undefined;
 
-      if (size === 'thumb') {
+      if (!whole) {
         const type = pickThumbType(sizes);
         if (!type) {
-          skip(file === undefined ? 'no preview available' : 'no preview available; size=full downloads the file');
+          skip('no preview available; size=full downloads the file');
           continue;
         }
         thumb = type;
       } else if (!isPhoto) {
         if (media.sizeBytes !== undefined && media.sizeBytes > this.maxFullBytes) {
-          skip(`file is ${Math.round(media.sizeBytes / 1024 / 1024)} MB, over the ${Math.round(this.maxFullBytes / 1024 / 1024)} MB limit; use size=thumb for a preview`);
+          skip(this.sizeLimitReason(media.sizeBytes, pickThumbType(sizes) !== null));
           continue;
         }
         mime = media.mime ?? 'application/octet-stream';
@@ -216,11 +227,11 @@ export class MediaService {
       // A file of a rich message is named with the ID of its photo or document too: after an edit, another file can stand at its place.
       const held = file === undefined ? '' : `${String((source as { id?: unknown } | null)?.id ?? '').replace(/[^0-9]/g, '')}-`;
       const path = join(chatDir, `${messageId}-${file === undefined ? '' : `${held}${file}-`}${thumb ? 'thumb' : 'full'}${ext}`);
-      const found = (bytes: number, cached: boolean): MediaFile => ({ messageId, ...(file === undefined ? {} : { file }), kind: media.kind, size: thumb ? 'thumb' : 'full', path, bytes, mime, cached });
+      const found = (bytes: number, cached: boolean): MediaFile => ({ messageId, ...(file === undefined ? {} : { file }), kind: media.kind, size: thumb ? 'thumb' : 'full', path, bytes, mime, cached, ...(note ? { note } : {}) });
       // Only owned regular files count as cache hits; never follow planted symlinks.
       if ((await this.files.isOwnRegularFile(path)) && lstatSync(path).size > 0) {
         const bytes = lstatSync(path).size;
-        if (size === 'full' && bytes > this.maxFullBytes) {
+        if (whole && bytes > this.maxFullBytes) {
           skip(this.sizeLimitReason(bytes));
           continue;
         }
@@ -235,7 +246,7 @@ export class MediaService {
           skip('Telegram returned an empty file');
           continue;
         }
-        if (size === 'full' && buffer.length > this.maxFullBytes) {
+        if (whole && buffer.length > this.maxFullBytes) {
           skip(this.sizeLimitReason(buffer.length));
           continue;
         }
@@ -249,8 +260,14 @@ export class MediaService {
     return result;
   }
 
-  private sizeLimitReason(bytes: number): string {
-    return `file is ${bytes} bytes, over the ${this.maxFullBytes} byte limit; use size=thumb for a preview`;
+  private overLimit(bytes: number): string {
+    const mb = (n: number): string => `${Math.round(n / 1024 / 1024)} MB`;
+    const limit = this.maxFullBytes >= 1024 * 1024 ? mb(this.maxFullBytes) : `${this.maxFullBytes} byte`;
+    return `file is ${bytes >= 1024 * 1024 ? mb(bytes) : `${bytes} bytes`}, over the ${limit} limit`;
+  }
+
+  private sizeLimitReason(bytes: number, preview = true): string {
+    return `${this.overLimit(bytes)}${preview ? '; use size=thumb for a preview' : ' and has no preview'}`;
   }
 
   private async fetch(accountId: string, messageId: number, source: unknown, thumb: string | undefined, options?: TgCallOptions): Promise<Buffer | null> {

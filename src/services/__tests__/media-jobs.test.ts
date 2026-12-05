@@ -106,7 +106,7 @@ describe('MediaService', () => {
     const thumb = await media.download('agent', '-1000000000500', [videoMessage(20, 50_000_000)], 'thumb');
     expect(thumb.files[0]).toMatchObject({ kind: 'video', size: 'thumb', mime: 'image/jpeg' });
     const full = await media.download('agent', '-1000000000500', [videoMessage(21, 50_000_000), videoMessage(22, 500)], 'full');
-    expect(full.skipped[0]).toMatchObject({ messageId: 21, reason: expect.stringContaining('over the 0 MB limit') });
+    expect(full.skipped[0]).toMatchObject({ messageId: 21, reason: expect.stringContaining('over the 1000 byte limit; use size=thumb for a preview') });
     expect(full.files[0]).toMatchObject({ messageId: 22, size: 'full', mime: 'video/mp4' });
     expect(full.files[0]!.path.endsWith('22-full.mp4')).toBe(true);
     expect(downloadMedia).toHaveBeenCalledTimes(2);
@@ -177,6 +177,22 @@ describe('MediaService', () => {
     expect(cached.files[0]).toMatchObject({ bytes: 1000, cached: true });
   });
 
+  it('downloads pictures as previews and other files whole by default, a file over the limit as its preview', async () => {
+    const { media, downloadMedia } = setup();
+    const document = (id: number, size: number, thumbs: unknown[] = []) => ({ className: 'Message', id, media: { className: 'MessageMediaDocument',
+      document: { className: 'Document', mimeType: 'application/pdf', size: BigInt(size), thumbs, attributes: [{ className: 'DocumentAttributeFilename', fileName: 'price.pdf' }] } } });
+    const preview = [{ className: 'PhotoSize', type: 'm', w: 320, h: 452 }];
+    const result = await media.download('agent', '-1000000000500', [photoMessage(1), videoMessage(2, 5000), document(3, 500, preview), document(4, 5000, preview), document(5, 5000)], 'auto');
+    expect(result.files.map(f => [f.messageId, f.kind, f.size, basename(f.path), f.note ?? null])).toEqual([
+      [1, 'photo', 'thumb', '1-thumb.jpg', null],
+      [2, 'video', 'thumb', '2-thumb.jpg', null],
+      [3, 'document', 'full', '3-full.pdf', null],
+      [4, 'document', 'thumb', '4-thumb.jpg', 'file is 5000 bytes, over the 1000 byte limit: this is its preview'],
+    ]);
+    expect(result.skipped).toEqual([{ messageId: 5, reason: 'file is 5000 bytes, over the 1000 byte limit and has no preview' }]);
+    expect(downloadMedia.mock.calls.map(call => call[1])).toEqual([{ thumb: 'm' }, { thumb: 'm' }, {}, { thumb: 'm' }]);
+  });
+
   it('rejects an oversized full cache hit while allowing a large preview', async () => {
     const { media, downloadMedia } = setup(vi.fn(async () => Buffer.alloc(1001)));
     const cacheDir = join(dir, 'media', 'agent', 'u42');
@@ -199,7 +215,7 @@ describe('MediaService', () => {
       'thumb',
     );
     expect(result.files).toEqual([]);
-    expect(result.skipped.map(s => s.reason)).toEqual(['no media', 'poll cannot be downloaded', 'no preview available']);
+    expect(result.skipped.map(s => s.reason)).toEqual(['no media', 'poll cannot be downloaded', 'no preview available; size=full downloads the file']);
   });
 
   it('retries file data-center migration errors once', async () => {
@@ -338,7 +354,7 @@ describe('MediaService', () => {
   // An album into a refused directory: one directory check, no Telegram download, own skip reasons kept in order.
   const album = [photoMessage(10), { className: 'Message', id: 11 }, photoMessage(12), videoMessage(13, 10, []), photoMessage(14)];
   const refusedAlbum = (why: string) => [10, 11, 12, 13, 14].map(messageId => ({
-    messageId, reason: messageId === 11 ? 'no media' : messageId === 13 ? 'no preview available' : expect.stringContaining(why),
+    messageId, reason: messageId === 11 ? 'no media' : messageId === 13 ? 'no preview available; size=full downloads the file' : expect.stringContaining(why),
   }));
 
   it('checks a refused Windows directory once per call and downloads nothing into it', async () => {
@@ -374,7 +390,7 @@ describe('MediaService', () => {
     // Only the cache-hit check attests the existing chain.
     expect(attest.mock.calls).toEqual([[[dir, join(dir, 'media'), join(dir, 'media', 'agent'), chat]]]);
     const none = await media.download('agent', '42', [{ className: 'Message', id: 1 }, videoMessage(2, 10, [])], 'thumb');
-    expect(none.skipped.map(s => s.reason)).toEqual(['no media', 'no preview available']);
+    expect(none.skipped.map(s => s.reason)).toEqual(['no media', 'no preview available; size=full downloads the file']);
     expect(existsSync(join(dir, 'media', 'agent', 'u42'))).toBe(false);
     expect(ensureDir).not.toHaveBeenCalled();
     expect(attest).toHaveBeenCalledOnce();
