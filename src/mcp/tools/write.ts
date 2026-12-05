@@ -18,7 +18,7 @@ import { MEDIA_EDIT } from '../../services/mediaPayload.js';
 import { CARD_EDIT } from '../../services/cardEdit.js';
 import { LINK_EDIT } from '../../services/linkEdit.js';
 import { contentEdit, postApprovalResult, linkEdit, locatePost, mediaEdit, previewCard, specialEdit } from './postEdit.js';
-import { EDIT_CAPABILITIES, EDIT_SETTINGS, editSettings } from './editRequest.js';
+import { EDIT_CAPABILITIES, EDIT_SETTINGS, editSettings, newWordsGo } from './editRequest.js';
 import { formatAuthor, formatDate } from '../format.js';
 import { defineTool, type ToolContext, type ToolDef } from '../tool.js';
 import { accountArg, chatArg, chatLabel, locateMessage, type MessageLocation } from './shared.js';
@@ -239,7 +239,7 @@ const tgEditPost = defineTool({
     if (input.op === 'capabilities') return { text: EDIT_CAPABILITIES };
     const { request_json, op, ...given } = input;
     if (request_json !== undefined && op === undefined) throw new GatewayError('INVALID_ARGUMENT', 'request_json holds the settings of op: pass op too. op=capabilities lists them.');
-    const args = { ...given, op, ...(request_json !== undefined ? editSettings(request_json, given) : {}) };
+    const args = { ...given, op, ...(request_json !== undefined ? editSettings(request_json, given, op) : {}) };
     const { response_format, special_options_json, media_source, media_options_json, preview_mode, preview_url, preview_size, preview_position, ...rest } = args;
     if (response_format !== undefined && op === undefined) throw new GatewayError('INVALID_ARGUMENT','Structured output requires op.');
 
@@ -255,7 +255,7 @@ const tgEditPost = defineTool({
     if (op !== undefined) {
       if (args.text !== undefined || args.link_preview !== undefined) {
         // Not "omit op": without it the plain text replaces the whole text of the post and removes its formatting.
-        throw new GatewayError('INVALID_ARGUMENT', 'With op, new words go in request_json "replacement" (replace_range for a fragment, replace_content for the whole text), and op=set_link_preview changes the link card; text and link_preview are not taken with op.');
+        throw new GatewayError('INVALID_ARGUMENT', `text and link_preview are not taken with op: ${newWordsGo(op)}${op === 'edit_scheduled' ? '' : ', and op=set_link_preview changes the link card'}.`);
       }
       if (special) {
         const {link,chat,id,account,op:_op,replacement,entities_json,...others}=rest;
@@ -283,6 +283,10 @@ const tgEditPost = defineTool({
     }
     if ([args.old_url, args.new_url, args.selector, args.find, args.replacement, args.style, args.entities_json, args.all, args.occurrence].some(v => v !== undefined)) {
       throw new GatewayError('INVALID_ARGUMENT', 'Edit operation arguments require op.');
+    }
+    if (args.text === undefined) {
+      // Not "Message text is empty.": that would steer a model to the older plain text, which removes the formatting of the post.
+      throw new GatewayError('INVALID_ARGUMENT', 'Pass op, the edit to make (replace_range fixes words and keeps the formatting, set_link_preview changes the link card), with its settings in request_json; op=capabilities lists them.');
     }
     const text = assertMessageText(args.text);
     const { accountId, chatKey, postId } = await locatePost(ctx, args);

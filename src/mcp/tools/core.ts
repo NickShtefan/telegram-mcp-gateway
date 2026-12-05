@@ -478,9 +478,10 @@ const tgSearchChat = defineTool({
     let offsetId = 0;
     let hinted = false;
     if (args.cursor) {
-      const cursor = decodeCursor<{ c: string; o: number; q: string; h?: number }>('chatsearch', args.cursor);
-      if (cursor.c !== chat.peerKey || cursor.q !== args.query) {
-        throw new GatewayError('INVALID_ARGUMENT', 'This cursor belongs to another chat or query. Omit it to start over.');
+      // A cursor of a page holds the topic and author it was read with (none in a cursor made before they were held).
+      const cursor = decodeCursor<{ c: string; o: number; q: string; h?: number; t?: number; f?: string }>('chatsearch', args.cursor);
+      if (cursor.c !== chat.peerKey || cursor.q !== args.query || (cursor.t ?? 0) !== (topicId ?? 0) || (cursor.f ?? '') !== (from?.peerKey ?? '')) {
+        throw new GatewayError('INVALID_ARGUMENT', 'This cursor belongs to another chat, query, topic or author. Omit it to start over.');
       }
       offsetId = cursor.o;
       hinted = cursor.h === 1;
@@ -503,7 +504,7 @@ const tgSearchChat = defineTool({
         envelope: createEnvelope(),
         linkFor: linkBuilder(chat, topicId),
         showAuthor: authorShown(chat),
-        nextCursor: page.nextOffsetId !== null ? encodeCursor('chatsearch', { c: chat.peerKey, o: page.nextOffsetId, q: args.query, ...(hinted ? { h: 1 } : {}) }) : null,
+        nextCursor: page.nextOffsetId !== null ? encodeCursor('chatsearch', { c: chat.peerKey, o: page.nextOffsetId, q: args.query, ...(topicId ? { t: topicId } : {}), ...(from ? { f: from.peerKey } : {}), ...(hinted ? { h: 1 } : {}) }) : null,
         hints,
       }),
     };

@@ -159,6 +159,24 @@ describe('case 1: marketplace listings', () => {
     expect(gw.tg.callsOf('contacts.ResolveUsername')).toHaveLength(1);
   });
 
+  it('pages a search in one topic, pointing to tg_export once, on the second page', async () => {
+    gw.tg.on('messages.Search', () => ({ count: 200, messages: listings.map(raw), chats: [forum()], users: listings.map(l => rawUser(l.id + 1000, { username: `user${l.id}` })) }));
+    const ask = (extra: Record<string, unknown>) => user_a.call('tg_search_chat', { chat: '@fixture_market', query: 'iphone 15', limit: 3, ...extra });
+    const nextOf = (reply: { text: string }) => reply.text.match(/next_cursor: (\S+)/)![1]!;
+    const first = await ask({ topic: 5 });
+    expect(first.text).not.toContain('tg_export');
+    const second = await ask({ topic: 5, cursor: nextOf(first) });
+    expect(second.text).toContain('To analyze all 200 matches (prices, counts) use tg_export with the same filters.');
+    const third = await ask({ topic: 5, cursor: nextOf(second) });
+    expect(third.isError).toBe(false);
+    expect(third.text).not.toContain('tg_export');
+    // A cursor goes on the search it came from: another topic, or none, starts over.
+    for (const reply of [await ask({ topic: 9, cursor: nextOf(first) }), await ask({ cursor: nextOf(first) }), await ask({ topic: 5, cursor: nextOf(await ask({})) })]) {
+      expect(reply.isError).toBe(true);
+      expect(reply.text).toContain('This cursor belongs to another chat, query, topic or author.');
+    }
+  });
+
   it('exports JSONL with original texts, hashed authors, and masked phone numbers', async () => {
     const reply = await user_a.call('tg_export', { chat: '@fixture_market', query: 'iphone 15', topic: 5, photos: 'thumb' });
     expect(reply.isError).toBe(false);

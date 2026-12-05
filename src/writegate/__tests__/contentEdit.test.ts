@@ -436,9 +436,14 @@ describe('the settings of an edit in request_json', () => {
       [settings('add_format', { find: 'hello', style: 'loud' }), 'request_json key "style"'],
       [client.call('tg_edit_post', { link, request_json: '{"find":"hello","replacement":"Hi"}' }), 'request_json holds the settings of op: pass op too.'],
       // The older plain text is never the way pointed to: it would replace the whole text and remove its formatting.
-      [settings('replace_range', { find: 'hello', text: 'Hi' }), '"text" is not a key of request_json: new words go in "replacement"'],
-      [draft('replace_range', { find: 'hello', text: 'Hi' }), 'With op, new words go in request_json "replacement"'],
+      [settings('replace_range', { find: 'hello', text: 'Hi' }), '"text" is not a key of request_json: new words go in request_json "replacement", with op=replace_range'],
+      [draft('replace_range', { find: 'hello', text: 'Hi' }), 'text and link_preview are not taken with op: new words go in request_json "replacement"'],
       [settings('replace_range', { find: 'hello', link_preview: true }), 'op=set_link_preview changes the link card'],
+      [settings('replace_range', { find: 'hello', replacement: 'Hi', account: 'agent' }), '"account" is not a key of request_json: it is an argument of its own'],
+      // Without op the older plain text is not asked for either: "Message text is empty." would point to it.
+      [client.call('tg_edit_post', { link }), 'Pass op, the edit to make (replace_range fixes words and keeps the formatting'],
+      [client.call('tg_edit_post', { chat: '@fixture_channel', id: 42 }), 'Pass op, the edit to make'],
+      [client.call('tg_edit_post', { link, link_preview: false }), 'set_link_preview changes the link card'],
       [settings('replace_range', { find: 'hello', replacement: 'Hi', response_format: 'structured' }), 'request_json has no key "response_format"'],
       // Hidden arguments of the older form are checked by their schemas, every wrong one named.
       [draft('replace_range', { find: 'hello', occurrence: 0, all: 'yes' }), 'Invalid argument "occurrence": Too small: expected number to be >0. Invalid argument "all"'],
@@ -451,6 +456,18 @@ describe('the settings of an edit in request_json', () => {
       const reply = await call;
       expect(reply.isError, message).toBe(true);
       expect(reply.text, message).toContain(message);
+    }
+    expect(pending()).toEqual([]);
+  });
+
+  it('points the new text of a scheduled post to its own op, never to an edit of the published post with the same number', async () => {
+    for (const reply of [
+      await settings('edit_scheduled', { text: 'Later' }, { link: undefined, chat: '@fixture_channel', id: 42 }),
+      await client.call('tg_edit_post', { chat: '@fixture_channel', id: 42, op: 'edit_scheduled', text: 'Later' }),
+    ]) {
+      expect(reply.isError).toBe(true);
+      expect(reply.text).toContain('the new text of a scheduled post goes in request_json "replacement", with "entities_json" for its formatting');
+      expect(reply.text).not.toMatch(/replace_range|replace_content|set_link_preview/);
     }
     expect(pending()).toEqual([]);
   });

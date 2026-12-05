@@ -94,6 +94,9 @@ export interface ToolDef<S extends ToolShape = ToolShape, H extends ToolShape = 
 
 /** Helps TypeScript infer argument types from the schema. */
 export function defineTool<S extends ToolShape, H extends ToolShape = Record<never, z.ZodTypeAny>>(def: ToolDef<S, H>): ToolDef<S, H> {
+  // An argument both advertised and hidden would be checked by the hidden schema after the advertised one, and the two can differ.
+  const both = Object.keys(def.hiddenInput ?? {}).filter(key => Object.hasOwn(def.input, key));
+  if (both.length > 0) throw new Error(`${def.name}: ${both.join(', ')} is both in input and in hiddenInput.`);
   return def;
 }
 
@@ -119,8 +122,8 @@ function advertised(tool: ToolDef, principal: Principal): { shown: ToolShape; hi
 
 /**
  * Checks the hidden arguments of a call, which the SDK does not see in the schema, by their own schemas: types, bounds, defaults and
- * required ones hold as for the others. A wrong one is refused by the tool with INVALID_ARGUMENT, where the SDK refuses a wrong
- * advertised one with a protocol error before the tool runs.
+ * required ones hold as for the others. A wrong one is refused by the tool with INVALID_ARGUMENT, where the SDK answers a wrong
+ * advertised one before the tool runs, with isError and "MCP error -32602: Input validation error".
  */
 function checkHidden(hidden: ToolShape, args: Record<string, unknown>): Record<string, unknown> {
   if (Object.keys(hidden).length === 0) return args;

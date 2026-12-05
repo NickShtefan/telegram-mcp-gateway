@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { z } from 'zod';
 import { makeTestGateway, type TestGateway } from '../../__tests__/helpers/gateway.js';
+import { defineTool } from '../tool.js';
+import { ANALYTICS_TOOLS } from '../tools/analytics.js';
+import { CORE_TOOLS } from '../tools/core.js';
+import { DISCOVER_TOOLS } from '../tools/discover.js';
+import { INDEX_TOOLS } from '../tools/indexTools.js';
+import { WRITE_TOOLS } from '../tools/write.js';
 
 /**
  * Every session pays for the tool catalog and the server instructions before its first call.
@@ -125,5 +132,18 @@ describe('context cost of connecting to the gateway', () => {
     expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"rich"}' })).text)).toBeLessThanOrEqual(5_150);
     expect(gw.tg.calls).toHaveLength(0);
     await writer.close();
+  });
+});
+
+describe('arguments taken without being advertised', () => {
+  it('are never also advertised, so each argument has one schema', () => {
+    for (const tool of [...CORE_TOOLS, ...DISCOVER_TOOLS, ...ANALYTICS_TOOLS, ...INDEX_TOOLS, ...WRITE_TOOLS]) {
+      expect(Object.keys(tool.hiddenInput ?? {}).filter(key => Object.hasOwn(tool.input, key)), tool.name).toEqual([]);
+    }
+    expect(() => defineTool({
+      name: 'tg_twice', toolset: 'core', title: 'Twice', description: 'Twice.', readOnly: true,
+      input: { limit: z.number().optional() }, hiddenInput: { limit: z.string().optional() },
+      handler: async () => ({ text: '' }),
+    })).toThrow('tg_twice: limit is both in input and in hiddenInput.');
   });
 });

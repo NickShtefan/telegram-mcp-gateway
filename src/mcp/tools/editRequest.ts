@@ -40,21 +40,36 @@ const JSON_SETTINGS: Record<string, keyof EditSettings> = {
 };
 
 /** Arguments of the tool itself, which a model may put into request_json. */
-const OWN_ARGUMENTS = new Set(['op', 'link', 'chat', 'id', 'account']);
+const OWN_ARGUMENTS = new Set(['op', 'link', 'chat', 'id']);
 
 /**
- * Keys of the older form without op that a model may put into request_json, with where their meaning lives now. The older plain
- * text replaces the whole text and removes its formatting, so it is never the way pointed to.
+ * Where the new words of an edit go, for a model that wrote the older "text". The older plain text replaces the whole text and
+ * removes its formatting, so it is never the way pointed to; a scheduled post takes its new text with its own op, so it is never
+ * pointed to an op that edits the published post with the same number.
  */
-const OLDER_KEYS: Record<string, string> = {
-  text: '"text" is not a key of request_json: new words go in "replacement", with op=replace_range for a fragment or op=replace_content for the whole text.',
-  link_preview: '"link_preview" is not a key of request_json: op=set_link_preview changes the link card.',
-};
+export function newWordsGo(op: string | undefined): string {
+  return op === 'edit_scheduled'
+    ? 'the new text of a scheduled post goes in request_json "replacement", with "entities_json" for its formatting'
+    : 'new words go in request_json "replacement", with op=replace_range for a fragment or op=replace_content for the whole text';
+}
+
+/** Keys of the older form without op, or arguments of their own, that a model may put into request_json, with where they go. */
+function misplacedKey(key: string, op: string | undefined): string | undefined {
+  if (key === 'text') return `"text" is not a key of request_json: ${newWordsGo(op)}.`;
+  if (key === 'link_preview') {
+    return op === 'edit_scheduled'
+      ? '"link_preview" is not a key of request_json: op=edit_scheduled changes the text, date and repeat of a scheduled post.'
+      : '"link_preview" is not a key of request_json: op=set_link_preview changes the link card.';
+  }
+  if (key === 'account') return '"account" is not a key of request_json: it is an argument of its own; without it the default account is used.';
+  if (OWN_ARGUMENTS.has(key)) return `${JSON.stringify(key)} is an argument of tg_edit_post of its own, not a key of request_json.`;
+  return undefined;
+}
 
 const invalid = (message: string): GatewayError => new GatewayError('INVALID_ARGUMENT', message);
 
 /** The settings in request_json, checked as the arguments of the older form are. A setting given both ways is refused. */
-export function editSettings(json: string, given: EditSettings): EditSettings {
+export function editSettings(json: string, given: EditSettings, op: string | undefined): EditSettings {
   let parsed: unknown;
   try {
     parsed = JSON.parse(json);
@@ -65,8 +80,8 @@ export function editSettings(json: string, given: EditSettings): EditSettings {
   const settings: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(parsed)) {
     const shown = JSON.stringify(key.slice(0, 40));
-    if (OWN_ARGUMENTS.has(key)) throw invalid(`${shown} is an argument of tg_edit_post of its own, not a key of request_json.`);
-    if (Object.hasOwn(OLDER_KEYS, key)) throw invalid(OLDER_KEYS[key]!);
+    const misplaced = misplacedKey(key, op);
+    if (misplaced !== undefined) throw invalid(misplaced);
     const name = JSON_SETTINGS[key] ?? key;
     if (!Object.hasOwn(EDIT_SETTINGS, name)) {
       throw invalid(`request_json has no key ${shown}. It takes ${Object.keys(EDIT_SETTINGS).join(', ')}; op=capabilities shows which belong to each op.`);
@@ -94,7 +109,7 @@ export const EDIT_CAPABILITIES = [
   '- replace_link_url {"old_url":"https://a.example","new_url":"https://b.example"}: the address of a link hidden under words.',
   '- set_link_preview {"preview_mode":"enable","preview_url":"https://a.example","preview_size":"large","preview_position":"top"}: preview_mode is preserve, enable, disable or automatic; preview_size small, large or auto.',
   '- replace_media {"media_source":"https://t.me/channel/7","media_options_json":{"spoiler":true}}: the photo, video or document of another post, or "upload:<file name>" from the inbox of the account. media_options_json also takes cover (a post link or "clear"), timestamp, and for an upload upload_as, width, height, duration and filename. Without media_source only the options change.',
-  '- edit_scheduled, with chat and the id of the queue {"special_options_json":{"schedule_date":1893456000,"schedule_repeat_period":604800}}: a future time in UTC Unix seconds, and seconds; "replacement" and "entities_json" change its text.',
+  '- edit_scheduled, with chat and the id of the queue {"special_options_json":{"schedule_date":<UTC Unix seconds>,"schedule_repeat_period":604800}}: a time at least a minute and at most a year ahead, and seconds; "replacement" and "entities_json" change its text.',
   '- edit_keyboard {"special_options_json":{"rows":[[{"text":"Read","url":"https://a.example"}]]}}: link buttons, bot accounts only; {"rows":[]} removes them.',
   '- close_poll {}: ends the voting.',
   'A fragment or address found more than once returns its candidates and no preview: repeat with the "selector" returned, or in the text with "occurrence" (1 is the first, in reading order).',
