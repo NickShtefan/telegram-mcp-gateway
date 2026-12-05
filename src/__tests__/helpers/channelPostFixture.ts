@@ -88,8 +88,8 @@ for (const id of [35,36,38]) {
 posts.set(34, rawMessage(500, 34, { post: true, message: 'Price list', media: new Api.MessageMediaDocument({ document: new Api.Document({ id: bigInt(34), accessHash: bigInt(1),
   fileReference: Buffer.from('fixture'), date: 1, mimeType: 'application/pdf', size: bigInt(300_000), dcId: 1,
   thumbs: [new Api.PhotoSize({ type: 'm', w: 320, h: 452, size: 20_000 })], attributes: [new Api.DocumentAttributeFilename({ fileName: 'price.pdf' })] }) }) }));
-/** What the group said after the account last read it: the unread messages of the group. */
-const GROUP_READ = ROOT;
+/** What the group said after the account last read it: the unread messages of the group. Marking the group read moves it. */
+let groupRead = ROOT;
 const hostPeer = () => new Api.PeerUser({ userId: bigInt(1301) });
 const words = (text: string) => new Api.TextWithEntities({ text, entities: [] });
 /** Older messages of the group, read before: a poll the account voted in, a venue, a reply that quotes and a forward of a post. */
@@ -103,6 +103,8 @@ const groupBefore = [
   { ...rawMessage(700, 4197, { message: 'Which one is the usual place?', replyTo: new Api.MessageReplyHeader({ replyToMsgId: 4196, quote: true, quoteText: 'the usual place' }) }), fromId: readerPeer() },
   { ...rawMessage(700, 4196, { message: 'Friday, 19:00 at the usual place.' }), fromId: hostPeer() },
   { ...rawMessage(700, 4195, { message: 'Original fixture post', fwdFrom: new Api.MessageFwdHeader({ date: 1, fromId: new Api.PeerChannel({ channelId: bigInt(500) }), channelPost: 42 }) }), fromId: hostPeer() },
+  // A test the account sent earlier, which it may delete.
+  { ...rawMessage(700, 4194, { message: 'Test, please ignore', out: true }), fromId: new Api.PeerUser({ userId: bigInt(1001) }) },
 ];
 const groupChat = [
   { ...rawMessage(700, 4202, { message: 'Yes, 19:00 at the usual place.' }), fromId: hostPeer() },
@@ -210,7 +212,8 @@ function replyHeader(replyTo: { replyToMsgId: number; topMsgId?: number; quoteTe
 /** The draft of the fixture channel for the account, as Telegram returns it in its dialog. */
 let fixtureDraft: Api.DraftMessage | undefined;
 gw.tg.on('messages.GetPeerDialogs', req => peerId(req.peers?.[0]?.peer) === '700'
-  ? { dialogs: [{ className: 'Dialog', peer: new Api.PeerChannel({ channelId: bigInt(700) }), readInboxMaxId: GROUP_READ, unreadCount: 2 }], messages: [], chats: [group], users: [] }
+  ? { dialogs: [{ className: 'Dialog', peer: new Api.PeerChannel({ channelId: bigInt(700) }), readInboxMaxId: groupRead, topMessage: 4202,
+    unreadCount: groupChat.filter(m => (m as unknown as { id: number }).id > groupRead).length }], messages: [], chats: [group], users: [] }
   : { dialogs: [{ className: 'Dialog', peer: new Api.PeerChannel({ channelId: bigInt(500) }), readInboxMaxId: 42, unreadCount: 0, ...(fixtureDraft ? { draft: fixtureDraft } : {}) }],
     messages: [], chats: [channel], users: [] });
 gw.tg.on('messages.SaveDraft', req => {
@@ -393,6 +396,31 @@ gw.tg.on('messages.EditMessage', req => {
   } else post.media = automaticFixtureCard(req.message, req.entities);
   post.invertMedia = !!req.invertMedia;
   return { className: 'Updates', updates: [] };
+});
+// The group read, a vote in its poll, and a message of the account deleted from it.
+gw.tg.on('channels.ReadHistory', req => {
+  if (peerId(req.channel) === '700') groupRead = Math.max(groupRead, req.maxId);
+  return true;
+});
+gw.tg.on('messages.SendVote', req => {
+  const media = (groupBefore[0] as unknown as { media: Api.MessageMediaPoll }).media;
+  const picked = new Set((req.options as Buffer[]).map(option => option.toString('hex')));
+  for (const result of media.results.results ?? []) {
+    const chosen = picked.has(Buffer.from(result.option).toString('hex'));
+    if (result.chosen && !chosen) result.voters = (result.voters ?? 0) - 1;
+    if (!result.chosen && chosen) result.voters = (result.voters ?? 0) + 1;
+    result.chosen = chosen;
+  }
+  return { className: 'Updates', updates: [], chats: [], users: [] };
+});
+gw.tg.on('channels.DeleteMessages', req => {
+  for (const list of [groupBefore, groupChat]) {
+    for (const id of req.id as number[]) {
+      const at = list.findIndex(m => (m as unknown as { id: number }).id === id);
+      if (peerId(req.channel) === '700' && at >= 0) list.splice(at, 1);
+    }
+  }
+  return { className: 'messages.AffectedMessages', pts: 1, ptsCount: req.id.length };
 });
 // Downloads return a few bytes of a JPEG for any photo, preview or file.
 gw.tg.client = { downloadMedia: async () => Buffer.from([0xff, 0xd8, 0xff, 0xd9]) } as never;

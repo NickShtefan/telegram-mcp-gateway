@@ -9,11 +9,13 @@ import { GatewayError } from '../core/errors.js';
 import { ScopePolicy, type ScopeAction } from '../policy/scopes.js';
 import type { Runtime } from '../runtime.js';
 import type { CommentsService } from '../services/comments.js';
+import type { DialogsService } from '../services/dialogs.js';
 import type { DirectService } from '../services/direct.js';
 import type { HistoryService } from '../services/history.js';
 import { PostMediaService, type MediaPlan } from '../services/postMedia.js';
 import { MEDIA_EDIT } from '../services/mediaPayload.js';
 import { WriteService } from '../services/write.js';
+import { MessageActions, type DeletePlan, type LeavePlan, type PinPlan, type ReadPlan, type VotePlan } from '../services/messageActions.js';
 import { CARD_EDIT, type CardPlan } from '../services/cardEdit.js';
 import { CONTENT_EDIT, type ContentPlan } from '../services/contentEdit.js';
 import { LINK_EDIT, type LinkPlan } from '../services/linkEdit.js';
@@ -48,6 +50,8 @@ export interface WriteGate {
   sendStore: SendStore;
   /** Files staged by clients for publishing. */
   assets: AssetService;
+  /** Deleting, pinning, voting, marking read and leaving. */
+  actions: MessageActions;
 }
 
 export interface WriteGateDeps {
@@ -56,6 +60,7 @@ export interface WriteGateDeps {
   comments: CommentsService;
   direct: DirectService;
   history: HistoryService;
+  dialogs: DialogsService;
   now?: () => number;
   /** Opens the connection of a download of a file a request names by URL. Tests replace it. */
   openUrl?: OpenUrl;
@@ -171,6 +176,18 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     return { summary: `${what}.`, data: { bot_answer: pressed.answer, bot_alert: pressed.alert, bot_url: pressed.url } };
   });
 
+  const actions = new MessageActions({ tg: runtime.tg, history: deps.history, dialogs: deps.dialogs, now, profileCanWrite,
+    chat: (userId, accountId, chatKey, action) => chatOf({ userId }, accountId, chatKey, action),
+    record: entry => {
+      // A journal entry that cannot be written must not turn a completed action into an error that prompts a second one.
+      try { store.recordWrite(entry); } catch (err) { log.error('could not record a completed action', { kind: entry.kind, error: (err as Error).message }); }
+    } });
+  approvals.register('delete', approval => actions.delete(approval.userId, approval.payload as unknown as DeletePlan));
+  approvals.register('pin', approval => actions.pin(approval.userId, approval.payload as unknown as PinPlan));
+  approvals.register('vote', approval => actions.vote(approval.userId, approval.payload as unknown as VotePlan));
+  approvals.register('mark_read', approval => actions.markRead(approval.userId, approval.payload as unknown as ReadPlan));
+  approvals.register('leave', approval => actions.leave(approval.userId, approval.payload as unknown as LeavePlan));
+
   const assetStore = new AssetStore(storage, now);
   const assets = new AssetService({
     store: assetStore, dir: join(runtime.config.home, 'staging'), policy: runtime.config.uploads, now, log: log.child('assets'),
@@ -213,5 +230,5 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     limits: (accountId, telegramUserId) => write.specialLimits(accountId, telegramUserId), profileCanWrite });
   approvals.register(SEND_CHECKLIST, approval => checklists.execute(approval.userId, approval.payload as unknown as ChecklistChange));
 
-  return { store, approvals, write, media, special, sendPlans, send, sendCancel, checklists, sendStore, assets };
+  return { store, approvals, write, media, special, sendPlans, send, sendCancel, checklists, sendStore, assets, actions };
 }

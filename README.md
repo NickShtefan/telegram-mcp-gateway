@@ -38,7 +38,7 @@ The gateway is a tool for an agent. It does not run models, watch chats, start a
 | discover | Channel name search, similar channels and forwarding sources |
 | analytics | Public channel counters, reach, engagement and trends |
 | index | Explicit chat indexing and local substring search without Telegram calls |
-| write | Publish and edit channel posts, preview and confirm replies, sends, reactions, joins and callback button presses |
+| write | Publish and edit channel posts, preview and confirm replies, sends, reactions, joins, callback button presses, deleting own messages, pins, votes, read marks and leaving chats |
 
 One process owns each session. Bearer tokens separate gateway users and their account grants. Private conversations are closed by default. Every MTProto call passes through an account queue with limits and a deadline. A hung operation stops queued work and exits with code 1 for supervisor restart. Telegram text is labeled as untrusted data.
 

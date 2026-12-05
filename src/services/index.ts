@@ -74,7 +74,8 @@ export function buildServices(runtime: Runtime, options: BuildOptions = {}): Gat
   const comments = new CommentsService(tg, storage.entities);
   const direct = new DirectService(tg, storage.entities);
   const audit = new Audit(storage, now, log.child('audit'));
-  const writeGate = buildWriteGate({ runtime, comments, direct, history, now, ownerToolsets: options.ownerToolsets, ...(options.openUrl ? { openUrl: options.openUrl } : {}),
+  const dialogs = new DialogsService(tg, storage.entities, now);
+  const writeGate = buildWriteGate({ runtime, comments, direct, history, dialogs, now, ownerToolsets: options.ownerToolsets, ...(options.openUrl ? { openUrl: options.openUrl } : {}),
     // A file downloaded for a request is journaled as staging, as the upload ingress journals it.
     audit: entry => audit.record({ userId: entry.userId, accountId: entry.accountId, tool: 'upload', args: entry.args, startedAt: entry.startedAt, error: entry.error }) });
   if (!(storage instanceof SqliteStorage)) throw new GatewayError('UNAVAILABLE', 'The gateway needs the SQLite storage.');
@@ -94,7 +95,7 @@ export function buildServices(runtime: Runtime, options: BuildOptions = {}): Gat
     search,
     comments,
     direct,
-    dialogs: new DialogsService(tg, storage.entities, now),
+    dialogs,
     discover: new DiscoverService(tg, storage.entities, history),
     stats: new StatsService({ history, resolver, snapshots, now }),
     snapshots,

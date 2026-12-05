@@ -40,7 +40,7 @@ export interface WriteRecord {
   ts: number;
   userId: string;
   accountId: string;
-  kind: 'reply' | 'send' | 'edit' | 'join' | 'react';
+  kind: 'reply' | 'send' | 'edit' | 'join' | 'react' | 'delete' | 'pin' | 'vote' | 'mark_read' | 'leave';
   chatKey: string;
   postId: number | null;
   sentMessageId: number | null;
@@ -141,6 +141,12 @@ export class WriteStore {
 
   writesSince(accountId: string, kind: WriteRecord['kind'], sinceTs: number): number {
     return num((this.db.prepare('SELECT COUNT(*) AS n FROM writes WHERE account_id = ? AND kind = ? AND ts >= ?').get(accountId, kind, sinceTs) as Row).n);
+  }
+
+  /** Whether an action of a kind on a chat (and message) was journaled since a time. */
+  wroteSince(accountId: string, kind: WriteRecord['kind'], chatKey: string, postId: number | null, sinceTs: number): boolean {
+    return this.db.prepare('SELECT 1 AS ok FROM writes WHERE account_id = ? AND kind = ? AND chat_key = ? AND post_id IS ? AND ts >= ? LIMIT 1')
+      .get(accountId, kind, chatKey, postId, sinceTs) !== undefined;
   }
 
   /** Checks prior contact with this person from this account for the new-conversation cap. */

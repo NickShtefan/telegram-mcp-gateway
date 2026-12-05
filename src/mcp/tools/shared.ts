@@ -9,6 +9,7 @@ import { messageLink, parseRef } from '../../services/links.js';
 import type { MessageDto } from '../../services/messages.js';
 import { chatTypeOf } from '../../services/resolve.js';
 import type { EntityRecord } from '../../storage/port.js';
+import type { ScopeAction } from '../../policy/scopes.js';
 import type { ToolContext } from '../tool.js';
 
 export const accountArg = z
@@ -60,6 +61,8 @@ export interface MessageLocation {
 export async function locateMessage(
   context: ToolContext,
   args: { link?: string; chat?: string; id?: number; account?: string },
+  /** 'write' also looks the username up again, so that a username that moved since it was cached names its new holder. */
+  action: ScopeAction = 'read',
 ): Promise<MessageLocation> {
   const accountId = context.account(args.account);
   if (args.link) {
@@ -67,7 +70,7 @@ export async function locateMessage(
     if (parsed.messageId === undefined) {
       throw new GatewayError('INVALID_ARGUMENT', 'The link points to a chat, not to a message. Pass a message link like https://t.me/name/123.');
     }
-    const { chat } = await context.openChat(args.link, accountId);
+    const { chat } = await context.openChat(args.link, accountId, action);
     if (parsed.commentId !== undefined) {
       const { services, principal } = context;
       const root = await services.comments.root(accountId, chat, parsed.messageId);
@@ -94,7 +97,7 @@ export async function locateMessage(
   if (!args.chat || args.id === undefined) {
     throw new GatewayError('INVALID_ARGUMENT', 'Pass either "link" (a t.me message link) or both "chat" and "id".');
   }
-  const { chat, parsed } = await context.openChat(args.chat, accountId);
+  const { chat, parsed } = await context.openChat(args.chat, accountId, action);
   return { accountId, chat, messageId: args.id, topicId: parsed.topicId };
 }
 

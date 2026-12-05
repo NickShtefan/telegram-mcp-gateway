@@ -86,6 +86,7 @@ describe('compact read output', () => {
       ['tg_react', { link, emoji: '👍', big: true }],
       ['tg_join', { ref: chat, silent: true }],
       ['tg_press_button', { link, row: 1, button: 1, data: 'x' }],
+      ['tg_manage', { op: 'delete', link, revoke: false }],
       ['tg_confirm', { approval_id: 'ap_0000000000', schedule: '1h' }],
       ['tg_export', { chat, limit: 50 }],
     ] as const) {

@@ -50,6 +50,10 @@ export interface ReadMark {
   readInboxMaxId: number;
   /** Unread messages, as Telegram counts them. */
   unread: number;
+  /** The newest message of the chat or topic, when Telegram names it. */
+  top: number | null;
+  /** The owner marked the chat unread by hand: only a chat, not a topic, carries the mark. */
+  marked: boolean;
 }
 
 /**
@@ -268,17 +272,20 @@ export class DialogsService {
   async readMark(accountId: string, chat: EntityRecord, topicId?: number, options?: TgCallOptions): Promise<ReadMark | null> {
     if (topicId) {
       const result = (await this.tg.invoke(accountId, new Api.messages.GetForumTopicsByID({ peer: toInputPeer(chat), topics: [topicId] }), options)) as unknown as {
-        topics?: Array<{ className?: string; id?: number; readInboxMaxId?: number; unreadCount?: number }>;
+        topics?: Array<{ className?: string; id?: number; readInboxMaxId?: number; unreadCount?: number; topMessage?: number }>;
       };
       const topic = (result.topics ?? []).find(t => t.className === 'ForumTopic' && t.id === topicId);
-      return topic && typeof topic.readInboxMaxId === 'number' ? { readInboxMaxId: topic.readInboxMaxId, unread: topic.unreadCount ?? 0 } : null;
+      return topic && typeof topic.readInboxMaxId === 'number'
+        ? { readInboxMaxId: topic.readInboxMaxId, unread: topic.unreadCount ?? 0, top: typeof topic.topMessage === 'number' ? topic.topMessage : null, marked: false } : null;
     }
     const result = (await this.tg.invoke(
       accountId,
       new Api.messages.GetPeerDialogs({ peers: [new Api.InputDialogPeer({ peer: toInputPeer(chat) }) as never] }),
       options,
-    )) as unknown as { dialogs?: Array<{ className?: string; peer?: unknown; readInboxMaxId?: number; unreadCount?: number }> };
+    )) as unknown as { dialogs?: Array<{ className?: string; peer?: unknown; readInboxMaxId?: number; unreadCount?: number; topMessage?: number; unreadMark?: boolean }> };
     const dialog = (result.dialogs ?? []).find(d => d.className === 'Dialog' && peerKeyOfPeer(d.peer) === chat.peerKey);
-    return dialog && typeof dialog.readInboxMaxId === 'number' ? { readInboxMaxId: dialog.readInboxMaxId, unread: dialog.unreadCount ?? 0 } : null;
+    return dialog && typeof dialog.readInboxMaxId === 'number'
+      ? { readInboxMaxId: dialog.readInboxMaxId, unread: dialog.unreadCount ?? 0, top: typeof dialog.topMessage === 'number' ? dialog.topMessage : null, marked: dialog.unreadMark === true }
+      : null;
   }
 }

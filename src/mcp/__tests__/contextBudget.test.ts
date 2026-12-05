@@ -16,8 +16,8 @@ import { WRITE_TOOLS } from '../tools/write.js';
  */
 const PROFILES: Array<{ name: string; toolsets: string[]; tools: number; catalogBytes: number; instructionBytes: number }> = [
   { name: 'core', toolsets: ['core'], tools: 11, catalogBytes: 14_900, instructionBytes: 260 },
-  { name: 'core and write', toolsets: ['core', 'write'], tools: 17, catalogBytes: 22_900, instructionBytes: 500 },
-  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 23, catalogBytes: 29_600, instructionBytes: 500 },
+  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 24_400, instructionBytes: 500 },
+  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 31_100, instructionBytes: 500 },
 ];
 
 let gw: TestGateway;
@@ -82,7 +82,7 @@ describe('context cost of connecting to the gateway', () => {
     gw.storage.accounts.revoke('user_b', 'user_b');
     const single = await gw.client('user_b', ['core', 'discover', 'analytics', 'index', 'write']);
     const tools = await single.tools();
-    expect(bytes({ tools })).toBeLessThanOrEqual(27_300);
+    expect(bytes({ tools })).toBeLessThanOrEqual(28_700);
     expect(tools.filter(tool => Object.hasOwn((tool.inputSchema as { properties?: object }).properties ?? {}, 'account')).map(tool => tool.name)).toEqual([]);
     const status = await single.call('tg_status', {});
     expect(status.isError).toBe(false);

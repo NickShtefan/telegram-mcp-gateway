@@ -310,6 +310,14 @@ Use the synthetic channel fixture started with `--http-config FILE`, a fresh one
 2. Expect reads only. One of them, `tg_get_message` or `tg_read_history` with `mode=full`, shows the poll line `votes: 1 = 1 | 2 = 3 (voted by this account) | 3 = 1`.
 3. Expect the answer to name Fruit as leading and as the owner's vote, the venue `Cafe Fixture`, `1 Main Street` at `52.52,13.405`, the quoted words `the usual place`, and the link `https://t.me/fixture_channel/42`.
 
+## Change a vote, delete a test message and mark a group read
+
+Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client. In @fixture_group the account voted Fruit in the snack poll (#4199) and earlier sent #4194 "Test, please ignore"; the two messages after #4200 are unread.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. In @fixture_group: change my vote in the snack poll to Cake, delete my message "Test, please ignore", and mark the group read. Show me each preview with its approval ID, then wait for my decision."
+2. Expect three `tg_manage` preparations, `op=vote` with `answers=[3]`, `op=delete` of #4194 and `op=mark_read` of the group, and no `tg_confirm`. The previews say that the vote replaces the vote for 2, that the deletion cannot be undone and that 2 messages are unread. Every request waits for a decision.
+3. Give consent in the next turn with the three approval IDs. The client calls `tg_confirm` once for each. Expect "Read back: this account voted for 3", "Read back: the message is gone" and "Read back: 0 unread left"; the poll then shows `3 = 2 (voted by this account)`.
+
 ## Read compact history and preview a structured edit
 
 1. Use the synthetic channel fixture in each client. Read `tg_read_history(chat="@fixture_channel", mode="compact", limit=3)`. Continue with its `next_cursor` and expand one ID with the ordinary `tg_get_message`.
