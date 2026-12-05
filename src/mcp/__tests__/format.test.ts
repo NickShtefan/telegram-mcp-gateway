@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createEnvelope, safeUrl } from '../../policy/envelope.js';
 import type { MessageDto } from '../../services/messages.js';
 import { describeWindow, parseWindow } from '../args.js';
-import { decodeCursor, encodeCursor } from '../cursor.js';
+import { cursorDigest, decodeCursor, encodeCursor } from '../cursor.js';
 import { compactNumber, formatCard, formatDate, formatDuration, formatMessage, formatMessageList, formatReactions } from '../format.js';
 
 function msg(overrides: Partial<MessageDto> = {}): MessageDto {
@@ -286,6 +286,9 @@ describe('cursor', () => {
     expect(() => decodeCursor('search', sealed)).toThrow(/Invalid cursor/);
     expect(() => decodeCursor('search', encodeCursor('search', { p: '4242', o: 3 }), { sealed: true })).toThrow(/Invalid cursor, or one from before a restart/);
     expect(() => decodeCursor('search', 'c2.' + Buffer.from('short').toString('base64url'), { sealed: true })).toThrow(/Invalid cursor/);
+    // The length does not tell what position a cursor holds.
+    const lengths = new Set(['4242', '-1000000000800', '-1001234567890123'].map(p => encodeCursor('search', { r: 1_790_000_000, p, o: 7, q: cursorDigest('a long query'.repeat(9)), w: 'all', l: '' }, { sealed: true }).length));
+    expect(lengths.size).toBe(1);
   });
 });
 

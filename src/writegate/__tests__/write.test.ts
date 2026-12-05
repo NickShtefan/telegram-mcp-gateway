@@ -238,7 +238,7 @@ describe('two-step writes: preview and tg_confirm', () => {
       : { className: 'messages.Dialogs', dialogs: both.map(d => d.dialog), messages: both.map(d => d.message), chats: [channel(), group()], users: [] });
     const drafted = await user_a.call('tg_send', { chat: 'Fixture Channel chat', text: 'hello by title' });
     expect(drafted.isError, drafted.text).toBe(false);
-    expect(drafted.text.split('\n')[0]).toBe('Note: Chat found by its title: "Fixture Channel chat", id -1000000000600.');
+    expect(drafted.text.split('\n')[0]).toBe('Note: Chat "Fixture Channel chat" found by its title: "Fixture Channel chat", id -1000000000600.');
     expect(drafted.text).toContain('This is what will be done:\nMessage to "Fixture Channel chat" (id -1000000000600)\n');
     await confirm(approvalIdOf(drafted.text));
     expect(String(gw.tg.last('messages.SendMessage').request.peer.channelId)).toBe(String(GROUP));

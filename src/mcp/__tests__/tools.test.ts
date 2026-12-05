@@ -132,7 +132,7 @@ describe('case 1: marketplace listings', () => {
     gw.tg.on('messages.GetForumTopics', () => ({
       count: 2,
       topics: [
-        { className: 'ForumTopic', id: 5, title: 'Selling', topMessage: 31 },
+        { className: 'ForumTopic', id: 5, title: 'Selling', topMessage: 31, unreadCount: 3 },
         { className: 'ForumTopic', id: 6, title: 'Buying', topMessage: 20 },
       ],
     }));
@@ -148,7 +148,8 @@ describe('case 1: marketplace listings', () => {
     expect(card.text).toContain('tg_list_topics');
 
     const topics = await user_a.call('tg_list_topics', { chat: '@fixture_market' });
-    expect(topics.text).toContain('topic 5 | "Selling" | last message #31');
+    expect(topics.text).toContain('topic 5 | "Selling" | unread 3 | last message #31');
+    expect(topics.text).toContain('topic 6 | "Buying" | last message #20');
 
     const found = await user_a.call('tg_search_chat', { chat: '@fixture_market', query: 'iphone 15', topic: 5, since: '30d' });
     expect(found.isError).toBe(false);
@@ -168,6 +169,10 @@ describe('case 1: marketplace listings', () => {
     expect(read.text).toContain('@fixture_market [forum], topic 5: 2 unread messages, newer than #29');
     expect(gw.tg.last('messages.GetForumTopicsByID').request.topics).toEqual([5]);
     expect(gw.tg.last('messages.GetReplies').request).toMatchObject({ msgId: 5, minId: 29 });
+    // A whole forum is read topic by topic.
+    const whole = await user_a.call('tg_read_history', { chat: '@fixture_market', unread: true });
+    expect(whole.isError).toBe(true);
+    expect(whole.text).toContain('@fixture_market is a forum: each topic has a read mark of its own. Pass "topic"; tg_list_topics shows the unread count of each.');
   });
 
   it('searches without words: by kind, by author, or both', async () => {

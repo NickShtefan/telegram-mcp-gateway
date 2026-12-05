@@ -274,7 +274,8 @@ export function isValidUsername(value: string): boolean {
 export function chatTitleOf(input: unknown): string | null {
   if (typeof input !== 'string') return null;
   const raw = input.trim();
-  if (raw === '' || raw.length > 255 || !/[\p{L}\p{N}]/u.test(raw) || /^[-+]?\d+$/.test(raw)) return null;
+  // A title has a letter, a digit or a symbol such as an emoji; a number alone is an id.
+  if (raw === '' || raw.length > 255 || !/[\p{L}\p{N}\p{So}]/u.test(raw) || /^[-+]?\d+$/.test(raw)) return null;
   if (/^(@|tg:|[a-z][a-z\d+.-]*:\/\/)/i.test(raw) || /^(www\.)?(t\.me|telegram\.(me|dog))\//i.test(raw)) return null;
   try {
     parseRef(raw);

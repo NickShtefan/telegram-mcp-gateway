@@ -73,8 +73,8 @@ export class Resolver {
   private readonly tg: Tg;
   private readonly entities: EntitiesRepo;
   private readonly now: () => number;
-  /** Usernames found free, by account, until when. */
-  private readonly free = new Map<string, number>();
+  /** Usernames found free, by account: until when, and by which Telegram user the account was then. */
+  private readonly free = new Map<string, { until: number; user: string }>();
 
   constructor(deps: ResolverDeps) {
     this.tg = deps.tg;
@@ -146,21 +146,22 @@ export class Resolver {
     return entity;
   }
 
-  /** Whether `username` was found free by this account a few minutes ago. */
-  isFree(accountId: string, username: string): boolean {
+  /** Whether `username` was found free by this account, as the Telegram user it is now, a few minutes ago. */
+  async isFree(accountId: string, username: string): Promise<boolean> {
     const key = `${accountId}:${username.replace(/^@/, '').toLowerCase()}`;
-    const until = this.free.get(key);
-    if (until === undefined) return false;
-    if (until > this.now()) return true;
+    const found = this.free.get(key);
+    if (found === undefined) return false;
+    if (found.until > this.now() && found.user === (await this.tg.whoami(accountId)).tgUserId) return true;
     this.free.delete(key);
     return false;
   }
 
   /** Remembers for a few minutes that no one holds `username`, so a word tried as one is not looked up again at once. */
-  markFree(accountId: string, username: string): void {
+  async markFree(accountId: string, username: string): Promise<void> {
     // Bounded: entries live minutes, and a long-running process must not keep every word ever tried.
     if (this.free.size >= FREE_USERNAMES_MAX) this.free.clear();
-    this.free.set(`${accountId}:${username.replace(/^@/, '').toLowerCase()}`, this.now() + FREE_USERNAME_TTL_MS);
+    const user = (await this.tg.whoami(accountId)).tgUserId;
+    this.free.set(`${accountId}:${username.replace(/^@/, '').toLowerCase()}`, { until: this.now() + FREE_USERNAME_TTL_MS, user });
   }
 
   /** Resolves keys from cache only; Telegram requires the cached accessHash. */

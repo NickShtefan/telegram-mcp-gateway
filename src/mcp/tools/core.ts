@@ -18,7 +18,7 @@ import { richFileSources } from '../../services/richMessage.js';
 import type { EntityRecord, JobRecord } from '../../storage/port.js';
 import { boundedInt, clampCount, clampLimit, describeWindow, parseWindow } from '../args.js';
 import { contentEdit, linkEdit, mediaEdit, previewCard, specialEdit } from './postEdit.js';
-import { decodeCursor, encodeCursor } from '../cursor.js';
+import { cursorDigest, decodeCursor, encodeCursor } from '../cursor.js';
 import { compactNumber, formatCard, formatDate, formatMessageList } from '../format.js';
 import { assertNotDirect, defineTool, isDirectChat, type ToolContext, type ToolDef, type ToolImage, type ToolOutput } from '../tool.js';
 import {
@@ -440,6 +440,10 @@ const tgReadHistory = defineTool({
       if (chat.meta.member === false) {
         throw new GatewayError('INVALID_ARGUMENT', `${chatLabel(chat)} is not a chat of this account, so it has no read mark. Read it without "unread".`);
       }
+      // A forum is read topic by topic, each with a mark of its own; the mark of the whole forum need not follow them.
+      if (!topicId && chat.meta.forum === true) {
+        throw new GatewayError('INVALID_ARGUMENT', `${chatLabel(chat)} is a forum: each topic has a read mark of its own. Pass "topic"; tg_list_topics shows the unread count of each.`);
+      }
       if (topicId && chat.meta.forum !== true) {
         throw new GatewayError('INVALID_ARGUMENT', `Thread ${topicId} of ${chatLabel(chat)} is not a forum topic and has no read mark of its own. Read it without "unread".`);
       }
@@ -607,7 +611,7 @@ const tgSearchMessages = defineTool({
     if (args.cursor) {
       // Sealed: a position may lie in a chat the profile may not read. It holds what it searched, so another search is not resumed from it.
       const cursor = decodeCursor<{ r: number; p: string; o: number; q: string; w: string; l: string }>('search', args.cursor, { sealed: true });
-      if (cursor.q !== query || cursor.w !== where || cursor.l !== (args.filter ?? '')) {
+      if (cursor.q !== cursorDigest(query) || cursor.w !== where || cursor.l !== (args.filter ?? '')) {
         throw new GatewayError('INVALID_ARGUMENT', 'This cursor belongs to another query, "where" or filter. Omit it to start over.');
       }
       position = { offsetRate: cursor.r, offsetPeerKey: cursor.p, offsetId: cursor.o };
@@ -676,7 +680,7 @@ const tgSearchMessages = defineTool({
           return chat ? messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: m.id, topicId: m.topicId ?? undefined }) : null;
         },
         nextCursor: next
-          ? encodeCursor('search', { r: next.offsetRate, p: next.offsetPeerKey, o: next.offsetId, q: query, w: where, l: args.filter ?? '' }, { sealed: true })
+          ? encodeCursor('search', { r: next.offsetRate, p: next.offsetPeerKey, o: next.offsetId, q: cursorDigest(query), w: where, l: args.filter ?? '' }, { sealed: true })
           : null,
         hints,
       }),
@@ -857,6 +861,7 @@ const tgGetComments = defineTool({
     if (!args.cursor) {
       try {
         postMessage = (await services.history.byIds(where.accountId, post.chat, [post.postId])).messages[0];
+        if (!postMessage) ctx.note('The post itself is no longer there; its comments are below.');
       } catch (err) {
         if (!isGatewayError(err) || err.code === 'FLOOD_WAIT' || err.code === 'UNAVAILABLE' || err.code.startsWith('ACCOUNT_')) throw err;
         ctx.note(`The post itself was not read (${err.code}); its comments are below.`);
@@ -905,7 +910,7 @@ const tgListTopics = defineTool({
     for (const t of page.topics) {
       const flags = [t.pinned ? 'pinned' : '', t.closed ? 'closed' : '', t.hidden ? 'hidden' : ''].filter(Boolean).join(', ');
       lines.push(
-        [`topic ${t.id}`, quotedLabel(t.title, 80), t.topMessageId ? `last message #${t.topMessageId}` : '', t.date ? `created ${formatDate(t.date)}` : '', flags]
+        [`topic ${t.id}`, quotedLabel(t.title, 80), t.unread > 0 ? `unread ${compactNumber(t.unread)}` : '', t.topMessageId ? `last message #${t.topMessageId}` : '', t.date ? `created ${formatDate(t.date)}` : '', flags]
           .filter(Boolean)
           .join(' | '),
       );

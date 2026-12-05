@@ -15,7 +15,6 @@ import type { EntityRecord } from '../storage/port.js';
 import { chatTitleOf, isBareUsername, type ParsedRef } from '../services/links.js';
 import type { DialogDto } from '../services/dialogs.js';
 import { chatTypeOf } from '../services/resolve.js';
-import { chatLabel } from './tools/shared.js';
 
 /** Whether the chat is the supergroup of the direct messages of a channel. Lists and searches leave it out. */
 export function isDirectChat(chat: Pick<EntityRecord, 'meta'>): boolean {
@@ -184,34 +183,38 @@ export interface RegisterOptions {
  */
 async function findChat(services: GatewayServices, principal: Principal, ref: string, accountId: string, action: ScopeAction, note: (text: string) => void): Promise<{ parsed: ParsedRef; chat: EntityRecord }> {
   const title = chatTitleOf(ref);
-  if (title !== null) return chatTitled(services, principal, title, accountId, 'No chat', note);
+  if (title !== null) return chatTitled(services, principal, title, accountId, note);
   const resolve = (): Promise<{ parsed: ParsedRef; chat: EntityRecord }> => services.resolver.resolve(accountId, ref, { refreshUsername: action === 'write' });
   if (!isBareUsername(ref)) return resolve();
 
-  // A bare word is a username, or the title of a chat of the account. A word no one holds is remembered for a few minutes, so a
-  // paged read by title does not look it up on every page.
+  // A bare word is the username of a chat of the account, or the title of one; it never reaches someone the account has no chat
+  // with, who takes "@". A word no one holds is remembered for a few minutes, so a paged read by title does not look it up again.
   const word = ref.trim();
   let held: { parsed: ParsedRef; chat: EntityRecord } | null = null;
-  if (!services.resolver.isFree(accountId, word)) {
+  if (!(await services.resolver.isFree(accountId, word))) {
     try {
       held = await resolve();
     } catch (err) {
+      if (isGatewayError(err, 'FLOOD_WAIT')) {
+        // Usernames have a tight budget of their own: a chat of the account may still be found by its title.
+        return chatTitled(services, principal, word, accountId, note).catch(titled => { throw isGatewayError(titled, 'CHAT_NOT_FOUND') ? err : titled; });
+      }
       if (!isGatewayError(err, 'CHAT_NOT_FOUND')) throw err;
-      services.resolver.markFree(accountId, word);
+      await services.resolver.markFree(accountId, word);
     }
   }
-  if (held === null) return chatTitled(services, principal, word, accountId, `Nothing found by username @${word}, and no chat`, note);
-  // A channel or group the account is in is its own chat; anyone else holding the word is checked against the titles of the account's
-  // chats, so "Family" does not reach a stranger @family when a chat of the account is titled so.
+  if (held === null) return chatTitled(services, principal, word, accountId, note, `Nothing found by username @${word}, and no chat`);
+  if (await accountHas(services, accountId, held.chat)) return held;
   const holder = held.chat;
-  if (holder.kind === 'channel' && holder.meta.member === true) return held;
-  const { exact } = await services.dialogs.byTitle(accountId, word, readableBy(services, principal, accountId));
-  const others = exact.filter(d => d.chat.peerKey !== holder.peerKey);
-  if (others.length === 0) return held;
-  throw new GatewayError(
-    'INVALID_ARGUMENT',
-    `${JSON.stringify(word)} is the username of ${chatLabel(holder)} [${chatTypeOf(holder)}], which is not a chat of this account, and the title of ${others.slice(0, 3).map(d => candidate(d)).join(', ')}${others.length > 3 ? ', ...' : ''}. Pass @${word} for the first, or the id of the chat meant.`,
-  );
+  return chatTitled(services, principal, word, accountId, note,
+    `@${word} is ${quotedLabel(holder.title, 60) || 'untitled'} [${chatTypeOf(holder)}], not a chat of this account: pass "@${word}" to mean it. No chat`, { cachedOnly: true });
+}
+
+/** Whether a chat is one of the account's: a channel or group it is in, or a person it has a chat with. */
+async function accountHas(services: GatewayServices, accountId: string, chat: EntityRecord): Promise<boolean> {
+  if (chat.kind === 'chat') return true;
+  if (chat.kind === 'channel' && chat.meta.member !== undefined) return chat.meta.member === true;
+  return services.dialogs.listed(accountId, chat.peerKey);
 }
 
 /** The chats of the account's list a profile may find by title: neither closed private chats nor ones it may not read. */
@@ -224,8 +227,11 @@ function candidate(d: DialogDto): string {
   return `${quotedLabel(d.chat.title, 60)} (${d.chat.username ? `@${d.chat.username}` : `id ${d.chat.peerKey}`})`;
 }
 
-async function chatTitled(services: GatewayServices, principal: Principal, title: string, accountId: string, none: string, note: (text: string) => void): Promise<{ parsed: ParsedRef; chat: EntityRecord }> {
-  const { exact, partial } = await services.dialogs.byTitle(accountId, title, readableBy(services, principal, accountId));
+async function chatTitled(
+  services: GatewayServices, principal: Principal, title: string, accountId: string, note: (text: string) => void, none = 'No chat',
+  options?: { cachedOnly?: boolean },
+): Promise<{ parsed: ParsedRef; chat: EntityRecord }> {
+  const { exact, partial } = await services.dialogs.byTitle(accountId, title, readableBy(services, principal, accountId), options);
   const found = [...exact, ...partial];
   const shown = JSON.stringify(title.slice(0, 80));
   if (found.length === 0) {
@@ -235,7 +241,7 @@ async function chatTitled(services: GatewayServices, principal: Principal, title
     throw new GatewayError('INVALID_ARGUMENT', `${shown} matches ${found.length} chats of this account: ${found.slice(0, 5).map(candidate).join(', ')}${found.length > 5 ? ', ...' : ''}. Pass the @username or id of one.`);
   }
   const chat = found[0]!.chat;
-  note(`Chat found by its title: ${quotedLabel(chat.title, 60)}, ${chat.username ? `@${chat.username}` : `id ${chat.peerKey}`}.`);
+  note(`Chat ${shown} found by its title: ${quotedLabel(chat.title, 60)}, ${chat.username ? `@${chat.username}` : `id ${chat.peerKey}`}.`);
   return { parsed: { chat: { type: 'peer', peerKey: chat.peerKey } }, chat: services.resolver.byKey(accountId, chat.peerKey) };
 }
 

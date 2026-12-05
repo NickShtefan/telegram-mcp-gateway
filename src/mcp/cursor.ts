@@ -6,7 +6,7 @@
  * not read (a search across chats), so neither its content nor a forged one reaches the model or Telegram. It does not outlive
  * a restart of the gateway; the model then starts over.
  */
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { GatewayError } from '../core/errors.js';
 
 const PREFIX = 'c1.';
@@ -14,12 +14,22 @@ const SEALED = 'c2.';
 const KEY = randomBytes(32);
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
+/** Sealed content is padded to a multiple of this, so the length of a cursor does not tell what position it holds. */
+const SEALED_BLOCK = 256;
+
+/** A fixed-length digest of free text a sealed cursor is bound to, so that the text does not set the length of the cursor. */
+export function cursorDigest(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('base64url').slice(0, 22);
+}
 
 export type CursorData = Record<string, string | number | boolean | null>;
 
 export function encodeCursor(kind: string, data: CursorData, options?: { sealed?: boolean }): string {
-  const plain = Buffer.from(JSON.stringify([kind, data]), 'utf8');
-  if (options?.sealed !== true) return PREFIX + plain.toString('base64url');
+  const json = JSON.stringify([kind, data]);
+  if (options?.sealed !== true) return PREFIX + Buffer.from(json, 'utf8').toString('base64url');
+  const size = Buffer.byteLength(json, 'utf8');
+  // Spaces after the JSON, which parses with them.
+  const plain = Buffer.from(json + ' '.repeat(Math.ceil(size / SEALED_BLOCK) * SEALED_BLOCK - size), 'utf8');
   const iv = randomBytes(IV_BYTES);
   const cipher = createCipheriv('aes-256-gcm', KEY, iv);
   const body = Buffer.concat([cipher.update(plain), cipher.final()]);
