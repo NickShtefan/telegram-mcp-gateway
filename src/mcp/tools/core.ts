@@ -708,7 +708,7 @@ const tgGetMessage = defineTool({
   description:
     'One message in full by its t.me link (also a comment link with ?comment=), or by chat and id. "ids" fetches up to 100 messages at once; "before" and "after" add surrounding messages for context. Links hidden under words and inline buttons (row.position, label, kind) are listed after the text.',
   input: {
-    view: z.enum(['edit','content','preview','media','scheduled','special']).optional().describe('Broadcast post detail. scheduled reads the queue by chat and optional scheduled ID. special inspects the keyboard or poll.'),
+    view: z.enum(['edit','content','preview','media','scheduled','special']).optional().describe('Edit detail of a channel post or an own message. scheduled reads the schedule queue by chat and optional scheduled ID. special inspects the keyboard or poll.'),
     link: z.string().optional().describe('t.me link to the message.'),
     chat: z.string().optional().describe('Chat, when "link" is not given.'),
     id: z.number().int().positive().max(2_147_483_647).optional().describe('Message id, when "link" is not given.'),
@@ -731,7 +731,7 @@ const tgGetMessage = defineTool({
       throw new GatewayError('INVALID_ARGUMENT', 'Compact output needs chat and ids only.');
     }
     if (args.view !== undefined) {
-      if (args.ids !== undefined || args.before !== undefined || args.after !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Edit view reads one channel post without surrounding context.');
+      if (args.ids !== undefined || args.before !== undefined || args.after !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'An edit view reads one post or message without surrounding context.');
       const post = { ...args, response_format: args.response_format === 'structured' ? args.response_format : undefined };
       if (args.view === 'scheduled' || args.view === 'special') return specialEdit(ctx,post,undefined,args.view === 'scheduled');
       if (args.view === 'media') return mediaEdit(ctx,post);

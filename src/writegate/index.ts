@@ -14,7 +14,7 @@ import type { DirectService } from '../services/direct.js';
 import type { HistoryService } from '../services/history.js';
 import { PostMediaService, type MediaPlan } from '../services/postMedia.js';
 import { MEDIA_EDIT } from '../services/mediaPayload.js';
-import { WriteService } from '../services/write.js';
+import { lockScope, WriteService } from '../services/write.js';
 import { MessageActions, type DeletePlan, type LeavePlan, type PinPlan, type ReadPlan, type VotePlan } from '../services/messageActions.js';
 import { CARD_EDIT, type CardPlan } from '../services/cardEdit.js';
 import { CONTENT_EDIT, type ContentPlan } from '../services/contentEdit.js';
@@ -100,7 +100,7 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     chat:(userId, target) => chatOf({userId},target.accountId,target.chatKey,'read') });
   const special = new SpecialPostService({write,tg:runtime.tg,store,now,
     chat:(userId,target)=>chatOf({userId},target.accountId,target.chatKey,'read'),
-    queueEntryMoves:(accountId,chatKey,entry,until)=>new SendStore(storage, now).keepEntryUntil(accountId,chatKey,entry,until)});
+    queueEntryMoves:(telegramUserId,chatKey,entry,until)=>new SendStore(storage, now).keepEntryUntil(telegramUserId,chatKey,entry,until)});
   approvals.register(SPECIAL_EDIT,approval=>special.execute(approval.userId,approval.payload as unknown as SpecialPlan,approval.id));
   approvals.register(MEDIA_EDIT, approval => media.execute(approval.userId,approval.payload as unknown as MediaPlan,approval.id));
 
@@ -134,7 +134,7 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
   approvals.register('edit', async approval => {
     const p = approval.payload as { accountId: string; chatKey: string; postId: number; revision: string; text: string; linkPreview: boolean };
     const { changed, link } = await write.editPost({ userId: approval.userId, accountId: p.accountId }, p.chatKey, p.postId, p.revision, p.text, p.linkPreview);
-    return { summary: `${changed ? 'Edited' : 'Already up to date'}: ${link}`, data: { message_id: p.postId, link, changed } };
+    return { summary: `${changed ? 'Edited' : 'Already up to date'}: ${link ?? `message #${p.postId} (chat ID ${p.chatKey})`}`, data: { message_id: p.postId, link, changed } };
   }, { editable: true });
 
   approvals.register(LINK_EDIT, approval => write.executePostEdit(approval.userId, approval.payload as unknown as LinkPlan, approval.id));
@@ -220,7 +220,7 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
   sendCancel = new SendCancel({ store: sendStore, approvals, tg: runtime.tg, now, log: log.child('send'), profileCanWrite,
     transaction: fn => storage.transaction(fn), executed: userId => store.listApprovals(userId, ['executed']).filter(approval => approval.kind === SEND_CANCEL),
     // The lock that edits of the queue take: neither can change an entry the other has just checked.
-    withQueueLock: (chatKey, entries, work) => write.withPostLocks(`${chatKey}/scheduled`, entries, work),
+    withQueueLock: (telegramUserId, chatKey, entries, work) => write.withPostLocks(`${lockScope(telegramUserId, chatKey)}/scheduled`, entries, work),
     own: (userId, intentId) => sendPlans.own(intentId, userId),
     chat: (userId, accountId, chatKey, action) => chatOf({ userId }, accountId, chatKey, action), accountLabel });
   approvals.register(SEND_CANCEL, approval => sendCancel.execute(approval.id, approval.userId, approval.payload as unknown as CancelPlan));

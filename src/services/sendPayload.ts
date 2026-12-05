@@ -846,6 +846,26 @@ export function parseLookupRequest(json: string | undefined): LookupRequest {
   return lookup;
 }
 
+/** Entries of the schedule queue of a chat, named by the IDs tg_get_message view=scheduled lists. */
+const queueCancelSchema = z.strictObject({
+  entries: z.array(z.number().int().min(1).max(2_147_483_647)).min(1).max(100),
+  page: z.number().int().min(0).max(999).optional(),
+});
+export type QueueCancelRequest = z.infer<typeof queueCancelSchema>;
+
+/** A request of op=cancel_scheduled with "chat": entries named by their queue IDs, each once. */
+export function parseQueueCancelRequest(json: string | undefined): QueueCancelRequest {
+  const raw = parseObject(json);
+  if (Object.hasOwn(raw, 'intent_id') || Object.hasOwn(raw, 'approval_id')) {
+    invalid('op=cancel_scheduled takes "chat" with request_json {"entries":[12]} (queue IDs, as tg_get_message view=scheduled lists them), or request_json {"intent_id":"in_..."} without "chat".');
+  }
+  if (!Object.hasOwn(raw, 'entries')) invalid('op=cancel_scheduled with "chat" needs request_json {"entries":[12]}: the queue IDs, as tg_get_message view=scheduled lists them.');
+  const request = check(queueCancelSchema, raw, 'request_json');
+  const twice = request.entries.find((id, index) => request.entries.indexOf(id) !== index);
+  if (twice !== undefined) invalid(`request_json names queue entry ${twice} twice.`);
+  return request;
+}
+
 /** Places of items of a checklist, counted from 1 as tg_get_message numbers them. */
 const itemPlaces = z.array(z.number().int().min(1).max(1000)).min(1).max(100);
 /** What op=checklist does to a checklist that exists: marks items done or not done, or adds items at its end. */

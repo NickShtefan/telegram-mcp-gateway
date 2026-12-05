@@ -98,10 +98,18 @@ describe('published channel posts', () => {
     expect(gw.tg.callsOf('messages.EditMessage')).toHaveLength(0);
   });
 
-  it.each([{ link: link + '?comment=5' }, { link: 'https://t.me/fixture_channel/7/42' }, { link, id: 99 },
-    { chat: link, id: 42 }, { chat: '@fixture_channel' }])('refuses ambiguous or non-post targets %j', async target => {
+  it.each([{ link: 'https://t.me/fixture_channel/7/42' }, { link, id: 99 }, { link, chat: '@fixture_channel' },
+    { chat: link, id: 41 }, { chat: '@fixture_channel' }])('refuses ambiguous or non-post targets %j', async target => {
     expect((await client.call('tg_edit_post', { ...target, text: 'New' })).isError).toBe(true);
     expect(gw.tg.callsOf('channels.GetMessages')).toHaveLength(0);
+  });
+
+  it('takes a chat given as the link of the post, with or without the same id', async () => {
+    for (const target of [{ chat: link }, { chat: link, id: 42 }]) {
+      const preview = await client.call('tg_edit_post', { ...target, text: 'New text' });
+      expect(preview.isError, preview.text).toBe(false);
+      expect(preview.text).toContain('channel ID ' + channelKey);
+    }
   });
 
   it('can cancel a pending approval after losing account access', async () => {
@@ -128,7 +136,7 @@ describe('published channel posts', () => {
     const confirming = approve(first);
     try {
       await reading;
-      expect((await approve(second)).text).toContain('Another edit of this post is in progress');
+      expect((await approve(second)).text).toContain('Another edit of this message is in progress');
     } finally { release(); }
     expect((await confirming).isError).toBe(false);
     expect(gw.tg.callsOf('messages.EditMessage')).toHaveLength(1);
@@ -144,14 +152,15 @@ describe('published channel posts', () => {
     expect(gw.tg.callsOf('messages.EditMessage')).toHaveLength(0);
   });
 
-  it('refuses a supergroup and unsupported channel messages', async () => {
+  it('refuses a channel message that is no post, unsupported channel messages, and a message someone else sent in a group', async () => {
     post.post = false;
-    expect((await draft()).isError).toBe(true);
+    expect((await draft()).text).toContain('Choose a published broadcast channel post.');
     post.post = true;
     post.media = { className: 'MessageMediaPoll' };
     expect((await draft()).isError).toBe(true);
     gw.tg.on('contacts.ResolveUsername', () => ({ peer: { channelId: 700n }, chats: [rawChannel(700, { broadcast: false, megagroup: true })] }));
-    expect((await draft({ link: 'https://t.me/fixture_group/42' })).text).toContain('broadcast channel');
+    gw.tg.on('channels.GetMessages', () => ({ messages: [rawMessage(700, 42, { message: 'Theirs' })] }));
+    expect((await draft({ link: 'https://t.me/fixture_group/42' })).text).toContain('Message #42 was not sent by this account.');
     expect(gw.tg.callsOf('messages.EditMessage')).toHaveLength(0);
   });
 

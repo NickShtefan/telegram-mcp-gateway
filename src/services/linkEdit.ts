@@ -100,7 +100,7 @@ export function unsupported(post: PublishedPost, content: boolean, card: CardInf
   if (post.media?.className === 'MessageMediaWebPage' && card.kind === 'unavailable') return card.reason;
   if (post.groupedId || (post.media && post.media.className !== 'MessageMediaEmpty' && card.kind !== 'ready' && !(content && attachmentId))) {
     return content ? 'Choose a standalone text post or photo/document caption without an album.'
-      : 'This operation requires a standalone broadcast text post.';
+      : 'This operation requires a standalone text post or message.';
   }
   for (const e of post.entities ?? []) {
     if (!supportedEntities.has(e.className) && !(content && e.className === 'MessageEntityMentionName')) return 'This operation cannot safely resubmit ' + e.className + '.';

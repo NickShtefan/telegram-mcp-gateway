@@ -154,10 +154,26 @@ export class SendStore {
     this.db.prepare('UPDATE send_intents SET keep_until = ? WHERE id = ?').run(ts, id);
   }
 
-  /** A queue entry is being moved to `ts` or made to repeat until then: the row that describes it is kept at least as long. */
-  keepEntryUntil(accountId: string, chatKey: string, entry: number, ts: number): void {
-    this.db.prepare(`UPDATE send_intents SET keep_until = MAX(COALESCE(keep_until, 0), ?) WHERE account_id = ? AND chat_key = ? AND state != 'cancelled'
-      AND id IN (SELECT intent_id FROM send_steps WHERE message_id = ? AND namespace = 'scheduled')`).run(ts, accountId, chatKey, entry);
+  /**
+   * A queue entry is being moved to `ts` or made to repeat until then: the row that describes it is kept at least as long. `telegramUserId`
+   * names the Telegram user whose queue it is; null names every user, for a queue the chat shares between them.
+   */
+  keepEntryUntil(telegramUserId: string | null, chatKey: string, entry: number, ts: number): void {
+    this.db.prepare(`UPDATE send_intents SET keep_until = MAX(COALESCE(keep_until, 0), ?) WHERE (? IS NULL OR tg_user_id = ?) AND chat_key = ? AND state != 'cancelled'
+      AND id IN (SELECT intent_id FROM send_steps WHERE message_id = ? AND namespace = 'scheduled')`).run(ts, telegramUserId, telegramUserId, chatKey, entry);
+  }
+
+  /**
+   * Which requests of this profile put these entries into the schedule queue of the chat, by entry. A cancelled request holds none.
+   * `telegramUserId` names the Telegram user whose queue it is; null looks under every user, for a queue the chat shares between them.
+   */
+  intentsWithEntries(userId: string, telegramUserId: string | null, chatKey: string, entries: number[]): Array<{ intentId: string; accountId: string; entry: number }> {
+    if (entries.length === 0) return [];
+    const rows = this.db.prepare(`SELECT s.intent_id AS intent_id, i.account_id AS account_id, s.message_id AS entry FROM send_steps s JOIN send_intents i ON i.id = s.intent_id
+      WHERE i.user_id = ? AND (? IS NULL OR i.tg_user_id = ?) AND i.chat_key = ? AND i.state != 'cancelled' AND s.namespace = 'scheduled'
+      AND s.message_id IN (${entries.map(() => '?').join(', ')}) ORDER BY s.message_id, i.created_at`)
+      .all(userId, telegramUserId, telegramUserId, chatKey, ...entries) as Array<{ intent_id: string; account_id: string; entry: number | bigint }>;
+    return rows.map(row => ({ intentId: row.intent_id, accountId: row.account_id, entry: Number(row.entry) }));
   }
 
   steps(intentId: string): StepRecord[] {

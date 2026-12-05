@@ -13,6 +13,7 @@ import { randomBytes } from 'node:crypto';
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
 import type { WriteStore } from '../writegate/store.js';
+import { parsePeerKey } from '../core/chatId.js';
 import { sha256Hex } from '../core/crypto.js';
 import { peerKeyOfPeer, toInputChannel, toInputPeer, toInputUser } from '../core/entities.js';
 import { GatewayError, isGatewayError } from '../core/errors.js';
@@ -231,6 +232,29 @@ function channelEditDenial(rights: { any: boolean; own: boolean }, post: Publish
   return { code: 'WRITE_FORBIDDEN', reason: 'This Telegram account lacks editing rights for this channel post.' } as const;
 }
 
+export function isBroadcast(chat: EntityRecord): boolean {
+  return chat.kind === 'channel' && chat.meta.broadcast === true;
+}
+
+/**
+ * The scope of the edit locks of a chat. A channel or a supergroup has one ID space for every Telegram user, so every account shares
+ * it; the messages of a private chat or a basic group are numbered for each Telegram user, so each user has a scope of its own there.
+ */
+export function lockScope(telegramUserId: string, chatKey: string): string {
+  return parsePeerKey(chatKey).kind === 'channel' ? chatKey : `${telegramUserId}:${chatKey}`;
+}
+
+/**
+ * Why this message cannot be edited by this account, or null. A broadcast channel holds posts, which its admins edit by their
+ * rights. Anywhere else an account edits only what it sent itself.
+ */
+export function editRefusal(chat: EntityRecord, post: { className: string; id: number; post?: boolean; out?: boolean }): string | null {
+  if (isBroadcast(chat)) return post.className === 'Message' && post.post ? null : 'Choose a published broadcast channel post.';
+  if (post.className !== 'Message') return `Message #${post.id} is a service message of the chat: it cannot be edited.`;
+  if (!post.out) return `Message #${post.id} was not sent by this account. In a group or a private chat, an account edits only its own messages.`;
+  return null;
+}
+
 export class WriteService {
   private readonly editingPosts = new Set<string>();
   private readonly limits: WriteLimits;
@@ -362,19 +386,21 @@ export class WriteService {
     };
   }
 
+  /**
+   * A message this account may edit: a post of a broadcast channel, or a message the account sent anywhere else (a group, a
+   * private chat, Saved Messages). Who may edit a channel post is read separately, from the rights of the account.
+   */
   private async publishedPost(context: WriteContext, chatKey: string, id: number, expectedTelegramUserId?: string) {
     const chat = this.deps.postChat(context, chatKey);
-    if (chat.kind !== 'channel' || chat.meta.broadcast !== true) {
-      throw new GatewayError('INVALID_ARGUMENT', 'Choose a post in a broadcast channel.');
-    }
+    const broadcast = isBroadcast(chat);
     const page = await this.deps.history.byIds(context.accountId, chat, [id], { expectedTelegramUserId });
     // GetMessages can refresh the channel username used in scope rules.
     const currentChat = this.deps.postChat(context, chatKey);
     const post = (page.raw as PublishedPost[]).find(m => m.id === id && peerKeyOfPeer(m.peerId) === chat.peerKey);
-    if (!post) throw new GatewayError('MESSAGE_NOT_FOUND', `Post #${id} no longer exists in this channel, or the ID is wrong.`);
-    if (post.className !== 'Message' || !post.post || !currentChat.meta.broadcast) {
-      throw new GatewayError('INVALID_ARGUMENT', 'Choose a published broadcast channel post.');
-    }
+    if (!post) throw new GatewayError('MESSAGE_NOT_FOUND', broadcast ? `Post #${id} no longer exists in this channel, or the ID is wrong.` : `Message #${id} no longer exists in this chat, or the ID is wrong.`);
+    if (isBroadcast(currentChat) !== broadcast) throw new GatewayError('EDIT_CONFLICT', 'The chat changed between a channel and a group while it was read. Read it again.');
+    const refusal = editRefusal(currentChat, post);
+    if (refusal) throw new GatewayError('INVALID_ARGUMENT', refusal);
     return { chat: currentChat, post };
   }
 
@@ -405,7 +431,7 @@ export class WriteService {
   async editPost(context: WriteContext, chatKey: string, id: number, revision: string, text: string, linkPreview: boolean) {
     const message = assertMessageText(text);
     // Separate approvals and even separate gateway accounts may target the same published post.
-    const key = this.claimEdit(chatKey, id);
+    const key = this.claimEdit(lockScope((await this.deps.tg.whoami(context.accountId)).tgUserId, chatKey), id);
     try {
       const current = await this.inspectPost(context, chatKey, id);
       const chat = this.deps.postChat(context, chatKey);
@@ -431,7 +457,7 @@ export class WriteService {
 
   private claimEdit(chatKey: string, id: number): string {
     const key = `${chatKey}/${id}`;
-    if (this.editingPosts.has(key)) throw new GatewayError('LIMIT_REACHED', 'Another edit of this post is in progress. Read it again before preparing another edit.');
+    if (this.editingPosts.has(key)) throw new GatewayError('LIMIT_REACHED', 'Another edit of this message is in progress. Read it again before preparing another edit.');
     this.editingPosts.add(key);
     return key;
   }
@@ -441,7 +467,7 @@ export class WriteService {
       postId:target.postId, sentMessageId:null });
   }
 
-  /** Reserve every item synchronously so an album edit also excludes legacy edits on its siblings. */
+  /** Reserve every item synchronously so an album edit also excludes legacy edits on its siblings. `chat` is a lockScope, with /scheduled for a queue. */
   async withPostLocks<T>(chat: string, ids: number[], work: () => Promise<T>): Promise<T> {
     const held: string[] = [];
     try {
@@ -462,6 +488,8 @@ export class WriteService {
 
   private async selfEditRights(userId: string, { accountId, chatKey }: PostTarget, expectedTelegramUserId: string) {
     const chat = this.deps.postChat({ userId, accountId }, chatKey);
+    // Outside a broadcast channel nobody edits what another member sent, and the sender needs no right for its own messages.
+    if (!isBroadcast(chat)) return { any: false, own: true };
     const { participant } = await this.deps.tg.invoke(accountId, new Api.channels.GetParticipant({
       channel: toInputChannel(chat), participant: new Api.InputPeerSelf(),
     }), { expectedTelegramUserId });
@@ -637,10 +665,11 @@ export class WriteService {
       }
       const matched = evidence === 'not_modified' || evidence === 'already_matched' ? 'no-op' : 'verified';
       const outcome = diff.length ? (evidence === 'unknown' ? 'outcome_unknown' : 'conflict') : matched;
-      return { summary: `Observed post #${plan.postId}: ${outcome}`, data: { ...data, outcome, differences: diff } };
+      const word = isBroadcast(this.deps.postChat({ userId, accountId: plan.accountId }, plan.chatKey)) ? 'post' : 'message';
+      return { summary: `Observed ${word} #${plan.postId}: ${outcome}`, data: { ...data, outcome, differences: diff } };
     } catch (err) {
       // Never expose post contents after access is revoked. The write may already be committed.
-      return { summary: 'Unable to verify the approved post.', data: { ...data, outcome: 'outcome_unknown',
+      return { summary: 'Unable to verify the approved edit.', data: { ...data, outcome: 'outcome_unknown',
         read_error: isGatewayError(err) ? err.code : 'UNAVAILABLE',
         ...(isGatewayError(err) && err.retryAfter ? { retry_after: err.retryAfter } : {}) } };
     }
@@ -648,7 +677,7 @@ export class WriteService {
 
   async executePostEdit(userId: string, plan: ApprovedPostPlan, approvalId: string) {
     const { accountId, chatKey, postId } = plan;
-    const key = this.claimEdit(chatKey, postId);
+    const key = this.claimEdit(lockScope(plan.telegramUserId, chatKey), postId);
     try {
       if (!this.deps.profileCanWrite(userId)) throw new GatewayError('ACCESS_DENIED', 'This profile is read-only.');
       requireBoundPlan(plan);

@@ -17,6 +17,7 @@ import { CARD_EDIT } from '../services/cardEdit.js';
 import { CONTENT_EDIT } from '../services/contentEdit.js';
 import { LINK_EDIT } from '../services/linkEdit.js';
 import { MANAGE_KINDS } from '../services/messageActions.js';
+import { SEND_CANCEL } from '../services/sendPayload.js';
 import type { ApprovalRecord, WriteRecord, WriteStore } from './store.js';
 
 export interface ApprovalRequest {
@@ -207,12 +208,14 @@ export class Approvals {
       // An action of tg_manage may have reached Telegram: it is journaled as a write, and its status reads the target.
       const manage = (MANAGE_KINDS as readonly string[]).includes(approval.kind);
       if (manage) this.journal(approval);
+      // A cancellation of queue entries named by their IDs has no request whose record holds the attempt: its status says the rest.
+      const entries = approval.kind === SEND_CANCEL && approval.payload.intentId === undefined;
       this.store.updateApproval(approval.id, {
         state: 'failed',
         // For tg_manage the status adds that the outcome is unknown, and what Telegram shows now.
-        result: { ...approval.result, error: manage ? 'The gateway restarted while this action was being executed.'
+        result: { ...approval.result, error: manage || entries ? 'The gateway restarted while this action was being executed.'
           : 'The gateway restarted while this action was being executed. The outcome is unknown: check in Telegram before repeating it.',
-          ...(manage ? { outcome_unknown: true } : {}),
+          ...(manage || entries ? { outcome_unknown: true } : {}),
           ...((approval.kind === LINK_EDIT || approval.kind === CONTENT_EDIT || approval.kind === CARD_EDIT || approval.kind === MEDIA_EDIT || approval.kind === SPECIAL_EDIT) ? { outcome: 'outcome_unknown' } : {}) },
       });
     }

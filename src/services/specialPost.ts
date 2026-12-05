@@ -11,7 +11,7 @@ import { differences, entityFingerprints, isCaption, postEditState, semanticFiel
 import { coverageEntities, describeEntity, type Span } from './postEntities.js';
 import { closeMedia, invalid, keyboardRows, markupFor, pollOn, specialFields, specialRefusal, stale,
   type ButtonRows, type Options, type SpecialFields, type SpecialOp } from './specialPayload.js';
-import type { WriteService } from './write.js';
+import { isBroadcast, lockScope, type WriteService } from './write.js';
 
 // Telegram may send immediately inside 10 seconds. Leave time for the account deadline and transport.
 const minimumLeadSeconds = 60;
@@ -30,7 +30,8 @@ interface Dependencies {
   write:WriteService; tg:Tg; store:WriteStore; now:()=>number;
   chat(user:string,target:Omit<PostTarget,'postId'>):EntityRecord;
   /** A queue entry is about to be moved or made to repeat: a record of the request that scheduled it is kept until `until`. */
-  queueEntryMoves(accountId:string,chatKey:string,entry:number,until:number):void;
+  /** A queue entry was moved or made to repeat: `telegramUserId` is whose queue it is, null for a queue every admin shares. */
+  queueEntryMoves(telegramUserId:string|null,chatKey:string,entry:number,until:number):void;
 }
 
 function snapshot(state:PostEditState, editedContent = false, fields = state.fields) {
@@ -64,10 +65,9 @@ function scheduledContentDenial(state:PostEditState) {
 export class SpecialPostService {
   constructor(private readonly deps:Dependencies) {}
 
-  private channel(user:string,target:Omit<PostTarget,'postId'>) {
-    const chat=this.deps.chat(user,target);
-    if (chat.kind !== 'channel' || chat.meta.broadcast !== true) invalid('Choose a broadcast channel.');
-    return chat;
+  /** The chat of a queue: a channel, a group or a private chat. Every check of the current grants and scope runs again. */
+  private chat(user:string,target:Omit<PostTarget,'postId'>) {
+    return this.deps.chat(user,target);
   }
 
   private lead(date:number, now = Math.floor(this.deps.now()/1000)) {
@@ -77,26 +77,28 @@ export class SpecialPostService {
   }
 
   private async queue(user:string,target:Omit<PostTarget,'postId'>,actor:string,id?:number) {
-    const peer=toInputPeer(this.channel(user,target));
+    const peer=toInputPeer(this.chat(user,target));
     const result=id === undefined
       ? await this.deps.tg.invoke(target.accountId,new Api.messages.GetScheduledHistory({peer,hash:bigInt.zero}),{expectedTelegramUserId:actor})
       : await this.deps.tg.invoke(target.accountId,new Api.messages.GetScheduledMessages({peer,id:[id]}),{expectedTelegramUserId:actor});
-    this.channel(user,target);
+    this.chat(user,target);
     if (!('messages' in result)) throw new GatewayError('UNAVAILABLE','Telegram did not return the scheduling queue.');
     return result.messages.filter((m):m is Api.Message=>m.className==='Message' && peerKeyOfPeer(m.peerId)===target.chatKey &&
       (id===undefined || m.id===id) && !m.fromScheduled);
   }
 
   async list(user:string,target:Omit<PostTarget,'postId'>) {
-    this.channel(user,target);
+    this.chat(user,target);
     const actor=(await this.deps.tg.whoami(target.accountId)).tgUserId;
     const posts=await this.queue(user,target,actor);
-    return {total:posts.length,items:posts.slice(0,20).map(p=>({id:p.id,schedule_date:p.date,preview:p.message.slice(0,100)}))};
+    // Telegram keeps at most 100 entries per chat: every one is listed, with a shorter preview in a long queue.
+    const length=posts.length>20 ? 40 : 100;
+    return {total:posts.length,items:posts.map(p=>({id:p.id,schedule_date:p.date,preview:p.message.slice(0,length)}))};
   }
 
   private async state(user:string,target:PostTarget,scheduled:boolean,actor?:string) {
     if (!scheduled) return this.deps.write.readPostEditState(user,target,actor);
-    this.channel(user,target);
+    this.chat(user,target);
     const identity=actor ?? (await this.deps.tg.whoami(target.accountId)).tgUserId;
     const queue=await this.queue(user,target,identity,target.postId);
     if (queue.length !== 1) throw new GatewayError('MESSAGE_NOT_FOUND','The scheduled item is missing from this account and channel queue.');
@@ -214,7 +216,8 @@ export class SpecialPostService {
   async execute(user:string,plan:SpecialPlan,approvalId:string) {
     if (plan.version!==1 || !plan.actor) stale('Prepare a fresh special post preview.');
     const scheduled=plan.op==='edit_scheduled';
-    return this.deps.write.withPostLocks(scheduled?plan.chatKey+'/scheduled':plan.chatKey,[plan.postId],async()=>{
+    const scope=lockScope(plan.actor ?? plan.accountId,plan.chatKey);
+    return this.deps.write.withPostLocks(scheduled?scope+'/scheduled':scope,[plan.postId],async()=>{
       let state=await this.state(user,plan,scheduled,plan.actor);
       await this.rights(user,state,true,plan.op);
       if (plan.op==='edit_scheduled') {
@@ -262,7 +265,7 @@ export class SpecialPostService {
           plan.expected.poll_closed!==actual.poll_closed) {
         this.deps.store.updateApproval(approvalId,{result:{rpc_evidence:'unknown'}});
         // Kept longer than needed when the edit fails, which costs nothing; nothing says when a repeating entry ends.
-        if (plan.op==='edit_scheduled') this.deps.queueEntryMoves(plan.accountId,plan.chatKey,plan.postId,plan.schedule.repeat!==null?2_147_483_647_000:plan.schedule.date*1000);
+        if (plan.op==='edit_scheduled') this.deps.queueEntryMoves(isBroadcast(this.chat(user,plan))?null:plan.actor,plan.chatKey,plan.postId,plan.schedule.repeat!==null?2_147_483_647_000:plan.schedule.date*1000);
         try {
           await this.deps.tg.invoke(plan.accountId,new Api.messages.EditMessage({peer,id:plan.postId,...change}),
             {expectedTelegramUserId:plan.actor,beforeInvoke:access,write:true,singleAttempt:true});
@@ -284,6 +287,9 @@ export class SpecialPostService {
     const evidence=recorded==='already_matched'||recorded==='not_modified'||recorded==='acknowledged'?recorded:'unknown';
     const scheduled=plan.op==='edit_scheduled';
     const data={op:plan.op,chat:plan.chatKey,message_id:plan.postId,namespace:scheduled?'scheduled':'published',rpc_evidence:evidence};
+    // "post" in a broadcast channel, "message" elsewhere; a chat that can no longer be read is named neutrally.
+    let word='message';
+    try { if (isBroadcast(this.chat(user,plan))) word='post'; } catch { /* the read-back below reports the error */ }
     try {
       if (plan.version!==1 || !plan.actor) stale('The approved format is unavailable.');
       const state=await this.state(user,plan,scheduled,plan.actor);
@@ -292,9 +298,9 @@ export class SpecialPostService {
       if (plan.op==='edit_scheduled' && state.post.date!==plan.schedule.date) diff.push('schedule_date');
       const outcome=diff.length ? evidence==='unknown'?'outcome_unknown':'conflict' :
         evidence==='not_modified'||evidence==='already_matched'?'no-op':'verified';
-      return {summary:'Observed '+data.namespace+' post: '+outcome,data:{...data,outcome,differences:diff}};
+      return {summary:'Observed '+data.namespace+' '+word+': '+outcome,data:{...data,outcome,differences:diff}};
     } catch(err) {
-      return {summary:'Unable to verify the approved '+data.namespace+' post.',data:{...data,outcome:'outcome_unknown',
+      return {summary:'Unable to verify the approved '+data.namespace+' '+word+'.',data:{...data,outcome:'outcome_unknown',
         read_error:isGatewayError(err)?err.code:'UNAVAILABLE',...(isGatewayError(err)&&err.retryAfter?{retry_after:err.retryAfter}:{})}};
     }
   }

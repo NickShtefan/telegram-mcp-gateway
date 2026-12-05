@@ -170,6 +170,12 @@ describe('tg_manage: delete', () => {
       for (const id of req.id) chatOf(channelKey(GROUP)).delete(id);
       return { className: 'messages.AffectedMessages', pts: 1, ptsCount: 1 };
     });
+    // A comment link given as the chat names the comment: "id" may repeat it, and the ID of its post is refused.
+    expect((await user_a.call('tg_manage', { op: 'delete', chat: 'https://t.me/fixture_channel/10?comment=80', id: 10 })).text)
+      .toContain('"chat" links to message 80, and "id" is 10: pass one.');
+    const named = await user_a.call('tg_manage', { op: 'delete', chat: 'https://t.me/fixture_channel/10?comment=80', id: 80 });
+    expect(named.isError, named.text).toBe(false);
+    await user_a.call('tg_confirm', { approval_id: approvalIdOf(named.text), action: 'reject' });
     const reply = await user_a.call('tg_manage', { op: 'delete', link: 'https://t.me/fixture_channel/10?comment=80' });
     expect(reply.isError, reply.text).toBe(false);
     expect(reply.text).toContain('for everyone in the chat. It cannot be undone.');
