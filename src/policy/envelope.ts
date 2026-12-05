@@ -83,10 +83,15 @@ export function createEnvelope(nonce: string = randomBytes(4).toString('hex')): 
   };
 }
 
-/** The field separator of a header line and the characters that look like it. */
-const BARS = /[|\u01C0\u05C0\u2223\u2502\u2503\u23D0\u2758\uFF5C\uFFE8]/g;
+/**
+ * The field separator of a header line and the signs that look like it. Letters of other scripts that look like it stay: a name
+ * stands in quotes it cannot close, so they cannot add a field there, and turning them would change names written in that script.
+ */
+const BARS = /[|ǀ׀।॥‖∣∥│┃⎜⎟⎢⎥⎪⎸⎹⏐▏▕❘❙❚⼁︱︳｜￨]/g;
 /** Every kind of double quote: any of them can pass for the end of a quoted name. */
-const QUOTES = /["\u201C\u201D\u201E\u201F\u00AB\u00BB\u2033\uFF02]/g;
+const QUOTES = /["«»ʺ˝ˮ״“-‟″‴‶❝❞〃〝-〟＂]/g;
+/** Two single quotes or more in a row, of any kind, read as a double one. */
+const QUOTE_RUNS = /['ʹʼ‘-‛′‵]{2,}/g;
 
 /**
  * Author name or chat title: short, single-line untrusted text. The field separator of a header line, and what looks like it, is
@@ -94,22 +99,31 @@ const QUOTES = /["\u201C\u201D\u201E\u201F\u00AB\u00BB\u2033\uFF02]/g;
  */
 export function safeLabel(text: string | null | undefined, maxChars = 64): string {
   if (!text) return '';
-  return oneLine(text, maxChars).replace(/[<>`]/g, '').replace(BARS, '\u00a6');
+  return oneLine(text, maxChars).replace(/[<>`]/g, '').replace(BARS, '¦');
 }
 
-/**
- * A name or title in quotes, with every kind of double quote in it turned into a single one: what the gateway writes after it
- * ("(this account)", "(id 42)") cannot be part of it.
- */
+/** A name or title for a place between quotes: every kind of double quote in it, and a run of single ones, become one single quote. */
+export function unquotable(text: string | null | undefined, maxChars = 64): string {
+  return safeLabel(text, maxChars).replace(QUOTES, "'").replace(QUOTE_RUNS, "'");
+}
+
+/** A name or title in quotes it cannot close: what the gateway writes after it ("(this account)", "(id 42)") cannot be part of it. */
 export function quotedLabel(text: string | null | undefined, maxChars = 64): string {
-  return `"${safeLabel(text, maxChars).replace(QUOTES, "'")}"`;
+  return `"${unquotable(text, maxChars)}"`;
 }
 
+/** What a web address cannot show as it is on a line of a header. */
+const URL_HIDDEN = new RegExp(`${INVISIBLE.source}|[\\s<>\`"()[\\]]|${BARS.source}`, 'g');
+
 /**
- * A web address from Telegram, on one line of a header. The separator, what looks like it, spaces and angle brackets are
- * percent-encoded rather than replaced, so the address still leads where it did and cannot add a field.
+ * A web address from Telegram, on one line of a header. Nothing is removed from it: invisible characters, spaces, line breaks,
+ * quotes, brackets and the separator are percent-encoded, so the address still leads where it did and can neither add a field nor
+ * close the bracket around it ("[link ...]"). An IPv6 host keeps its brackets.
  */
 export function safeUrl(url: string | null | undefined, maxChars = 200): string {
   if (!url) return '';
-  return oneLine(url, maxChars).replace(new RegExp(`[\\s<>\`]|${BARS.source}`, 'g'), c => encodeURIComponent(c));
+  const short = truncate(url, maxChars);
+  const kept = /^[a-z][a-z0-9+.-]*:\/\/(?:[^/?#@\s]*@)?\[[0-9a-f:.]+\]/i.exec(short)?.[0].length ?? 0;
+  const encode = (c: string): string => (c === '(' ? '%28' : c === ')' ? '%29' : encodeURIComponent(c));
+  return short.slice(0, kept) + short.slice(kept).replace(URL_HIDDEN, encode);
 }

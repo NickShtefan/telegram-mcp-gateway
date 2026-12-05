@@ -224,7 +224,7 @@ describe('case 1: marketplace listings', () => {
     const reply = await user_a.call('tg_get_media', { link: 'https://t.me/fixture_channel/41', inline: true });
     expect(reply.isError).toBe(false);
     expect(reply.text).toMatch(/\n#40 \| document \| full \| 4 B \| \S+40-full\.pdf\n#41 \| document \| thumb \| 4 B \| \S+41-thumb\.jpg\n/);
-    expect(reply.text).toContain('#42 skipped: file is 12 MB; size=full downloads it whole');
+    expect(reply.text).toContain('#42 skipped: file is 12 MB, more than the 5 MB downloaded whole by default; size=full downloads it whole');
     expect(reply.text).toContain('inline shows previews only: open the files that came whole by their paths.');
     expect(reply.images).toBe(1);
   });

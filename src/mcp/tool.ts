@@ -168,7 +168,8 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
       async (input: Record<string, unknown>) => {
         const startedAt = context.now();
         // Only the arguments of the tool reach the services and the audit journal. One it does not take is never dropped unseen:
-        // a write would do something other than asked (a post meant for later sent now), so it is refused; a read answers with a note.
+        // a write, or a read that starts costly work, would do something other than asked (a post meant for later sent now), so it is
+        // refused; another read answers with a note.
         const extra = Object.keys(input).filter(key => !Object.hasOwn(tool.input, key));
         const args = extra.length === 0 ? input : Object.fromEntries(Object.entries(input).filter(([key]) => Object.hasOwn(tool.input, key)));
         const strict = !tool.readOnly || tool.strictInput === true;
@@ -179,7 +180,12 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
         try {
           if (unknown && strict) throw new GatewayError('INVALID_ARGUMENT', unknown + (tool.strictInputHint ? ' ' + tool.strictInputHint : ''));
           const output = await tool.handler(args as never, { ...context, note: text => { notes.push(text); } });
-          if (notes.length > 0) output.text = output.error ? `${output.text}\n${noted()}` : `${noted()}\n${output.text}`;
+          if (notes.length > 0) {
+            output.text = output.error ? `${output.text}\n${noted()}` : `${noted()}\n${output.text}`;
+            // A client may show the model only structuredContent: the notes go there too.
+            const own = output.structuredContent?.notes;
+            if (output.structuredContent) output.structuredContent = { ...output.structuredContent, notes: [...notes, ...(Array.isArray(own) ? own : [])] };
+          }
           options.services.audit.record({
             userId: options.principal.userId,
             accountId: output.accountId ?? null,
@@ -202,7 +208,7 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
           const error = toGatewayError(err, options.log, tool.name);
           options.services.audit.record({
             userId: options.principal.userId,
-            accountId: typeof args.account === 'string' ? args.account : null,
+            accountId: typeof args.account === 'string' && args.account ? args.account : null,
             tool: tool.name,
             args,
             startedAt,

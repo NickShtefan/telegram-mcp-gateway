@@ -4,7 +4,7 @@
  * contract from a legacy plain-text preparation made by an older gateway.
  */
 import { GatewayError, type GatewayErrorCode } from '../../core/errors.js';
-import { safeLabel } from '../../policy/envelope.js';
+import { safeLabel, unquotable } from '../../policy/envelope.js';
 import { chatTypeOf } from '../../services/resolve.js';
 import { capabilitiesIndex, destinationReference, kindReference } from '../../services/sendCapabilities.js';
 import type { AssetView } from '../../services/assets.js';
@@ -38,7 +38,7 @@ function invalid(message: string): never { throw new GatewayError('INVALID_ARGUM
 /** Gateway-written destination line: handle or quoted title, chat type and the numeric ID that is actually bound. */
 function destinationLabel(chat: EntityRecord): string {
   // A title is written by the chat's owner: it must not be able to close its own quotes and imitate the rest of the line.
-  const name = chat.username ? `@${safeLabel(chat.username, 40)}` : `"${safeLabel(chat.title, 60).replace(/"/g, "'") || 'untitled'}"`;
+  const name = chat.username ? `@${safeLabel(chat.username, 40)}` : `"${unquotable(chat.title, 60) || 'untitled'}"`;
   return `${name} (${chatTypeOf(chat)}, ID ${chat.peerKey})`;
 }
 

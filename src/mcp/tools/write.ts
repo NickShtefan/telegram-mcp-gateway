@@ -9,7 +9,7 @@ import { SPECIAL_EDIT, specialOps } from '../../services/specialPayload.js';
  */
 import { z } from 'zod';
 import { GatewayError, type GatewayErrorCode } from '../../core/errors.js';
-import { createEnvelope, safeLabel } from '../../policy/envelope.js';
+import { createEnvelope, unquotable } from '../../policy/envelope.js';
 import { messageLink, parseRef } from '../../services/links.js';
 import { assertMessageText, normalizeReactionEmoji } from '../../services/write.js';
 import type { ApprovalRecord } from '../../writegate/store.js';
@@ -364,7 +364,7 @@ const tgJoin = defineTool({
     if (parsed.chat.type === 'invite') {
       const invite = await resolver.invite(accountId, parsed.chat.hash);
       if (invite.member) return { accountId, text: 'The account is already a member of this chat.' };
-      label = `the private chat "${safeLabel(invite.title, 60) || 'untitled'}"${invite.members ? `, ${invite.members} members` : ''}${invite.requestNeeded ? ' (joining needs an admin to accept the request)' : ''}`;
+      label = `the private chat "${unquotable(invite.title, 60) || 'untitled'}"${invite.members ? `, ${invite.members} members` : ''}${invite.requestNeeded ? ' (joining needs an admin to accept the request)' : ''}`;
       payload = { accountId, inviteHash: parsed.chat.hash, label };
     } else {
       const { chat } = await ctx.openChat(args.ref, accountId);
@@ -410,7 +410,7 @@ const tgPressButton = defineTool({
     }
 
     // Bot-written labels are flattened to one line without markup in the preview.
-    const label = safeLabel(button.text, 64).replace(/"/g, "'") || 'no label';
+    const label = unquotable(button.text, 64) || 'no label';
     const target = messageTarget(where);
     const approval = writeGate.approvals.request({
       userId: ctx.principal.userId,
@@ -451,7 +451,7 @@ const tgConfirm = defineTool({
     const before = approvals.status(args.approval_id, userId);
     const audit = { accountId: before.accountId, peerKey: typeof before.payload.chatKey === 'string' ? before.payload.chatKey : null };
     // Other tools take an account, so a model passes one here too: the one of the request is accepted, another is not acted upon.
-    if (args.account !== undefined && before.accountId !== null && args.account !== before.accountId) {
+    if (args.account && before.accountId !== null && args.account !== before.accountId) {
       throw new GatewayError('INVALID_ARGUMENT', `Request ${before.id} was prepared for account ${before.accountId}, not ${args.account}. Nothing was done.`);
     }
 

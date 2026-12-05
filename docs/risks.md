@@ -70,9 +70,9 @@ Ordered from highest impact to lower impact.
 
 **Oversized responses.** Clients truncate or warn about large tool responses (Claude Code: `MAX_MCP_OUTPUT_TOKENS`). Use per-message character limits, default 20 results, and cursors.
 
-**Image cost.** Images consume hundreds/thousands of model tokens; a photo or a video, also one sent as a file, comes as its preview by default. Documents, songs and voice messages up to 5 MB come whole by default, since a model reads them by their path, not as an image.
+**Image cost.** Images consume hundreds/thousands of model tokens; a photo or a video, also one sent as a file, comes as its preview by default. Documents, songs and voice messages up to 5 MiB come whole by default, since a model reads them by their path, not as an image.
 
-**Long downloads.** One download holds the queue of its account, and one past its deadline stops the gateway for a supervisor restart. The default whole download is therefore capped at 5 MB a file; a larger file needs `size=full`.
+**Long downloads.** One download holds the queue of its account, and one past its deadline stops the gateway for a supervisor restart. The default whole download is therefore capped at 5 MiB a file and 20 MiB a call; more needs `size=full`.
 
 **stdout logs.** MTProto library logging uses `console.log` by default and breaks stdio JSON-RPC. The gateway replaces it with a stderr logger, verified by a test.
 

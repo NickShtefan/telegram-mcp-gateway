@@ -93,7 +93,25 @@ describe('compact read output', () => {
       expect(reply.isError, tool).toBe(true);
       expect(reply.text, tool).toMatch(new RegExp(`^Error: INVALID_ARGUMENT\\nUnknown argument "\\w+": ${tool} takes [^\\n]+$`));
     }
+    const every = await gateway.client('user_a', ['core', 'discover', 'analytics', 'index', 'write']);
+    for (const [tool, args] of [
+      ['tg_index', { chat, limit: 50 }],
+      ['tg_channel_stats', { chat, posts: 100 }],
+      ['tg_forward_sources', { chat, max_posts: 100 }],
+    ] as const) {
+      const reply = await every.call(tool, args);
+      expect(reply.text, tool).toMatch(new RegExp(`^Error: INVALID_ARGUMENT\\nUnknown argument "\\w+": ${tool} takes [^\\n]+$`));
+    }
+    await every.close();
     expect(gateway.tg.calls.length).toBe(calls);
+  });
+
+  it('gives the notes of a read to a client that shows only structuredContent', async () => {
+    const read = await client.call('tg_get_message', { link, view: 'content', response_format: 'structured', unread: true });
+    expect(read.isError).toBe(false);
+    expect(read.text.split('\n')[0]).toMatch(/^Note: Ignored argument "unread": tg_get_message takes /);
+    expect(read.structured?.notes).toEqual([read.text.split('\n')[0]!.slice('Note: '.length)]);
+    expect(read.structured?.value).toBe(text);
   });
 
   it('confirms with the account of the request and refuses another account', async () => {
@@ -105,6 +123,10 @@ describe('compact read output', () => {
     const right = await client.call('tg_confirm', { approval_id: id, action: 'status', account });
     expect(right.isError).toBe(false);
     expect(right.text).toContain(id);
+    // An empty account is no account, as for every other tool.
+    expect((await client.call('tg_confirm', { approval_id: id, action: 'status', account: '' })).isError).toBe(false);
+    const rejected = await client.call('tg_confirm', { approval_id: id, action: 'reject', account });
+    expect(rejected.text).toContain('Nothing was done in Telegram.');
   });
 
   it('takes a number outside its bounds as the nearest bound and says so before the answer', async () => {

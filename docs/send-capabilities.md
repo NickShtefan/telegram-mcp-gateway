@@ -100,9 +100,9 @@ Sizes are UTF-8 bytes of the serialized `tools/list` result, measured on the in-
 
 | Profile | Tools | Catalog bytes | Instruction bytes |
 | --- | ---: | ---: | ---: |
-| core | 11 | 14,750 | 239 |
-| core and write | 18 | 26,234 | 478 |
-| all toolsets | 24 | 33,095 | 478 |
+| core | 11 | 14,803 | 239 |
+| core and write | 18 | 26,287 | 478 |
+| all toolsets | 24 | 33,148 | 478 |
 
 `tg_send` takes 1,982 bytes of the catalog: three optional arguments beyond the plain call. `tg_confirm` has no argument for structured sends. The field reference is served by `op=capabilities` and is absent from the catalog and from read-only profiles. Without a kind it returns the index together with the `text` kind, 3,602 bytes in all; the `text` kind alone is 2,217. The other kinds are fetched only by a session that sends one: 2,071 bytes for `media`, 1,643 for `album`, 2,055 for `poll`, 548 for `contact`, 742 for `location`, 519 for `dice`, 1,179 for `forward`, 1,652 for `parts`, 683 for `draft`, 1,528 for `checklist` and 5,145 for `rich`. Staging a file costs the model one shell command and one line of output per file: the upload helper prints the asset ID and never passes file bytes through the conversation. `src/mcp/__tests__/contextBudget.test.ts` holds the ceilings.
 

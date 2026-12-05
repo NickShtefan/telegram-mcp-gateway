@@ -212,13 +212,32 @@ describe('MediaService', () => {
     ], 'auto');
     expect(result.files.map(f => [f.messageId, f.size, f.note ?? null])).toEqual([
       [1, 'full', null],
-      [2, 'thumb', 'file is 5 MB: this is its preview; size=full downloads it whole'],
+      [2, 'thumb', 'file is 5.1 MB, more than the 5 MB downloaded whole by default: this is its preview; size=full downloads it whole'],
       [5, 'thumb', null],
       [6, 'thumb', null],
     ]);
     expect(result.skipped).toEqual([
-      { messageId: 3, reason: 'file is 12 MB; size=full downloads it whole' },
+      { messageId: 3, reason: 'file is 12 MB, more than the 5 MB downloaded whole by default; size=full downloads it whole' },
       { messageId: 4, reason: 'file is 30 MB, over the 20 MB limit and has no preview' },
+    ]);
+  });
+
+  it('takes whole by default a picture file without a preview, a song tagged as video, and no more than one call may take', async () => {
+    const downloadMedia = vi.fn(async (_message: unknown, _params?: unknown) => Buffer.from('DATA'));
+    const tg = new FakeTg();
+    tg.client = { downloadMedia } as never;
+    const media = new MediaService({ tg, files: new SharedFiles(dir, { attest }), log: silent });
+    const preview = [{ className: 'PhotoSize', type: 'm', w: 320, h: 200 }];
+    const file = (id: number, size: number, mimeType: string, thumbs: unknown[] = [], attributes: unknown[] = []) => ({ className: 'Message', id, media: { className: 'MessageMediaDocument',
+      document: { className: 'Document', mimeType, size: BigInt(size), thumbs, attributes } } });
+    const song = [{ className: 'DocumentAttributeAudio', duration: 200, voice: false }];
+    const single = await media.download('agent', '42', [file(1, 100_000, 'image/svg+xml'), file(2, 3_000_000, 'video/mp4', preview, song)], 'auto');
+    expect(single.files.map(f => [f.messageId, f.kind, f.size])).toEqual([[1, 'document', 'full'], [2, 'audio', 'full']]);
+    // Five files of 5 MB: four fill what one call takes whole, the fifth comes as its preview.
+    const many = await media.download('agent', '43', [11, 12, 13, 14, 15].map(id => file(id, AUTO_WHOLE_BYTES, 'application/pdf', preview)), 'auto');
+    expect(many.files.map(f => [f.messageId, f.size, f.note ?? null])).toEqual([
+      [11, 'full', null], [12, 'full', null], [13, 'full', null], [14, 'full', null],
+      [15, 'thumb', 'the files before it took the 20 MB one call downloads whole by default: this is its preview; size=full downloads it whole'],
     ]);
   });
 
@@ -231,6 +250,14 @@ describe('MediaService', () => {
       { messageId: 1, reason: 'file is 1001 bytes, over the 1000 byte limit; use size=thumb for a preview' },
       { messageId: 2, reason: 'file is 1001 bytes, over the 1000 byte limit and has no preview' },
     ]);
+    // A whole file in the cache over the limit is refused the same way, without a download.
+    const cacheDir = join(dir, 'media', 'agent', 'u44');
+    mkdirSync(cacheDir, { recursive: true, mode: 0o755 });
+    writeFileSync(join(cacheDir, '3-full.pdf'), Buffer.alloc(1001));
+    const sized = { className: 'Message', id: 3, media: { className: 'MessageMediaDocument', document: { className: 'Document', mimeType: 'application/pdf', size: BigInt(900), thumbs: [],
+      attributes: [{ className: 'DocumentAttributeFilename', fileName: 'a.pdf' }] } } };
+    const cached = await media.download('agent', '44', [sized], 'auto');
+    expect(cached.skipped).toEqual([{ messageId: 3, reason: 'file is 1001 bytes, over the 1000 byte limit and has no preview' }]);
   });
 
   it('rejects an oversized full cache hit while allowing a large preview', async () => {

@@ -27,10 +27,12 @@ const WHOLE_KINDS: ReadonlySet<MediaKind> = new Set(['document', 'audio', 'voice
  * 15 seconds, and a download that runs past its deadline stops the gateway: a larger file comes as its preview, or waits for size=full.
  */
 export const AUTO_WHOLE_BYTES = 5 * 1024 * 1024;
+/** What one `auto` call downloads whole in all: an album or a rich message of many files takes the rest as previews. */
+export const AUTO_CALL_BYTES = 20 * 1024 * 1024;
 
-/** Whether `auto` takes the file whole: a document, a song or a voice message, but not a picture or a video sent as a file. */
-function wholeKind(media: MediaDto): boolean {
-  return WHOLE_KINDS.has(media.kind) && !/^(image|video)\//i.test(media.mime ?? '');
+/** A picture or a video sent as a file: `auto` takes its preview, as for a photo, when it has one. */
+function pictureFile(media: MediaDto): boolean {
+  return media.kind === 'document' && /^(image|video)\//i.test(media.mime ?? '');
 }
 
 export interface MediaFile {
@@ -162,11 +164,11 @@ function targetsOf(raw: RawMessage, messageId: number, rich: RichPick | undefine
   });
 }
 
-/** A size for a note: whole megabytes, one decimal below ten, bytes below one megabyte. */
+/** A size for a note: megabytes rounded up to a tenth, so a file just over a limit never reads as the limit; bytes below one megabyte. */
 function megabytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${bytes} bytes`;
-  const mb = bytes / 1024 / 1024;
-  return `${mb < 10 ? Math.round(mb * 10) / 10 : Math.round(mb)} MB`;
+  const tenths = Math.ceil((bytes * 10) / 1024 / 1024) / 10;
+  return `${Number.isInteger(tenths) ? tenths : tenths.toFixed(1)} MB`;
 }
 
 /** On-disk chat name: negative keys use n plus digits, positive keys use u plus digits. */
@@ -207,6 +209,8 @@ export class MediaService {
     // SharedFiles does not remember the refusal, so the next call checks again; each write still re-checks the chain.
     let dirChecked: Promise<void> | undefined;
     const targets = (rawMessages as RawMessage[]).flatMap(raw => (typeof raw?.id === 'number' ? targetsOf(raw, raw.id, rich) : []));
+    // What this call has taken whole under auto, by the sizes Telegram states.
+    let spent = 0;
 
     for (const { messageId, file, media, sizes, source } of targets) {
       const skip = (reason: string): void => { result.skipped.push({ messageId, ...(file === undefined ? {} : { file }), reason }); };
@@ -222,14 +226,19 @@ export class MediaService {
       const preview = pickThumbType(sizes);
       let whole = size === 'full';
       let note: string | undefined;
-      if (size === 'auto' && wholeKind(media)) {
-        // A document, a song or a voice message comes whole up to AUTO_WHOLE_BYTES, and a larger one as its preview. Telegram states the
-        // size of every document; one without it is downloaded whole and still held to the size limit once its bytes have arrived.
+      if (size === 'auto' && WHOLE_KINDS.has(media.kind) && !(preview && pictureFile(media))) {
+        // A document, a song or a voice message comes whole up to AUTO_WHOLE_BYTES, and up to AUTO_CALL_BYTES in one call; a larger one,
+        // or one past that, as its preview. Telegram states the size of every document; one without it is downloaded whole and still held
+        // to the size limit once its bytes have arrived. A picture sent as a file without a preview is taken as a file.
         const bytes = media.sizeBytes;
-        whole = bytes === undefined || bytes <= Math.min(AUTO_WHOLE_BYTES, this.maxFullBytes);
-        if (!whole) {
-          const over = bytes! > this.maxFullBytes;
-          const why = over ? this.overLimit(bytes!) : `file is ${megabytes(bytes!)}`;
+        const cap = Math.min(AUTO_WHOLE_BYTES, this.maxFullBytes);
+        const over = bytes !== undefined && bytes > this.maxFullBytes;
+        const big = bytes !== undefined && bytes > cap;
+        whole = !big && spent + (bytes ?? 0) <= AUTO_CALL_BYTES;
+        if (whole) spent += bytes ?? 0;
+        else {
+          const why = over ? this.overLimit(bytes!) : big ? `file is ${megabytes(bytes!)}, more than the ${megabytes(cap)} downloaded whole by default`
+            : `the files before it took the ${megabytes(AUTO_CALL_BYTES)} one call downloads whole by default`;
           const full = over ? '' : '; size=full downloads it whole';
           if (!preview) {
             skip(`${why}${full ? '' : ' and has no preview'}${full}`);
