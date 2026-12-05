@@ -579,4 +579,11 @@ describe('files of a rich message named by URL', () => {
     expect(await refused(prepare({ kind: 'rich' }, 'Intro\n\n![](https://cdn.example/missing.png)'))).toContain('file 1 of the rich message: the file at https://cdn.example/missing.png could not be downloaded: the connection failed (ECONNREFUSED). It was not staged.');
     expect(web.opened).toEqual(['https://cdn.example/missing.png']);
   });
+
+  it('refuses an option a block cannot have before it downloads the file', async () => {
+    web.file('https://cdn.example/report.png', png(400, 300), { 'content-type': 'image/png' });
+    expect(await refused(prepare({ rich: { blocks: [{ type: 'media', media: 'https://cdn.example/report.png', as: 'document', spoiler: true }] } })))
+      .toContain('File 1 of the message (https://cdn.example/report.png): spoiler applies to a photo, video or animation.');
+    expect(web.opened).toEqual([]);
+  });
 });

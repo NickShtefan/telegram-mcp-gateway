@@ -247,6 +247,29 @@ describe('stdio proxy', () => {
     }
   });
 
+  it('reads a cancellation while the request runs, also after a failed initialize', async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const replies: Array<Record<string, unknown>> = [];
+    output.on('data', c => replies.push(...String(c).split('\n').filter(Boolean).map(l => JSON.parse(l) as Record<string, unknown>)));
+    const stopped: string[] = [];
+    // The daemon refuses the token; a request after that waits until its connection is dropped.
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      const method = (JSON.parse(String(init.body)) as { method: string }).method;
+      if (method === 'initialize') return new Response('', { status: 401 });
+      return new Promise((_resolve, reject) => init.signal!.addEventListener('abort', () => { stopped.push(method); reject(init.signal!.reason); }));
+    }) as never;
+    const done = runStdioProxy({ url, token: 'wrong-token-wrong-token', input, output, log: silent, fetch: fetchImpl, timeoutMs: 5_000 });
+    input.write(JSON.stringify(initialize) + '\n');
+    await vi.waitFor(() => expect(replies).toHaveLength(1));
+    input.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n');
+    input.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } }) + '\n');
+    await vi.waitFor(() => expect(stopped).toEqual(['tools/list']));
+    input.end();
+    await done;
+    expect(replies.map(reply => reply.id)).toEqual([1]);
+  });
+
   it('parses event-stream responses', () => {
     expect(parseResponseBody('text/event-stream', 'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{}}\n\n')).toEqual([{ jsonrpc: '2.0', id: 1, result: {} }]);
     expect(parseResponseBody('application/json', '[{"id":1},{"id":2}]')).toHaveLength(2);

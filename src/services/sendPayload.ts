@@ -793,7 +793,7 @@ function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequ
   if (request.link_preview !== undefined && request.link_preview !== 'off') invalid(`A${kind === 'album' ? 'n album' : ' media message'} carries no link card. Omit link_preview.`);
   if (kind === 'media') {
     if (request.album !== undefined) invalid('request_json.album belongs to "kind":"album".');
-    if (request.media === undefined) invalid('"kind":"media" needs "media": the asset ID printed by tg-mcp upload.');
+    if (request.media === undefined) invalid('"kind":"media" needs "media": the asset ID printed by tg-mcp upload, or the https URL of the file.');
     checkNames('request_json', request);
     const twice = sameAssetTwice(request);
     if (twice) invalid(`request_json names ${fileNamed(twice.asset)} twice: ${twice.roles} are two ${isAssetId(twice.asset) ? 'staged ' : ''}files.`);

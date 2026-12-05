@@ -1067,6 +1067,31 @@ describe('a file named by an https URL', () => {
     expect(web.opened).toEqual([URL_]);
   });
 
+  it('pages a preview without captions whose files and notes fill more than a page', async () => {
+    // Ten videos with covers, named by long URLs; the servers name each file with 240 quotes, which the preview writes escaped.
+    const host = (index: number) => `${'a'.repeat(60)}.${'b'.repeat(60)}.${'c'.repeat(60)}.cdn${index}.${'d'.repeat(40)}.example`;
+    const quoted = (index: number, extension: string) => `attachment; filename*=UTF-8''${'%22'.repeat(240)}${index}.${extension}`;
+    const items = Array.from({ length: 10 }, (_, index) => {
+      const video = `https://${host(index)}/v/${index}.mp4`;
+      const cover = `https://${host(index)}/c/${index}.jpg`;
+      web.file(video, Buffer.concat([mp4({ video: [640, 360], audio: true, seconds: 4 }), randomBytes(50 + index)]), { 'content-type': 'video/mp4', 'content-disposition': quoted(index, 'mp4') });
+      web.file(cover, Buffer.concat([jpeg(640, 360), randomBytes(50 + index)]), { 'content-type': 'image/jpeg', 'content-disposition': quoted(index, 'jpg') });
+      return { media: video, as: 'video', cover };
+    });
+    const first = await prepare({ album: items });
+    expect(first.isError, first.text).toBe(false);
+    const total = Number(/Page 1 of (\d+)\./.exec(first.text)![1]);
+    expect(total).toBeGreaterThan(1);
+    const intent = /intent (in_[0-9a-f]{12})/.exec(first.text)![1]!;
+    const pages = [first.text];
+    for (let page = 1; page < total; page++) pages.push((await agent.call('tg_send', { op: 'preview', request_json: json({ intent_id: intent, page }) })).text);
+    for (const page of pages) expect(Buffer.byteLength(page)).toBeLessThanOrEqual(12 * 1024);
+    const all = pages.join('\n');
+    expect(all.match(/Note: The gateway downloaded request_json\.album\.\d+\.(media|cover) from /g)).toHaveLength(20);
+    expect(all).toContain('No captions.');
+    expect(pages.at(-1)).toContain('approval_id');
+  });
+
   it('stages the same bytes once when two requests download them at the same time', async () => {
     web.file(URL_, Buffer.concat([png(400, 300), randomBytes(500)]), { 'content-type': 'image/png' });
     const replies = await Promise.all([prepare({ media: URL_ }, 'One.'), prepare({ media: URL_ }, 'Two.'), prepare({ media: URL_, spoiler: true }, 'Three.')]);

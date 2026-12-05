@@ -35,6 +35,16 @@ function hasId(message: unknown): message is RpcMessage & { id: string | number 
   return typeof id === 'string' || typeof id === 'number';
 }
 
+/** The method of one message, or null for a batch, a response or a line that is not JSON. */
+function methodOf(line: string): string | null {
+  try {
+    const method = (JSON.parse(line) as RpcMessage | null)?.method;
+    return typeof method === 'string' ? method : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Messages from response bodies: plain JSON or event streams. */
 export function parseResponseBody(contentType: string, text: string): unknown[] {
   if (contentType.includes('text/event-stream')) {
@@ -178,8 +188,9 @@ export async function runStdioProxy(options: StdioProxyOptions): Promise<void> {
     });
     pending.add(task);
     void task.finally(() => pending.delete(task));
-    // initialize must finish first; subsequent messages depend on its protocol version.
-    if (protocolVersion === null) await task;
+    // initialize must finish first; subsequent messages depend on its protocol version. Only initialize is waited for, so a
+    // cancellation that follows a failed initialize is still read while the request it cancels runs.
+    if (protocolVersion === null && methodOf(line) === 'initialize') await task;
   }
   await Promise.all(pending);
 }

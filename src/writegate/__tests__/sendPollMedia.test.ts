@@ -646,6 +646,9 @@ describe('files of a poll named by URL', () => {
     expect(await refusal({ answers: A, media, public_voters: true })).toContain('A poll in a channel is anonymous');
     expect(await refusal({ answers: A, media, open_answers: true, public_voters: true })).toContain('Voters cannot add answers to a poll in a channel');
     expect(await refusal({ answers: A, media, subscribers_only: true }, {}, '@fixture_group')).toContain('subscribers_only applies to a poll in a channel');
+    // So does a file of the poll with an option its presentation cannot have.
+    expect(await refusal({ answers: A, media: { media, as: 'photo', title: 'Cover' } })).toContain('The file of the poll: title and performer apply to "as":"audio".');
+    expect(await refusal({ answers: A, answer_media: [null, { media, as: 'photo', duration: 3 }] })).toContain('The file of answer 2: duration applies to a video or animation.');
     expect(web.opened).toEqual([]);
   });
 
