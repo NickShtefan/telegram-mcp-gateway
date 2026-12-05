@@ -449,6 +449,33 @@ describe('case 2: channel summary', () => {
     expect(read.text).not.toMatch(/re #29 in/);
   });
 
+  it('reads polls, places, contacts, dice, quotes and forward sources as Telegram gives them', async () => {
+    const news = rawChannel(501, { username: 'news', title: 'News' });
+    const text = (value: string) => new Api.TextWithEntities({ text: value, entities: [] });
+    const point = new Api.GeoPoint({ lat: 52.52, long: 13.405, accessHash: bigInt(1) });
+    const messages = [
+      rawMessage(CHANNEL, 36, { post: true, message: '', media: new Api.MessageMediaPoll({
+        poll: new Api.Poll({ id: bigInt(1), hash: bigInt(1), question: text('Which day?'), answers: ['Mon', 'Tue'].map((words, index) => new Api.PollAnswer({ text: text(words), option: Buffer.from([index]) })) }),
+        results: new Api.PollResults({ totalVoters: 3, results: [new Api.PollAnswerVoters({ option: Buffer.from([1]), voters: 2, chosen: true }), new Api.PollAnswerVoters({ option: Buffer.from([0]), voters: 1 })] }) }) }),
+      rawMessage(CHANNEL, 35, { post: true, message: '', media: new Api.MessageMediaVenue({ geo: point, title: 'Office', address: '1 Main Street', provider: '', venueId: '', venueType: '' }) }),
+      rawMessage(CHANNEL, 34, { post: true, message: '', media: new Api.MessageMediaContact({ phoneNumber: '15550100', firstName: 'Ann', lastName: 'Lee', vcard: '', userId: bigInt(0) }) }),
+      rawMessage(CHANNEL, 33, { post: true, message: '', media: new Api.MessageMediaDice({ emoticon: '🎲', value: 4 }) }),
+      rawMessage(CHANNEL, 32, { post: true, message: 'Agreed', replyTo: new Api.MessageReplyHeader({ replyToMsgId: 30, quote: true, quoteText: 'the price is final' }) }),
+      rawMessage(CHANNEL, 31, { post: true, message: 'Look', fwdFrom: new Api.MessageFwdHeader({ date: 1, fromId: new Api.PeerChannel({ channelId: bigInt(501) }), channelPost: 80 }) }),
+    ];
+    gw.tg.on('messages.GetHistory', () => ({ messages, chats: [channel(), news] }));
+    const brief = await user_a.call('tg_read_history', { chat: '@fixture_channel', limit: 6 });
+    expect(brief.text).toMatch(/\n#36 [^\n]*\| \[poll, 3 voters\]\n> Which day\?\n/);
+    expect(brief.text).toMatch(/\n#35 [^\n]*\| \[venue "Office", "1 Main Street", 52\.52,13\.405\]\n/);
+    expect(brief.text).toMatch(/\n#34 [^\n]*\| \[contact "Ann Lee", phone "15550100"\]\n/);
+    expect(brief.text).toMatch(/\n#33 [^\n]*\| \[dice "🎲" value 4\]\n/);
+    expect(brief.text).toMatch(/\n#31 [^\n]*\| fwd from @news https:\/\/t\.me\/news\/80\b/);
+
+    const full = await user_a.call('tg_read_history', { chat: '@fixture_channel', limit: 6, mode: 'full' });
+    expect(full.text).toMatch(/<<<TG:[0-9a-f]+\nWhich day\?\n1\. Mon\n2\. Tue\nTG:[0-9a-f]+>>>\npoll: anonymous; votes: 1 = 1 \| 2 = 2 \(voted by this account\)\n/);
+    expect(full.text).toMatch(/\n#32 [^\n]*\| re #30\nquote of #30:\n> the price is final\n<<<TG:[0-9a-f]+\nAgreed\n/);
+  });
+
   it('returns a full post with context and a comment hint', async () => {
     gw.tg.on('messages.GetHistory', () => ({ messages: posts, chats: [channel()] }));
     const reply = await user_a.call('tg_get_message', { link: 'https://t.me/fixture_channel/29', before: 1, after: 1 });

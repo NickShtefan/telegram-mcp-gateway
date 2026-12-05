@@ -9,7 +9,8 @@ import { normalizeReactions, type ReactionCount } from '../core/reactions.js';
 import { normalizeButtons, type ButtonDto } from './buttons.js';
 import { shownEditDate } from './editDate.js';
 import { renderRich } from './richMarkdown.js';
-import { plainText, readRich, richFiles, type Block } from './richMessage.js';
+import { messageLink } from './links.js';
+import { canonicalText, plainText, readRich, readText, richFiles, type Block } from './richMessage.js';
 
 export type AuthorKind = 'user' | 'channel' | 'chat' | 'anonymous';
 
@@ -34,6 +35,7 @@ export type MediaKind =
   | 'checklist'
   | 'geo'
   | 'contact'
+  | 'dice'
   | 'other';
 
 export interface MediaDto {
@@ -51,7 +53,70 @@ export interface MediaDto {
   downloadable: boolean;
   /** The checklist of a message that holds one. */
   checklist?: ChecklistDto;
+  poll?: PollDto;
+  contact?: ContactDto;
+  /** A location, a venue or a live location. */
+  place?: PlaceDto;
+  dice?: DiceDto;
 }
+
+/**
+ * One answer of a poll. `voters` is known only when Telegram returned the votes of each answer; `chosen` (this account voted for it)
+ * and `correct` (the key of a quiz) may be known without them.
+ */
+export interface PollAnswerDto {
+  text: string;
+  voters: number | null;
+  chosen: boolean;
+  correct: boolean;
+  /** The bytes Telegram names the answer by, in hex: a reply about an answer names it so. */
+  option: string;
+}
+export interface PollDto {
+  question: string;
+  /** In the order Telegram shows them; their places from 1 name them. */
+  answers: PollAnswerDto[];
+  quiz: boolean;
+  multiple: boolean;
+  publicVoters: boolean;
+  closed: boolean;
+  /** When it closes by itself, while it is open. */
+  closeDate: number | null;
+  /** Voters may add answers of their own. */
+  openAnswers: boolean;
+  hiddenUntilClose: boolean;
+  revoteDisabled: boolean;
+  /** How many voted, when Telegram tells. */
+  voters: number | null;
+  /** Whether Telegram returned the votes of each answer: after this account voted, or once the poll is closed. */
+  results: boolean;
+  /** False when Telegram returned the results without saying which answers this account voted for. */
+  ownVoteKnown: boolean;
+  /** The explanation of a quiz, once Telegram shows it. */
+  solution: string | null;
+  /** What is attached that reads do not show, and where: "a photo on the poll", "a location on answer 2". */
+  attachments: string[];
+}
+
+export interface ContactDto { firstName: string; lastName: string; phone: string; vcard: string; /** Peer key of the Telegram user, when the contact is one. */ userKey: string | null }
+
+export interface PlaceDto {
+  /** Null when Telegram sent no point. */
+  lat: number | null;
+  long: number | null;
+  /** How precise the point is, in meters. */
+  accuracy: number | null;
+  /** A venue: its name and address. */
+  title?: string;
+  address?: string;
+  /**
+   * A live location: how long it is shared, in seconds from when it was sent (LIVE_FOREVER: until it is stopped), and when that ends,
+   * when the time it was sent is known.
+   */
+  live?: { period: number; until: number | null };
+}
+
+export interface DiceDto { emoticon: string; value: number }
 
 /** One item of a checklist: its ID, its title, and who marked it done and when, or null while it is not done. */
 export interface ChecklistItemDto { id: number; title: string; done: { by: AuthorDto; date: number } | null }
@@ -87,7 +152,11 @@ export interface HiddenLinkDto {
 export interface ForwardDto {
   name: string | null;
   peerKey: string | null;
+  /** @username of the chat or user first sent it, when it has one. */
+  username?: string | null;
   postId: number | null;
+  /** t.me link to the original post, when one exists: a post of a channel or supergroup. */
+  link?: string | null;
 }
 
 export interface MessageDto {
@@ -111,6 +180,16 @@ export interface MessageDto {
   replyToId: number | null;
   /** The chat of the message replied to, when it is another chat than this one. */
   replyToChat?: AuthorDto | null;
+  /**
+   * Words of the message replied to that come with the reply: a quote its author chose (`manual`), or words Telegram attached by
+   * itself, as it does for a reply to a message of another chat.
+   */
+  quote?: { text: string; manual: boolean };
+  /**
+   * The part of the message replied to that the reply is about: an answer of its poll, by the bytes of the answer (`option` of
+   * PollAnswerDto), or an item of its checklist, by the ID of the item. Neither is a place: only the message replied to turns it into one.
+   */
+  replyToPart?: { answer: string } | { item: number };
   /** Forum topic. */
   topicId: number | null;
   forwardedFrom: ForwardDto | null;
@@ -223,8 +302,45 @@ interface RawAttribute {
   voice?: boolean;
 }
 
+interface RawText { text?: string }
+interface RawGeo { className?: string; lat?: number; long?: number; accuracyRadius?: number }
+interface RawPollAnswer { text?: RawText | null; option?: unknown; media?: { className?: string } | null }
+interface RawPoll {
+  question?: RawText | null;
+  answers?: RawPollAnswer[] | null;
+  closed?: boolean;
+  publicVoters?: boolean;
+  multipleChoice?: boolean;
+  quiz?: boolean;
+  openAnswers?: boolean;
+  revotingDisabled?: boolean;
+  hideResultsUntilClose?: boolean;
+  closeDate?: number;
+}
+interface RawPollResults {
+  min?: boolean;
+  results?: Array<{ option?: unknown; voters?: number | null; chosen?: boolean; correct?: boolean }> | null;
+  totalVoters?: number;
+  solution?: string;
+  solutionMedia?: { className?: string } | null;
+}
+
 interface RawMedia {
   className?: string;
+  poll?: RawPoll | null;
+  results?: RawPollResults | null;
+  attachedMedia?: { className?: string } | null;
+  geo?: RawGeo | null;
+  title?: string;
+  address?: string;
+  period?: number;
+  phoneNumber?: string;
+  firstName?: string;
+  lastName?: string;
+  vcard?: string;
+  userId?: unknown;
+  emoticon?: string;
+  value?: number;
   todo?: { title?: { text?: string }; list?: Array<{ id?: number; title?: { text?: string } }>; othersCanAppend?: boolean; othersCanComplete?: boolean } | null;
   completions?: Array<{ id?: number; completedBy?: unknown; date?: number }> | null;
   photo?: { className?: string; sizes?: Array<{ w?: number; h?: number }> } | null;
@@ -247,7 +363,86 @@ function normalizeChecklist(m: RawMedia, index: EntityIndex): ChecklistDto {
   };
 }
 
-export function normalizeMedia(media: unknown, index: EntityIndex = { users: new Map(), chats: new Map() }): MediaDto | null {
+/** The bytes that name an answer of a poll, as text: Telegram returns them as a Buffer, tests may give an array or a string. */
+function optionKey(option: unknown): string {
+  if (option instanceof Uint8Array) return Buffer.from(option).toString('hex');
+  if (Array.isArray(option)) return Buffer.from(option as number[]).toString('hex');
+  return typeof option === 'string' ? `s:${option}` : '';
+}
+
+/** What a poll may have attached, in words. */
+function attachmentWord(media: { className?: string }): string {
+  switch (media.className) {
+    case 'MessageMediaPhoto': return 'a photo';
+    case 'MessageMediaDocument': return 'a file';
+    case 'MessageMediaGeo': case 'MessageMediaGeoLive': return 'a location';
+    case 'MessageMediaVenue': return 'a venue';
+    case 'MessageMediaWebPage': return 'a link';
+    default: return 'an attachment';
+  }
+}
+
+/** A poll with its results as far as Telegram returned them to this account. */
+function normalizePoll(m: RawMedia): PollDto {
+  const poll = m.poll ?? {};
+  const results = m.results ?? {};
+  const entries = Array.isArray(results.results) ? results.results : [];
+  // An entry may carry no number: the votes of each answer are hidden, and only this account's choice or the key of a quiz is known.
+  const counted = entries.some(result => typeof result?.voters === 'number');
+  const byOption = new Map(entries.map(result => [optionKey(result?.option), result] as const));
+  const answers = (poll.answers ?? []).map(answer => {
+    const result = byOption.get(optionKey(answer?.option));
+    return {
+      text: answer?.text?.text ?? '',
+      voters: counted ? (typeof result?.voters === 'number' ? result.voters : 0) : null,
+      chosen: result?.chosen === true,
+      correct: result?.correct === true,
+      option: optionKey(answer?.option),
+    };
+  });
+  const attachments = [...(m.attachedMedia ? [`${attachmentWord(m.attachedMedia)} on the poll`] : []),
+    ...(results.solutionMedia ? [`${attachmentWord(results.solutionMedia)} on its explanation`] : []),
+    ...(poll.answers ?? []).flatMap((answer, place) => (answer?.media ? [`${attachmentWord(answer.media)} on answer ${place + 1}`] : []))];
+  return {
+    question: poll.question?.text ?? '',
+    answers,
+    quiz: poll.quiz === true,
+    multiple: poll.multipleChoice === true,
+    publicVoters: poll.publicVoters === true,
+    closed: poll.closed === true,
+    closeDate: poll.closed !== true && typeof poll.closeDate === 'number' && poll.closeDate > 0 ? poll.closeDate : null,
+    openAnswers: poll.openAnswers === true,
+    hiddenUntilClose: poll.hideResultsUntilClose === true,
+    revoteDisabled: poll.revotingDisabled === true,
+    voters: typeof results.totalVoters === 'number' ? results.totalVoters : null,
+    results: counted,
+    ownVoteKnown: results.min !== true,
+    solution: typeof results.solution === 'string' && results.solution !== '' ? results.solution : null,
+    attachments,
+  };
+}
+
+/** A live location shared without an end: Telegram's period for "until stopped". */
+export const LIVE_FOREVER = 0x7fffffff;
+
+/** A location, venue or live location. `sent` is when the message was sent, which a live location counts its period from. */
+function normalizePlace(m: RawMedia, sent: number | null): PlaceDto {
+  // GeoPointEmpty has no point.
+  const point = m.geo && m.geo.className !== 'GeoPointEmpty' && Number.isFinite(m.geo.lat) && Number.isFinite(m.geo.long) ? m.geo : null;
+  const place: PlaceDto = {
+    lat: point ? point.lat! : null,
+    long: point ? point.long! : null,
+    accuracy: typeof point?.accuracyRadius === 'number' && point.accuracyRadius > 0 ? point.accuracyRadius : null,
+  };
+  if (m.className === 'MessageMediaVenue') return { ...place, title: m.title ?? '', address: m.address ?? '' };
+  if (m.className === 'MessageMediaGeoLive') {
+    const period = typeof m.period === 'number' && m.period > 0 ? m.period : 0;
+    return { ...place, live: { period, until: period >= LIVE_FOREVER || !sent ? null : sent + period } };
+  }
+  return place;
+}
+
+export function normalizeMedia(media: unknown, index: EntityIndex = { users: new Map(), chats: new Map() }, sent: number | null = null): MediaDto | null {
   const m = media as RawMedia | null;
   if (!m || typeof m !== 'object' || !m.className || m.className === 'MessageMediaEmpty') return null;
 
@@ -291,12 +486,17 @@ export function normalizeMedia(media: unknown, index: EntityIndex = { users: new
     return { kind: 'webpage', url: m.webpage.url, title: m.webpage.title ?? m.webpage.siteName, downloadable: false };
   }
 
-  if (m.className === 'MessageMediaPoll') return { kind: 'poll', downloadable: false };
+  if (m.className === 'MessageMediaPoll') return { kind: 'poll', downloadable: false, poll: normalizePoll(m) };
   if (m.className === 'MessageMediaToDo') return { kind: 'checklist', downloadable: false, checklist: normalizeChecklist(m, index) };
   if (m.className === 'MessageMediaGeo' || m.className === 'MessageMediaGeoLive' || m.className === 'MessageMediaVenue') {
-    return { kind: 'geo', downloadable: false };
+    return { kind: 'geo', downloadable: false, place: normalizePlace(m, sent) };
   }
-  if (m.className === 'MessageMediaContact') return { kind: 'contact', downloadable: false };
+  if (m.className === 'MessageMediaContact') {
+    return { kind: 'contact', downloadable: false, contact: {
+      firstName: m.firstName ?? '', lastName: m.lastName ?? '', phone: m.phoneNumber ?? '', vcard: m.vcard ?? '', userKey: peerKeyOfPeer({ userId: m.userId }),
+    } };
+  }
+  if (m.className === 'MessageMediaDice') return { kind: 'dice', downloadable: false, dice: { emoticon: m.emoticon ?? '', value: typeof m.value === 'number' ? m.value : 0 } };
   return { kind: 'other', downloadable: false };
 }
 
@@ -335,7 +535,10 @@ interface RawMessage {
   replies?: { replies?: number; comments?: boolean } | null;
   reactions?: unknown;
   groupedId?: unknown;
-  replyTo?: { replyToMsgId?: number; replyToTopId?: number; forumTopic?: boolean; replyToPeerId?: unknown } | null;
+  replyTo?: {
+    replyToMsgId?: number; replyToTopId?: number; forumTopic?: boolean; replyToPeerId?: unknown;
+    quote?: boolean; quoteText?: string | null; quoteRich?: unknown[] | null; pollOption?: unknown; todoItemId?: number | null;
+  } | null;
   fwdFrom?: { fromId?: unknown; fromName?: string; channelPost?: number; postAuthor?: string } | null;
   postAuthor?: string;
   post?: boolean;
@@ -377,13 +580,25 @@ export function normalizeMessage(raw: unknown, index: EntityIndex, chatKeyFallba
   const replyPeer = m.replyTo?.replyToPeerId ? authorFromPeer(m.replyTo.replyToPeerId, index) : null;
   const replyToChat = replyPeer?.peerKey && replyPeer.peerKey !== chatKey ? replyPeer : null;
 
+  // A quote of a rich message is its pieces, one per block it spans.
+  const quoted = m.replyTo?.quoteText || (Array.isArray(m.replyTo?.quoteRich)
+    ? m.replyTo.quoteRich.map(piece => plainText(canonicalText(readText(piece)))).filter(Boolean).join('\n') : '');
+  const quote = quoted ? { text: quoted, manual: m.replyTo?.quote === true } : null;
+  // The answer of a poll is named by bytes only its poll can turn into a place; the item of a checklist by its ID, which is no place either.
+  const replyToPart = m.replyTo?.pollOption ? { answer: optionKey(m.replyTo.pollOption) }
+    : typeof m.replyTo?.todoItemId === 'number' ? { item: m.replyTo.todoItemId } : null;
+
   let forwardedFrom: ForwardDto | null = null;
   if (m.fwdFrom) {
     const from = m.fwdFrom.fromId ? authorFromPeer(m.fwdFrom.fromId, index) : null;
+    const postId = m.fwdFrom.channelPost ?? null;
     forwardedFrom = {
-      name: from?.name ?? m.fwdFrom.fromName ?? m.fwdFrom.postAuthor ?? null,
+      // The signature of a post names its author, not the chat or the sender: it is never taken for a name.
+      name: from ? from.name : m.fwdFrom.fromName ?? null,
       peerKey: from?.peerKey ?? null,
-      postId: m.fwdFrom.channelPost ?? null,
+      username: from?.username ?? null,
+      postId,
+      link: from?.peerKey && postId !== null ? messageLink({ username: from.username, peerKey: from.peerKey, messageId: postId }) : null,
     };
   }
 
@@ -399,10 +614,12 @@ export function normalizeMessage(raw: unknown, index: EntityIndex, chatKeyFallba
     replies: typeof m.replies?.replies === 'number' ? m.replies.replies : null,
     hasComments: m.replies?.comments === true,
     reactions: normalizeReactions(m.reactions),
-    media: normalizeMedia(m.media, index),
+    media: normalizeMedia(m.media, index, typeof m.date === 'number' ? m.date : null),
     groupedId: m.groupedId !== undefined && m.groupedId !== null ? String(m.groupedId) : null,
     replyToId: m.replyTo?.replyToMsgId ?? null,
     ...(replyToChat ? { replyToChat } : {}),
+    ...(quote ? { quote } : {}),
+    ...(replyToPart ? { replyToPart } : {}),
     topicId,
     forwardedFrom,
     hiddenLinks: extractHiddenLinks(text, m.entities),

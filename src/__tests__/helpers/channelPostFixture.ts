@@ -90,15 +90,30 @@ posts.set(34, rawMessage(500, 34, { post: true, message: 'Price list', media: ne
   thumbs: [new Api.PhotoSize({ type: 'm', w: 320, h: 452, size: 20_000 })], attributes: [new Api.DocumentAttributeFilename({ fileName: 'price.pdf' })] }) }) }));
 /** What the group said after the account last read it: the unread messages of the group. */
 const GROUP_READ = ROOT;
+const hostPeer = () => new Api.PeerUser({ userId: bigInt(1301) });
+const words = (text: string) => new Api.TextWithEntities({ text, entities: [] });
+/** Older messages of the group, read before: a poll the account voted in, a venue, a reply that quotes and a forward of a post. */
+const groupBefore = [
+  { ...rawMessage(700, 4199, { message: '', media: new Api.MessageMediaPoll({
+    poll: new Api.Poll({ id: bigInt(4199), hash: bigInt.zero, question: words('Which snack for Friday?'),
+      answers: ['Chips', 'Fruit', 'Cake'].map((text, index) => new Api.PollAnswer({ text: words(text), option: Buffer.from([index]) })) }),
+    results: new Api.PollResults({ totalVoters: 5, results: [1, 3, 1].map((voters, index) => new Api.PollAnswerVoters({ option: Buffer.from([index]), voters, chosen: index === 1 })) }) }) }), fromId: hostPeer() },
+  { ...rawMessage(700, 4198, { message: '', media: new Api.MessageMediaVenue({ geo: new Api.GeoPoint({ lat: 52.52, long: 13.405, accessHash: bigInt(1) }),
+    title: 'Cafe Fixture', address: '1 Main Street', provider: '', venueId: '', venueType: '' }) }), fromId: hostPeer() },
+  { ...rawMessage(700, 4197, { message: 'Which one is the usual place?', replyTo: new Api.MessageReplyHeader({ replyToMsgId: 4196, quote: true, quoteText: 'the usual place' }) }), fromId: readerPeer() },
+  { ...rawMessage(700, 4196, { message: 'Friday, 19:00 at the usual place.' }), fromId: hostPeer() },
+  { ...rawMessage(700, 4195, { message: 'Original fixture post', fwdFrom: new Api.MessageFwdHeader({ date: 1, fromId: new Api.PeerChannel({ channelId: bigInt(500) }), channelPost: 42 }) }), fromId: hostPeer() },
+];
 const groupChat = [
-  { ...rawMessage(700, 4202, { message: 'Yes, 19:00 at the usual place.' }), fromId: new Api.PeerUser({ userId: bigInt(1301) }) },
+  { ...rawMessage(700, 4202, { message: 'Yes, 19:00 at the usual place.' }), fromId: hostPeer() },
   { ...rawMessage(700, 4201, { message: 'Is the meetup still on Friday?' }), fromId: readerPeer() },
   groupPosts.get(ROOT)!,
+  ...groupBefore,
 ];
 const host = rawUser(1301, { username: 'fixture_host', firstName: 'Host' });
 const peerId = (peer: { channelId?: unknown } | undefined) => String(peer?.channelId);
 gw.tg.on('messages.GetHistory', req => peerId(req.peer) === '700'
-  ? { messages: groupChat.filter(m => (m as { id: number }).id > (req.minId ?? 0)), chats: [group], users: [reader, host] }
+  ? { messages: groupChat.filter(m => (m as unknown as { id: number }).id > (req.minId ?? 0)), chats: [group, channel], users: [reader, host] }
   : { messages: [...posts.values()].filter(m => (m as { id: number }).id > (req.minId ?? 0)), chats: [channel] });
 // The chats of the account, by which a model finds a chat by its title.
 gw.tg.on('messages.GetDialogs', req => req.folderId === 1
@@ -127,8 +142,9 @@ gw.tg.on('contacts.ResolveUsername', req => {
 });
 gw.tg.on('channels.GetMessages', req => {
   const at = String(req.channel?.channelId);
-  const held: Map<number, unknown> = at === '700' ? groupPosts : at === '710' ? directPosts : posts;
-  return { chats: [at === '700' ? group : at === '710' ? directs : channel], users: [reader],
+  const held: Map<number, unknown> = at === '700' ? new Map([...groupBefore.map(m => [(m as unknown as { id: number }).id, m as unknown] as const), ...groupPosts]) : at === '710' ? directPosts : posts;
+  // Telegram returns the chats and users the messages name: their authors and where a forward comes from.
+  return { chats: at === '700' ? [group, channel] : [at === '710' ? directs : channel], users: [reader, host],
     messages: req.id.filter((item: { id: number }) => held.has(item.id)).map((item: { id: number }) => held.get(item.id)) };
 });
 gw.tg.on('messages.GetDiscussionMessage', req => {

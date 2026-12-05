@@ -87,7 +87,7 @@ Link-card edits use the same approval executor, cross-account post lock, active 
 | `links.ts` | Chat/message references: `@username`, ID, `t.me`, `t.me/c/`, invites, `tg://` |
 | `resolve.ts` | Entity-cache/`contacts.ResolveUsername` resolution; chat details |
 | `history.ts` | Cursor/date-window history, message IDs, surrounding context, complete albums |
-| `messages.ts` | Canonical message: author, counters, media, forwarding, forum topic, hidden links, inline buttons. Private-chat messages lack a sender: `out` identifies the account; otherwise the peer authored it |
+| `messages.ts` | Canonical message: author, counters, media (polls with their votes, places, contacts, dice, checklists), forwarding with a link to the original post, the quote of a reply, forum topic, hidden links, inline buttons. Private-chat messages lack a sender: `out` identifies the account; otherwise the peer authored it |
 | `search.ts` | Account channels/groups/private chats, public-post hashtags, one-chat search |
 | `comments.ts` | Discussion-group post comments: pages, top reactions, search |
 | `topics.ts` | Forum topics |

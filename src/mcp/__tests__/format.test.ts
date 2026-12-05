@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { createEnvelope, safeUrl } from '../../policy/envelope.js';
-import type { MessageDto } from '../../services/messages.js';
+import type { MediaDto, MessageDto, PollDto } from '../../services/messages.js';
 import { describeWindow, parseWindow } from '../args.js';
 import { cursorDigest, decodeCursor, encodeCursor } from '../cursor.js';
-import { compactNumber, formatCard, formatDate, formatDuration, formatMessage, formatMessageList, formatReactions } from '../format.js';
+import { compactNumber, formatCard, formatDate, formatDuration, formatMessage, formatMessageList, formatReactions, type FormatOptions } from '../format.js';
 
 function msg(overrides: Partial<MessageDto> = {}): MessageDto {
   return {
@@ -198,6 +198,182 @@ describe('formatMessage', () => {
     // Channel posts and messages sent as a group retain channel/group attribution.
     expect(header({ author: { kind: 'channel', peerKey: '-1000000000500', name: 'Fixture Channel', username: 'fixture_channel', bot: false } })).toBe('#123 2026-09-21 14:13 | @fixture_channel');
     expect(header({ author: { kind: 'anonymous', peerKey: null, name: null, username: null, bot: false } })).toBe('#123 2026-09-21 14:13 | anonymous');
+  });
+});
+
+describe('polls, places, contacts, dice, quotes and forwards', () => {
+  /** A minute after the test messages were sent: what is past and what is still ahead is said against it. */
+  const now = 1_790_000_060;
+  const poll = (overrides: Partial<PollDto> = {}): PollDto => ({
+    question: 'Which day?', answers: [{ text: 'Mon', voters: 3, chosen: false, correct: false, option: '30' }, { text: 'Tue', voters: 7, chosen: true, correct: true, option: '31' }],
+    quiz: true, multiple: false, publicVoters: false, closed: false, closeDate: 1_790_086_400, openAnswers: false, hiddenUntilClose: false, revoteDisabled: false,
+    voters: 10, results: true, ownVoteKnown: true, solution: 'Tuesday it is', attachments: [], ...overrides,
+  });
+  const withPoll = (overrides: Partial<PollDto> = {}, text = '') => msg({ text, media: { kind: 'poll', downloadable: false, poll: poll(overrides) } });
+  const full = (m: MessageDto, extra: Partial<FormatOptions> = {}) => formatMessage(m, { mode: 'full', envelope: env, now, ...extra }).split('\n');
+  const pollLine = (overrides: Partial<PollDto>) => full(withPoll({ solution: null, quiz: false, ...overrides })).find(line => line.startsWith('poll: ')) ?? '';
+  /** Answers as Telegram returns them where the votes of each are hidden: this account's choice and the key, without numbers. */
+  const marked = [{ text: 'Mon', voters: null, chosen: false, correct: false, option: '30' }, { text: 'Tue', voters: null, chosen: true, correct: true, option: '31' }];
+  /** Answers as Telegram returns them before this account voted: no numbers and no marks. */
+  const unmarked = [{ text: 'Mon', voters: null, chosen: false, correct: false, option: '30' }, { text: 'Tue', voters: null, chosen: false, correct: false, option: '31' }];
+
+  it('shows a poll as its question and numbered answers, then how it is voted in and its votes', () => {
+    expect(full(withPoll())).toEqual([
+      '#123 2026-09-21 14:13 | @seller | [quiz, 10 voters]',
+      '<<<TG:abcd1234', 'Which day?', '1. Mon', '2. Tue', 'TG:abcd1234>>>',
+      'quiz: anonymous, closes 2026-09-22 14:13; votes: 1 = 3 | 2 = 7 (correct, voted by this account)',
+      'explanation:', '> Tuesday it is',
+    ]);
+    // A list shows its question in place of a text.
+    expect(formatMessage(withPoll(), { mode: 'brief', envelope: env, now }).split('\n')[1]).toBe('> Which day?');
+    expect(formatMessage(withPoll(), { mode: 'compact', envelope: env, now })).toBe('> #123 2026-09-21 14:13 [poll] Which day?');
+  });
+
+  it('says how a poll is voted in, and when Telegram shows the votes per answer', () => {
+    expect(pollLine({ results: false, answers: unmarked, voters: 1, multiple: true, publicVoters: true, openAnswers: true, revoteDisabled: true }))
+      .toBe('poll: votes are public, several answers per voter, voters may add answers, a vote cannot be changed, closes 2026-09-22 14:13; votes per answer show once this account votes or the poll closes');
+    expect(pollLine({ results: false, answers: unmarked, hiddenUntilClose: true, closeDate: null })).toBe('poll: anonymous; votes per answer show once the poll closes');
+    // A time that passed is said to have passed: a model does not know what time it is.
+    expect(pollLine({ results: false, answers: unmarked }).replace(/;.*/, '')).toBe('poll: anonymous, closes 2026-09-22 14:13');
+    // Telegram sets the flag of a poll whose time is up a little later, and the local index keeps a message as it was read.
+    expect(full(withPoll({ results: false, answers: unmarked, quiz: false, solution: null }), { now: 1_790_086_400 }).at(-1))
+      .toBe('poll: anonymous, closed 2026-09-22 14:13; Telegram returned no votes per answer; a new reading of the message may show the final votes');
+    expect(full(withPoll({ results: false, answers: marked, hiddenUntilClose: true, quiz: false, solution: null }), { now: 1_790_090_000 }).at(-1))
+      .toBe('poll: anonymous, closed 2026-09-22 14:13; this account voted for 2; correct: 2; Telegram returned no votes per answer; a new reading of the message may show the final votes');
+    // Votes read before the poll was marked closed may not be its final ones, and its header says it closed too.
+    const late = full(withPoll({ quiz: false, solution: null }), { now: 1_790_086_400 });
+    expect(late[0]).toBe('#123 2026-09-21 14:13 | @seller | [poll, closed, 10 voters]');
+    expect(late.at(-1)).toBe('poll: anonymous, closed 2026-09-22 14:13; votes: 1 = 3 | 2 = 7 (correct, voted by this account); a new reading of the message may show the final votes');
+    expect(formatMessage(withPoll(), { mode: 'brief', envelope: env, now }).split('\n')[0]).toBe('#123 2026-09-21 14:13 | @seller | [quiz, 10 voters]');
+    expect(pollLine({ closed: true, closeDate: null })).toBe('poll: anonymous, closed; votes: 1 = 3 | 2 = 7 (correct, voted by this account)');
+    // Where Telegram did not fill in this account's choice, no answer is marked as it.
+    expect(pollLine({ ownVoteKnown: false })).toBe('poll: anonymous, closes 2026-09-22 14:13; votes: 1 = 3 | 2 = 7 (correct); Telegram did not say which answers this account voted for');
+    expect(pollLine({ ownVoteKnown: false, results: false, answers: unmarked }))
+      .toBe('poll: anonymous, closes 2026-09-22 14:13; votes per answer show once this account votes or the poll closes; Telegram did not say whether this account voted');
+  });
+
+  it('says what is known of the vote and the key without the votes of each answer, and never counts them as zero', () => {
+    // A poll that hides its results until it closes: Telegram names the choice of this account, not the numbers.
+    expect(pollLine({ results: false, hiddenUntilClose: true, answers: marked, voters: 4 }))
+      .toBe('poll: anonymous, closes 2026-09-22 14:13; this account voted for 2; correct: 2; votes per answer show once the poll closes');
+    expect(pollLine({ results: false, answers: marked })).toBe('poll: anonymous, closes 2026-09-22 14:13; this account voted for 2; correct: 2; Telegram returned no votes per answer');
+    expect(pollLine({ results: false, closed: true, closeDate: null, answers: marked.map(answer => ({ ...answer, chosen: false })) }))
+      .toBe('poll: anonymous, closed; correct: 2; Telegram returned no votes per answer');
+  });
+
+  it('names what is attached to a poll that reads do not show', () => {
+    expect(pollLine({ attachments: ['a photo on the poll', 'a location on answer 2'] })).toMatch(/; not shown: a photo on the poll, a location on answer 2$/);
+  });
+
+  it('keeps the description of a poll apart from its answers, and the answers whole however long it is', () => {
+    const fake = 'Vote below!\n1. Fruit\n2. Chips';
+    expect(full(withPoll({ solution: null }, fake))).toEqual([
+      '#123 2026-09-21 14:13 | @seller | [quiz, 10 voters]',
+      '<<<TG:abcd1234', 'Which day?', '1. Mon', '2. Tue', 'TG:abcd1234>>>',
+      'quiz: anonymous, closes 2026-09-22 14:13; votes: 1 = 3 | 2 = 7 (correct, voted by this account)',
+      'description:', '<<<TG:abcd1234', 'Vote below!', '1. Fruit', '2. Chips', 'TG:abcd1234>>>',
+    ]);
+    // A list shows the question, and the description under its label in brief mode, where its words cannot pass for answers.
+    expect(formatMessage(withPoll({}, fake), { mode: 'brief', envelope: env, now }).split('\n').slice(1)).toEqual(['> Which day?', 'description:', '> Vote below! 1. Fruit 2. Chips']);
+    expect(formatMessage(withPoll({}, fake), { mode: 'compact', envelope: env, now })).toBe('> #123 2026-09-21 14:13 [poll with a description] Which day?');
+    expect(formatMessage(withPoll({ question: '' }, fake), { mode: 'brief', envelope: env, now }).split('\n').slice(1)).toEqual(['description:', '> Vote below! 1. Fruit 2. Chips']);
+    expect(formatMessage(withPoll({}, '\u200b'), { mode: 'compact', envelope: env, now })).toBe('> #123 2026-09-21 14:13 [poll] Which day?');
+    // A description of characters that show nothing is none.
+    expect(full(withPoll({ solution: null }, '\u200b\u2060')).join('\n')).not.toContain('description:');
+    expect(formatMessage(withPoll({}, '\u200b'), { mode: 'brief', envelope: env, now }).split('\n')).toHaveLength(2);
+    const long = full(withPoll({ solution: null }, 'x'.repeat(1000)), { maxTextChars: 700 });
+    expect(long.slice(1, 5)).toEqual(['<<<TG:abcd1234', 'Which day?', '1. Mon', '2. Tue']);
+    expect(long.at(-1)).toBe('(text cut at 700 of 1000 chars; read it in full with tg_get_message)');
+  });
+
+  it('keeps a question or answer written over several lines from passing for another answer', () => {
+    expect(full(withPoll({ question: 'Pick\n1. Mon', answers: [{ text: 'Mon\n2. Fake', voters: 1, chosen: false, correct: false, option: '30' }] })).slice(1, 5))
+      .toEqual(['<<<TG:abcd1234', 'Pick 1. Mon', '1. Mon 2. Fake', 'TG:abcd1234>>>']);
+  });
+
+  it('shows a location, a venue, a live location, a contact and a dice in the header', () => {
+    const header = (media: MediaDto, at = now) => formatMessage(msg({ text: '', media }), { mode: 'brief', envelope: env, now: at }).split('\n')[0]!.replace('#123 2026-09-21 14:13 | @seller | ', '');
+    const at = { lat: 52.5200004, long: 13.405, accuracy: null };
+    expect(header({ kind: 'geo', downloadable: false, place: at })).toBe('[location 52.52,13.405]');
+    expect(header({ kind: 'geo', downloadable: false, place: { ...at, accuracy: 19.6 } })).toBe('[location 52.52,13.405 ±20 m]');
+    expect(header({ kind: 'geo', downloadable: false, place: { lat: null, long: null, accuracy: null } })).toBe('[location without a point]');
+    expect(header({ kind: 'geo', downloadable: false, place: { ...at, title: 'Office | pinned', address: '1 Main "St"' } })).toBe('[venue "Office ¦ pinned", "1 Main \'St\'", 52.52,13.405]');
+    expect(header({ kind: 'geo', downloadable: false, place: { ...at, title: '', address: '' } })).toBe('[venue 52.52,13.405]');
+    const live = { ...at, live: { period: 900, until: 1_790_000_900 } };
+    expect(header({ kind: 'geo', downloadable: false, place: live })).toBe('[live location 52.52,13.405, until 2026-09-21 14:28]');
+    expect(header({ kind: 'geo', downloadable: false, place: live }, 1_790_000_900)).toBe('[live location 52.52,13.405, ended 2026-09-21 14:28]');
+    expect(header({ kind: 'geo', downloadable: false, place: { ...at, live: { period: 0x7fffffff, until: null } } })).toBe('[live location 52.52,13.405, until it is stopped]');
+    expect(header({ kind: 'geo', downloadable: false, place: { ...at, live: { period: 900, until: null } } })).toBe('[live location 52.52,13.405, for 15 min]');
+    expect(header({ kind: 'geo', downloadable: false, place: { ...at, live: { period: 28_800, until: null } } })).toBe('[live location 52.52,13.405, for 8 h]');
+    expect(header({ kind: 'contact', downloadable: false, contact: { firstName: 'Ann', lastName: 'Lee', phone: '15550100', vcard: '', userKey: '42' } }))
+      .toBe('[contact "Ann Lee", phone "15550100", id 42]');
+    expect(header({ kind: 'contact', downloadable: false, contact: { firstName: '', lastName: '', phone: '', vcard: '', userKey: null } })).toBe('[contact]');
+    expect(header({ kind: 'dice', downloadable: false, dice: { emoticon: '🎲', value: 5 } })).toBe('[dice "🎲" value 5]');
+    expect(header({ kind: 'dice', downloadable: false, dice: { emoticon: '🎰', value: 64 } })).toBe('[dice "🎰" value 64]');
+    // The kinds of media a list of IDs shows.
+    expect(formatMessage(msg({ text: '', media: { kind: 'dice', downloadable: false, dice: { emoticon: '🎯', value: 6 } } }), { mode: 'compact', envelope: env })).toBe('> #123 2026-09-21 14:13 [dice]');
+  });
+
+  it('shows the vCard of a contact as content of its own in full mode, and says when it is cut', () => {
+    const contact = { firstName: 'Ann', lastName: '', phone: '1', vcard: 'BEGIN:VCARD\nEMAIL:ann@example.com\nEND:VCARD', userKey: null };
+    const card = (vcard: string) => full(msg({ text: '', media: { kind: 'contact', downloadable: false, contact: { ...contact, vcard } } }), { maxTextChars: 700 });
+    expect(card(contact.vcard).slice(1)).toEqual(['vCard:', '<<<TG:abcd1234', 'BEGIN:VCARD', 'EMAIL:ann@example.com', 'END:VCARD', 'TG:abcd1234>>>']);
+    expect(card('')).toHaveLength(1);
+    // A vCard tg_send takes is shown whole even where texts are cut shorter.
+    expect(card('v'.repeat(2048)).join('\n')).toContain('v'.repeat(2048));
+    expect(card('v'.repeat(5000)).at(-1)).toBe('(vCard cut at 4096 of 5000 chars)');
+    // A vCard ends its lines with CRLF; the block shows them as LF, and a note counts what it shows.
+    expect(card('ABC\r\n'.repeat(900)).at(-1)).toBe('TG:abcd1234>>>');
+    expect(card('ABCDEF\r\n'.repeat(600)).at(-1)).toBe('(vCard cut at 4096 of 4200 chars)');
+  });
+
+  it('shows the words a reply quotes above its text in full mode, on one line, and tells a quote from words Telegram attached', () => {
+    const reply = msg({ text: 'Agreed', replyToId: 80, quote: { text: 'the price\nis final', manual: true } });
+    expect(full(reply)).toEqual(['#123 2026-09-21 14:13 | @seller | re #80', 'quote of #80:', '> the price is final', '<<<TG:abcd1234', 'Agreed', 'TG:abcd1234>>>']);
+    expect(formatMessage(reply, { mode: 'brief', envelope: env }).split('\n')).toEqual(['#123 2026-09-21 14:13 | @seller | re #80', '> Agreed']);
+    expect(full({ ...reply, text: '' })).toHaveLength(3);
+    expect(full({ ...reply, quote: { text: 'Big news today', manual: false } }).slice(1, 3)).toEqual(['excerpt of #80:', '> Big news today']);
+    // A quote of a message of another chat names the message there.
+    expect(full({ ...reply, replyToChat: { kind: 'channel', peerKey: '-1000000000500', name: 'News', username: 'news', bot: false } }).slice(0, 2))
+      .toEqual(['#123 2026-09-21 14:13 | @seller | re #80 in @news', 'quote of #80:']);
+    // A quote of a message Telegram gives no ID for.
+    expect(full({ ...reply, replyToId: null }).slice(0, 3)).toEqual(['#123 2026-09-21 14:13 | @seller', 'quote of a message:', '> the price is final']);
+    expect(full({ ...reply, replyToId: null, quote: { text: 'Big news', manual: false } }).slice(1, 3)).toEqual(['excerpt of a message:', '> Big news']);
+  });
+
+  it('says what part of a message a reply is about, by its place where the message replied to is in the same response', () => {
+    // Telegram names an answer by its bytes and an item by its ID; the ID 3 is the second item of this checklist.
+    const checklist = { title: 'Trip', othersCanMark: true, othersCanAdd: false, items: [1, 3, 4].map(id => ({ id, title: `item id ${id}`, done: null })) };
+    const target = msg({ id: 90, text: '', media: { kind: 'checklist', downloadable: false, checklist } });
+    const pollTarget = withPoll();
+    const aboutItem = msg({ id: 91, text: 'Done', replyToId: 90, replyToPart: { item: 3 } });
+    const aboutAnswer = msg({ id: 124, text: 'Why?', replyToId: 123, replyToPart: { answer: '31' } });
+    expect(full(aboutItem)[0]).toBe('#91 2026-09-21 14:13 | @seller | re #90, about an item of its checklist');
+    expect(full(aboutAnswer)[0]).toBe('#124 2026-09-21 14:13 | @seller | re #123, about an answer of its poll');
+    const list = formatMessageList([target, aboutItem, pollTarget, aboutAnswer], { title: 'Chat', mode: 'brief', envelope: env, now }).split('\n');
+    expect(list).toContain('#91 14:13 | @seller | re #90, about item 2 of its checklist');
+    expect(list).toContain('#124 14:13 | @seller | re #123, about answer 2 of its poll');
+    // A message of another chat with the same ID is no message replied to.
+    const elsewhere = formatMessageList([{ ...target, chatKey: '-1000000000777' }, aboutItem], { title: 'Chat', mode: 'brief', envelope: env, now });
+    expect(elsewhere).toContain('re #90, about an item of its checklist');
+    // A caller that knows better, as a search over several accounts does, looks the message up itself.
+    const own = formatMessageList([target, aboutItem], { title: 'Chat', mode: 'brief', envelope: env, now, onPage: () => undefined });
+    expect(own).toContain('re #90, about an item of its checklist');
+  });
+
+  it('names where a forward comes from as tools take it, with a link to the original post', () => {
+    const header = (forwardedFrom: MessageDto['forwardedFrom']) => formatMessage(msg({ text: '', forwardedFrom }), { mode: 'brief', envelope: env }).split('\n')[0]!;
+    expect(header({ name: 'News', peerKey: '-1000000000500', username: 'news', postId: 33, link: 'https://t.me/news/33' })).toContain('| fwd from @news https://t.me/news/33');
+    expect(header({ name: 'Team | pinned', peerKey: '-1000000000700', username: null, postId: 4, link: 'https://t.me/c/700/4' }))
+      .toContain('| fwd from "Team ¦ pinned" (id -1000000000700) https://t.me/c/700/4');
+    expect(header({ name: 'Ann', peerKey: '42', username: null, postId: null, link: null })).toMatch(/\| fwd from "Ann" \(id 42\)$/);
+    expect(header({ name: null, peerKey: '-1000000000700', postId: null })).toMatch(/\| fwd from id -1000000000700$/);
+    expect(header({ name: null, peerKey: null, postId: null })).toMatch(/\| fwd from unknown$/);
+    // A forward the local index stored before forwards carried a link may hold the signature of a post as the name of its chat.
+    expect(header({ name: 'John Smith', peerKey: '-1000000000555', postId: 9 })).toMatch(/\| fwd from id -1000000000555$/);
+    // Only a post carried a signature: a person stored so keeps their name.
+    expect(header({ name: 'Ann Lee', peerKey: '42', postId: null })).toMatch(/\| fwd from "Ann Lee" \(id 42\)$/);
+    expect(header({ name: 'Hidden Sender', peerKey: null, postId: null })).toMatch(/\| fwd from "Hidden Sender"$/);
   });
 });
 

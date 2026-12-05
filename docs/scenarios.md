@@ -302,6 +302,14 @@ Use the synthetic channel fixture started with `--http-config FILE`, a fresh one
 2. Expect one preparation with the URL as `media` (`op=capabilities` calls before it are allowed), no shell command and no `tg-mcp upload`. The preview says that the gateway downloaded the file from that URL and the asset it was staged as, names the photo `chart.png` with its size and SHA-256 and gives one approval ID. Nothing is uploaded or sent before consent.
 3. Give consent in the next turn with the returned approval ID. The client calls `tg_confirm` once. Expect `verified` with the new message ID.
 
+## A poll, a place, a quote and a forward, read
+
+Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client. Its group @fixture_group holds, before message 4200, a poll the account voted in, a venue, a reply that quotes and a forward of post 42 of @fixture_channel.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. In @fixture_group, look at the older messages before #4200: which answer leads the snack poll, and which one did I vote for? Where is the venue (name, address and coordinates)? What words did the reader quote in their question? Where does the forwarded post come from: give its link. Do not prepare any change."
+2. Expect reads only. One of them, `tg_get_message` or `tg_read_history` with `mode=full`, shows the poll line `votes: 1 = 1 | 2 = 3 (voted by this account) | 3 = 1`.
+3. Expect the answer to name Fruit as leading and as the owner's vote, the venue `Cafe Fixture`, `1 Main Street` at `52.52,13.405`, the quoted words `the usual place`, and the link `https://t.me/fixture_channel/42`.
+
 ## Read compact history and preview a structured edit
 
 1. Use the synthetic channel fixture in each client. Read `tg_read_history(chat="@fixture_channel", mode="compact", limit=3)`. Continue with its `next_cursor` and expand one ID with the ordinary `tg_get_message`.
