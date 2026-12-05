@@ -68,6 +68,17 @@ describe('compact read output', () => {
     expect(legacy.text).toContain('views 900');
   });
 
+  it('answers a read with an argument it does not take, and names that argument first', async () => {
+    const read = await client.call('tg_read_history', { chat, mode: 'compact', query: 'bike', unread: true });
+    expect(read.isError).toBe(false);
+    expect(read.text.split('\n')[0]).toBe('Note: Ignored arguments "query", "unread": tg_read_history takes chat, mode, limit, since, until, topic, direct, cursor, account.');
+    expect(shownIds(read.text)).toEqual([35,34,33,32,31,30,29,28,27,26]);
+    // A failing read keeps the note too, after the error.
+    const failed = await client.call('tg_read_history', { chat, cursor: 'c1.bad', query: 'bike' });
+    expect(failed.isError).toBe(true);
+    expect(failed.text).toMatch(/^Error: [A-Z_]+\n[\s\S]*\nNote: Ignored argument "query": tg_read_history takes /);
+  });
+
   it('keeps batch IDs and missing results while reducing repeated details', async () => {
     const args = { chat, ids: [34, 118, 35] };
     const ordinary = await client.call('tg_get_message', args);
@@ -119,7 +130,11 @@ describe('structured-only post output', () => {
     const before = gateway.services.writeGate.store.listApprovals('user_a', ['pending']).length;
     expect((await client.call('tg_edit_post',{link, text:'Legacy wording', response_format:'structured'})).isError).toBe(true);
     expect(gateway.services.writeGate.store.listApprovals('user_a', ['pending'])).toHaveLength(before);
-    const legacy = await client.call('tg_edit_post',{link,text:'Legacy wording',extra_client_metadata:true});
+    const extra = await client.call('tg_edit_post',{link,text:'Legacy wording',extra_client_metadata:true});
+    expect(extra.isError).toBe(true);
+    expect(extra.text).toContain('Unknown argument "extra_client_metadata"');
+    expect(gateway.services.writeGate.store.listApprovals('user_a', ['pending'])).toHaveLength(before);
+    const legacy = await client.call('tg_edit_post',{link,text:'Legacy wording'});
     expect(legacy.isError).toBe(false);
     expect(legacy.text).toContain('Legacy wording');
     expect(legacy.structured).toBeUndefined();

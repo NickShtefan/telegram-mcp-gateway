@@ -7,9 +7,9 @@ import { makeTestGateway, type TestGateway } from '../../__tests__/helpers/gatew
  * Sizes are UTF-8 bytes of the serialized `tools/list` result, not model tokens.
  */
 const PROFILES: Array<{ name: string; toolsets: string[]; tools: number; catalogBytes: number; instructionBytes: number }> = [
-  { name: 'core', toolsets: ['core'], tools: 11, catalogBytes: 14_700, instructionBytes: 260 },
-  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 25_930, instructionBytes: 500 },
-  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 32_830, instructionBytes: 500 },
+  { name: 'core', toolsets: ['core'], tools: 11, catalogBytes: 14_960, instructionBytes: 260 },
+  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 26_340, instructionBytes: 500 },
+  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 33_390, instructionBytes: 500 },
 ];
 
 let gw: TestGateway;

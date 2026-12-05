@@ -105,7 +105,7 @@ describe('contract and compatibility with the plain tg_send', () => {
     }
     expect((await agent.call('tg_send', { chat: '@fixture_channel', content: 'x' })).text).toContain('content and request_json need op');
     expect((await agent.call('tg_send', { chat: '@fixture_channel', text: 'x', request_json: '{}' })).text).toContain('content and request_json need op');
-    expect((await agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', content: 'x', format: 'markdown' })).text).toContain('Unknown argument for the selected operation');
+    expect((await agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', content: 'x', format: 'markdown' })).text).toContain('Unknown argument "format": tg_send takes');
     expect((await agent.call('tg_send', { chat: '@fixture_channel' })).text).toContain('Message text is empty');
     expect(sends()).toHaveLength(1);
   });
@@ -503,6 +503,16 @@ describe('authority is checked again at confirmation', () => {
     const reply = await prepare('Has the right for now');
     gw.tg.on('channels.GetParticipant', () => { throw new GatewayError('TELEGRAM_ERROR', 'not a participant', { telegramCode: 'USER_NOT_PARTICIPANT' }); });
     expect((await confirm(reply)).text).toContain('Error: WRITE_FORBIDDEN');
+    expect(sends()).toHaveLength(0);
+  });
+
+  it('refuses a plain post without the right to post before anything waits for approval', async () => {
+    gw.tg.on('channels.GetParticipant', () => ({ participant: { className: 'ChannelParticipantAdmin', adminRights: { editMessages: true } } }));
+    const refused = await agent.call('tg_send', { chat: '@fixture_channel', text: 'No post right' });
+    expect(refused.text).toBe('Error: WRITE_FORBIDDEN\nThis Telegram account cannot post to this channel. It needs to be the creator or an admin with the Post Messages right.');
+    expect(gw.services.writeGate.store.listApprovals('user_a', ['pending']).filter(a => a.kind === 'send')).toHaveLength(0);
+    gw.tg.on('channels.GetParticipant', () => ({ participant: { className: 'ChannelParticipantAdmin', adminRights: { postMessages: true } } }));
+    expect((await agent.call('tg_send', { chat: '@fixture_channel', text: 'Has the right' })).text).toContain('approval_id ap_');
     expect(sends()).toHaveLength(0);
   });
 
@@ -1160,7 +1170,11 @@ describe('access to previews and status', () => {
 
   it('names an argument that belongs inside request_json', async () => {
     const reply = await agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', content: 'x', silent: true, schedule: '2h' });
-    expect(reply.text).toBe('Error: INVALID_ARGUMENT\nUnknown argument for the selected operation: "silent", "schedule". Settings such as format, silent or schedule are keys of request_json.');
+    expect(reply.text).toBe('Error: INVALID_ARGUMENT\nUnknown arguments "silent", "schedule": tg_send takes chat, text, op, content, request_json, response_format, reply_to, link_preview, account. Settings such as format, silent, quote or schedule are keys of request_json, with op=prepare and the text as content.');
+    // Without op too: a setting written beside the plain text is refused, not dropped, so a post meant for later is never prepared to go now.
+    const plain = await agent.call('tg_send', { chat: '@fixture_channel', text: 'x', schedule: { in: '2h' } });
+    expect(plain.text).toBe('Error: INVALID_ARGUMENT\nUnknown argument "schedule": tg_send takes chat, text, op, content, request_json, response_format, reply_to, link_preview, account. Settings such as format, silent, quote or schedule are keys of request_json, with op=prepare and the text as content.');
+    expect(gw.services.writeGate.store.listApprovals('user_a', ['pending']).filter(a => a.kind === 'send')).toHaveLength(0);
     expect((await prepare('x', { schedule: { in: '1M' } })).text).toContain('schedule.in is a delay in lowercase units');
     expect((await prepare('x', { schedule: { at: START + 3_600_000 } })).text).toContain('schedule.at looks like milliseconds');
   });

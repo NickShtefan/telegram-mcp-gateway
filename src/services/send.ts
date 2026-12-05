@@ -787,7 +787,8 @@ export class SendService {
     }
   }
 
-  private async assertPosts(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord, facts?: AccountFacts): Promise<void> {
+  /** Refuses a post to a broadcast channel the account has no right to post to, before anything is prepared. */
+  async assertPosts(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord, facts?: AccountFacts): Promise<void> {
     const posts = facts?.posts ?? await this.canPost(plan, chat);
     if (facts) facts.posts = posts;
     if (!posts) throw new GatewayError('WRITE_FORBIDDEN', 'This Telegram account cannot post to this channel. It needs to be the creator or an admin with the Post Messages right.');

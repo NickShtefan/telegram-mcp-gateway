@@ -100,15 +100,17 @@ describe('hidden-link edit contract', () => {
     expect(gw.services.writeGate.store.listApprovals('user_a', ['pending'])).toEqual([]);
   });
 
-  it('ignores legacy client metadata while keeping new and mixed operations strict', async () => {
+  it('refuses an argument the tool does not take, in legacy and new operations alike', async () => {
     const schema = (await client.tools()).find(tool => tool.name === 'tg_edit_post')!.inputSchema;
     expect(schema.additionalProperties).not.toBe(false);
     const legacy = { link, text: 'Legacy wording', request_id: 'trace-42' };
-    const preview = await client.call('tg_edit_post', legacy);
-    expect(preview.isError, preview.text).toBe(false);
-    const [approval] = gw.services.writeGate.store.listApprovals('user_a', ['pending']);
-    expect(approval.payload).not.toHaveProperty('request_id');
+    const refused = await client.call('tg_edit_post', legacy);
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain('Unknown argument "request_id": tg_edit_post takes link, chat, id,');
+    expect(gw.services.writeGate.store.listApprovals('user_a', ['pending'])).toEqual([]);
     expect(gw.storage.audit.recent({ tool: 'tg_edit_post' })[0].args).not.toHaveProperty('request_id');
+    expect((await client.call('tg_edit_post', { link, text: legacy.text })).isError).toBe(false);
+    const [approval] = gw.services.writeGate.store.listApprovals('user_a', ['pending']);
     expect((await confirm(approval.id)).text).toContain('Edited:');
     expect(post.message).toBe(legacy.text);
     expect((await request(client, { request_id: 'trace-42' })).isError).toBe(true);

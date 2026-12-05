@@ -71,9 +71,7 @@ export interface ToolDef<S extends ToolShape = ToolShape> {
   title: string;
   description: string;
   input: S;
-  /** With this discriminator present, reject extra fields. Legacy callers can attach ignored metadata. */
-  strictInputWhen?: keyof S & string;
-  /** Where the arguments of the selected operation belong, appended to the refusal of an unknown one. */
+  /** Where a setting passed as an argument of its own belongs, appended to the refusal of an unknown argument. */
   strictInputHint?: string;
   /** Whether the tool leaves Telegram state unchanged. */
   readOnly: boolean;
@@ -83,6 +81,13 @@ export interface ToolDef<S extends ToolShape = ToolShape> {
 /** Helps TypeScript infer argument types from the schema. */
 export function defineTool<S extends ToolShape>(def: ToolDef<S>): ToolDef<S> {
   return def;
+}
+
+/** Names the arguments a tool does not take and the ones it does. */
+function unknownArguments(tool: ToolDef, extra: string[]): string {
+  const names = extra.slice(0, 5).map(key => JSON.stringify(key.slice(0, 40))).join(', ') + (extra.length > 5 ? ` and ${extra.length - 5} more` : '');
+  const verb = tool.readOnly ? 'Ignored' : 'Unknown';
+  return `${verb} argument${extra.length === 1 ? '' : 's'} ${names}: ${tool.name} takes ${Object.keys(tool.input).join(', ')}.`;
 }
 
 /** Agent error text: code, explanation, and retry timing when available. */
@@ -143,7 +148,8 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
       {
         title: tool.title,
         description: tool.description,
-        inputSchema: tool.strictInputWhen ? z.looseObject(tool.input) : tool.input,
+        // Loose, so that an argument the tool does not take reaches the handler wrapper and is named rather than dropped unseen.
+        inputSchema: z.looseObject(tool.input),
         annotations: {
           readOnlyHint: tool.readOnly,
           destructiveHint: !tool.readOnly,
@@ -153,14 +159,15 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
       },
       async (input: Record<string, unknown>) => {
         const startedAt = context.now();
-        // Strip client metadata before handing legacy arguments to services or the audit journal.
-        const args = tool.strictInputWhen ? Object.fromEntries(Object.entries(input).filter(([key]) => Object.hasOwn(tool.input, key))) : input;
+        // Only the arguments of the tool reach the services and the audit journal. One it does not take is never dropped unseen:
+        // a write would do something other than asked (a post meant for later sent now), so it is refused; a read answers with a note.
+        const extra = Object.keys(input).filter(key => !Object.hasOwn(tool.input, key));
+        const args = extra.length === 0 ? input : Object.fromEntries(Object.entries(input).filter(([key]) => Object.hasOwn(tool.input, key)));
+        const unknown = extra.length === 0 ? '' : unknownArguments(tool, extra);
         try {
-          if (tool.strictInputWhen && args[tool.strictInputWhen] !== undefined && Object.keys(args).length !== Object.keys(input).length) {
-            const unknown = Object.keys(input).filter(key => !Object.hasOwn(tool.input, key)).slice(0, 5).map(key => JSON.stringify(key.slice(0, 40)));
-            throw new GatewayError('INVALID_ARGUMENT', `Unknown argument for the selected operation: ${unknown.join(', ')}.${tool.strictInputHint ? ' ' + tool.strictInputHint : ''}`);
-          }
+          if (unknown && !tool.readOnly) throw new GatewayError('INVALID_ARGUMENT', unknown + (tool.strictInputHint ? ' ' + tool.strictInputHint : ''));
           const output = await tool.handler(args as never, context);
+          if (unknown) output.text = `Note: ${unknown}\n${output.text}`;
           options.services.audit.record({
             userId: options.principal.userId,
             accountId: output.accountId ?? null,
@@ -189,7 +196,7 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
             startedAt,
             error,
           });
-          return { content: [{ type: 'text' as const, text: formatToolError(error) }], isError: true };
+          return { content: [{ type: 'text' as const, text: formatToolError(error) + (unknown && tool.readOnly ? `\nNote: ${unknown}` : '') }], isError: true };
         }
       },
     );

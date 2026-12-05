@@ -155,8 +155,7 @@ const tgSend = defineTool({
   title: 'Send a message',
   description:
     'Prepares a message and returns a preview; nothing is sent until tg_confirm, called after the owner agrees. Plain text: chat and text. Formatting, link cards, a reply that quotes, scheduling, silent delivery and an unsent draft ({"draft":true}): op=prepare with content and request_json; op=capabilities returns the fields on demand. "chat" is a group, a channel where the account may post, or a person. People can be messaged only if the owner opened that chat or allowed private messages (tg_status shows the mode).',
-  strictInputWhen: 'op',
-  strictInputHint: 'Settings such as format, silent or schedule are keys of request_json.',
+  strictInputHint: 'Settings such as format, silent, quote or schedule are keys of request_json, with op=prepare and the text as content.',
   input: {
     chat: z.string().optional().describe(chatArg.description!),
     text: z.string().optional().describe('Without op: plain message text, up to 4096 characters.'),
@@ -175,12 +174,16 @@ const tgSend = defineTool({
     if (args.content !== undefined || args.request_json !== undefined) {
       throw new GatewayError('INVALID_ARGUMENT', 'content and request_json need op. For plain text pass "text".');
     }
-    const { writeGate, history } = ctx.services;
+    const { writeGate, history, runtime } = ctx.services;
     const text = assertMessageText(args.text);
     if (!args.chat) throw new GatewayError('INVALID_ARGUMENT', 'Pass "chat": the destination.');
     const accountId = ctx.account(args.account);
     const { chat } = await ctx.openChat(args.chat, accountId, 'write');
     writeGate.write.assertCanMessage(accountId, chat);
+    // A post the account may not make is refused now, as op=prepare refuses it, not after the owner approved it.
+    if (chat.kind === 'channel' && chat.meta.broadcast === true) {
+      await writeGate.send.assertPosts({ account: accountId, telegram_user_id: (await runtime.tg.whoami(accountId)).tgUserId }, chat);
+    }
 
     const replyToId = args.reply_to;
     if (replyToId !== undefined) {
@@ -211,7 +214,6 @@ const tgEditPost = defineTool({
   toolset: 'write',
   title: 'Edit a published channel post',
   description: 'Prepare an in-place channel edit. Choose op for links, ranges, media, cards, or special posts. Legacy text replaces all text and strips formatting. Omit text with op. Confirm only the exact preview after consent.',
-  strictInputWhen: 'op',
   input: {
     link: z.string().optional().describe('Link to the published post.'),
     chat: z.string().optional().describe('Broadcast channel when using "id".'),
