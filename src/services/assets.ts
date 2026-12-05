@@ -298,11 +298,11 @@ export class AssetService {
       try { record = this.own(userId, id); } catch (err) {
         if (!(err instanceof GatewayError) || err.code !== 'NOT_FOUND') throw err;
         throw new GatewayError('NOT_FOUND', `Asset "${id}" not found: it was removed, or lapsed ${Math.round(this.policy.ttlMs / 3_600_000)} hours after staging. `
-          + 'Run tg-mcp upload for the file again; a repeat of an earlier request is still recognized by the file content.');
+          + 'Stage the file again, with tg-mcp upload or by its https URL in the request; a repeat of an earlier request is still recognized by the file content.');
       }
       if (record.accountId !== accountId) invalid(`Asset ${id} was staged for account ${record.accountId}. Stage it for this account.`);
       if (record.state !== 'finalized') invalid(`Asset ${id} is still uploading: ${record.received} of ${record.bytes} bytes.`);
-      if (record.expiresAt <= this.now() && this.deps.store.holders(id).length === 0) invalid(`Asset ${id} has expired. Upload the file again.`);
+      if (record.expiresAt <= this.now() && this.deps.store.holders(id).length === 0) invalid(`Asset ${id} has expired. Stage the file again, with tg-mcp upload or by its https URL in the request.`);
       return record;
     });
   }
@@ -315,7 +315,7 @@ export class AssetService {
     await this.directory();
     const file = await open(this.path(record.id, false), constants.O_RDONLY | constants.O_NOFOLLOW).catch(err => {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-      throw new GatewayError('NOT_FOUND', `The staged file of asset ${record.id} is gone. Nothing was sent. Run tg-mcp upload for the file again.`);
+      throw new GatewayError('NOT_FOUND', `The staged file of asset ${record.id} is gone. Nothing was sent. Stage the file again, with tg-mcp upload or by its https URL in the request, and prepare the request again.`);
     });
     const st = await file.stat();
     if (!st.isFile() || st.nlink !== 1 || st.size !== record.bytes) {

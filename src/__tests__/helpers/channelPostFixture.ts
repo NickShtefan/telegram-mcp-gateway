@@ -6,6 +6,8 @@ import { writeFileSync } from 'node:fs';
 import { startHttpServer } from '../../transport/http.js';
 import { createMcpServer } from '../../mcp/server.js';
 import { rawChannel, rawMessage, rawUser } from './fakeTg.js';
+import { FakeWeb } from './fakeWeb.js';
+import { png } from './mediaFiles.js';
 import { makeTestGateway } from './gateway.js';
 import { GatewayError } from '../../core/errors.js';
 import { storedSpecial } from './specialMedia.js';
@@ -14,7 +16,10 @@ import { cardUrls, httpUrl } from '../../services/webPreview.js';
 import { keptMapSize, plainText } from '../../services/richMessage.js';
 import { readQuotePieces, richQuoteText } from '../../services/richQuote.js';
 
-const gw = makeTestGateway();
+/** The web of the fixture: a file a request names by URL is answered here, and every other address is refused. */
+const web = new FakeWeb();
+web.file('https://files.example/chart.png', png(1200, 800), { 'content-type': 'image/png' });
+const gw = makeTestGateway({ openUrl: web.open });
 /** The channel takes direct messages, which the account manages: they live in the supergroup 710, one thread per reader. */
 const channel = rawChannel(500, { username: 'fixture_channel', broadcastMessagesAllowed: true, linkedMonoforumId: 710n,
   adminRights: { className: 'ChatAdminRights', postMessages: true, editMessages: true, manageDirectMessages: true } });

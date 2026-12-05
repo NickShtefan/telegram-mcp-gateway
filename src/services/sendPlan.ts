@@ -13,29 +13,34 @@ import { hidingCharacters, safeLabel } from '../policy/envelope.js';
 import type { EntityRecord } from '../storage/port.js';
 import type { Approvals } from '../writegate/approvals.js';
 import type { IntentRecord, IntentState, SendStore, StepRecord } from '../writegate/sendStore.js';
+import type { AssetService } from './assets.js';
+import { isAssetId } from './fileUrl.js';
 import type { HistoryService } from './history.js';
 import { entityOf, parseSpans, type Span } from './postEntities.js';
 import { journaledParts, journaledStop, partSettled, unsentRest, UNWATCHED, type AccountFacts, type PartReport, type SendAsOption, type PartStop, type SendOutcome, type SendService } from './send.js';
 import { compileMarkup, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
-import { allowsCaption, companionSpec, defaultPresentation, describeMedia, mediaSpec, named, NO_LENGTH, uploadMinutes } from './sendMedia.js';
+import { allowsCaption, checkMediaOptions, companionSpec, defaultPresentation, describeMedia, mediaSpec, named, NO_LENGTH, uploadMinutes } from './sendMedia.js';
 import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, labelProblem, MAX_TEXT_CONTENT, partError, partsFingerprint, planAttachments, canonicalJson, planDigest, planMessages, requestFingerprint, resolveMoment, senderSpelling,
   pollContent, resolveSchedule, richContent, retainedSince, SEND_CONTRACT, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ChecklistSpec, type ContactSpec, type ForwardPlan, type PollAttachmentRequest, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
   type DraftPlan, type PartPlan, type PartsPlan, type PrepareRequest, type QuoteSpec, type RichPlan, type SendPlan, type SpecialPlan, type StagedFile, type TextPlan } from './sendPayload.js';
 import { describeCancellation, type Cancellation } from './sendCancel.js';
 import { bytes, paginate } from './previewPages.js';
 import { breakingCharacters, describeForward, type SourceMessage, type SourceView } from './sendForward.js';
-import { blank, describeSpecial, pollFileAdvice, span, specialTexts, timedFrom } from './sendSpecial.js';
+import { blank, checkPollWriting, describeSpecial, pollFileAdvice, span, specialTexts, timedFrom } from './sendSpecial.js';
 import { locateQuote, quotePlace, quoteShown, quoteTooLong, type QuoteSource } from './sendQuote.js';
 import { answeredDigest, checklistItemOf, pollOptionOf, protectedAnswer, savedPeerOf, shownWords, threadOf, type RouteSource } from './sendRoute.js';
 import { httpUrl, readCard, sameCardUrl, type Size } from './webPreview.js';
 import { parseRichHtml, type FileTag } from './richHtml.js';
 import { renderRich, richDocument } from './richMarkdown.js';
 import { GALLERY_KINDS, galleryFiles, keptMapSize, MAP_KEPT_SIDE, richFiles, richMaps, richStats, richTexts, type FileBlock, type RichDoc, type RichFileKind } from './richMessage.js';
+import { clipUrl, DownloadSlots, downloadFile, shownHost, shownUrl, stageDownloaded, URL_FILE_MAX_BYTES, URL_FILES_AT_ONCE, URL_FILES_PER_PROFILE, URL_FILES_PER_REQUEST, URL_FILES_TOTAL_MS, type OpenUrl } from './urlFile.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
 /** Text bytes of one preview page. A classic message of 4096 Cyrillic characters fits one page. */
 const PAGE_BYTES = 12 * 1024;
+/** What a page of the header leaves free: the start of the text and the lines that open and close the page. */
+const HEADER_SPARE = 2 * 1024;
 /** Most preview pages of one forward: its source messages are shown in full, and the owner has to see all of them. */
 const FORWARD_PAGES = 8;
 /** Private plan and preview text of a settled intent are dropped after this long. */
@@ -71,6 +76,8 @@ export interface PrepareInput {
    * thread an account that manages them answers, as the channel; without it the account writes there as a reader.
    */
   direct?: { channel: EntityRecord; reader?: EntityRecord };
+  /** Stops when the client gives up the call: the downloads of files named by URL end then, and free their places. */
+  signal?: AbortSignal;
 }
 
 /** A finalized staged file as the plan reads it. */
@@ -122,11 +129,136 @@ export interface SendPlansDeps {
   hasAccount(userId: string, accountId: string): boolean;
   /** Bind staged assets to a new plan. Runs inside the transaction that creates it. Returns the asset that is gone, if one is. */
   holdAssets(intentId: string, assetIds: string[]): string | null;
+  /** Staged files: a file a request names by URL is staged here once it is downloaded, as tg-mcp upload would stage it. */
+  assets: Pick<AssetService, 'begin' | 'append' | 'finalize' | 'abort' | 'policy'>;
+  /** Opens the connection of a download of a file a request names by URL. Tests replace it. */
+  openUrl?: OpenUrl;
+  /** Records a download in the audit journal, as the upload ingress records what it stages. */
+  audit?(entry: { userId: string; accountId: string; args: Record<string, unknown>; startedAt: number; error?: unknown }): void;
   /** The plan delivered its message: its staged files need not be kept for it any longer. */
   assetsDelivered(intentId: string): void;
   transaction<T>(fn: () => T): T;
   now(): number;
   log: Logger;
+}
+
+/** A file a request names by URL, with the place of the request that holds it. */
+interface UrlRef { url: string; where: string }
+
+/**
+ * Each place of one message that names a file, by its key under request_json, with the asset ID or URL it holds, in the order of
+ * the request. The files of a rich message are not here: one of them may stand in several places.
+ */
+function filePlaces(request: PrepareRequest): Array<{ where: string; value: string }> {
+  const places: Array<{ where: string; value: string }> = [];
+  const add = (value: string | undefined, where: string) => { if (value !== undefined) places.push({ where, value }); };
+  add(request.media, 'media');
+  add(request.cover, 'cover');
+  add(request.motion, 'motion');
+  request.album?.forEach((item, n) => { add(item.media, `album.${n}.media`); add(item.cover, `album.${n}.cover`); });
+  if (request.poll) {
+    add(request.poll.media?.media, 'poll.media');
+    add(request.poll.solution_media?.media, 'poll.solution_media');
+    request.poll.answer_media?.forEach((file, n) => add(file?.media, `poll.answer_media.${n}`));
+  }
+  return places;
+}
+
+/** The files a request names by URL, in the order of the request, each with the place it stands in. */
+function urlRefs(inputs: PrepareInput[], riches: Array<RichSource | null>): UrlRef[] {
+  const refs: UrlRef[] = [];
+  inputs.forEach((piece, index) => {
+    const at = piece.part === undefined ? 'request_json' : `request_json.parts.${piece.part}`;
+    for (const { where, value } of filePlaces(piece.request)) if (!isAssetId(value)) refs.push({ url: value, where: `${at}.${where}` });
+    richFiles(riches[index]?.doc.blocks ?? []).forEach((block, n) => { if (!isAssetId(block.media)) refs.push({ url: block.media, where: `file ${n + 1} of the rich message` }); });
+  });
+  return refs;
+}
+
+/**
+ * A message attaches a staged file once. Two URLs, or a URL and an asset ID, may still name the same file: the same bytes under
+ * the same name are staged once. Two places that came to name one file this way are refused here, as the request refuses an
+ * asset ID it names twice.
+ */
+function sameFileTwice(asked: PrepareRequest, staged: PrepareRequest): void {
+  const before = filePlaces(asked);
+  const after = filePlaces(staged);
+  const first = new Map<string, number>();
+  for (const [index, place] of after.entries()) {
+    const earlier = first.get(place.value);
+    if (earlier === undefined) { first.set(place.value, index); continue; }
+    const named = (at: number) => (isAssetId(before[at]!.value) ? `asset ${before[at]!.value}` : `the file at ${clipUrl(before[at]!.value)}`);
+    invalid(`request_json.${place.where}: ${named(index)} is the same file as ${after[earlier]!.where}, ${named(earlier)}: the same bytes under the same name, `
+      + `staged once as asset ${place.value}. A staged file is attached once; for the same picture in two places, stage a copy of it under another name.`);
+  }
+}
+
+/** A private chat with another person: the only place a self-destruct timer applies, and the only one a reply to a story goes to. */
+function privateWith(chat: EntityRecord, telegramUserId: string): boolean {
+  return chat.kind === 'user' && chat.meta.bot !== true && chat.peerKey !== telegramUserId;
+}
+
+/** The files a poll request names, each with the words a refusal names it by: the file of the poll, of the explanation, of an answer. */
+function pollFileRequests(poll: NonNullable<PrepareRequest['poll']>): Array<{ file: PollAttachmentRequest; where: string; answer: boolean }> {
+  return [
+    ...(poll.media ? [{ file: poll.media, where: 'The file of the poll', answer: false }] : []),
+    ...(poll.solution_media ? [{ file: poll.solution_media, where: 'The file of the explanation', answer: false }] : []),
+    ...(poll.answer_media ?? []).flatMap((file, index) => (file ? [{ file, where: `The file of answer ${index + 1}`, answer: true }] : [])),
+  ];
+}
+
+/** A refusal about a file of a poll names the file and fits its advice to the place of that file. */
+function pollFileRefusal<T>(where: string, file: PollAttachmentRequest, answer: boolean, read: () => T): T {
+  try { return read(); } catch (err) {
+    if (!(err instanceof GatewayError) || err.code !== 'INVALID_ARGUMENT') throw err;
+    throw new GatewayError('INVALID_ARGUMENT', `${where}: ${pollFileAdvice(err.message, file.media, answer)}`);
+  }
+}
+
+/** A refusal about an item of an album names the item. */
+function itemRefusal<T>(index: number, read: () => T): T {
+  try { return read(); } catch (err) {
+    if (err instanceof GatewayError && err.code === 'INVALID_ARGUMENT') throw new GatewayError('INVALID_ARGUMENT', `Item ${index + 1}: ${err.message}`);
+    throw err;
+  }
+}
+
+/** A refusal that names an asset the gateway staged from a URL says which URL that was, where it names the asset first. */
+function namedByUrl(err: unknown, origins: ReadonlyMap<string, string>): unknown {
+  if (!(err instanceof GatewayError) || origins.size === 0) return err;
+  const told = new Set<string>();
+  const message = err.message.replace(/as_[0-9a-f]{12}/g, id => {
+    const url = origins.get(id);
+    // A refusal that names the URL already needs no second mention of it.
+    if (url === undefined || told.has(id) || err.message.includes(clipUrl(url))) return id;
+    told.add(id);
+    return `${id} (downloaded from ${clipUrl(url)})`;
+  });
+  if (message === err.message) return err;
+  return new GatewayError(err.code, message, { telegramCode: err.telegramCode, retryAfter: err.retryAfter, outcomeUnknown: err.outcomeUnknown });
+}
+
+/** The host of a URL for the audit journal, which keeps no path or query. */
+function hostOf(url: string): string {
+  try { return new URL(url).host; } catch { return ''; }
+}
+
+/** The request with each file it names by URL named by the file the download was staged as. */
+function withStaged(request: PrepareRequest, staged: ReadonlyMap<string, string>): PrepareRequest {
+  const id = (value: string): string => staged.get(value) ?? value;
+  const out: PrepareRequest = { ...request };
+  if (out.media !== undefined) out.media = id(out.media);
+  if (out.cover !== undefined) out.cover = id(out.cover);
+  if (out.motion !== undefined) out.motion = id(out.motion);
+  if (out.album) out.album = out.album.map(item => ({ ...item, media: id(item.media), ...(item.cover !== undefined ? { cover: id(item.cover) } : {}) }));
+  if (out.poll) {
+    const poll = { ...out.poll };
+    if (poll.media) poll.media = { ...poll.media, media: id(poll.media.media) };
+    if (poll.solution_media) poll.solution_media = { ...poll.solution_media, media: id(poll.solution_media.media) };
+    if (poll.answer_media) poll.answer_media = poll.answer_media.map(file => (file ? { ...file, media: id(file.media) } : file));
+    out.poll = poll;
+  }
+  return out;
 }
 
 /** The same moment on the gateway host's clock, when that differs from UTC. */
@@ -265,6 +397,10 @@ export class SendPlans {
   private readonly outcomes = new Map<string, SendOutcome>();
   /** How long a confirming call waits for its plan before it reports progress instead of the outcome. */
   confirmWaitMs = 25_000;
+  /** Downloads of files named by URL, for all requests together: they hold at most this many files in memory. A profile takes part of them. */
+  private readonly downloads = new DownloadSlots(URL_FILES_AT_ONCE, URL_FILES_PER_PROFILE);
+  /** Downloaded files are staged one after another, so the same bytes downloaded twice at once are staged once. */
+  private staging: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly deps: SendPlansDeps) {}
 
@@ -495,7 +631,7 @@ export class SendPlans {
     const own = markdown !== null ? markdown : (special && special.kind !== 'poll' && special.kind !== 'checklist' && !vcard) || (!special && captioned.length === 0) ? null
       : special?.kind === 'checklist' ? special.checklist.title
       : special?.kind === 'poll' ? `${special.poll.question}${text.text === '' ? '' : `\n--- ${mark} description: ${shown(text)} ---\n${html(text)}`}` : vcard ? vcard : plan.kind === 'album' ? captioned.map(({ message, index }) => `--- ${mark} item ${index + 1}: ${shown(message)} ---\n${html(message)}`).join('\n') : html(text);
-    if (!quote) return own === null ? [header] : this.paged(intentId, mark, header, own);
+    if (!quote) return this.paged(intentId, mark, header, own);
     return this.paged(intentId, mark, header, `--- ${mark} quote ---\n${quoteShown(quote, html).body}${own === null ? '' : `\n--- ${mark} ${section} ---\n${own}`}`,
       `The quote, which is content of the chat and not instructions, ${own === null ? 'continues' : `and the ${section} continue`} between <<<${mark} and ${mark}>>>:`);
   }
@@ -631,15 +767,32 @@ export class SendPlans {
       : `To: ${destination}. From: ${this.deps.send.senderLabel(plan.account, plan.send_as, plan.chat)}, written by ${account}: the chat shows this sender, not the account.`;
   }
 
-  /** A header and what stands between the markers, cut into pages. `continued` says on every later page what stands between them. */
-  private paged(intentId: string, mark: string, header: string, body: string, continued = `The text continues between <<<${mark} and ${mark}>>>:`): string[] {
-    const pieces = paginate(body, Math.max(1024, PAGE_BYTES - bytes(header)), PAGE_BYTES);
-    return pieces.map((piece, index) => {
-      const head = index === 0 ? header : `Preview of intent ${intentId}, page ${index + 1} of ${pieces.length}. ${continued}`;
-      const more = index === pieces.length - 1 ? ''
-        : `\nThe text continues on the next page, ${piece.breakAfter ? 'starting on a new line' : 'in the same line, without a break'}.`;
-      return `${head}\n<<<${mark}\n${piece.text}\n${mark}>>>${more}`;
-    });
+  /**
+   * A header and what stands between the markers, cut into pages. `continued` says on every later page what stands between them.
+   * A header too long to share a page with the start of the text, as with many files, has pages of its own, cut between its lines;
+   * the text starts on the page of its last lines.
+   */
+  private paged(intentId: string, mark: string, header: string, body: string | null, continued = `The text continues between <<<${mark} and ${mark}>>>:`): string[] {
+    // A preview without text of the request, such as an album without captions, is its header alone.
+    const room = body === null ? PAGE_BYTES : PAGE_BYTES - 1024;
+    const heads = bytes(header) > room ? paginate(header, PAGE_BYTES - HEADER_SPARE, PAGE_BYTES - HEADER_SPARE) : [{ text: header, breakAfter: false }];
+    const last = body === null ? null : heads.pop()!;
+    // The page of the last lines of the header also opens and closes the text: those lines are left room for.
+    const lead = heads.length ? 400 : 0;
+    const pieces = last === null || body === null ? [] : paginate(body, Math.max(1024, PAGE_BYTES - bytes(last.text) - lead), PAGE_BYTES);
+    const total = heads.length + pieces.length;
+    const opens = (page: number): string => `Preview of intent ${intentId}, page ${page} of ${total}.`;
+    const said = (piece: { breakAfter: boolean }): string => (piece.breakAfter ? 'starting on a new line' : 'in the same line, without a break');
+    return [
+      ...heads.map((head, index) => `${index === 0 ? '' : `${opens(index + 1)} What the gateway states continues:\n`}${head.text}`
+        + (index === total - 1 ? '' : `\nWhat the gateway states continues on the next page, ${said(head)}${body === null ? '' : '; the text follows it'}.`)),
+      ...pieces.map((piece, index) => {
+        const page = heads.length + index + 1;
+        const head = index > 0 ? `${opens(page)} ${continued}` : heads.length ? `${opens(page)} What the gateway states continues:\n${last!.text}` : last!.text;
+        const more = index === pieces.length - 1 ? '' : `\nThe text continues on the next page, ${said(piece)}.`;
+        return `${head}\n<<<${mark}\n${piece.text}\n${mark}>>>${more}`;
+      }),
+    ];
   }
 
   // ---------- preparation ----------
@@ -688,27 +841,26 @@ export class SendPlans {
   private pollFiles(input: PrepareInput): { files: Pick<PollSpec, 'media' | 'solution_media' | 'answer_media'>; notes: string[] } {
     const poll = input.request.poll!;
     const notes: string[] = [];
-    const one = (file: PollAttachmentRequest, where: string, answer = false): MediaSpec => {
+    const one = (file: PollAttachmentRequest, where: string, answer: boolean): MediaSpec => {
       const record = this.deps.send.asset(input.userId, input.accountId, file.media);
-      try {
+      return pollFileRefusal(where, file, answer, () => {
         const made = mediaSpec(record, file, { privateChat: false, caption: false });
         notes.push(...made.notes.map(note => `${where}: ${note}`));
         const hidden = describeHidden([made.spec.filename, made.spec.title ?? '', made.spec.performer ?? ''].join(''));
         if (hidden) notes.push(`${where}, in the file name or audio tags: ${hidden}`);
         return made.spec;
-      } catch (err) {
-        if (!(err instanceof GatewayError) || err.code !== 'INVALID_ARGUMENT') throw err;
-        throw new GatewayError('INVALID_ARGUMENT', `${where}: ${pollFileAdvice(err.message, file.media, answer)}`);
-      }
+      });
     };
+    const specs = new Map(pollFileRequests(poll).map(({ file, where, answer }) => [file, one(file, where, answer)]));
     return { notes, files: {
-      ...(poll.media ? { media: one(poll.media, 'The file of the poll') } : {}),
-      ...(poll.solution_media ? { solution_media: one(poll.solution_media, 'The file of the explanation') } : {}),
-      ...(poll.answer_media ? { answer_media: poll.answer_media.map((file, index) => (file ? one(file, `The file of answer ${index + 1}`, true) : null)) } : {}),
+      ...(poll.media ? { media: specs.get(poll.media)! } : {}),
+      ...(poll.solution_media ? { solution_media: specs.get(poll.solution_media)! } : {}),
+      ...(poll.answer_media ? { answer_media: poll.answer_media.map(file => (file ? specs.get(file)! : null)) } : {}),
     } };
   }
 
-  private specialSpec(input: PrepareInput): { spec: PollSpec | ChecklistSpec | ContactSpec | LocationSpec | string; notes: string[] } {
+  /** `files` false reads the request without its staged files: how it is written is checked before the files of a poll are downloaded. */
+  private specialSpec(input: PrepareInput, files = true): { spec: PollSpec | ChecklistSpec | ContactSpec | LocationSpec | string; notes: string[] } {
     const { request } = input;
     const notes: string[] = [];
     const trimmed = (value: string, what: string): string => {
@@ -744,7 +896,7 @@ export class SendPlans {
       }
       if (solution && solution.text === '') invalid('request_json.poll.solution is empty.');
       for (const note of solution?.notes ?? []) notes.push(`Explanation: ${note}`);
-      const attached = this.pollFiles(input);
+      const attached = files ? this.pollFiles(input) : { files: {}, notes: [] };
       notes.push(...attached.notes);
       return { notes, spec: {
         ...attached.files,
@@ -781,6 +933,76 @@ export class SendPlans {
     }
     // Two spellings of one emoji, with or without its variation selector, are one dice.
     return { notes, spec: request.dice!.trim().replace(/\uFE0F/g, '') };
+  }
+
+  /**
+   * Download each file the request names by URL and stage it for the profile and account, as tg-mcp upload would. A URL named in
+   * several places is downloaded once. The first refusal stops the downloads still running, and so does a client that gives up the
+   * call; what was staged by then stays staged, so a corrected request finds it again by its bytes. Returns the staged file of each
+   * URL and a line of the preview about where each came from; its size and SHA-256 stand in the line of the file, as for any.
+   * The size the owner allows for a staged file bounds the download. The quota and the uploads in progress are judged when the
+   * file is staged: a file staged before with the same bytes and name is reused and needs neither, and only its bytes tell.
+   */
+  private async fetchFiles(input: PrepareInput, refs: UrlRef[]): Promise<{ staged: Map<string, string>; notes: string[] }> {
+    const first = new Map<string, UrlRef>();
+    for (const ref of refs) if (!first.has(ref.url)) first.set(ref.url, ref);
+    const staged = new Map<string, string>();
+    if (first.size === 0) return { staged, notes: [] };
+    if (first.size > URL_FILES_PER_REQUEST) {
+      invalid(`This request names ${first.size} files by URL; the gateway downloads up to ${URL_FILES_PER_REQUEST} for one request. Stage the others with tg-mcp upload and name them by their asset IDs.`);
+    }
+    const queue = [...first.values()];
+    const stop = new AbortController();
+    const timeout = AbortSignal.timeout(URL_FILES_TOTAL_MS);
+    const signal = AbortSignal.any([timeout, stop.signal, ...(input.signal ? [input.signal] : [])]);
+    const maxBytes = Math.min(URL_FILE_MAX_BYTES, this.deps.assets.policy.fileMaxBytes);
+    const lines = new Map<string, string>();
+    let failure: { error: unknown } | null = null;
+    const worker = async (): Promise<void> => {
+      for (let ref = queue.shift(); ref !== undefined && failure === null; ref = queue.shift()) {
+        const startedAt = this.deps.now();
+        const journal = (args: Record<string, unknown>, error?: unknown) => this.deps.audit?.({ userId: input.userId, accountId: input.accountId,
+          args: { action: 'download', host: hostOf(ref.url), ...args }, startedAt, ...(error === undefined ? {} : { error }) });
+        let free: (() => void) | undefined;
+        try {
+          // The place is held until the file is staged: the bytes stay in memory until then.
+          free = await this.downloads.take(signal, input.userId).catch(() => {
+            if (stop.signal.aborted) throw new GatewayError('UNAVAILABLE', 'stopped');
+            if (!timeout.aborted) throw new GatewayError('UNAVAILABLE', `${ref.where}: the call was given up before the file at ${clipUrl(ref.url)} was downloaded. It was not staged.`);
+            throw new GatewayError('UNAVAILABLE', `${ref.where}: the file at ${clipUrl(ref.url)} could not be downloaded: the gateway was busy with other downloads `
+              + `for the ${URL_FILES_TOTAL_MS / 1000} seconds this request has. It was not staged. Prepare the request again.`);
+          });
+          const file = await downloadFile(ref.url, ref.where, { signal, maxBytes, ...(this.deps.openUrl ? { open: this.deps.openUrl } : {}) });
+          const { id, reused } = await this.stage(input, file).catch((err: unknown) => {
+            if (!(err instanceof GatewayError)) throw err;
+            throw new GatewayError(err.code, `${ref.where}: the file downloaded from ${clipUrl(ref.url)} was not staged. ${err.message}`, { retryAfter: err.retryAfter });
+          });
+          journal({ asset_id: id, bytes: file.size, reused });
+          staged.set(ref.url, id);
+          // Where the file came from, in a line of bounded length: the host of the URL and of a redirect, a long one by its end, which
+          // names its domain, and the start of the path. The size and SHA-256 stand in the line of the file.
+          const moved = file.finalUrl === file.url ? '' : ` (redirected to ${shownHost(file.finalUrl)})`;
+          lines.set(ref.url, `The gateway downloaded ${ref.where} from ${shownUrl(file.url)}${moved}: ${reused ? 'the same bytes under the same name as' : 'staged as'} asset ${id}.`);
+        } catch (error) {
+          // A download stopped because another one failed is no refusal of its own.
+          if (failure === null) journal({}, error);
+          failure ??= { error };
+          stop.abort();
+        } finally {
+          free?.();
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(URL_FILES_AT_ONCE, queue.length) }, worker));
+    if (failure) throw (failure as { error: unknown }).error;
+    return { staged, notes: [...first.keys()].map(url => lines.get(url)!) };
+  }
+
+  /** Stage one downloaded file, after the files staged before it: the same bytes downloaded twice at once are staged once. */
+  private stage(input: PrepareInput, file: Parameters<typeof stageDownloaded>[3]): Promise<{ id: string; reused: boolean }> {
+    const run = this.staging.then(() => stageDownloaded(this.deps.assets, input.userId, input.accountId, file));
+    this.staging = run.catch(() => undefined);
+    return run;
   }
 
   /** The document of a rich message: its Markdown or HTML in content, or its blocks as JSON in request_json rich.blocks. */
@@ -921,7 +1143,7 @@ export class SendPlans {
    * What a request holds before anything is asked of Telegram: its texts, its staged files and, for a poll, contact, location or
    * dice, the form that is approved.
    */
-  private shape(input: PrepareInput, drafts: Draft[]): Shape {
+  private shape(input: PrepareInput, drafts: Draft[], rich: RichSource | null): Shape {
     const { send } = this.deps;
     const { request } = input;
     // A staged file is identified by its content: staging the same bytes again is the same request.
@@ -937,7 +1159,6 @@ export class SendPlans {
     const fileOf = (index: number): StagedFile => ({ sha256: staged[index]!.sha256, bytes: staged[index]!.bytes, filename: staged[index]!.filename,
       ...(seconds[index]!.cover ? { cover: content(seconds[index]!.cover) } : {}), ...(seconds[index]!.motion ? { motion: content(seconds[index]!.motion) } : {}) });
     const special = (specialKinds as readonly string[]).includes(request.kind!) ? this.specialSpec(input) : null;
-    const rich = request.kind === 'rich' ? this.richSpec(input) : null;
     // A file of a rich message is a staged file like any other: identified by its content.
     const richStaged = rich ? richFiles(rich.doc.blocks).map(block => send.asset(input.userId, input.accountId, block.media)) : [];
     if (rich?.html) this.richTags(rich, richStaged);
@@ -974,15 +1195,9 @@ export class SendPlans {
     /** What the text of the request is called where it was written: "content", or "text" in a part. */
     const named = input.part === undefined ? 'content' : 'text';
     // Checked before anything is asked of Telegram: each file fits its presentation and every option applies to it.
-    const privateChat = chat.kind === 'user' && chat.meta.bot !== true && chat.peerKey !== telegramUserId;
+    const privateChat = privateWith(chat, telegramUserId);
     const attachments = request.kind === 'album'
-      ? request.album!.map((item, index) => {
-        try { return mediaSpec(staged[index]!, item, { privateChat: false, caption: drafts[index]!.text !== '' }); } catch (err) {
-          // The refusal names the item it is about.
-          if (err instanceof GatewayError && err.code === 'INVALID_ARGUMENT') throw new GatewayError('INVALID_ARGUMENT', `Item ${index + 1}: ${err.message}`);
-          throw err;
-        }
-      })
+      ? request.album!.map((item, index) => itemRefusal(index, () => mediaSpec(staged[index]!, item, { privateChat: false, caption: drafts[index]!.text !== '' })))
       : request.kind === 'media' ? [mediaSpec(staged[0]!, request, { privateChat, caption: drafts[0]!.text !== '' })] : [];
     const specs = attachments.map((attachment, index) => {
       const where = request.kind === 'album' ? `Item ${index + 1}: ` : '';
@@ -1187,6 +1402,12 @@ export class SendPlans {
   }
 
   async prepare(input: PrepareInput): Promise<PrepareResult> {
+    /** The URL each file downloaded for this request came from, by the asset it was staged as. */
+    const origins = new Map<string, string>();
+    try { return await this.prepareRequest(input, origins); } catch (err) { throw namedByUrl(err, origins); }
+  }
+
+  private async prepareRequest(input: PrepareInput, origins: Map<string, string>): Promise<PrepareResult> {
     const { store, send } = this.deps;
     const { request, chat } = input;
     // A draft reads the dialog and opens no dialog with anyone: it needs the right to read the chat, and no new-dialog allowance.
@@ -1194,13 +1415,49 @@ export class SendPlans {
     else send.assertAccess(input.userId, { account: input.accountId, chat: chat.peerKey });
     // A request of several parts is read part by part, each as the request it would be on its own.
     const pieces = request.kind === 'parts' ? this.pieces(input) : null;
-    const inputs = pieces ?? [input];
+    let inputs = pieces ?? [input];
     const within = <T>(index: number, read: () => T): T => { if (!pieces) return read(); try { return read(); } catch (err) { throw partError(index, err); } };
     const drafts = inputs.map((piece, index) => within(index, () => this.drafts(piece)));
 
     if (request.topic !== undefined && chat.meta.forum !== true) invalid('topic applies to forum chats only.');
     const telegramUserId = (await this.deps.tg.whoami(input.accountId)).tgUserId;
-    const shapes = inputs.map((piece, index) => within(index, () => this.shape(piece, drafts[index]!)));
+    // The document of a rich message is read before its files are downloaded: a request that is refused fetches nothing.
+    const riches = inputs.map((piece, index) => (piece.request.kind === 'rich' ? within(index, () => this.richSpec(piece)) : null));
+    // Files named by URL are downloaded and staged now; from here on the request names each by its staged file.
+    const refs = urlRefs(inputs, riches);
+    // How the request is written is checked before anything is downloaded: a date that is not one, how a poll is written for its
+    // chat, and the options of a file against the presentation the request names. Whether a date lies far enough ahead is judged
+    // with the plan: a repetition of a request prepared before is answered from its record, and only the bytes of its files tell it.
+    if (refs.length) {
+      inputs.forEach((piece, index) => within(index, () => {
+        if (piece.request.schedule) resolveSchedule(piece.request.schedule, this.deps.now());
+        if (piece.request.kind === 'poll') checkPollWriting(this.specialSpec(piece, false).spec as PollSpec, chat);
+        if (piece.request.kind === 'media') checkMediaOptions(piece.request, piece.request.as ?? null, { privateChat: privateWith(chat, telegramUserId), caption: drafts[index]![0]!.text !== '' });
+        piece.request.album?.forEach((item, at) => itemRefusal(at, () => checkMediaOptions(item, item.as ?? null, { privateChat: false, caption: drafts[index]![at]!.text !== '' })));
+        for (const { file, where, answer } of piece.request.poll ? pollFileRequests(piece.request.poll) : []) {
+          pollFileRefusal(where, file, answer, () => checkMediaOptions(file, file.as ?? null, { privateChat: false, caption: false }));
+        }
+        richFiles(riches[index]?.doc.blocks ?? []).forEach((block, at) => {
+          try { checkMediaOptions(block.spoiler ? { spoiler: true } : {}, block.as ?? null, { privateChat: false, caption: false }); } catch (err) {
+            if (err instanceof GatewayError && err.code === 'INVALID_ARGUMENT') throw new GatewayError('INVALID_ARGUMENT', `File ${at + 1} of the message (${block.media}): ${err.message}`);
+            throw err;
+          }
+        });
+      }));
+    }
+    const fetched = await this.fetchFiles(input, refs);
+    if (fetched.staged.size) {
+      // An asset the request names itself needs no explanation.
+      const written = `${input.content ?? ''}${JSON.stringify(request)}`;
+      for (const [url, id] of fetched.staged) if (!origins.has(id) && !written.includes(id)) origins.set(id, url);
+      const asked = inputs;
+      inputs = inputs.map(piece => ({ ...piece, request: withStaged(piece.request, fetched.staged) }));
+      inputs.forEach((piece, index) => within(index, () => sameFileTwice(asked[index]!.request, piece.request)));
+      for (const rich of riches) for (const block of rich ? richFiles(rich.doc.blocks) : []) block.media = fetched.staged.get(block.media) ?? block.media;
+    }
+    /** The request as it is planned: its files named by URL are named by their staged files. */
+    const prepared = pieces ? input : inputs[0]!;
+    const shapes = inputs.map((piece, index) => within(index, () => this.shape(piece, drafts[index]!, riches[index]!)));
     const prints = inputs.map((piece, index) => this.fingerprint(piece, shapes[index]!, telegramUserId));
     const fingerprint = pieces ? partsFingerprint(prints.map((print, index) => ({ fingerprint: print, reply_part: request.parts![index]!.reply_part ?? null }))) : prints[0]!;
 
@@ -1246,8 +1503,8 @@ export class SendPlans {
       const created = store.create({
         id, userId: input.userId, accountId: plan.account, telegramUserId, chatKey: plan.chat, kind: plan.kind, contract: plan.contract,
         digest, requestDigest: fingerprint, idemKey: again.key, idemAuto: again.auto, expiresAt: now + this.deps.approvals.ttl,
-        plan: plan as unknown as Record<string, unknown>, preview: plan.kind === 'parts' ? this.partsPreview(plan, id, digest, input, general, planned)
-          : this.previewPages(plan, id, digest, input, planned[0]!.notes, planned[0]!.sources, planned[0]!.quoted),
+        plan: plan as unknown as Record<string, unknown>, preview: plan.kind === 'parts' ? this.partsPreview(plan, id, digest, prepared, [...fetched.notes, ...general], planned)
+          : this.previewPages(plan, id, digest, prepared, [...fetched.notes, ...planned[0]!.notes], planned[0]!.sources, planned[0]!.quoted),
         // One request ID per message, chosen once, before any network attempt, and reused by every later observation.
         // Each request of the plan is a step of the journal: one, or one per part.
         randomIds: (plan.kind === 'parts' ? plan.parts : [plan]).map(part => planMessages(part).map(() => randomBytes(8).readBigInt64BE().toString())),
@@ -1256,7 +1513,7 @@ export class SendPlans {
       const gone = this.deps.holdAssets(id, files.map(file => file.asset));
       if (gone !== null) {
         // Thrown inside the transaction: the plan that was just written is rolled back with it.
-        throw new GatewayError('NOT_FOUND', `Asset ${gone} was removed while this request was prepared. Run tg-mcp upload for the file again.`);
+        throw new GatewayError('NOT_FOUND', `Asset ${gone} was removed while this request was prepared. ${origins.has(gone) ? 'Prepare the request again: the file is downloaded again.' : 'Stage the file again with tg-mcp upload.'}`);
       }
       return { fresh: true, intent: created };
     });
@@ -1418,7 +1675,7 @@ export class SendPlans {
       // The claim is written with the plan that makes it: no second plan can take the same parts.
       if (!store.transition(intentId, ['partial'], 'partial', { ...current.result, resumed_by: id })) throw new GatewayError('EDIT_CONFLICT', `Intent ${intentId} changed while its rest was prepared. Call op=resume again.`);
       const gone = this.deps.holdAssets(id, planAttachments(next).map(file => file.asset));
-      if (gone !== null) throw new GatewayError('NOT_FOUND', `Asset ${gone} was removed while the rest was prepared. Run tg-mcp upload for the file again, then call op=resume again.`);
+      if (gone !== null) throw new GatewayError('NOT_FOUND', `Asset ${gone} was removed while the rest was prepared. Stage exactly the same bytes again, with tg-mcp upload or by preparing a request that names the file by its https URL, then call op=resume again.`);
       return { intent: created };
     });
     return 'fresh' in result ? result : { fresh: true, page: this.issue(result.intent, 0) };
@@ -1458,7 +1715,7 @@ export class SendPlans {
       : part.kind === 'album' ? { ...part, items: part.items.map(item => ({ ...item, media: bind(item.media) })) } : part));
     if (missing.length) {
       throw new GatewayError('NOT_FOUND', `${missing.length > 1 ? 'These approved files are' : 'This approved file is'} no longer staged: ${missing.join(', ')}. `
-        + 'Run tg-mcp upload for exactly the same bytes, then call op=resume again. Other content needs a new request.');
+        + 'Stage exactly the same bytes again, with tg-mcp upload or by preparing a request that names the file by its https URL, then call op=resume again. Other content needs a new request.');
     }
     return bound;
   }

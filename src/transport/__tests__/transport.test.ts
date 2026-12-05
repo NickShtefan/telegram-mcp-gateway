@@ -2,8 +2,11 @@ import { request } from 'node:http';
 import { PassThrough } from 'node:stream';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { rawChannel } from '../../__tests__/helpers/fakeTg.js';
+import { FakeWeb } from '../../__tests__/helpers/fakeWeb.js';
 import { makeTestGateway, type TestGateway } from '../../__tests__/helpers/gateway.js';
+import { png } from '../../__tests__/helpers/mediaFiles.js';
 import { runServe } from '../../cli/serve.js';
 import { isLockHeld } from '../../core/lock.js';
 import { createLogger } from '../../core/log.js';
@@ -205,6 +208,66 @@ describe('stdio proxy', () => {
     );
     expect(broken[0]).toMatchObject({ id: 7, error: { code: -32000 } });
     expect(JSON.stringify(broken[0])).toContain('closed the connection');
+  });
+
+  it('stops the work of a request the client cancels, and answers it with nothing', async () => {
+    // A request goes to the daemon on its own connection: the proxy drops it, and the daemon stops the downloads of the call.
+    const web = new FakeWeb();
+    const local = makeTestGateway({ openUrl: web.open });
+    local.config.toolsets = ['core', 'write'];
+    const channel = rawChannel(500, { username: 'fixture_channel', title: 'Fixture Channel' });
+    local.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: BigInt(500) }, chats: [channel], users: [] }));
+    local.tg.on('help.GetConfig', () => ({ messageLengthMax: 4096, captionLengthMax: 1024 }));
+    local.tg.on('channels.GetParticipant', () => ({ participant: { className: 'ChannelParticipantCreator' } }));
+    const daemon = await startHttpServer({ services: local.services, host: '127.0.0.1', port: 0, toolsets: ['core', 'write'], version: 'test', log: silent });
+    const file = 'https://cdn.example/held.png';
+    web.held(file, png(400, 300), { 'content-type': 'image/png' });
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const replies: Array<Record<string, unknown>> = [];
+    output.on('data', c => replies.push(...String(c).split('\n').filter(Boolean).map(l => JSON.parse(l) as Record<string, unknown>)));
+    try {
+      const done = runStdioProxy({ url: `http://127.0.0.1:${daemon.port}/mcp`, token: local.tokens.user_a, input, output, log: silent, timeoutMs: 5_000 });
+      input.write(JSON.stringify(initialize) + '\n');
+      await vi.waitFor(() => expect(replies).toHaveLength(1));
+      input.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+      const call = { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'tg_send', arguments: { op: 'prepare', chat: '@fixture_channel', request_json: JSON.stringify({ media: file }) } } };
+      input.write(JSON.stringify(call) + '\n');
+      await vi.waitFor(() => expect(web.bodies.size).toBe(1));
+      input.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2, reason: 'The user stopped it.' } }) + '\n');
+      await vi.waitFor(() => expect(web.bodies.size).toBe(0));
+      input.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' }) + '\n');
+      input.end();
+      await done;
+      expect(replies.map(reply => reply.id)).toEqual([1, 3]);
+      await vi.waitFor(() => expect(local.storage.audit.recent({ tool: 'upload' }).map(entry => entry.errorCode ?? null)).toContain('UNAVAILABLE'));
+    } finally {
+      await daemon.close();
+      local.cleanup();
+    }
+  });
+
+  it('reads a cancellation while the request runs, also after a failed initialize', async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const replies: Array<Record<string, unknown>> = [];
+    output.on('data', c => replies.push(...String(c).split('\n').filter(Boolean).map(l => JSON.parse(l) as Record<string, unknown>)));
+    const stopped: string[] = [];
+    // The daemon refuses the token; a request after that waits until its connection is dropped.
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      const method = (JSON.parse(String(init.body)) as { method: string }).method;
+      if (method === 'initialize') return new Response('', { status: 401 });
+      return new Promise((_resolve, reject) => init.signal!.addEventListener('abort', () => { stopped.push(method); reject(init.signal!.reason); }));
+    }) as never;
+    const done = runStdioProxy({ url, token: 'wrong-token-wrong-token', input, output, log: silent, fetch: fetchImpl, timeoutMs: 5_000 });
+    input.write(JSON.stringify(initialize) + '\n');
+    await vi.waitFor(() => expect(replies).toHaveLength(1));
+    input.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n');
+    input.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } }) + '\n');
+    await vi.waitFor(() => expect(stopped).toEqual(['tools/list']));
+    input.end();
+    await done;
+    expect(replies.map(reply => reply.id)).toEqual([1]);
   });
 
   it('parses event-stream responses', () => {

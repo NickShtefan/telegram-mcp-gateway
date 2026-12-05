@@ -6,6 +6,7 @@ import { Api } from 'teleproto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
 import { rawChannel, rawUser } from '../../__tests__/helpers/fakeTg.js';
+import { FakeWeb } from '../../__tests__/helpers/fakeWeb.js';
 import { GatewayError } from '../../core/errors.js';
 import { writePrivateMode } from '../../policy/scopes.js';
 import { ebml, gif, isoImage, jpeg, mp3, mp4, opus, png, vorbis } from '../../__tests__/helpers/mediaFiles.js';
@@ -25,6 +26,7 @@ let uploaded: Map<string, Buffer[]>;
 let nextId: number;
 let appConfig: Array<{ key: string; value: number }>;
 let premium: boolean;
+let web: FakeWeb;
 
 const channel = () => rawChannel(CHANNEL, { username: 'fixture_channel', title: 'Fixture Channel' });
 const json = (value: unknown) => JSON.stringify(value);
@@ -97,7 +99,8 @@ beforeEach(async () => {
   nextId = 100;
   premium = false;
   appConfig = [];
-  gw = makeTestGateway({ now: () => clock });
+  web = new FakeWeb();
+  gw = makeTestGateway({ now: () => clock, openUrl: web.open });
   gw.config.toolsets = ALL;
   agent = await gw.client('user_a', ALL, { structuredSends: true });
   const people: Record<string, Record<string, unknown>> = { ann_user: rawUser(42, { username: 'ann_user', firstName: 'Ann' }),
@@ -176,7 +179,7 @@ describe('a photo post with a formatted caption', () => {
     expect((await agent.call('tg_send', { op: 'upload_abort', request_json: json({ asset_id: asset }) })).text).toContain('was removed from the gateway staging');
     // The removed handle is gone, and the answer says how to go on.
     const gone = await prepare({ media: asset, silent: true }, '**Chart of the week**\nSource: [report](https://example.org/report)');
-    expect(gone.text).toContain(`Error: NOT_FOUND\nAsset "${asset}" not found: it was removed, or lapsed 24 hours after staging. Run tg-mcp upload for the file again;`);
+    expect(gone.text).toContain(`Error: NOT_FOUND\nAsset "${asset}" not found: it was removed, or lapsed 24 hours after staging. Stage the file again, with tg-mcp upload or by its https URL in the request;`);
     // Staging the same bytes again gives a new handle, and the same request is still the same plan, not a second post.
     const again = await stage(image, 'chart.png');
     expect(again).not.toBe(asset);
@@ -454,7 +457,7 @@ describe('ownership, scheduling and private chats', () => {
     // A lapsed asset that no plan holds is gone for new plans.
     const stale = await stage(png(10, 10), 'old.png');
     clock += 25 * 3_600_000;
-    expect((await prepare({ media: stale })).text).toContain(`Asset ${stale} has expired. Upload the file again.`);
+    expect((await prepare({ media: stale })).text).toContain(`Asset ${stale} has expired. Stage the file again, with tg-mcp upload or by its https URL in the request.`);
   });
 
   it('keeps a held asset through housekeeping and releases it with the plan', async () => {
@@ -906,7 +909,7 @@ describe('files and records that go missing', () => {
     const reply = await prepare({ media: asset });
     unlinkSync(join(gw.home, 'staging', `${asset}.bin`));
     const failed = await confirm(reply);
-    expect(failed.text).toContain(`Error: NOT_FOUND\nNothing was sent: The staged file of asset ${asset} is gone. Nothing was sent. Run tg-mcp upload for the file again.`);
+    expect(failed.text).toContain(`Error: NOT_FOUND\nNothing was sent: The staged file of asset ${asset} is gone. Nothing was sent. Stage the file again, with tg-mcp upload or by its https URL in the request, and prepare the request again.`);
     const after = await status(reply);
     for (const text of [failed.text, after.text, json(after.structured)]) {
       expect(text).not.toContain(gw.home);
@@ -932,7 +935,7 @@ describe('files and records that go missing', () => {
       return chat;
     });
     const reply = await prepare({ media: asset });
-    expect(reply.text).toContain(`Error: NOT_FOUND\nAsset ${asset} was removed while this request was prepared. Run tg-mcp upload for the file again.`);
+    expect(reply.text).toContain(`Error: NOT_FOUND\nAsset ${asset} was removed while this request was prepared. Stage the file again with tg-mcp upload.`);
     expect(reply.text).not.toContain('FOREIGN KEY');
     expect(sendStore().count('user_a')).toBe(0);
   });
@@ -961,5 +964,173 @@ describe('files and records that go missing', () => {
     const bare = await prepare({ media: await image(), reply_to: 7, quote: 'first line' });
     expect(bare.text).toContain('No caption.');
     expect(bare.text).toMatch(/<<<([0-9a-f]{6})\n--- \1 quote ---\nfirst line\n\1>>>/);
+  });
+});
+
+describe('a file named by an https URL', () => {
+  const URL_ = 'https://cdn.example/charts/week.png';
+
+  it('is downloaded at preparation, shown with where it came from, and sent as the downloaded bytes', async () => {
+    const image = Buffer.concat([png(1200, 800), randomBytes(5_000)]);
+    web.answer('https://cdn.example/latest', 302, { location: '/charts/week.png' });
+    web.file(URL_, image, { 'content-type': 'image/png' });
+    const reply = await prepare({ media: 'https://cdn.example/latest#top' }, '**Chart**');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(web.opened).toEqual(['https://cdn.example/latest', URL_]);
+    const asset = /staged as asset (as_[0-9a-f]{12})\./.exec(reply.text)![1]!;
+    // Where a redirect led is said by its host: the address is the server's choice and may be long.
+    expect(reply.text).toContain(`Note: The gateway downloaded request_json.media from https://cdn.example/latest (redirected to cdn.example): staged as asset ${asset}.`);
+    expect(reply.text).toContain(`Attachment: photo, "week.png", ${(image.length / 1024).toFixed(1)} KB, image/png, 1200x800, Telegram recompresses photos, SHA-256 ${sha(image).slice(0, 16)}, asset ${asset}.`);
+    // Nothing reached Telegram before confirmation, and the plan holds the downloaded file like an uploaded one.
+    expect(callsOf('upload.')).toHaveLength(0);
+    expect((await agent.call('tg_send', { op: 'upload_status', request_json: json({ asset_id: asset }) })).text).toContain(`Asset ${asset}: referenced, held by ${intentOf(reply)}.`);
+    // The download is journaled as staging, by host: the audit keeps no path or query.
+    expect(gw.storage.audit.recent({ tool: 'upload' })[0]!.args).toEqual({ action: 'download', host: 'cdn.example', asset_id: asset, bytes: image.length, reused: false });
+
+    const done = await confirm(reply);
+    expect(done.text).toContain('verified');
+    expect(sha(Buffer.concat(uploaded.get(sent().media.file.id.toString())!))).toBe(sha(image));
+    expect(sent().media.file).toMatchObject({ name: 'week.png' });
+
+    // The same request again downloads the file again to know its bytes: they are the same, so it is the same plan, and the staged copy is reused.
+    const repeat = await prepare({ media: URL_ }, '**Chart**');
+    expect(repeat.text).toContain('Nothing new was prepared');
+    expect(repeat.structured).toMatchObject({ intent_id: intentOf(reply), state: 'verified' });
+    const listed = (await agent.call('tg_send', { op: 'upload_status' })).text;
+    expect(listed.match(/as_[0-9a-f]{12}/g)).toEqual([asset]);
+    // The same bytes named by their asset ID are the same request as well.
+    expect((await prepare({ media: asset }, '**Chart**')).text).toContain('Nothing new was prepared');
+    expect(callsOf('messages.SendMedia')).toHaveLength(1);
+  });
+
+  it('refuses before any download a URL that is not https, not public or a link to Telegram', async () => {
+    const refusal = async (media: string) => (await prepare({ media })).text;
+    expect(await refusal('http://cdn.example/a.png')).toContain('Error: INVALID_ARGUMENT\nrequest_json.media: the gateway downloads a file only over https; a file of this machine is staged with tg-mcp upload.');
+    expect(await refusal('https://192.168.1.10/a.png')).toContain('request_json.media: the URL names a host that is not on the public internet.');
+    expect(await refusal('https://fixture_channel.t.me/5')).toContain('request_json.media: a link to Telegram is not a file. To send a message of Telegram again, forward it: "kind":"forward" with "as":"copy" sends it as if new.');
+    expect(await refusal('chart.png')).toContain('request_json.media: expected an asset ID such as as_1a2b3c4d5e6f, printed by tg-mcp upload, or an https URL of the file.');
+    // A request refused for its text downloads nothing either.
+    expect((await prepare({ media: URL_, format: 'html' }, '<b>open')).isError).toBe(true);
+    // A redirect to an address that is not public is refused with the place it is about.
+    web.answer('https://cdn.example/moved', 301, { location: 'https://169.254.169.254/latest/meta-data' });
+    expect(await refusal('https://cdn.example/moved')).toContain('request_json.media (redirected to https://169.254.169.254): the URL names a host that is not on the public internet.');
+    expect(web.opened).toEqual(['https://cdn.example/moved']);
+  });
+
+  it('says why a download failed, and stages nothing of it', async () => {
+    web.answer('https://cdn.example/gone.png', 404);
+    expect((await prepare({ media: 'https://cdn.example/gone.png' })).text)
+      .toContain('Error: UNAVAILABLE\nrequest_json.media: the file at https://cdn.example/gone.png could not be downloaded: the server answered 404. It was not staged.');
+    web.file('https://news.example/story', Buffer.from('<p>news</p>'), { 'content-type': 'text/html; charset=utf-8' });
+    expect((await prepare({ media: 'https://news.example/story' })).text)
+      .toContain('request_json.media: https://news.example/story is a web page, not a file. A link to a page goes into the text, where Telegram shows its card.');
+    expect((await agent.call('tg_send', { op: 'upload_status' })).text).not.toMatch(/as_[0-9a-f]{12}/);
+    expect(gw.storage.audit.recent({ tool: 'upload' }).map(entry => [entry.args.host, entry.errorCode])).toEqual([['news.example', 'INVALID_ARGUMENT'], ['cdn.example', 'UNAVAILABLE']]);
+  });
+
+  it('holds a download to the size the owner allows a staged file, and names the place when staging refuses it', async () => {
+    const image = Buffer.concat([png(400, 300), randomBytes(6_000)]);
+    assets().policy.fileMaxBytes = 4_000;
+    web.file('https://cdn.example/big.png', image, { 'content-type': 'image/png' });
+    expect((await prepare({ media: 'https://cdn.example/big.png' })).text)
+      .toContain('Error: INVALID_ARGUMENT\nrequest_json.media: the file at https://cdn.example/big.png is larger than 4000 bytes, the most this gateway stages (owner setting).');
+    // A server that declares no size is stopped at the same bound.
+    web.answer('https://cdn.example/stream.png', 200, { 'content-type': 'image/png' }, image);
+    expect((await prepare({ media: 'https://cdn.example/stream.png' })).text).toContain('the most this gateway stages (owner setting).');
+    assets().policy.fileMaxBytes = 1_000_000;
+    // The quota is judged when the file is staged: a file staged before with the same bytes needs none.
+    assets().policy.quotaBytes = 3_000;
+    expect((await prepare({ media: 'https://cdn.example/big.png' })).text)
+      .toContain(`Error: LIMIT_REACHED\nrequest_json.media: the file downloaded from https://cdn.example/big.png was not staged. Staging this file would exceed the profile quota of 3000 bytes (0 in use).`);
+    expect((await agent.call('tg_send', { op: 'upload_status' })).text).not.toMatch(/as_[0-9a-f]{12}/);
+  });
+
+  it('refuses a date that is not one before it downloads anything', async () => {
+    web.file(URL_, png(400, 300), { 'content-type': 'image/png' });
+    expect((await prepare({ media: URL_, schedule: { at: 'next Friday' } })).text).toContain('schedule.at is a date-time such as "2030-01-15T09:00:00Z"');
+    expect(web.opened).toEqual([]);
+  });
+
+  it('refuses options that do not apply to the presentation the request names before it downloads anything', async () => {
+    web.file(URL_, png(400, 300), { 'content-type': 'image/png' });
+    const motion = 'https://cdn.example/motion.mp4';
+    expect((await prepare({ media: URL_, ttl_seconds: 10 })).text).toContain('ttl_seconds applies to a photo or video in a private chat with another person.');
+    expect((await prepare({ media: URL_, as: 'photo', motion, ttl_seconds: 10 })).text).toContain('ttl_seconds applies to a photo or video');
+    expect((await prepare({ media: URL_, as: 'photo', start_at: 2 })).text).toContain('start_at is a moment of "as":"video"; this file is sent as a photo.');
+    expect((await prepare({ media: URL_, as: 'document', spoiler: true })).text).toContain('spoiler applies to a photo, video or animation.');
+    expect((await prepare({ media: URL_, as: 'video', motion })).text).toContain('motion is the moving part of a Live Photo');
+    expect((await prepare({ album: [{ media: URL_, as: 'photo', start_at: 2 }, { media: 'https://cdn.example/two.png' }] })).text)
+      .toContain('Item 1: start_at is a moment of "as":"video"');
+    expect(web.opened).toEqual([]);
+    // Without "as" the presentation follows the file: the option is judged after the download.
+    expect((await prepare({ media: URL_, start_at: 2 })).text).toContain('start_at is a moment of "as":"video"; this file is sent as a photo.');
+    expect(web.opened).toEqual([URL_]);
+  });
+
+  it('pages a preview without captions whose files and notes fill more than a page', async () => {
+    // Ten videos with covers, named by long URLs; the servers name each file with 240 quotes, which the preview writes escaped.
+    const host = (index: number) => `${'a'.repeat(60)}.${'b'.repeat(60)}.${'c'.repeat(60)}.cdn${index}.${'d'.repeat(40)}.example`;
+    const quoted = (index: number, extension: string) => `attachment; filename*=UTF-8''${'%22'.repeat(240)}${index}.${extension}`;
+    const items = Array.from({ length: 10 }, (_, index) => {
+      const video = `https://${host(index)}/v/${index}.mp4`;
+      const cover = `https://${host(index)}/c/${index}.jpg`;
+      web.file(video, Buffer.concat([mp4({ video: [640, 360], audio: true, seconds: 4 }), randomBytes(50 + index)]), { 'content-type': 'video/mp4', 'content-disposition': quoted(index, 'mp4') });
+      web.file(cover, Buffer.concat([jpeg(640, 360), randomBytes(50 + index)]), { 'content-type': 'image/jpeg', 'content-disposition': quoted(index, 'jpg') });
+      return { media: video, as: 'video', cover };
+    });
+    const first = await prepare({ album: items });
+    expect(first.isError, first.text).toBe(false);
+    const total = Number(/Page 1 of (\d+)\./.exec(first.text)![1]);
+    expect(total).toBeGreaterThan(1);
+    const intent = /intent (in_[0-9a-f]{12})/.exec(first.text)![1]!;
+    const pages = [first.text];
+    for (let page = 1; page < total; page++) pages.push((await agent.call('tg_send', { op: 'preview', request_json: json({ intent_id: intent, page }) })).text);
+    for (const page of pages) expect(Buffer.byteLength(page)).toBeLessThanOrEqual(12 * 1024);
+    const all = pages.join('\n');
+    expect(all.match(/Note: The gateway downloaded request_json\.album\.\d+\.(media|cover) from /g)).toHaveLength(20);
+    expect(all).toContain('No captions.');
+    expect(pages.at(-1)).toContain('approval_id');
+  });
+
+  it('stages the same bytes once when two requests download them at the same time', async () => {
+    web.file(URL_, Buffer.concat([png(400, 300), randomBytes(500)]), { 'content-type': 'image/png' });
+    const replies = await Promise.all([prepare({ media: URL_ }, 'One.'), prepare({ media: URL_ }, 'Two.'), prepare({ media: URL_, spoiler: true }, 'Three.')]);
+    for (const reply of replies) expect(reply.isError, reply.text).toBe(false);
+    expect(web.opened).toEqual([URL_, URL_, URL_]);
+    const listed = (await agent.call('tg_send', { op: 'upload_status' })).text;
+    expect(new Set(listed.match(/as_[0-9a-f]{12}/g))).toHaveLength(1);
+    expect(replies.map(reply => /(staged as|the same bytes under the same name as) asset/.exec(reply.text)![1]).sort())
+      .toEqual(['staged as', 'the same bytes under the same name as', 'the same bytes under the same name as']);
+  });
+
+  it('gives one profile two of the three places, and frees them when the client gives up the call', async () => {
+    const urls = [1, 2, 3].map(n => `https://cdn.example/held/${n}.png`);
+    urls.forEach((url, index) => web.held(url, Buffer.concat([png(400, 300), randomBytes(100 + index)]), { 'content-type': 'image/png' }));
+    const stop = new AbortController();
+    const call = agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', request_json: json({ album: urls }) }, { signal: stop.signal });
+    await vi.waitFor(() => expect(web.bodies.size).toBe(2));
+    await new Promise(done => setTimeout(done, 20));
+    expect(web.opened).toEqual(urls.slice(0, 2));
+    // A download that ends hands its place to the next one of the same request.
+    web.finish(urls[0]!);
+    await vi.waitFor(() => expect(web.opened).toEqual(urls));
+    stop.abort();
+    await expect(call).rejects.toThrow();
+    // The downloads of the call that was given up end, and their places are free for the next request.
+    await vi.waitFor(() => expect(web.bodies.size).toBe(0));
+    web.file('https://cdn.example/after.png', Buffer.concat([png(400, 300), randomBytes(50)]), { 'content-type': 'image/png' });
+    const after = await prepare({ media: 'https://cdn.example/after.png' });
+    expect(after.isError, after.text).toBe(false);
+    expect(gw.storage.audit.recent({ tool: 'upload' }).map(entry => entry.errorCode ?? null)).toContain('UNAVAILABLE');
+  });
+
+  it('takes a cover by URL beside a staged video', async () => {
+    const video = await stage(mp4({ video: [640, 360], audio: true, seconds: 4 }), 'clip.mp4');
+    const cover = jpeg(640, 360);
+    web.file('https://cdn.example/cover.jpg', cover, { 'content-type': 'image/jpeg' });
+    const reply = await prepare({ media: video, as: 'video', cover: 'https://cdn.example/cover.jpg' });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('Note: The gateway downloaded request_json.cover from https://cdn.example/cover.jpg: staged as asset as_');
+    expect(reply.text).toContain(`cover shown before it plays: "cover.jpg"`);
   });
 });

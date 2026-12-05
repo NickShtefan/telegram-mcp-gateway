@@ -4,6 +4,7 @@ import { Api } from 'teleproto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { rawChannel } from '../../__tests__/helpers/fakeTg.js';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
+import { FakeWeb } from '../../__tests__/helpers/fakeWeb.js';
 import { gif, mp3, mp4, png } from '../../__tests__/helpers/mediaFiles.js';
 import { GatewayError } from '../../core/errors.js';
 import { mediaSpec, PART_BYTES } from '../../services/sendMedia.js';
@@ -26,6 +27,7 @@ let nextId: number;
 let nextMedia: number;
 /** Keys of Telegram's configuration for the account. */
 let config: Array<[string, number]>;
+let web: FakeWeb;
 
 const channel = () => rawChannel(CHANNEL, { username: 'fixture_channel', title: 'Fixture Channel' });
 const channelPeer = () => new Api.PeerChannel({ channelId: bigInt(CHANNEL) });
@@ -111,7 +113,8 @@ beforeEach(async () => {
   nextId = 100;
   nextMedia = 9000;
   config = [];
-  gw = makeTestGateway({ now: () => clock });
+  web = new FakeWeb();
+  gw = makeTestGateway({ now: () => clock, openUrl: web.open });
   gw.config.toolsets = ALL;
   agent = await gw.client('user_a', ALL, { structuredSends: true });
   gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: BigInt(CHANNEL) }, chats: [channel()], users: [] }));
@@ -450,6 +453,23 @@ describe('a Live Photo', () => {
     const other = documentOf(bigInt(5), { mimeType: 'video/mp4', attributes: [] }, 10);
     expect((await outcome({ media: await picture('s3.png') }, 'Moves by itself.', media => { media.livePhoto = true; media.video = other; })).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['motion (not approved)'] });
     expect((await outcome({ media: await picture('s4.png'), motion: await clip('m4.mp4', 3) }, 'Another video.', media => { media.video = other; })).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['motion (another file)'] });
+  });
+
+  it('takes the moving part by URL, and a refusal that names its staged file names the URL too', async () => {
+    const still = await picture('still.png');
+    const moving = Buffer.concat([mp4({ video: [1280, 720], audio: true, seconds: 3 }), randomBytes(600)]);
+    web.file('https://cdn.example/live/moving.mp4', moving, { 'content-type': 'video/mp4' });
+    const reply = await prepare({ media: still, motion: 'https://cdn.example/live/moving.mp4' }, 'It **moves**.');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('Note: The gateway downloaded request_json.motion from https://cdn.example/live/moving.mp4: staged as asset as_');
+    expect(reply.text).toMatch(/a Live Photo, moving by "moving\.mp4", [^\n]*video\/mp4, 1280x720, 3 s/);
+    const done = await confirm(reply);
+    expect(done.structured, done.text).toMatchObject({ state: 'verified', differences: [] });
+    expect(origin.get(sent().media.video.id.toString())).toBe(sha(moving));
+    // The file at the URL is a picture: the refusal names the asset it was staged as and where it came from.
+    web.file('https://cdn.example/live/frame.png', Buffer.concat([png(400, 300), randomBytes(300)]), { 'content-type': 'image/png' });
+    expect(await refusal({ media: still, motion: 'https://cdn.example/live/frame.png' }))
+      .toMatch(/The moving part of the Live Photo: it has to be an MP4 or MOV file with a video track; asset as_[0-9a-f]{12} \(downloaded from https:\/\/cdn\.example\/live\/frame\.png\) is PNG\./);
   });
 
   it('refuses a moving part where it makes no Live Photo', async () => {

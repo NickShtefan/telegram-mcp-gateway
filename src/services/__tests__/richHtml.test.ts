@@ -270,10 +270,11 @@ describe('rich HTML', () => {
     expect(problem('<ol reversed><li>x</li></ol>')).toContain('A list counting down (reversed) is not written by this build');
     expect(problem('<ol><li value="7">x</li></ol>')).toContain('An item numbered on its own (<li value> or <li type>)');
     expect(problem('<ol><li type="a">x</li></ol>')).toContain('An item numbered on its own (<li value> or <li type>)');
-    expect(problem('<img src="https://telegram.org/example/photo.jpg"/>')).toContain('the gateway fetches nothing from the web');
+    expect(problem('<img src="http://example.org/photo.jpg"/>')).toContain('src: the gateway downloads a file only over https');
+    expect(problem('<img src="https://t.me/devwip/5"/>')).toContain('"kind":"forward" with "as":"copy"');
     expect(problem('<video src="tg://video?id=5"></video>')).toContain('files already in Telegram are not reused by this build');
-    expect(problem('<audio src="clip.ogg"></audio>')).toContain('src is the ID tg-mcp upload printed');
-    expect(problem('<img/>')).toContain('<img> needs src="as_...", the ID tg-mcp upload printed');
+    expect(problem('<audio src="clip.ogg"></audio>')).toContain('src: expected an asset ID such as as_1a2b3c4d5e6f, printed by tg-mcp upload, or an https URL of the file.');
+    expect(problem('<img/>')).toContain('<img> needs src: "as_...", the ID tg-mcp upload printed for the staged file, or the https URL of the file.');
     expect(problem('<figure><img src="tg://emoji?id=5" alt="🙂"></figure>')).toContain('A custom emoji (<img src="tg://emoji?id=..." alt="🙂">) stands in a text, such as a <p>');
     // The rules of links are those of rich Markdown, with their advice in HTML.
     expect(problem('<p><a href="#">x</a></p>')).toContain('A link to an anchor is <a href="#name">label</a>, with a name of 1 to 64');

@@ -16,6 +16,8 @@ import type { Runtime } from '../../runtime.js';
 import { buildServices, type GatewayServices } from '../../services/index.js';
 import { SqliteStorage } from '../../storage/sqlite.js';
 import { FakeTg } from './fakeTg.js';
+import { FakeWeb } from './fakeWeb.js';
+import type { OpenUrl } from '../../services/urlFile.js';
 
 export interface TestGateway {
   home: string;
@@ -38,13 +40,14 @@ export interface ToolReply {
 }
 
 export interface TestClient {
-  call(name: string, args?: Record<string, unknown>): Promise<ToolReply>;
+  /** `signal` cancels the call as a client does: the server is told, and the call rejects. */
+  call(name: string, args?: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<ToolReply>;
   tools(): Promise<Array<{ name: string; description?: string; annotations?: Record<string, unknown>; inputSchema: Record<string, unknown> }>>;
   instructions(): string | undefined;
   close(): Promise<void>;
 }
 
-export function makeTestGateway(options: { now?: () => number; writeLimits?: GatewayConfig['writeLimits']; ownerToolsets?: boolean } = {}): TestGateway {
+export function makeTestGateway(options: { now?: () => number; writeLimits?: GatewayConfig['writeLimits']; ownerToolsets?: boolean; openUrl?: OpenUrl } = {}): TestGateway {
   const home = mkdtempSync(join(tmpdir(), 'tgmcp-gw-'));
   const storage = new SqliteStorage({ path: ':memory:' });
   const tg = new FakeTg(storage.entities);
@@ -71,7 +74,8 @@ export function makeTestGateway(options: { now?: () => number; writeLimits?: Gat
 
   const runtime = { config, storage, tg, log, pool: { connectionState: () => 'not_connected' }, close: async () => undefined } as unknown as Runtime;
   // Windows ACL attestation of the files directory is a fake here; core/__tests__/sharedFiles.test.ts runs the real one.
-  const services = buildServices(runtime, { now: options.now, ownerToolsets: options.ownerToolsets, attestDirectories: async () => null });
+  // Downloads of files named by URL never reach the network in a test: without answers of its own a test gets a web that has none.
+  const services = buildServices(runtime, { now: options.now, ownerToolsets: options.ownerToolsets, attestDirectories: async () => null, openUrl: options.openUrl ?? new FakeWeb().open });
 
   return {
     home,
@@ -87,9 +91,9 @@ export function makeTestGateway(options: { now?: () => number; writeLimits?: Gat
       await server.connect(serverSide);
       await client.connect(clientSide);
       return {
-        call: async (name, args = {}) => {
+        call: async (name, args = {}, callOptions = {}) => {
           const asked = clientOptions.structuredSends && name === 'tg_send' && args.op !== undefined && args.response_format === undefined ? { ...args, response_format: 'structured' } : args;
-          const result = (await client.callTool({ name, arguments: asked })) as {
+          const result = (await client.callTool({ name, arguments: asked }, undefined, callOptions.signal ? { signal: callOptions.signal } : undefined)) as {
             content?: Array<{ type: string; text?: string }>;
             isError?: boolean;
             structuredContent?: Record<string, unknown>;

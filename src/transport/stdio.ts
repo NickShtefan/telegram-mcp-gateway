@@ -26,12 +26,23 @@ interface RpcMessage {
   jsonrpc?: string;
   id?: string | number | null;
   method?: string;
+  params?: { requestId?: unknown };
   result?: { protocolVersion?: string };
 }
 
 function hasId(message: unknown): message is RpcMessage & { id: string | number } {
   const id = (message as RpcMessage | null)?.id;
   return typeof id === 'string' || typeof id === 'number';
+}
+
+/** The method of one message, or null for a batch, a response or a line that is not JSON. */
+function methodOf(line: string): string | null {
+  try {
+    const method = (JSON.parse(line) as RpcMessage | null)?.method;
+    return typeof method === 'string' ? method : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Messages from response bodies: plain JSON or event streams. */
@@ -64,6 +75,9 @@ export async function runStdioProxy(options: StdioProxyOptions): Promise<void> {
   const timeoutMs = options.timeoutMs ?? 120_000;
   let protocolVersion: string | null = null;
   const pending = new Set<Promise<void>>();
+  // Each request goes to the daemon as its own HTTP request, so a cancellation sent on its own reaches nothing there. The proxy
+  // drops the connection of the request instead: the daemon stops the work of a request whose connection is gone.
+  const inflight = new Map<string | number, AbortController>();
 
   const write = (message: unknown): void => {
     options.output.write(JSON.stringify(message) + '\n');
@@ -85,6 +99,28 @@ export async function runStdioProxy(options: StdioProxyOptions): Promise<void> {
       return;
     }
 
+    if ((message as RpcMessage | null)?.method === 'notifications/cancelled') {
+      const id = (message as RpcMessage).params?.requestId;
+      const request = typeof id === 'string' || typeof id === 'number' ? inflight.get(id) : undefined;
+      if (request) {
+        options.log.info('request cancelled by the client', { id });
+        request.abort();
+      }
+      return;
+    }
+    // A request on its own can be cancelled; the requests of a batch go to the daemon together and are not.
+    const id = hasId(message) ? message.id : null;
+    const cancel = new AbortController();
+    if (id !== null) inflight.set(id, cancel);
+    try {
+      await send(message, line, cancel.signal);
+    } finally {
+      if (id !== null && inflight.get(id) === cancel) inflight.delete(id);
+    }
+  };
+
+  const send = async (message: unknown, line: string, cancelled: AbortSignal): Promise<void> => {
+
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json, text/event-stream',
@@ -92,10 +128,13 @@ export async function runStdioProxy(options: StdioProxyOptions): Promise<void> {
     };
     if (protocolVersion) headers['MCP-Protocol-Version'] = protocolVersion;
 
+    const timeout = AbortSignal.timeout(timeoutMs);
     let response: Response;
     try {
-      response = await doFetch(options.url, { method: 'POST', headers, body: line, signal: AbortSignal.timeout(timeoutMs) });
+      response = await doFetch(options.url, { method: 'POST', headers, body: line, signal: AbortSignal.any([timeout, cancelled]) });
     } catch (err) {
+      // The client gave the request up: it expects no answer.
+      if (cancelled.aborted) return;
       options.log.warn('daemon is not reachable', { url: options.url, error: (err as Error).message });
       fail(message, `The tg-mcp daemon is not reachable at ${options.url}. The owner has to start it (tg-mcp serve).`);
       return;
@@ -105,6 +144,7 @@ export async function runStdioProxy(options: StdioProxyOptions): Promise<void> {
     try {
       text = await response.text();
     } catch (err) {
+      if (cancelled.aborted) return;
       options.log.warn('daemon closed the connection mid-response', { error: (err as Error).message });
       fail(message, 'The tg-mcp daemon closed the connection before answering. It may be restarting: repeat the call.');
       return;
@@ -148,8 +188,9 @@ export async function runStdioProxy(options: StdioProxyOptions): Promise<void> {
     });
     pending.add(task);
     void task.finally(() => pending.delete(task));
-    // initialize must finish first; subsequent messages depend on its protocol version.
-    if (protocolVersion === null) await task;
+    // initialize must finish first; subsequent messages depend on its protocol version. Only initialize is waited for, so a
+    // cancellation that follows a failed initialize is still read while the request it cancels runs.
+    if (protocolVersion === null && methodOf(line) === 'initialize') await task;
   }
   await Promise.all(pending);
 }

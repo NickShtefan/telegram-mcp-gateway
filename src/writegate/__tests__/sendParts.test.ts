@@ -3,6 +3,7 @@ import bigInt from 'big-integer';
 import { Api } from 'teleproto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { rawChannel } from '../../__tests__/helpers/fakeTg.js';
+import { FakeWeb } from '../../__tests__/helpers/fakeWeb.js';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
 import { mp4, png } from '../../__tests__/helpers/mediaFiles.js';
 import { GatewayError } from '../../core/errors.js';
@@ -20,6 +21,7 @@ let uploaded: Map<string, Buffer[]>;
 let stored: Map<string, Api.MessageMediaPhoto | Api.MessageMediaDocument>;
 let nextId: number;
 let nextMedia: number;
+let web: FakeWeb;
 /** Called for every send request before it is answered: a test refuses or loses one of them here. */
 let onSend: (className: string, req: any) => void;
 
@@ -93,7 +95,8 @@ beforeEach(async () => {
   nextId = 100;
   nextMedia = 9000;
   onSend = () => undefined;
-  gw = makeTestGateway({ now: () => clock });
+  web = new FakeWeb();
+  gw = makeTestGateway({ now: () => clock, openUrl: web.open });
   gw.config.toolsets = ALL;
   agent = await gw.client('user_a', ALL, { structuredSends: true });
   gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: BigInt(CHANNEL) }, chats: [channel()], users: [] }));
@@ -1243,7 +1246,7 @@ describe('resuming a request of several parts', () => {
     await assets().sweep();
     const lapsed = await resume(reply.structured!.intent_id);
     expect(lapsed.isError).toBe(true);
-    expect(lapsed.text).toMatch(/This approved file is no longer staged: "weekly\.png" \(\d+ bytes, SHA-256 [0-9a-f]{64}\)\. Run tg-mcp upload for exactly the same bytes, then call op=resume again\./);
+    expect(lapsed.text).toMatch(/This approved file is no longer staged: "weekly\.png" \(\d+ bytes, SHA-256 [0-9a-f]{64}\)\. Stage exactly the same bytes again, with tg-mcp upload or by preparing a request that names the file by its https URL, then call op=resume again\./);
     // The same bytes lapsed are no copy any more, and other bytes of the same size are not the approved file.
     const lapsing = await stage(data, 'lapsing.png');
     clock += 25 * 3_600_000;
@@ -1625,5 +1628,24 @@ describe('what a request of several parts costs', () => {
     const index = await agent.call('tg_send', { op: 'capabilities' });
     expect(index.text).toContain('forward, parts, draft (parts: several messages under one approval; draft: into the input field, not sent).');
     expect(index.text).not.toContain('kind=parts:');
+  });
+});
+
+describe('a part with a file named by URL', () => {
+  it('downloads it at preparation and names the part in the preview and in a refusal', async () => {
+    const image = Buffer.concat([png(800, 600), randomBytes(300)]);
+    web.file('https://cdn.example/chart.png', image, { 'content-type': 'image/png' });
+    const reply = await prepare({ parts: [{ text: 'Numbers first' }, { media: 'https://cdn.example/chart.png', text: 'The chart' }] });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('Note: The gateway downloaded request_json.parts.1.media from https://cdn.example/chart.png: staged as asset as_');
+    expect(reply.text).toContain(`SHA-256 ${sha(image).slice(0, 16)}`);
+    const missing = await prepare({ parts: [{ text: 'Numbers first' }, { media: 'https://cdn.example/missing.png', text: 'The chart' }] });
+    expect(missing.text).toContain('request_json.parts.1.media: the file at https://cdn.example/missing.png could not be downloaded: the connection failed (ECONNREFUSED).');
+    // Two addresses of the same bytes under the same name are one staged file: a part names it once, and another part may name it again.
+    web.file('https://mirror.example/chart.png', image, { 'content-type': 'image/png' });
+    const twice = await prepare({ parts: [{ text: 'Numbers first' }, { album: ['https://cdn.example/chart.png', 'https://mirror.example/chart.png'] }] });
+    expect(twice.text).toMatch(/request_json\.parts\.1\.album\.1\.media: the file at https:\/\/mirror\.example\/chart\.png is the same file as album\.0\.media, the file at https:\/\/cdn\.example\/chart\.png: the same bytes under the same name, staged once as asset as_[0-9a-f]{12}\./);
+    const apart = await prepare({ parts: [{ media: 'https://cdn.example/chart.png', text: 'One' }, { media: 'https://mirror.example/chart.png', text: 'Two' }] });
+    expect(apart.isError, apart.text).toBe(false);
   });
 });
