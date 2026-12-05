@@ -14,7 +14,7 @@ import { csvCell, slugify } from '../export.js';
 import { JobManager } from '../jobs.js';
 import { SharedFiles, type SharedFilesOptions } from '../../core/safeFs.js';
 import type { DirectoryAttestor } from '../../core/windowsAcl.js';
-import { chatDirName, isDcRedirectError, MediaService, pickThumbType } from '../media.js';
+import { AUTO_WHOLE_BYTES, chatDirName, isDcRedirectError, MediaService, pickThumbType } from '../media.js';
 
 const silent = createLogger('test', { level: 'silent' });
 // POSIX proves the shared files directory with owner/mode bits. Windows proves it with an ACL attestation, replaced
@@ -191,6 +191,46 @@ describe('MediaService', () => {
     ]);
     expect(result.skipped).toEqual([{ messageId: 5, reason: 'file is 5000 bytes, over the 1000 byte limit and has no preview' }]);
     expect(downloadMedia.mock.calls.map(call => call[1])).toEqual([{ thumb: 'm' }, { thumb: 'm' }, {}, { thumb: 'm' }]);
+  });
+
+  it('downloads whole by default only a file small enough not to hold the queue, and a picture sent as a file as its preview', async () => {
+    const downloadMedia = vi.fn(async (_message: unknown, _params?: unknown) => Buffer.from('DATA'));
+    const tg = new FakeTg();
+    tg.client = { downloadMedia } as never;
+    const media = new MediaService({ tg, files: new SharedFiles(dir, { attest }), log: silent });
+    const MB = 1024 * 1024;
+    const file = (id: number, size: number, mimeType: string, thumbs: unknown[] = []) => ({ className: 'Message', id, media: { className: 'MessageMediaDocument',
+      document: { className: 'Document', mimeType, size: BigInt(size), thumbs, attributes: [] } } });
+    const preview = [{ className: 'PhotoSize', type: 'm', w: 320, h: 200 }];
+    const result = await media.download('agent', '42', [
+      file(1, AUTO_WHOLE_BYTES, 'application/pdf', preview),
+      file(2, AUTO_WHOLE_BYTES + 1, 'application/pdf', preview),
+      file(3, 12 * MB, 'audio/mpeg'),
+      file(4, 30 * MB, 'application/zip'),
+      file(5, 3 * MB, 'image/png', preview),
+      file(6, 3 * MB, 'video/quicktime', preview),
+    ], 'auto');
+    expect(result.files.map(f => [f.messageId, f.size, f.note ?? null])).toEqual([
+      [1, 'full', null],
+      [2, 'thumb', 'file is 5 MB: this is its preview; size=full downloads it whole'],
+      [5, 'thumb', null],
+      [6, 'thumb', null],
+    ]);
+    expect(result.skipped).toEqual([
+      { messageId: 3, reason: 'file is 12 MB; size=full downloads it whole' },
+      { messageId: 4, reason: 'file is 30 MB, over the 20 MB limit and has no preview' },
+    ]);
+  });
+
+  it('names the preview in the refusal of a file found over the limit only once its bytes arrive', async () => {
+    const { media } = setup(vi.fn(async () => Buffer.alloc(1001)));
+    const unsized = (id: number, thumbs: unknown[]) => ({ className: 'Message', id, media: { className: 'MessageMediaDocument',
+      document: { className: 'Document', mimeType: 'application/pdf', thumbs, attributes: [] } } });
+    const result = await media.download('agent', '42', [unsized(1, [{ className: 'PhotoSize', type: 'm', w: 320, h: 452 }]), unsized(2, [])], 'auto');
+    expect(result.skipped).toEqual([
+      { messageId: 1, reason: 'file is 1001 bytes, over the 1000 byte limit; use size=thumb for a preview' },
+      { messageId: 2, reason: 'file is 1001 bytes, over the 1000 byte limit and has no preview' },
+    ]);
   });
 
   it('rejects an oversized full cache hit while allowing a large preview', async () => {

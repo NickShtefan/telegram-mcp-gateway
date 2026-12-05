@@ -934,6 +934,7 @@ const tgGetMedia = defineTool({
         const data = await services.files.readOwnFile(f.path, INLINE_MAX_BYTES);
         if (data) images.push({ data: data.toString('base64'), mimeType: f.mime });
       }
+      if (result.files.some(f => f.size === 'full')) lines.push('inline shows previews only: open the files that came whole by their paths.');
     } else if (args.inline === true) {
       lines.push('inline shows previews only: with size=full, open the file by its path instead.');
     }

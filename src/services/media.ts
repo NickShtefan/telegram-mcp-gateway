@@ -19,8 +19,19 @@ export type MediaSize = 'thumb' | 'full';
 /** What a call asks for: one size for every file, or `auto`, a preview of a picture and the whole of a file that is not one. */
 export type MediaRequest = MediaSize | 'auto';
 
-/** Kinds that are useless as a preview: under `auto` they are downloaded whole, up to the size limit. */
+/** Kinds that are useless as a preview: under `auto` they are downloaded whole, up to AUTO_WHOLE_BYTES. */
 const WHOLE_KINDS: ReadonlySet<MediaKind> = new Set(['document', 'audio', 'voice']);
+
+/**
+ * The largest file `auto` downloads whole. One download holds the queue of its account, which other calls wait behind for at most
+ * 15 seconds, and a download that runs past its deadline stops the gateway: a larger file comes as its preview, or waits for size=full.
+ */
+export const AUTO_WHOLE_BYTES = 5 * 1024 * 1024;
+
+/** Whether `auto` takes the file whole: a document, a song or a voice message, but not a picture or a video sent as a file. */
+function wholeKind(media: MediaDto): boolean {
+  return WHOLE_KINDS.has(media.kind) && !/^(image|video)\//i.test(media.mime ?? '');
+}
 
 export interface MediaFile {
   messageId: number;
@@ -151,6 +162,13 @@ function targetsOf(raw: RawMessage, messageId: number, rich: RichPick | undefine
   });
 }
 
+/** A size for a note: whole megabytes, one decimal below ten, bytes below one megabyte. */
+function megabytes(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${bytes} bytes`;
+  const mb = bytes / 1024 / 1024;
+  return `${mb < 10 ? Math.round(mb * 10) / 10 : Math.round(mb)} MB`;
+}
+
 /** On-disk chat name: negative keys use n plus digits, positive keys use u plus digits. */
 export function chatDirName(chatKey: string): string {
   return chatKey.startsWith('-') ? `n${chatKey.slice(1)}` : `u${chatKey}`;
@@ -201,21 +219,35 @@ export class MediaService {
       let thumb: string | undefined;
       let ext = '.jpg';
       let mime = 'image/jpeg';
-      // Under auto a document, a song or a voice message comes whole; one over the size limit comes as its preview when it has one.
-      const tooLarge = media.sizeBytes !== undefined && media.sizeBytes > this.maxFullBytes;
-      const whole = size === 'auto' ? WHOLE_KINDS.has(media.kind) && !(tooLarge && pickThumbType(sizes)) : size === 'full';
-      const note = size === 'auto' && WHOLE_KINDS.has(media.kind) && !whole ? `${this.overLimit(media.sizeBytes!)}: this is its preview` : undefined;
+      const preview = pickThumbType(sizes);
+      let whole = size === 'full';
+      let note: string | undefined;
+      if (size === 'auto' && wholeKind(media)) {
+        // A document, a song or a voice message comes whole up to AUTO_WHOLE_BYTES, and a larger one as its preview. Telegram states the
+        // size of every document; one without it is downloaded whole and still held to the size limit once its bytes have arrived.
+        const bytes = media.sizeBytes;
+        whole = bytes === undefined || bytes <= Math.min(AUTO_WHOLE_BYTES, this.maxFullBytes);
+        if (!whole) {
+          const over = bytes! > this.maxFullBytes;
+          const why = over ? this.overLimit(bytes!) : `file is ${megabytes(bytes!)}`;
+          const full = over ? '' : '; size=full downloads it whole';
+          if (!preview) {
+            skip(`${why}${full ? '' : ' and has no preview'}${full}`);
+            continue;
+          }
+          note = `${why}: this is its preview${full}`;
+        }
+      }
 
       if (!whole) {
-        const type = pickThumbType(sizes);
-        if (!type) {
+        if (!preview) {
           skip('no preview available; size=full downloads the file');
           continue;
         }
-        thumb = type;
+        thumb = preview;
       } else if (!isPhoto) {
         if (media.sizeBytes !== undefined && media.sizeBytes > this.maxFullBytes) {
-          skip(this.sizeLimitReason(media.sizeBytes, pickThumbType(sizes) !== null));
+          skip(this.sizeLimitReason(media.sizeBytes, preview !== null));
           continue;
         }
         mime = media.mime ?? 'application/octet-stream';
@@ -232,7 +264,7 @@ export class MediaService {
       if ((await this.files.isOwnRegularFile(path)) && lstatSync(path).size > 0) {
         const bytes = lstatSync(path).size;
         if (whole && bytes > this.maxFullBytes) {
-          skip(this.sizeLimitReason(bytes));
+          skip(this.sizeLimitReason(bytes, preview !== null));
           continue;
         }
         result.files.push(found(bytes, true));
@@ -247,7 +279,7 @@ export class MediaService {
           continue;
         }
         if (whole && buffer.length > this.maxFullBytes) {
-          skip(this.sizeLimitReason(buffer.length));
+          skip(this.sizeLimitReason(buffer.length, preview !== null));
           continue;
         }
         await this.write(path, buffer);
@@ -261,9 +293,7 @@ export class MediaService {
   }
 
   private overLimit(bytes: number): string {
-    const mb = (n: number): string => `${Math.round(n / 1024 / 1024)} MB`;
-    const limit = this.maxFullBytes >= 1024 * 1024 ? mb(this.maxFullBytes) : `${this.maxFullBytes} byte`;
-    return `file is ${bytes >= 1024 * 1024 ? mb(bytes) : `${bytes} bytes`}, over the ${limit} limit`;
+    return `file is ${megabytes(bytes)}, over the ${this.maxFullBytes >= 1024 * 1024 ? megabytes(this.maxFullBytes) : `${this.maxFullBytes} byte`} limit`;
   }
 
   private sizeLimitReason(bytes: number, preview = true): string {
