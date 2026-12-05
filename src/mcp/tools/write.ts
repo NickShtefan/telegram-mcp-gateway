@@ -19,9 +19,12 @@ import { CARD_EDIT } from '../../services/cardEdit.js';
 import { LINK_EDIT } from '../../services/linkEdit.js';
 import { contentEdit, postApprovalResult, linkEdit, locatePost, mediaEdit, previewCard, specialEdit } from './postEdit.js';
 import { EDIT_CAPABILITIES, EDIT_SETTINGS, SCHEDULED_SCOPE, cardGoes, editSettings, newWordsGo } from './editRequest.js';
-import { formatAuthor, formatDate } from '../format.js';
+import { formatAuthor } from '../format.js';
 import { defineTool, type ToolContext, type ToolDef } from '../tool.js';
-import { accountArg, chatArg, chatLabel, locateMessage, type MessageLocation } from './shared.js';
+import { MANAGE_KINDS, type ManageKind } from '../../services/messageActions.js';
+import { confirmNote, messageTarget } from './writeNote.js';
+import { tgManage } from './manage.js';
+import { accountArg, chatArg, chatLabel, locateMessage } from './shared.js';
 import { REQUEST_KEYS, SEND_CANCEL, SEND_CHECKLIST, SEND_CONTRACT, SEND_INTENT, sendOps } from '../../services/sendPayload.js';
 import { cancelApprovalResult, isMessageLink, sendApprovalResult, structuredSend, withSettings } from './send.js';
 
@@ -33,25 +36,6 @@ const STATE_TEXT: Record<ApprovalRecord['state'], string> = {
   expired: 'expired',
   failed: 'failed',
 };
-
-/** Write tool response: the exact proposed action and next steps. */
-function confirmNote(approval: ApprovalRecord, ctx: ToolContext): string {
-  const account = approval.accountId ? ctx.services.runtime.storage.accounts.get(approval.accountId) : null;
-  const lines = ['Nothing has been done in Telegram yet. This is what will be done:', approval.preview];
-  if (account) lines.push(`Account: ${account.id}${account.username ? ` (@${account.username})` : ''}`);
-  const text = approval.payload.text;
-  const hasText = typeof text === 'string' && text !== '';
-  if (hasText) lines.push('Text, exactly as it will be sent:', text);
-  if (approval.payload.linkPreview === true) lines.push('Link preview: on (Telegram adds a preview card for the first link in the text).');
-  lines.push(
-    '',
-    `Show this to the owner. Only after the owner clearly agrees, call tg_confirm with approval_id ${approval.id}.`,
-    // Only actions containing text permit wording changes; reactions and joins do not.
-    hasText ? 'If the owner wants other wording, pass it to tg_confirm as "text". To cancel: tg_confirm with action=reject.' : 'To cancel: tg_confirm with action=reject.',
-    `The request expires at ${formatDate(Math.floor(approval.expiresAt / 1000))} UTC. Do not repeat the write call itself.`,
-  );
-  return lines.join('\n');
-}
 
 /** The fields of a change of a checklist, for the caller of op=checklist that asked for them with response_format=structured. */
 function checklistFields(before: ApprovalRecord, record: ApprovalRecord): { structuredContent?: Record<string, unknown> } {
@@ -67,6 +51,26 @@ function outcomeOf(approval: ApprovalRecord): string {
   return '';
 }
 
+/**
+ * For an action whose outcome is unknown: says so and, for an action of tg_manage, what Telegram shows of its target now. Reads
+ * only; the action is never sent again.
+ */
+async function uncertainNote(ctx: ToolContext, record: ApprovalRecord, detail: string): Promise<string> {
+  if (record.state !== 'failed' || record.result?.outcome_unknown !== true) return '';
+  // The error of a write cut off by a deadline says already that its outcome is unknown.
+  const unknown = /outcome is unknown/i.test(detail) ? '\n' : '\nThe outcome is unknown: Telegram may have done it. ';
+  if (!(MANAGE_KINDS as readonly string[]).includes(record.kind)) return `${unknown}Read the chat before preparing it again.`;
+  const seen = await ctx.services.writeGate.actions.observe(ctx.principal.userId, record.kind as ManageKind, record.payload).catch(err => {
+    // Reading at once would meet the same limit: the wait comes back with its seconds.
+    if (isGatewayError(err) && err.code === 'FLOOD_WAIT') {
+      throw new GatewayError('FLOOD_WAIT', `The outcome of request ${record.id} is unknown, and Telegram asks to wait ${err.retryAfter ?? 'a while'} seconds before what it did can be read. Ask for the status again after that, before preparing it again.`,
+        { retryAfter: err.retryAfter, cause: err });
+    }
+    return `Telegram could not be read now (${isGatewayError(err) ? err.code : 'error'}): read the chat before preparing it again.`;
+  });
+  return `${unknown}${seen}`;
+}
+
 /** Bot callback response returned inside the untrusted-content boundary. */
 function botAnswerNote(result: Record<string, unknown>): string {
   const answer = typeof result.bot_answer === 'string' ? result.bot_answer : '';
@@ -77,14 +81,6 @@ function botAnswerNote(result: Record<string, unknown>): string {
   if (answer) lines.push(`The bot answered${result.bot_alert === true ? ' with an alert window' : ''}:`, envelope.inline(answer, 400));
   if (url) lines.push('The bot answered with a link. The gateway does not open links:', envelope.inline(url, 300));
   return lines.join('\n');
-}
-
-/** Preview message reference: link, or message number and chat when links are unavailable. */
-function messageTarget(where: MessageLocation): string {
-  const link = where.commentOf
-    ? messageLink({ username: where.commentOf.chat.username, peerKey: where.commentOf.chat.peerKey, messageId: where.commentOf.postId, commentId: where.messageId })
-    : messageLink({ username: where.chat.username, peerKey: where.chat.peerKey, messageId: where.messageId });
-  return link ?? `message #${where.messageId} in ${chatLabel(where.chat)}`;
 }
 
 const linkPreviewArg = z.boolean().optional().describe('true shows a preview card for the first link in the text. Default false.');
@@ -506,7 +502,7 @@ const tgConfirm = defineTool({
   toolset: 'write',
   title: 'Confirm or reject a write request',
   description:
-    'Second step of every write tool (tg_send, tg_edit_post, tg_react, tg_join, tg_press_button): those only prepare a request and return a preview with an approval_id, and nothing happens in Telegram until tg_confirm approves it. Call it only after the owner has seen the preview and clearly agreed. A request lives for 30 minutes.',
+    'Second step of every write tool (tg_send, tg_edit_post, tg_react, tg_join, tg_press_button, tg_manage): those only prepare a request and return a preview with an approval_id, and nothing happens in Telegram until tg_confirm approves it. Call it only after the owner has seen the preview and clearly agreed. A request lives for 30 minutes.',
   input: {
     approval_id: z.string().describe('Request id like ap_1a2b3c4d5e, returned by the write tool.'),
     action: z.enum(['approve', 'reject', 'status']).optional().describe('approve (default), reject, or status (read only).'),
@@ -541,12 +537,15 @@ const tgConfirm = defineTool({
     if (before.kind === LINK_EDIT || before.kind === CONTENT_EDIT || before.kind === CARD_EDIT || before.kind === MEDIA_EDIT || before.kind === SPECIAL_EDIT) return { ...audit, ...await postApprovalResult(ctx, before, args) };
     if (args.action === 'status') {
       const current = approvals.readStatus(before.id, userId);
-      return { ...audit, text: `Request ${current.id} is ${STATE_TEXT[current.state]}.` };
+      // A finished request repeats its outcome, as a repeated approval does.
+      const detail = current.state === 'pending' ? '' : outcomeOf(current);
+      return { ...audit, text: `Request ${current.id} is ${STATE_TEXT[current.state]}${detail ? `: ${detail}` : '.'}${await uncertainNote(ctx, current, detail)}` };
     }
     if (before.state !== 'pending') {
       // Repeated calls return the stored outcome without executing the action again.
       const detail = outcomeOf(before);
-      return { ...audit, ...checklistFields(before, before), text: `Request ${before.id} is already ${STATE_TEXT[before.state]}${detail ? `: ${detail}` : '.'}\nNothing was done by this call.` };
+      return { ...audit, ...checklistFields(before, before),
+        text: `Request ${before.id} is already ${STATE_TEXT[before.state]}${detail ? `: ${detail}` : '.'}${await uncertainNote(ctx, before, detail)}\nNothing was done by this call.` };
     }
 
     const after = await approvals.confirm(before.id, userId, args.text);
@@ -564,4 +563,4 @@ const tgConfirm = defineTool({
   },
 });
 
-export const WRITE_TOOLS: ToolDef[] = [tgReply, tgSend, tgEditPost, tgReact, tgJoin, tgPressButton, tgConfirm] as unknown as ToolDef[];
+export const WRITE_TOOLS: ToolDef[] = [tgReply, tgSend, tgEditPost, tgReact, tgJoin, tgPressButton, tgManage, tgConfirm] as unknown as ToolDef[];

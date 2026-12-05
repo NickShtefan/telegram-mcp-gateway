@@ -16,7 +16,8 @@ import { MEDIA_EDIT } from '../services/mediaPayload.js';
 import { CARD_EDIT } from '../services/cardEdit.js';
 import { CONTENT_EDIT } from '../services/contentEdit.js';
 import { LINK_EDIT } from '../services/linkEdit.js';
-import type { ApprovalRecord, WriteStore } from './store.js';
+import { MANAGE_KINDS } from '../services/messageActions.js';
+import type { ApprovalRecord, WriteRecord, WriteStore } from './store.js';
 
 export interface ApprovalRequest {
   userId: string;
@@ -203,13 +204,33 @@ export class Approvals {
           message:'Media preparation was interrupted before an edit was submitted. Prepare a fresh preview.'}});
         continue;
       }
+      // An action of tg_manage may have reached Telegram: it is journaled as a write, and its status reads the target.
+      const manage = (MANAGE_KINDS as readonly string[]).includes(approval.kind);
+      if (manage) this.journal(approval);
       this.store.updateApproval(approval.id, {
         state: 'failed',
-        result: { ...approval.result, error: 'The gateway restarted while this action was being executed. The outcome is unknown: check in Telegram before repeating it.',
+        // For tg_manage the status adds that the outcome is unknown, and what Telegram shows now.
+        result: { ...approval.result, error: manage ? 'The gateway restarted while this action was being executed.'
+          : 'The gateway restarted while this action was being executed. The outcome is unknown: check in Telegram before repeating it.',
+          ...(manage ? { outcome_unknown: true } : {}),
           ...((approval.kind === LINK_EDIT || approval.kind === CONTENT_EDIT || approval.kind === CARD_EDIT || approval.kind === MEDIA_EDIT || approval.kind === SPECIAL_EDIT) ? { outcome: 'outcome_unknown' } : {}) },
       });
     }
     return stuck.length;
+  }
+
+  private journal(approval: ApprovalRecord): void {
+    try {
+      const { accountId, chatKey, messageId } = (approval.payload ?? {}) as { accountId?: unknown; chatKey?: unknown; messageId?: unknown };
+      if (typeof accountId !== 'string' || typeof chatKey !== 'string') return;
+      const kind = approval.kind as WriteRecord['kind'];
+      const postId = typeof messageId === 'number' ? messageId : null;
+      // An action sent and journaled before the restart cut off its read-back is not journaled twice.
+      if (this.store.wroteSince(accountId, kind, chatKey, postId, approval.createdAt)) return;
+      this.store.recordWrite({ ts: this.now(), userId: approval.userId, accountId, kind, chatKey, postId, sentMessageId: null });
+    } catch (err) {
+      this.log.error('could not record an interrupted action', { kind: approval.kind, error: (err as Error).message });
+    }
   }
 
   /** Housekeeping: expire pending requests and delete old resolved records. */

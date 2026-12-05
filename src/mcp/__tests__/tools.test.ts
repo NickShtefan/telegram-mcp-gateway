@@ -729,7 +729,9 @@ describe('security', () => {
     expect(second.text).not.toContain('next_cursor');
 
     // A changed, a plain and a forged cursor are refused.
-    const flipped = cursor.slice(0, -2) + (cursor.endsWith('A') ? 'B' : 'A') + cursor.slice(-1);
+    // A character inside the sealed bytes, never the last one (whose low bits may be padding), changed to another.
+    const at = 8;
+    const flipped = cursor.slice(0, at) + (cursor[at] === 'A' ? 'B' : 'A') + cursor.slice(at + 1);
     for (const bad of [flipped, encodeCursor('search', { r: 0, p: '4242', o: 3, q: 'bicycle', w: 'all', l: '' })]) {
       const refused = await user_a.call('tg_search_messages', { query: 'bicycle', where: 'all', cursor: bad });
       expect(refused.isError).toBe(true);

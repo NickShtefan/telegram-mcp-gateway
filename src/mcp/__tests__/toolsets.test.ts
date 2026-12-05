@@ -889,6 +889,7 @@ describe('all toolset contracts', () => {
       'tg_list_dialogs',
       'tg_list_topics',
       'tg_local_search',
+      'tg_manage',
       'tg_press_button',
       'tg_react',
       'tg_read_history',
@@ -899,7 +900,7 @@ describe('all toolset contracts', () => {
       'tg_similar_channels',
       'tg_status',
     ]);
-    const writes = new Set(['tg_confirm', 'tg_edit_post', 'tg_join', 'tg_press_button', 'tg_react', 'tg_reply', 'tg_send']);
+    const writes = new Set(['tg_confirm', 'tg_edit_post', 'tg_join', 'tg_manage', 'tg_press_button', 'tg_react', 'tg_reply', 'tg_send']);
     for (const tool of tools) {
       expect(tool.annotations?.readOnlyHint, tool.name).toBe(!writes.has(tool.name));
       const schema = JSON.stringify(tool.inputSchema);
@@ -913,6 +914,6 @@ describe('all toolset contracts', () => {
     }
     // The gateway only provides tools; it never launches agents, watches chats, or manages assignments.
     expect(tools.map(t => t.name).filter(n => /watch|inbox|rule|task|runner/.test(n))).toEqual([]);
-    expect(tools).toHaveLength(23);
+    expect(tools).toHaveLength(24);
   });
 });
