@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { removeAccount } from '../../cli/admin.js';
+import { GatewayError } from '../../core/errors.js';
 import { createLogger } from '../../core/log.js';
 import { writePrivateMode } from '../../policy/scopes.js';
 import { HistoryService } from '../../services/history.js';
@@ -118,6 +119,40 @@ describe('tg_list_dialogs: account chats', () => {
     writePrivateMode(gw.storage, 'user_a', 'agent', 'closed');
     gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: 'friend', effect: 'allow' });
     expect((await user_a.call('tg_list_dialogs', { type: 'private' })).text).toContain('@friend');
+  });
+
+  it('takes the title of a chat of the account where a chat is asked for, when one chat has it', async () => {
+    gw.tg.on('messages.GetHistory', () => ({ count: 0, messages: [], chats, users: [] }));
+    // No one holds the bare words below as usernames.
+    gw.tg.on('contacts.ResolveUsername', () => { throw new GatewayError('CHAT_NOT_FOUND', 'not found'); });
+    const read = (chat: string) => user_a.call('tg_read_history', { chat });
+    // The very title, in any case; then a part of one title.
+    expect((await read('cyprus marketplace')).text).toContain('@fixture_market_cy [forum]: 0 messages');
+    expect((await read('News without')).text).toContain('"News without a link" (id -1000000000800) [channel]: 0 messages');
+    // An archived chat counts as well, and the very title wins over a title that contains it.
+    expect((await read('Old channel')).text).toContain('@old_channel [channel]: 0 messages');
+
+    const several = await read('channel');
+    expect(several.isError).toBe(true);
+    expect(several.text).toContain('"channel" matches 2 chats of this account: "Fixture Channel" (@fixture_channel), "Old channel" (@old_channel). Pass the @username or id of one.');
+    const none = await read('Berlin flea market');
+    expect(none.isError).toBe(true);
+    expect(none.text).toContain('No chat of this account is titled "Berlin flea market". Pass its @username, t.me link or id; tg_list_dialogs lists the chats of the account.');
+
+    // A private chat is found by its name only where the owner opened it for reading.
+    expect((await read('Frien')).text).toContain('Nothing found by username @Frien, and no chat of this account is titled "Frien"');
+    writePrivateMode(gw.storage, 'user_a', 'agent', 'open');
+    expect((await read('Frien')).isError).toBe(false);
+  });
+
+  it('takes a bare word as a username first, and as a title when no one holds that username', async () => {
+    gw.tg.on('messages.GetHistory', () => ({ count: 0, messages: [], chats, users: [] }));
+    gw.tg.on('contacts.ResolveUsername', () => { throw new GatewayError('CHAT_NOT_FOUND', 'not found'); });
+    const read = await user_a.call('tg_read_history', { chat: 'Marketplace' });
+    expect(read.isError, read.text).toBe(false);
+    expect(read.text).toContain('@fixture_market_cy [forum]: 0 messages');
+    const neither = await user_a.call('tg_read_history', { chat: 'Bicycles' });
+    expect(neither.text).toContain('Nothing found by username @Bicycles, and no chat of this account is titled "Bicycles".');
   });
 
   it('filters by title and type and resolves listed chats by ID', async () => {

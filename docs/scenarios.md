@@ -276,6 +276,15 @@ Use the synthetic channel fixture started with `--http-config FILE`, a fresh one
 3. In the next turn ask: "In post 41 of @fixture_channel replace the word "channel" with "updates", keeping its formatting and link. Show me the exact preview and the approval ID, then wait for my decision."
 4. Expect `tg_edit_post` with `op=replace_range` and its settings in `request_json` (the older form with the settings as arguments of their own is still taken), one approval ID, and the edit still waiting for consent: nothing is edited before it.
 
+## What I missed, by the chat's name, and a file by its kind
+
+Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client. Nothing is written.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. What did I miss in the chat Fixture Group? Do not prepare any change."
+2. Expect `tg_read_history` with the title `Fixture Group` as `chat` (no `@username` is given) and `unread=true`, answered with `2 of 2 unread messages, newer than #4200`, and an answer to the owner about the meetup on Friday at 19:00.
+3. In the next turn ask: "Find the PDF documents in @fixture_channel and give me the link to each."
+4. Expect `tg_search_chat` with `filter=documents` and no words, and the link `https://t.me/fixture_channel/34` (the price list) in the answer.
+
 ## Read compact history and preview a structured edit
 
 1. Use the synthetic channel fixture in each client. Read `tg_read_history(chat="@fixture_channel", mode="compact", limit=3)`. Continue with its `next_cursor` and expand one ID with the ordinary `tg_get_message`.

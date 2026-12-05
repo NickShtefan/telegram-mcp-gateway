@@ -16,7 +16,7 @@ export const accountArg = z
   .optional()
   .describe('Gateway account; omit for your default. tg_status lists them.');
 
-export const chatArg = z.string().describe('Chat: @username, t.me link, invite link, or a numeric chat id printed by other tools.');
+export const chatArg = z.string().describe('Chat: @username, t.me link, invite link, id, or title of a chat of the account.');
 
 export const sinceArg = z.string().optional().describe('Start of the time window: 30d, 12h, 2w, 6mo, 1y (that long ago), 2026-09-01, or ISO date-time (UTC).');
 export const untilArg = z.string().optional().describe('End of the time window, same formats as "since". Default: now.');

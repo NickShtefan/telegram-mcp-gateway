@@ -11,7 +11,7 @@ import bigInt from 'big-integer';
 import { Api } from 'teleproto';
 import { entityFromApi, peerKeyOfPeer, toInputPeer, type EntityInfo } from '../core/entities.js';
 import type { Tg, TgCallOptions } from '../core/tg.js';
-import type { EntitiesRepo } from '../storage/port.js';
+import type { EntitiesRepo, EntityRecord } from '../storage/port.js';
 import { chatTypeOf, type ChatType } from './resolve.js';
 
 const DIALOGS_PAGE_MAX = 100;
@@ -36,6 +36,19 @@ export interface DialogDto {
   archived: boolean;
   /** Position immediately after this dialog, suitable for resuming the list. */
   position: DialogsPosition | null;
+}
+
+/** How far the account has read a chat or a forum topic. */
+export interface ReadMark {
+  /** The newest incoming message the account has read; the unread ones are newer. */
+  readInboxMaxId: number;
+  /** Unread messages, as Telegram counts them. */
+  unread: number;
+}
+
+/** A title as the account's chats are matched by it: case, width forms and runs of spaces do not count. */
+export function titleKey(title: string): string {
+  return title.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim();
 }
 
 export interface DialogsPage {
@@ -136,5 +149,51 @@ export class DialogsService {
     // messages.Dialogs means fewer than a page of results, with no more to read.
     const complete = result.className === 'messages.Dialogs' || raw.length < limit || lastPosition === null;
     return { dialogs, next: complete ? null : lastPosition };
+  }
+
+  /** Every dialog of the account, the main list and then the archive, that `keep` keeps. */
+  async all(accountId: string, keep: (dialog: DialogDto) => boolean, options?: TgCallOptions): Promise<DialogDto[]> {
+    const kept: DialogDto[] = [];
+    for (const folder of [0, 1] as const) {
+      let position: DialogsPosition | null = null;
+      // A position Telegram gives again would read the same page forever; no account has a hundred pages of chats.
+      for (let pages = 0; pages < 100; pages++) {
+        const page: DialogsPage = await this.page(accountId, { folder, limit: DIALOGS_PAGE_MAX, position }, options);
+        kept.push(...page.dialogs.filter(keep));
+        if (page.next === null || (position !== null && page.next.offsetId === position.offsetId && page.next.offsetPeerKey === position.offsetPeerKey)) break;
+        position = page.next;
+      }
+    }
+    return kept;
+  }
+
+  /**
+   * The dialogs of the account titled `title`: those with that very title when there are any, otherwise those whose title contains it.
+   * The caller takes a chat only when one is left.
+   */
+  async byTitle(accountId: string, title: string, keep: (dialog: DialogDto) => boolean, options?: TgCallOptions): Promise<DialogDto[]> {
+    const wanted = titleKey(title);
+    if (wanted === '') return [];
+    const containing = await this.all(accountId, d => keep(d) && titleKey(d.chat.title ?? '').includes(wanted), options);
+    const exact = containing.filter(d => titleKey(d.chat.title ?? '') === wanted);
+    return exact.length > 0 ? exact : containing;
+  }
+
+  /** The read mark of a chat in the account's list, or of one topic of a forum; null when the account has none there. */
+  async readMark(accountId: string, chat: EntityRecord, topicId?: number, options?: TgCallOptions): Promise<ReadMark | null> {
+    if (topicId) {
+      const result = (await this.tg.invoke(accountId, new Api.messages.GetForumTopicsByID({ peer: toInputPeer(chat), topics: [topicId] }), options)) as unknown as {
+        topics?: Array<{ className?: string; id?: number; readInboxMaxId?: number; unreadCount?: number }>;
+      };
+      const topic = (result.topics ?? []).find(t => t.className === 'ForumTopic' && t.id === topicId);
+      return topic && typeof topic.readInboxMaxId === 'number' ? { readInboxMaxId: topic.readInboxMaxId, unread: topic.unreadCount ?? 0 } : null;
+    }
+    const result = (await this.tg.invoke(
+      accountId,
+      new Api.messages.GetPeerDialogs({ peers: [new Api.InputDialogPeer({ peer: toInputPeer(chat) }) as never] }),
+      options,
+    )) as unknown as { dialogs?: Array<{ className?: string; peer?: unknown; readInboxMaxId?: number; unreadCount?: number }> };
+    const dialog = (result.dialogs ?? []).find(d => d.className === 'Dialog' && peerKeyOfPeer(d.peer) === chat.peerKey);
+    return dialog && typeof dialog.readInboxMaxId === 'number' ? { readInboxMaxId: dialog.readInboxMaxId, unread: dialog.unreadCount ?? 0 } : null;
   }
 }
