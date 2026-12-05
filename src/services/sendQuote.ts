@@ -10,6 +10,9 @@ import { GatewayError } from '../core/errors.js';
 import { sanitizeText } from '../policy/envelope.js';
 import { entityFingerprints } from './linkEdit.js';
 import { boundaries, coverageEntities, describeEntity, entityOf, isAutomatic, type Span } from './postEntities.js';
+import { renderRich } from './richMarkdown.js';
+import { plainText, stableJson } from './richMessage.js';
+import { locateRichQuote, readQuotePieces, richQuoteDigest, richQuoteLength, richQuoteText } from './richQuote.js';
 import type { QuoteSpec } from './sendPayload.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
@@ -20,8 +23,12 @@ const QUOTE_STYLES = new Set(['bold', 'italic', 'underline', 'strike', 'spoiler'
 /** The text of a message and its ranges, as Telegram returns them. A caption is the text of a message with a file. */
 export interface QuoteSource { message?: string | null; entities?: Api.TypeMessageEntity[] | null; richMessage?: unknown }
 
+/** Whether the source is a native rich message, whose texts are quoted in a form of their own (richQuote.ts). */
+const isRich = (source: QuoteSource): boolean => source.richMessage !== undefined && source.richMessage !== null;
+
 /** What the source says and how, as one digest: any edit of the message gives another one. The order of its ranges does not count. */
 export function sourceDigest(source: QuoteSource): string {
+  if (isRich(source)) return richQuoteDigest(source.richMessage);
   return createHash('sha256').update(JSON.stringify({ text: source.message ?? '', entities: [...entityFingerprints(source.entities ?? [])].sort() })).digest('hex');
 }
 
@@ -64,13 +71,16 @@ export function nested(spans: Span[]): boolean {
 
 /**
  * The quote a request asks for, located in the source. `id` is the message, `wanted` the words as the request wrote them and
- * `occurrence` which of several equal places is meant (from 1). `from` and `total` say where the quote stands, in characters
- * as a reader counts them.
+ * `occurrence` which of several equal places is meant (from 1); `at` instead takes the words at that offset, as approved, for its notes
+ * alone: words that stand there no longer are refused, though not told why. `from` and `total` say where the quote stands, in characters as a reader counts them.
  */
-export function locateQuote(source: QuoteSource, id: number, wanted: string, occurrence: number | undefined): { quote: QuoteSpec; notes: string[]; from: number; total: number } {
+export function locateQuote(source: QuoteSource, id: number, wanted: string, occurrence: number | undefined, at?: number): { quote: QuoteSpec; notes: string[]; from: number; total: number } {
+  if (isRich(source)) {
+    const located = locateRichQuote(source.richMessage, id, wanted, occurrence, at);
+    const { text, offset, pieces, source_sha256 } = located.quote;
+    return { ...located, quote: { text, offset, entities: [], source_sha256, rich: pieces } };
+  }
   const text = source.message ?? '';
-  // The words of a rich message are quoted in a form of their own, which this build does not send.
-  if (source.richMessage !== undefined && source.richMessage !== null) invalid(`Message ${id} is a native rich message: this build cannot quote from one. Omit "quote".`);
   if (text === '') invalid(`Message ${id} has no text to quote. Omit "quote".`);
   const trimmed = wanted.trim();
   const view = shown(text);
@@ -93,7 +103,7 @@ export function locateQuote(source: QuoteSource, id: number, wanted: string, occ
     invalid(`The quote is not a part of the text of message ${id}.${near} Quote the words exactly as tg_get_message shows them.`);
   }
   // An emoji or a letter with its marks is one character to a reader: a place inside one is no place for a quote.
-  const found = candidates.filter(place => whole.has(place.offset) && whole.has(place.end));
+  const found = candidates.filter(place => whole.has(place.offset) && whole.has(place.end) && (at === undefined || place.offset === at));
   if (found.length === 0) invalid(`The quote splits a character of message ${id}, such as an emoji made of several parts. Quote whole characters.`);
   if (occurrence === undefined && found.length > 1) {
     invalid(`The quote stands ${found.length} times in message ${id}. Add "quote_occurrence" (1 to ${found.length}) to pick one, or quote more words.`);
@@ -125,7 +135,7 @@ export function locateQuote(source: QuoteSource, id: number, wanted: string, occ
 
 /** Why a quote is too long for the account, or null. `limit` is the longest quote in characters, from Telegram's configuration. */
 export function quoteTooLong(quote: QuoteSpec, limit: number): string | null {
-  const length = [...quote.text].length;
+  const length = quote.rich ? richQuoteLength(quote.rich) : [...quote.text].length;
   return length > limit ? `The quote is ${length} characters; this account quotes up to ${limit} (Telegram configuration, quote_length_max).` : null;
 }
 
@@ -140,10 +150,41 @@ export function quoteHint(telegramCode: string | undefined): string | undefined 
  */
 export function quoteDifferences(quote: QuoteSpec | undefined, reply: Api.MessageReplyHeader | undefined, approved: Api.TypeMessageEntity[]): string[] {
   if (!quote) return reply?.quote === true ? ['quote'] : [];
+  if (quote.rich) {
+    // A quote of a rich message is compared by its pieces: their words, then the formatting of each.
+    const read = readQuotePieces(reply?.quoteRich);
+    if (reply?.quote !== true || read.map(plainText).join('\n') !== quote.rich.map(plainText).join('\n')) return ['quote'];
+    return [...((reply.quoteOffset ?? 0) !== quote.offset ? ['quote_offset'] : []), ...(stableJson(read) !== stableJson(quote.rich) ? ['quote_formatting'] : [])];
+  }
   if (reply?.quote !== true || reply.quoteText !== quote.text) return ['quote'];
   const diff: string[] = [];
   if ((reply.quoteOffset ?? 0) !== quote.offset) diff.push('quote_offset');
   const shape = (entities: Api.TypeMessageEntity[]): string => JSON.stringify([...entityFingerprints(coverageEntities(entities))].sort());
   if (shape(reply.quoteEntities ?? []) !== shape(approved)) diff.push('quote_formatting');
   return diff;
+}
+
+/** Where an approved quote stands in the answered message, in characters as a reader counts them: from which one, of how many. */
+export function quotePlace(source: QuoteSource, id: number, quote: QuoteSpec): { from: number; total: number } {
+  const text = quote.rich ? richQuoteText(source.richMessage, id) : source.message ?? '';
+  return { from: [...text.slice(0, quote.offset)].length + 1, total: [...text].length };
+}
+
+/**
+ * How a preview shows a quote: what it says of the formatting, and the words. `html` draws a text with its ranges as HTML tags.
+ * The pieces of a quote of a rich message are shown in its Markdown, an empty line between them.
+ */
+export function quoteShown(quote: QuoteSpec, html: (text: { text: string; entities: Span[] }) => string): { described: string; body: string } {
+  if (quote.rich) {
+    const many = quote.rich.length > 1;
+    return { described: `${many ? `${quote.rich.length} texts` : 'one text'} of the rich message in its Markdown${many ? ', an empty line between texts' : ''}`,
+      body: renderRich({ blocks: quote.rich.map(text => ({ t: 'paragraph' as const, text })) }, true) };
+  }
+  // Ranges another client wrote may cross: tags would then show other words than the quoted ones.
+  const tagged = nested(quote.entities);
+  return {
+    described: quote.entities.length === 0 ? 'no formatting' : tagged ? `${quote.entities.length} formatted ranges shown as HTML tags`
+      : `${quote.entities.length} formatted ranges that cross each other, so the words are shown as written, without tags`,
+    body: tagged ? html({ text: quote.text, entities: quote.entities }) : quote.text,
+  };
 }

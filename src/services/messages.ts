@@ -410,7 +410,9 @@ export function normalizeMessage(raw: unknown, index: EntityIndex, chatKeyFallba
 /** The first words a rich message shows: its first heading, paragraph or title, searched in order through quotes, lists and the like. */
 function richTitle(blocks: Block[]): string {
   for (const block of blocks) {
-    const own = block.t === 'heading' || block.t === 'paragraph' || block.t === 'footer' || block.t === 'pullquote' || block.t === 'other' ? block.text
+    // The author line and the title of related articles are no title of the message.
+    const byline = block.t === 'other' && (block.what === 'authordate' || block.what === 'relatedarticles');
+    const own = block.t === 'heading' || block.t === 'paragraph' || block.t === 'footer' || block.t === 'pullquote' || (block.t === 'other' && !byline) ? block.text
       : block.t === 'details' ? block.title : null;
     const words = own ? plainText(own).trim() : '';
     if (words) return words;

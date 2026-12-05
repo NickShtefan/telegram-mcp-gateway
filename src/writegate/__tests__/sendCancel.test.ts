@@ -789,6 +789,10 @@ describe('the preview of a cancellation', () => {
     expect(full.facts).toBe('2026-12-02 14:00 UTC, photo, signed "Ann", a forward, first sent by a sender shown as "Somebody", part of an album, answers message 7 with a quote of it, silent, caption above, '
       + 'buttons "Open" to "https://example.org" (url), caption of 7 characters, no formatting');
     expect(full.facts).not.toMatch(/buttons of the source|origin line/);
+    // A reply that quotes a rich message carries its quote as pieces of rich text, without words of its own.
+    const richQuote = seen({ replyTo: new Api.MessageReplyHeader({ replyToMsgId: 7, quote: true, quoteRich: [new Api.TextPlain({ text: 'words' })], quoteOffset: 3 }) }, 'Reply');
+    expect(richQuote.facts).toContain('answers message 7 with a quote of it');
+    expect(seen({ replyTo: new Api.MessageReplyHeader({ replyToMsgId: 7 }) }, 'Reply').facts).not.toContain('quote');
     // Formatting that crosses itself is told as such, with where its links lead.
     const crossing = seen({ entities: [new Api.MessageEntityBold({ offset: 0, length: 5 }), new Api.MessageEntityTextUrl({ offset: 3, length: 5, url: 'https://example.org/x' })] }, 'Some words here');
     expect(crossing).toMatchObject({ text: 'Some words here', facts: expect.stringContaining('2 formatted ranges that cannot be shown as tags, with hidden links "e wor" to "https://example.org/x"') });

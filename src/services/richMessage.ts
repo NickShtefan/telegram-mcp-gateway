@@ -541,6 +541,11 @@ function wirePiece(piece: Inline, users: InputUserOf): Api.TypeRichText {
   }
 }
 
+/** A piece of a quote as Telegram takes it. A quote keeps no mention of a user, so it names none. */
+export function quoteRichText(text: Inline[]): Api.TypeRichText {
+  return wireText(text, id => invalid(`A quote names no user, not ${id}.`));
+}
+
 /** Largest number written in Roman numerals: beyond it they would need signs that have no letter. */
 export const MAX_ROMAN = 3999;
 
@@ -952,6 +957,9 @@ function readBlock(raw: unknown, depth: number, voices: Voices): Block {
     case 'PageBlockButtonRow': return { t: 'buttons', labels: (node.buttons as Raw[] ?? []).map(button => readText(button.text)) };
     case 'PageBlockTitle': case 'PageBlockSubtitle': case 'PageBlockHeader': case 'PageBlockSubheader': case 'PageBlockKicker': case 'PageBlockThinking':
       return { t: 'other', what: cls.replace(/^PageBlock/, '').toLowerCase(), text: readText(node.text), blocks: [] };
+    // The author of a post and the title of its related articles are shown by their words.
+    case 'PageBlockAuthorDate': return { t: 'other', what: 'authordate', text: readText(node.author), blocks: [] };
+    case 'PageBlockRelatedArticles': return { t: 'other', what: 'relatedarticles', text: readText(node.title), blocks: [] };
     case 'PageBlockCover': return { t: 'other', what: 'cover', text: [], blocks: [readBlock(node.cover, depth + 1, voices)] };
     default: return { t: 'other', what: cls.replace(/^PageBlock/, '').toLowerCase() || 'unknown', text: [], blocks: [] };
   }

@@ -65,6 +65,7 @@ function header(reply: any): Api.TypeMessageReplyHeader | undefined {
   return new Api.MessageReplyHeader({ replyToMsgId: reply.replyToMsgId, replyToTopId: reply.topMsgId,
     ...(reply.replyToPeerId ? { replyToPeerId: peerOf(chatOf(reply.replyToPeerId)) } : {}),
     ...(reply.quoteText !== undefined ? { quote: true, quoteText: reply.quoteText, quoteOffset: reply.quoteOffset } : {}),
+    ...(reply.quoteRich !== undefined ? { quote: true, quoteRich: reply.quoteRich, quoteOffset: reply.quoteOffset } : {}),
     ...(reply.pollOption ? { pollOption: reply.pollOption } : {}), ...(reply.todoItemId !== undefined ? { todoItemId: reply.todoItemId } : {}) });
 }
 
@@ -429,6 +430,20 @@ describe('a reply to a message of another chat', () => {
     expect(reply.text).toContain(`reply to message 80 of @other_group (supergroup, ID ${key(OTHER)}) with a quote of it`);
     expect((await confirm(reply)).structured).toMatchObject({ state: 'verified' });
     expect(sent().replyTo).toMatchObject({ replyToMsgId: 80, quoteText: 'words over', quoteOffset: 4 });
+  });
+
+  it('quotes a long rich message over there, read whole in that chat', async () => {
+    const blocks = (...texts: string[]) => texts.map(text => new Api.PageBlockParagraph({ text: new Api.TextPlain({ text }) }));
+    store(OTHER, 82, { message: '', richMessage: new Api.RichMessage({ blocks: blocks('Start.'), photos: [], documents: [], part: true }) });
+    const whole = new Api.Message({ id: 82, peerId: peerOf(OTHER), date: 1, message: '', richMessage: new Api.RichMessage({ blocks: blocks('Start.', 'The words at the end.'), photos: [], documents: [] }) } as never);
+    gw.tg.on('messages.GetRichMessage', (req: { peer: { channelId?: unknown }; id: number }) => (chatOf(req.peer) === OTHER && req.id === 82
+      ? { messages: [whole], chats: [group(OTHER)], users: [] } : { messages: [], chats: [], users: [] }));
+    const reply = await prepare('Yes.', { reply_to: { chat: '@other_group', id: 82 }, quote: 'words at the end' }, '@fixture_group');
+    expect(reply.isError, reply.text).toBe(false);
+    expect((await confirm(reply)).structured).toMatchObject({ state: 'verified', differences: [] });
+    expect(sent().replyTo).toMatchObject({ replyToMsgId: 82, quoteOffset: 'Start.\nThe '.length });
+    expect(chatOf(sent().replyTo.replyToPeerId)).toBe(OTHER);
+    expect(gw.tg.callsOf('messages.GetRichMessage').map(call => chatOf((call.request as { peer: { channelId?: unknown } }).peer))).toEqual([OTHER, OTHER]);
   });
 
   it('needs the right to read that chat, at preparation and at confirmation', async () => {

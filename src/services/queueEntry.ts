@@ -93,14 +93,14 @@ export function queueEntry(message: QueueMessage, differs: string[] = []): Queue
   const what = word ? 'caption' : 'text';
   const repeats = typeof message.scheduleRepeatPeriod === 'number' && message.scheduleRepeatPeriod > 0 ? message.scheduleRepeatPeriod : null;
   const from = message.post === true ? null : message.out === true && !message.fromId ? null : peerName(message.fromId);
-  const header = message.replyTo as { replyToMsgId?: number | null; quoteText?: string | null } | null | undefined;
+  const header = message.replyTo as { replyToMsgId?: number | null; quoteText?: string | null; quoteRich?: unknown[] | null } | null | undefined;
   const stated = [
     ...(repeats ? [`repeats every ${duration(repeats)} (${repeats} seconds), so cancelling it ends the whole series`] : []),
     word ?? 'text', ...facts,
     ...(from && !from.startsWith('user') ? [`sent in the name of ${from}`] : []), ...(message.postAuthor ? [`signed ${quote(message.postAuthor)}`] : []),
     ...(message.fwdFrom ? [`a forward, first sent by ${firstSender(message.fwdFrom)}`] : []),
     ...(message.groupedId ? ['part of an album'] : []),
-    ...(typeof header?.replyToMsgId === 'number' ? [`answers message ${header.replyToMsgId}${header.quoteText ? ' with a quote of it' : ''}`] : []),
+    ...(typeof header?.replyToMsgId === 'number' ? [`answers message ${header.replyToMsgId}${header.quoteText || header.quoteRich?.length ? ' with a quote of it' : ''}`] : []),
     ...(message.silent === true ? ['silent'] : []), ...(message.invertMedia === true ? [word ? 'caption above' : 'link card above the text'] : []),
     ...(buttons.length ? [`buttons ${buttons.join(', ')}`] : []),
     ...(differs.length ? [`not as it was approved: ${differs.join(', ')}`] : []),

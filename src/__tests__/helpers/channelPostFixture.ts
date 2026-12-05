@@ -11,7 +11,8 @@ import { GatewayError } from '../../core/errors.js';
 import { storedSpecial } from './specialMedia.js';
 import { forwardedMessage } from './forwarded.js';
 import { cardUrls, httpUrl } from '../../services/webPreview.js';
-import { keptMapSize } from '../../services/richMessage.js';
+import { keptMapSize, plainText } from '../../services/richMessage.js';
+import { readQuotePieces, richQuoteText } from '../../services/richQuote.js';
 
 const gw = makeTestGateway();
 /** The channel takes direct messages, which the account manages: they live in the supergroup 710, one thread per reader. */
@@ -43,6 +44,16 @@ const posts = new Map([[42, rawMessage(500, 42, { post: true, message: 'Original
   ]})]]);
 const queue = rawMessage(500,32,{post:true,out:true,message:'Original fixture queue',date:Math.floor(Date.now()/1000)+7200});
 posts.set(32,rawMessage(500,32,{post:true,message:'Published ID counterpart'}));
+/** A long rich post: the chat returns its start, the heading and a paragraph; messages.getRichMessage returns it whole, with a list after them. */
+const RICH_POST = 39;
+const releaseNotes = (whole: boolean) => new Api.RichMessage({ photos: [], documents: [], part: whole ? undefined : true, blocks: [
+  new Api.PageBlockHeading1({ text: new Api.TextPlain({ text: 'Release notes' }) }),
+  new Api.PageBlockParagraph({ text: new Api.TextConcat({ texts: [new Api.TextPlain({ text: 'Faster ' }), new Api.TextBold({ text: new Api.TextPlain({ text: 'sync' }) }), new Api.TextPlain({ text: ' and dark theme.' })] }) }),
+  ...(whole ? [new Api.PageBlockList({ items: ['Search in chats', 'Smaller downloads'].map(text => new Api.PageListItemText({ text: new Api.TextPlain({ text }) })) })] : []),
+] });
+posts.set(RICH_POST, rawMessage(500, RICH_POST, { post: true, message: '', richMessage: releaseNotes(false) }));
+gw.tg.on('messages.GetRichMessage', req => ({ chats: [channel], users: [],
+  messages: req.id === RICH_POST && String(req.peer?.channelId) === '500' ? [rawMessage(500, RICH_POST, { post: true, message: '', richMessage: releaseNotes(true) })] : [] }));
 const poll = new Api.Poll({id:bigInt(333),creator:true,hash:bigInt.zero,
   question:new Api.TextWithEntities({text:'Fixture poll',entities:[]}),
   answers:['A','B'].map((text,index)=>new Api.PollAnswer({text:new Api.TextWithEntities({text,entities:[]}),option:Buffer.from([index])}))});
@@ -129,8 +140,17 @@ function storedBlocks<T>(node: T): T {
  * The reply header Telegram stores for a request. A quote comes back only when the answered post holds the quoted words at the place
  * the request names: Telegram refuses any other quote.
  */
-function replyHeader(replyTo: { replyToMsgId: number; topMsgId?: number; quoteText?: string; quoteOffset?: number; quoteEntities?: unknown } | undefined): { replyTo?: Record<string, unknown> } {
+function replyHeader(replyTo: { replyToMsgId: number; topMsgId?: number; quoteText?: string; quoteOffset?: number; quoteEntities?: unknown; quoteRich?: unknown[] } | undefined, chat: string): { replyTo?: Record<string, unknown> } {
   if (!replyTo) return {};
+  // A quote of a rich message is found in its texts joined by line breaks, whole as Telegram holds it, at the place the request names.
+  if (replyTo.quoteRich !== undefined) {
+    const texts = chat === '500' && replyTo.replyToMsgId === RICH_POST ? richQuoteText(releaseNotes(true), RICH_POST) : '';
+    const words = readQuotePieces(replyTo.quoteRich).map(plainText).join('\n');
+    const at = replyTo.quoteOffset ?? 0;
+    if (replyTo.quoteText !== undefined || !words || texts.slice(at, at + words.length) !== words) throw new GatewayError('TELEGRAM_ERROR', 'Telegram answered QUOTE_TEXT_INVALID.', { telegramCode: 'QUOTE_TEXT_INVALID' });
+    return { replyTo: { className: 'MessageReplyHeader', replyToMsgId: replyTo.replyToMsgId, ...(replyTo.topMsgId ? { replyToTopId: replyTo.topMsgId } : {}), quote: true, quoteRich: replyTo.quoteRich,
+      quoteOffset: replyTo.quoteOffset } };
+  }
   if (replyTo.quoteText === undefined) return { replyTo: { className: 'MessageReplyHeader', replyToMsgId: replyTo.replyToMsgId, ...(replyTo.topMsgId ? { replyToTopId: replyTo.topMsgId } : {}) } };
   const answered = String((posts.get(replyTo.replyToMsgId) as { message?: string } | undefined)?.message ?? '');
   const at = replyTo.quoteOffset ?? 0;
@@ -167,7 +187,7 @@ gw.tg.on('messages.SendMessage', req => {
   // In the group the author is the account, or the channel the request names.
   if (String(req.peer?.channelId) === '700') {
     const id = 599 + groupPosts.size;
-    const stored = rawMessage(700, id, { out: true, message: req.message, entities: req.entities, silent: req.silent, ...replyHeader(req.replyTo),
+    const stored = rawMessage(700, id, { out: true, message: req.message, entities: req.entities, silent: req.silent, ...replyHeader(req.replyTo, String(req.peer?.channelId)),
       fromId: req.sendAs ? new Api.PeerChannel({ channelId: bigInt(req.sendAs.channelId) }) : new Api.PeerUser({ userId: bigInt(1001) }) });
     groupPosts.set(id, stored);
     return { className: 'Updates', updates: [{ className: 'UpdateMessageID', id, randomId: req.randomId }, { className: 'UpdateNewChannelMessage', message: stored }] };
@@ -180,7 +200,7 @@ gw.tg.on('messages.SendMessage', req => {
     photos: kept(req.richMessage.photos).flatMap(media => (media?.photo ? [media.photo as Api.Photo] : [])),
     documents: kept(req.richMessage.documents).flatMap(media => (media?.document ? [media.document as Api.Document] : [])) }) } : {};
   const stored = rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities, silent: req.silent, ...rich,
-    ...replyHeader(req.replyTo),
+    ...replyHeader(req.replyTo, String(req.peer?.channelId)),
     ...(req.scheduleDate ? { date: req.scheduleDate } : {}) });
   if (req.scheduleDate) {
     scheduled.set(id, stored);
@@ -230,7 +250,7 @@ gw.tg.on('messages.SendMedia', req => {
   // A checklist, a poll and the other special kinds sent to the group stand there, written by the account.
   if (String(req.peer?.channelId) === '700') {
     const id = 599 + groupPosts.size;
-    const stored = rawMessage(700, id, { out: true, message: req.message, silent: req.silent, ...replyHeader(req.replyTo), fromId: new Api.PeerUser({ userId: bigInt(1001) }),
+    const stored = rawMessage(700, id, { out: true, message: req.message, silent: req.silent, ...replyHeader(req.replyTo, String(req.peer?.channelId)), fromId: new Api.PeerUser({ userId: bigInt(1001) }),
       media: storedSpecial(req.media, Math.floor(Date.now() / 1000)) });
     groupPosts.set(id, stored);
     return { className: 'Updates', updates: [{ className: 'UpdateMessageID', id, randomId: req.randomId }, { className: 'UpdateNewChannelMessage', message: stored }] };
@@ -256,7 +276,7 @@ gw.tg.on('messages.SendMedia', req => {
     (media.results as { solutionMedia?: Api.TypeMessageMedia }).solutionMedia = shownFile(req.media.solutionMedia);
     media.poll.answers.forEach((answer, index) => { (answer as { media?: Api.TypeMessageMedia }).media = shownFile(req.media.poll.answers[index].media); });
   }
-  posts.set(id, rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities ?? [], silent: req.silent, media, invertMedia: req.invertMedia, ...replyHeader(req.replyTo) }));
+  posts.set(id, rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities ?? [], silent: req.silent, media, invertMedia: req.invertMedia, ...replyHeader(req.replyTo, String(req.peer?.channelId)) }));
   return { className: 'UpdateShortSentMessage', id };
 });
 /** The checklist of a message of the group, which Telegram changes in place when items are marked or added. */
