@@ -375,6 +375,7 @@ async function readDirect(ctx: ToolContext, args: { chat: string; direct: string
       title: `${where}${price}, ${reader ? `the thread of ${chatLabel(reader)}` : 'your conversation with the channel'}: ${page.messages.length} messages${describeWindow(window)}`,
       mode,
       envelope: createEnvelope(),
+      now: Math.floor(ctx.now() / 1000),
       // Direct messages have no public links, and are read only here: whole, as no other tool reads them.
       linkFor: () => null,
       maxTextChars: DIRECT_TEXT_CHARS,
@@ -508,6 +509,7 @@ const tgReadHistory = defineTool({
         title: `${chatHeader(chat)}${topicId ? `, topic ${topicId}` : ''}: ${page.messages.length}${unreadCount !== null && page.nextOffsetId !== null ? ` of ${unreadCount} unread` : minId !== undefined ? ' unread' : ''} messages${describeWindow(window)}${minId !== undefined ? `, newer than #${minId}` : ''}`,
         mode,
         envelope: createEnvelope(),
+        now: Math.floor(ctx.now() / 1000),
         linkFor: linkBuilder(chat, topicId),
         showAuthor: authorShown(chat),
         richWhole: () => true,
@@ -579,6 +581,7 @@ const tgSearchChat = defineTool({
         mode: 'brief',
         briefChars: 320,
         envelope: createEnvelope(),
+        now: Math.floor(ctx.now() / 1000),
         linkFor: linkBuilder(chat, topicId),
         showAuthor: authorShown(chat),
         nextCursor: page.nextOffsetId !== null ? encodeCursor('chatsearch', { c: chat.peerKey, o: page.nextOffsetId, q: query, ...(topicId ? { t: topicId } : {}), ...(from ? { f: from.peerKey } : {}), ...(args.filter ? { l: args.filter } : {}), ...(hinted ? { h: 1 } : {}) }) : null,
@@ -679,6 +682,7 @@ const tgSearchMessages = defineTool({
         mode: 'brief',
         briefChars: 320,
         envelope: createEnvelope(),
+        now: Math.floor(ctx.now() / 1000),
         chatLabel: m => {
           const chat = chatOf(m);
           return chat ? chatLabel(chat) : `id ${m.chatKey}`;
@@ -754,6 +758,7 @@ const tgGetMessage = defineTool({
             mode: args.response_format === 'compact' ? 'compact' : 'full',
             maxTextChars: 4096,
             envelope: createEnvelope(),
+            now: Math.floor(ctx.now() / 1000),
             linkFor: linkBuilder(chat),
             showAuthor: authorShown(chat),
             paged: false,
@@ -796,6 +801,7 @@ const tgGetMessage = defineTool({
         mode: 'full',
         maxTextChars: 4096,
         envelope: createEnvelope(),
+        now: Math.floor(ctx.now() / 1000),
         richWhole: m => m.id === where.messageId,
         // The hint above says how reading the target whole went.
         richElsewhere: m => m.id !== where.messageId,
@@ -886,6 +892,7 @@ const tgGetComments = defineTool({
         mode: 'full',
         maxTextChars: 700,
         envelope: createEnvelope(),
+        now: Math.floor(ctx.now() / 1000),
         linkFor: m => messageLink({ username: post.chat.username, peerKey: post.chat.peerKey, messageId: post.postId, commentId: m.id }),
         ...(postMessage ? { lead: { message: postMessage, label: 'The post:', then: 'Comments:', options: {
           maxTextChars: 1500,

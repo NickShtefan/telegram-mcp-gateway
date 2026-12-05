@@ -106,6 +106,8 @@ describe('normalizeMessages', () => {
     expect(forward({ fromId: { className: 'PeerUser', userId: 42n } })).toEqual({ name: 'Ivan Petrov', peerKey: '42', username: 'seller', postId: null, link: null });
     expect(forward({ fromId: { className: 'PeerChannel', channelId: 500n } })!.link).toBeNull();
     expect(forward({ fromName: 'Hidden Sender' })).toEqual({ name: 'Hidden Sender', peerKey: null, username: null, postId: null, link: null });
+    // A signature alone names no source.
+    expect(forward({ postAuthor: 'John Smith' })).toEqual({ name: null, peerKey: null, username: null, postId: null, link: null });
     // The signature of a post names its author, not the chat: a chat missing from the response is named by its ID alone.
     expect(forward({ fromId: { className: 'PeerChannel', channelId: 555n }, channelPost: 9, postAuthor: 'John Smith' })).toEqual({
       name: null, peerKey: '-1000000000555', username: null, postId: 9, link: 'https://t.me/c/555/9',
@@ -121,9 +123,9 @@ describe('normalizeMessages', () => {
     // Words Telegram attached by itself, as to a reply to a message of another chat, are no quote the author chose.
     expect(reply({ quote: false, quoteText: 'Big news today', quoteRich: null }).quote).toEqual({ text: 'Big news today', manual: false });
     expect('quote' in reply({ quoteText: null, quoteRich: null })).toBe(false);
-    // A reply about an answer of a poll or an item of a checklist.
-    expect(reply({ pollOption: Buffer.from([1]) }).replyToPart).toBe('an answer of its poll');
-    expect(reply({ todoItemId: 3 }).replyToPart).toBe('the item with ID 3 of its checklist');
+    // A reply about an answer of a poll, by its bytes as the answers of the poll carry them, or an item of a checklist, by its ID.
+    expect(reply({ pollOption: Buffer.from([1]) }).replyToPart).toEqual({ answer: '01' });
+    expect(reply({ todoItemId: 3 }).replyToPart).toEqual({ item: 3 });
     expect('replyToPart' in reply({ pollOption: null, todoItemId: null })).toBe(false);
   });
 
@@ -261,7 +263,8 @@ describe('normalizeMedia', () => {
     }));
     expect(read).toEqual({ kind: 'poll', downloadable: false, poll: {
       question: 'Which day?',
-      answers: [{ text: 'Mon', voters: 5, chosen: false, correct: false }, { text: 'Tue', voters: 7, chosen: true, correct: true }, { text: 'Wed', voters: 0, chosen: false, correct: false }],
+      answers: [{ text: 'Mon', voters: 5, chosen: false, correct: false, option: '00' }, { text: 'Tue', voters: 7, chosen: true, correct: true, option: '01' },
+        { text: 'Wed', voters: 0, chosen: false, correct: false, option: '02' }],
       quiz: true, multiple: false, publicVoters: false, closed: true, closeDate: null, openAnswers: false, hiddenUntilClose: false, revoteDisabled: false,
       voters: 12, results: true, ownVoteKnown: true, solution: 'Tuesday it is', attachments: [],
     } });
@@ -271,7 +274,7 @@ describe('normalizeMedia', () => {
     const read = normalizeMedia({ ...poll({ multipleChoice: true, publicVoters: true, openAnswers: true, revotingDisabled: true, hideResultsUntilClose: true, closeDate: 1_790_086_400,
       answers: [{ text: { text: 'Mon' }, option: Buffer.from([0]) }, { text: { text: 'Tue' }, option: Buffer.from([1]), media: { className: 'MessageMediaGeo' } }] },
     { totalVoters: 3, solutionMedia: { className: 'MessageMediaDocument' } }), attachedMedia: { className: 'MessageMediaPhoto' } })!.poll!;
-    expect(read.answers).toEqual([{ text: 'Mon', voters: null, chosen: false, correct: false }, { text: 'Tue', voters: null, chosen: false, correct: false }]);
+    expect(read.answers).toEqual([{ text: 'Mon', voters: null, chosen: false, correct: false, option: '00' }, { text: 'Tue', voters: null, chosen: false, correct: false, option: '01' }]);
     expect(read).toMatchObject({ multiple: true, publicVoters: true, openAnswers: true, revoteDisabled: true, hiddenUntilClose: true, closeDate: 1_790_086_400, voters: 3, results: false, solution: null });
     expect(read.attachments).toEqual(['a photo on the poll', 'a file on its explanation', 'a location on answer 2']);
     // A closed poll closes no more.

@@ -64,7 +64,14 @@ export interface MediaDto {
  * One answer of a poll. `voters` is known only when Telegram returned the votes of each answer; `chosen` (this account voted for it)
  * and `correct` (the key of a quiz) may be known without them.
  */
-export interface PollAnswerDto { text: string; voters: number | null; chosen: boolean; correct: boolean }
+export interface PollAnswerDto {
+  text: string;
+  voters: number | null;
+  chosen: boolean;
+  correct: boolean;
+  /** The bytes Telegram names the answer by, in hex: a reply about an answer names it so. */
+  option: string;
+}
 export interface PollDto {
   question: string;
   /** In the order Telegram shows them; their places from 1 name them. */
@@ -178,8 +185,11 @@ export interface MessageDto {
    * itself, as it does for a reply to a message of another chat.
    */
   quote?: { text: string; manual: boolean };
-  /** The part of the message replied to that the reply is about: an answer of its poll or an item of its checklist. */
-  replyToPart?: string;
+  /**
+   * The part of the message replied to that the reply is about: an answer of its poll, by the bytes of the answer (`option` of
+   * PollAnswerDto), or an item of its checklist, by the ID of the item. Neither is a place: only the message replied to turns it into one.
+   */
+  replyToPart?: { answer: string } | { item: number };
   /** Forum topic. */
   topicId: number | null;
   forwardedFrom: ForwardDto | null;
@@ -387,6 +397,7 @@ function normalizePoll(m: RawMedia): PollDto {
       voters: counted ? (typeof result?.voters === 'number' ? result.voters : 0) : null,
       chosen: result?.chosen === true,
       correct: result?.correct === true,
+      option: optionKey(answer?.option),
     };
   });
   const attachments = [...(m.attachedMedia ? [`${attachmentWord(m.attachedMedia)} on the poll`] : []),
@@ -573,17 +584,17 @@ export function normalizeMessage(raw: unknown, index: EntityIndex, chatKeyFallba
   const quoted = m.replyTo?.quoteText || (Array.isArray(m.replyTo?.quoteRich)
     ? m.replyTo.quoteRich.map(piece => plainText(canonicalText(readText(piece)))).filter(Boolean).join('\n') : '');
   const quote = quoted ? { text: quoted, manual: m.replyTo?.quote === true } : null;
-  // The answer of a poll is named by bytes only its poll can turn into a place; the item of a checklist by its ID.
-  const replyToPart = m.replyTo?.pollOption ? 'an answer of its poll'
-    : typeof m.replyTo?.todoItemId === 'number' ? `the item with ID ${m.replyTo.todoItemId} of its checklist` : null;
+  // The answer of a poll is named by bytes only its poll can turn into a place; the item of a checklist by its ID, which is no place either.
+  const replyToPart = m.replyTo?.pollOption ? { answer: optionKey(m.replyTo.pollOption) }
+    : typeof m.replyTo?.todoItemId === 'number' ? { item: m.replyTo.todoItemId } : null;
 
   let forwardedFrom: ForwardDto | null = null;
   if (m.fwdFrom) {
     const from = m.fwdFrom.fromId ? authorFromPeer(m.fwdFrom.fromId, index) : null;
     const postId = m.fwdFrom.channelPost ?? null;
     forwardedFrom = {
-      // The signature of a post names its author, not the chat: it stands for a name only where Telegram names no chat.
-      name: from ? from.name : m.fwdFrom.fromName ?? m.fwdFrom.postAuthor ?? null,
+      // The signature of a post names its author, not the chat or the sender: it is never taken for a name.
+      name: from ? from.name : m.fwdFrom.fromName ?? null,
       peerKey: from?.peerKey ?? null,
       username: from?.username ?? null,
       postId,

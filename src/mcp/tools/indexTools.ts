@@ -206,6 +206,7 @@ const tgLocalSearch = defineTool({
           mode: args.mode ?? 'brief',
           maxTextChars: 700,
           envelope: createEnvelope(),
+          now: Math.floor(ctx.now() / 1000),
           linkFor: m => {
             const chat = chatFor(m);
             return chat ? messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: m.id, topicId: m.topicId ?? undefined }) : null;
