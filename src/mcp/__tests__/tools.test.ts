@@ -414,6 +414,13 @@ describe('case 2: channel summary', () => {
     // The whole of what is left: Telegram's count is not said on the last page.
     const all = await user_a.call('tg_read_history', { chat: '@fixture_channel', unread: true });
     expect(all.text).toContain('@fixture_channel [channel]: 2 unread messages, newer than #27');
+    // Telegram counts as unread only what the account sent itself, or what is gone: nothing is left to read.
+    gw.tg.on('messages.GetHistory', () => ({ count: 2, messages: newer.slice(0, 2), chats: [channel()], users: [] }));
+    const own = await user_a.call('tg_read_history', { chat: '@fixture_channel', unread: true });
+    expect(own.text).toBe('@fixture_channel [channel]: no unread messages, read up to #27.');
+    gw.tg.on('messages.GetHistory', () => ({ count: 0, messages: [], chats: [channel()], users: [] }));
+    const gone = await user_a.call('tg_read_history', { chat: '@fixture_channel', unread: true, limit: 1, cursor });
+    expect(gone.text).toBe('@fixture_channel [channel]: no more unread messages, read up to #27.');
   });
 
   it('refuses unread in a chat the account is not in, and in a thread that is not a forum topic', async () => {

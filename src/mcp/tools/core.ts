@@ -483,6 +483,15 @@ const tgReadHistory = defineTool({
         next = more.nextOffsetId;
       }
       page = { ...page, messages: shown, nextOffsetId: next };
+      // Telegram may count a message unread that is no longer there, or that the account sent itself: nothing is left to read.
+      if (shown.length === 0 && next === null) {
+        return {
+          accountId,
+          peerKey: chat.peerKey,
+          count: 0,
+          text: `${chatHeader(chat)}${topicId ? `, topic ${topicId}` : ''}: no ${args.cursor ? 'more ' : ''}unread messages${describeWindow(window)}, read up to #${minId}.`,
+        };
+      }
     }
     const hints: string[] = [];
     // Paging on through a large chat: one export reads it at a fraction of the context. Said on the second page, not on every one.
