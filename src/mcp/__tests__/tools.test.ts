@@ -5,6 +5,7 @@ import { writePrivateMode } from '../../policy/scopes.js';
 import { makeTestGateway, type TestClient, type TestGateway } from '../../__tests__/helpers/gateway.js';
 import { rawChannel, rawMessage, rawUser } from '../../__tests__/helpers/fakeTg.js';
 import { GatewayError } from '../../core/errors.js';
+import { decodeCursor, encodeCursor } from '../cursor.js';
 import { Api } from 'teleproto';
 import bigInt from 'big-integer';
 
@@ -172,6 +173,30 @@ describe('case 1: marketplace listings', () => {
     expect(third.text).not.toContain('tg_export');
     // A cursor goes on the search it came from: another topic, or none, starts over.
     for (const reply of [await ask({ topic: 9, cursor: nextOf(first) }), await ask({ cursor: nextOf(first) }), await ask({ topic: 5, cursor: nextOf(await ask({})) })]) {
+      expect(reply.isError).toBe(true);
+      expect(reply.text).toContain('This cursor belongs to another chat, query, topic or author.');
+    }
+  });
+
+  it('goes on with a cursor only for the author it was read with', async () => {
+    const ask = (extra: Record<string, unknown>) => user_a.call('tg_search_chat', { chat: '@fixture_market', query: 'iphone 15', limit: 3, ...extra });
+    const cursor = (await ask({ from: '@seller' })).text.match(/next_cursor: (\S+)/)![1]!;
+    // The same author by id goes on.
+    expect((await ask({ from: '42', cursor })).isError).toBe(false);
+    for (const reply of [await ask({ from: '@botfather', cursor }), await ask({ cursor })]) {
+      expect(reply.isError).toBe(true);
+      expect(reply.text).toContain('This cursor belongs to another chat, query, topic or author.');
+    }
+  });
+
+  it('takes a cursor made before it held the topic and author only for a search with neither', async () => {
+    const made = (await user_a.call('tg_search_chat', { chat: '@fixture_market', query: 'iphone 15', limit: 3 })).text.match(/next_cursor: (\S+)/)![1]!;
+    const older = encodeCursor('chatsearch', { c: decodeCursor<{ c: string }>('chatsearch', made).c, o: 29, q: 'iphone 15' });
+    const ask = (extra: Record<string, unknown>) => user_a.call('tg_search_chat', { chat: '@fixture_market', query: 'iphone 15', cursor: older, ...extra });
+    const plain = await ask({});
+    expect(plain.isError, plain.text).toBe(false);
+    expect(gw.tg.last('messages.Search').request.offsetId).toBe(29);
+    for (const reply of [await ask({ topic: 5 }), await ask({ from: '@seller' })]) {
       expect(reply.isError).toBe(true);
       expect(reply.text).toContain('This cursor belongs to another chat, query, topic or author.');
     }

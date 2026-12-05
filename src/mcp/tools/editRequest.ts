@@ -43,24 +43,39 @@ const JSON_SETTINGS: Record<string, keyof EditSettings> = {
 const OWN_ARGUMENTS = new Set(['op', 'link', 'chat', 'id']);
 
 /**
- * Where the new words of an edit go, for a model that wrote the older "text". The older plain text replaces the whole text and
- * removes its formatting, so it is never the way pointed to; a scheduled post takes its new text with its own op, so it is never
- * pointed to an op that edits the published post with the same number.
+ * What op=edit_scheduled changes. A scheduled post shares its numbers with the published posts of the channel, so a model editing
+ * one is never pointed to an op that edits a published post: with the same chat and id it would change another post.
+ */
+export const SCHEDULED_SCOPE = 'op=edit_scheduled changes the text ("replacement" with "entities_json"), date and repeat of a scheduled post';
+
+/**
+ * Where the words a model wrote as the older "text" go with its op. The older plain text replaces the whole text and removes its
+ * formatting, so it is never the way pointed to.
  */
 export function newWordsGo(op: string | undefined): string {
-  return op === 'edit_scheduled'
-    ? 'the new text of a scheduled post goes in request_json "replacement", with "entities_json" for its formatting'
-    : 'new words go in request_json "replacement", with op=replace_range for a fragment or op=replace_content for the whole text';
+  switch (op) {
+    case 'edit_scheduled': return 'the new text of a scheduled post goes in request_json "replacement", with "entities_json" beside it ([] for none)';
+    case 'add_format': case 'remove_format': return 'the words to format go in request_json "find", with "style"';
+    case 'replace_visible_url': case 'replace_link_url': return 'addresses go in request_json "old_url" and "new_url"';
+    case 'edit_keyboard': return 'button labels go in request_json "special_options_json", as {"rows":[[{"text":"Read","url":"https://a.example"}]]}';
+    case 'close_poll': return 'op=close_poll takes no text';
+    default: return 'new words go in request_json "replacement", with op=replace_range for a fragment or op=replace_content for the whole text';
+  }
+}
+
+/** Where the older "link_preview" goes with an op. */
+export function cardGoes(op: string | undefined): string {
+  switch (op) {
+    case 'edit_scheduled': return `the link card of a scheduled post is not changed here; ${SCHEDULED_SCOPE}`;
+    case 'set_link_preview': return 'request_json "preview_mode" turns the card on ("enable") or off ("disable")';
+    default: return 'op=set_link_preview with request_json "preview_mode" changes the link card';
+  }
 }
 
 /** Keys of the older form without op, or arguments of their own, that a model may put into request_json, with where they go. */
 function misplacedKey(key: string, op: string | undefined): string | undefined {
   if (key === 'text') return `"text" is not a key of request_json: ${newWordsGo(op)}.`;
-  if (key === 'link_preview') {
-    return op === 'edit_scheduled'
-      ? '"link_preview" is not a key of request_json: op=edit_scheduled changes the text, date and repeat of a scheduled post.'
-      : '"link_preview" is not a key of request_json: op=set_link_preview changes the link card.';
-  }
+  if (key === 'link_preview') return `"link_preview" is not a key of request_json: ${cardGoes(op)}.`;
   if (key === 'account') return '"account" is not a key of request_json: it is an argument of its own; without it the default account is used.';
   if (OWN_ARGUMENTS.has(key)) return `${JSON.stringify(key)} is an argument of tg_edit_post of its own, not a key of request_json.`;
   return undefined;

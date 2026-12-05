@@ -18,7 +18,7 @@ import { MEDIA_EDIT } from '../../services/mediaPayload.js';
 import { CARD_EDIT } from '../../services/cardEdit.js';
 import { LINK_EDIT } from '../../services/linkEdit.js';
 import { contentEdit, postApprovalResult, linkEdit, locatePost, mediaEdit, previewCard, specialEdit } from './postEdit.js';
-import { EDIT_CAPABILITIES, EDIT_SETTINGS, editSettings, newWordsGo } from './editRequest.js';
+import { EDIT_CAPABILITIES, EDIT_SETTINGS, SCHEDULED_SCOPE, cardGoes, editSettings, newWordsGo } from './editRequest.js';
 import { formatAuthor, formatDate } from '../format.js';
 import { defineTool, type ToolContext, type ToolDef } from '../tool.js';
 import { accountArg, chatArg, chatLabel, locateMessage, type MessageLocation } from './shared.js';
@@ -245,17 +245,24 @@ const tgEditPost = defineTool({
 
     const special = op==='edit_scheduled'||op==='edit_keyboard'||op==='close_poll';
     if (!special && special_options_json !== undefined) throw new GatewayError('INVALID_ARGUMENT','Use special_options_json with a special post operation.');
+    const cardArgs = { preview_mode, preview_url, preview_size, preview_position };
+    if (op === 'edit_scheduled' && [media_source, media_options_json, ...Object.values(cardArgs)].some(v => v !== undefined)) {
+      // Not "require op=set_link_preview" or "op=replace_media": with the same chat and id they would change a published post.
+      throw new GatewayError('INVALID_ARGUMENT', `${SCHEDULED_SCOPE}; its link card and media are not changed here.`);
+    }
     if (op !== MEDIA_EDIT && (media_source !== undefined || media_options_json !== undefined)) {
       throw new GatewayError('INVALID_ARGUMENT','Media source and options require op=replace_media.');
     }
-    const cardArgs = { preview_mode, preview_url, preview_size, preview_position };
     if (op !== CARD_EDIT && Object.values(cardArgs).some(v => v !== undefined)) {
       throw new GatewayError('INVALID_ARGUMENT', 'Card settings require op=set_link_preview.');
     }
     if (op !== undefined) {
       if (args.text !== undefined || args.link_preview !== undefined) {
         // Not "omit op": without it the plain text replaces the whole text of the post and removes its formatting.
-        throw new GatewayError('INVALID_ARGUMENT', `text and link_preview are not taken with op: ${newWordsGo(op)}${op === 'edit_scheduled' ? '' : ', and op=set_link_preview changes the link card'}.`);
+        throw new GatewayError('INVALID_ARGUMENT', [
+          ...(args.text !== undefined ? [`text is not taken with op: ${newWordsGo(op)}.`] : []),
+          ...(args.link_preview !== undefined ? [`link_preview is not taken with op: ${cardGoes(op)}.`] : []),
+        ].join(' '));
       }
       if (special) {
         const {link,chat,id,account,op:_op,replacement,entities_json,...others}=rest;
@@ -284,7 +291,7 @@ const tgEditPost = defineTool({
     if ([args.old_url, args.new_url, args.selector, args.find, args.replacement, args.style, args.entities_json, args.all, args.occurrence].some(v => v !== undefined)) {
       throw new GatewayError('INVALID_ARGUMENT', 'Edit operation arguments require op.');
     }
-    if (args.text === undefined) {
+    if (args.text === undefined || args.text.trim() === '') {
       // Not "Message text is empty.": that would steer a model to the older plain text, which removes the formatting of the post.
       throw new GatewayError('INVALID_ARGUMENT', 'Pass op, the edit to make (replace_range fixes words and keeps the formatting, set_link_preview changes the link card), with its settings in request_json; op=capabilities lists them.');
     }

@@ -437,13 +437,20 @@ describe('the settings of an edit in request_json', () => {
       [client.call('tg_edit_post', { link, request_json: '{"find":"hello","replacement":"Hi"}' }), 'request_json holds the settings of op: pass op too.'],
       // The older plain text is never the way pointed to: it would replace the whole text and remove its formatting.
       [settings('replace_range', { find: 'hello', text: 'Hi' }), '"text" is not a key of request_json: new words go in request_json "replacement", with op=replace_range'],
-      [draft('replace_range', { find: 'hello', text: 'Hi' }), 'text and link_preview are not taken with op: new words go in request_json "replacement"'],
-      [settings('replace_range', { find: 'hello', link_preview: true }), 'op=set_link_preview changes the link card'],
+      [draft('replace_range', { find: 'hello', text: 'Hi' }), 'text is not taken with op: new words go in request_json "replacement"'],
+      [settings('replace_range', { find: 'hello', link_preview: true }), 'op=set_link_preview with request_json "preview_mode" changes the link card'],
       [settings('replace_range', { find: 'hello', replacement: 'Hi', account: 'agent' }), '"account" is not a key of request_json: it is an argument of its own'],
       // Without op the older plain text is not asked for either: "Message text is empty." would point to it.
       [client.call('tg_edit_post', { link }), 'Pass op, the edit to make (replace_range fixes words and keeps the formatting'],
       [client.call('tg_edit_post', { chat: '@fixture_channel', id: 42 }), 'Pass op, the edit to make'],
       [client.call('tg_edit_post', { link, link_preview: false }), 'set_link_preview changes the link card'],
+      [client.call('tg_edit_post', { link, text: '  ' }), 'Pass op, the edit to make'],
+      // The pointer stays within the op the model chose.
+      [settings('add_format', { text: 'hello', style: 'bold' }), '"text" is not a key of request_json: the words to format go in request_json "find", with "style".'],
+      [settings('replace_link_url', { text: 'https://b.example' }), 'addresses go in request_json "old_url" and "new_url"'],
+      [settings('edit_keyboard', { text: 'Read' }), 'button labels go in request_json "special_options_json"'],
+      [settings('close_poll', { text: 'Done' }), 'op=close_poll takes no text'],
+      [draft('set_link_preview', { link_preview: false }), 'link_preview is not taken with op: request_json "preview_mode" turns the card on ("enable") or off ("disable").'],
       [settings('replace_range', { find: 'hello', replacement: 'Hi', response_format: 'structured' }), 'request_json has no key "response_format"'],
       // Hidden arguments of the older form are checked by their schemas, every wrong one named.
       [draft('replace_range', { find: 'hello', occurrence: 0, all: 'yes' }), 'Invalid argument "occurrence": Too small: expected number to be >0. Invalid argument "all"'],
@@ -460,14 +467,23 @@ describe('the settings of an edit in request_json', () => {
     expect(pending()).toEqual([]);
   });
 
-  it('points the new text of a scheduled post to its own op, never to an edit of the published post with the same number', async () => {
-    for (const reply of [
-      await settings('edit_scheduled', { text: 'Later' }, { link: undefined, chat: '@fixture_channel', id: 42 }),
-      await client.call('tg_edit_post', { chat: '@fixture_channel', id: 42, op: 'edit_scheduled', text: 'Later' }),
-    ]) {
-      expect(reply.isError).toBe(true);
-      expect(reply.text).toContain('the new text of a scheduled post goes in request_json "replacement", with "entities_json" for its formatting');
-      expect(reply.text).not.toMatch(/replace_range|replace_content|set_link_preview/);
+  it('keeps a scheduled post within its own op, never pointing to an edit of the published post with the same number', async () => {
+    const scheduled = { chat: '@fixture_channel', id: 42, op: 'edit_scheduled' };
+    const asked = (extra: Record<string, unknown>) => client.call('tg_edit_post', { ...scheduled, ...extra });
+    const replies: Array<[{ isError: boolean; text: string }, string]> = [
+      [await asked({ request_json: '{"text":"Later"}' }), 'the new text of a scheduled post goes in request_json "replacement", with "entities_json" beside it ([] for none)'],
+      [await asked({ text: 'Later' }), 'the new text of a scheduled post goes in request_json "replacement"'],
+      [await asked({ request_json: '{"link_preview":false}' }), 'the link card of a scheduled post is not changed here; op=edit_scheduled changes the text'],
+      [await asked({ link_preview: false }), 'the link card of a scheduled post is not changed here'],
+      [await asked({ request_json: '{"preview_mode":"disable"}' }), 'op=edit_scheduled changes the text ("replacement" with "entities_json"), date and repeat of a scheduled post; its link card and media are not changed here.'],
+      [await asked({ preview_url: 'https://a.example' }), 'its link card and media are not changed here'],
+      [await asked({ request_json: '{"media_source":"upload:a.png"}' }), 'its link card and media are not changed here'],
+      [await asked({ media_options_json: '{"spoiler":true}' }), 'its link card and media are not changed here'],
+    ];
+    for (const [reply, message] of replies) {
+      expect(reply.isError, message).toBe(true);
+      expect(reply.text, message).toContain(message);
+      expect(reply.text, message).not.toMatch(/replace_range|replace_content|set_link_preview|replace_media/);
     }
     expect(pending()).toEqual([]);
   });
@@ -480,5 +496,7 @@ describe('the settings of an edit in request_json', () => {
     for (const op of ['replace_range', 'add_format', 'remove_format', 'replace_content', 'clear_caption', 'replace_visible_url', 'replace_link_url', 'set_link_preview', 'replace_media', 'edit_scheduled', 'edit_keyboard', 'close_poll']) {
       expect(reference.text, op).toMatch(new RegExp(`^- (.*, )?${op}\\b`, 'm'));
     }
+    // A fixed date would be copied, and would one day lie in the past or more than a year ahead.
+    expect(reference.text.split('\n').find(line => line.startsWith('- edit_scheduled'))).not.toMatch(/\d{9}/);
   });
 });
