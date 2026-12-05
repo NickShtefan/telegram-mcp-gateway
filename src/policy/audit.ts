@@ -19,11 +19,14 @@ export interface AuditCall {
 
 const NESTED = '{…}';
 
-/** Truncate long argument values; audit does not need complete message text. */
-function compactArgs(args: Record<string, unknown>): Record<string, unknown> {
+/**
+ * Truncate long argument values; audit does not need complete message text. A call with op keeps only the op, and so does a tg_send
+ * request prepared without op from content or request_json, as op=prepare. Other arguments keep scalars, with text cut to 200
+ * characters as for the plain call, and a nested object as a marker only.
+ */
+function compactArgs(tool: string, args: Record<string, unknown>): Record<string, unknown> {
   if (typeof args.op === 'string') return { op: args.op };
-  // A request prepared without op, as tg_send takes one, is journaled as the op it defaults to, without its content and settings.
-  if (args.content !== undefined || args.request_json !== undefined) return { op: 'prepare' };
+  if (tool === 'tg_send' && (args.content !== undefined || args.request_json !== undefined)) return { op: 'prepare' };
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(redactFields(args))) {
     if (value === undefined) continue;
@@ -54,7 +57,7 @@ export class Audit {
         userId: call.userId,
         accountId: call.accountId,
         tool: call.tool,
-        args: compactArgs(call.args),
+        args: compactArgs(call.tool, call.args),
         peerKey: call.peerKey ?? null,
         resultCount: call.resultCount ?? null,
         durationMs: Math.max(0, this.now() - call.startedAt),

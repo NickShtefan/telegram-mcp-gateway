@@ -145,25 +145,35 @@ function formatRange(value: string, spans: Span[], r: Range, style: Style, add: 
 }
 
 const graphemeSplitter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-/** Characters of a word: letters, digits, the underscore and the marks that combine with them. */
-const wordChar = /[\p{L}\p{N}_\p{M}]/u;
 const KEEPS_INDENT = new Set(['code', 'pre', 'blockquote', 'custom_emoji']);
 /** Pairs compared at most: of tokens between the equal start and end of two texts, of tokens in one changed run, of letters of a word. */
 const TOKEN_CELLS = 4_000_000;
 const RUN_CELLS = 40_000;
 const WORD_CELLS = 10_000;
 
+/**
+ * Whether a grapheme is a letter of a word: a letter, digit or underscore with the marks on it, or a mark alone, which combines with
+ * the letter before it. An emoji form, such as a keycap or a sign with its emoji selector, is none.
+ */
+function wordy(grapheme: string): boolean {
+  return /^[\p{L}\p{N}_\p{M}]/u.test(grapheme) && !/[\uFE0F\u20E3]/u.test(grapheme);
+}
+/** Scripts written without spaces: each of their letters is a word of its own here, joining no other. */
+const unspaced = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+/** Whether letters added next to this grapheme may continue its word. */
+const joinable = (grapheme: string | undefined) => grapheme !== undefined && wordy(grapheme) && !unspaced.test(grapheme);
+
 interface Token { start: number; end: number; text: string; kind: 'word' | 'space' | 'other' }
 /** A part [start, end) of the old text and the text that takes its place in the new one. */
 interface Hunk { start: number; end: number; inserted: string }
 
-/** A text as words, runs of whitespace and single other characters, each of whole graphemes. */
+/** A text as words, runs of whitespace and single other characters, each of whole graphemes. A letter of a script without spaces is a word. */
 function tokens(value: string): Token[] {
   const out: Token[] = [];
   for (const { segment, index } of graphemeSplitter.segment(value)) {
-    const kind = wordChar.test(String.fromCodePoint(segment.codePointAt(0)!)) ? 'word' : /^\s/u.test(segment) ? 'space' : 'other';
+    const kind = wordy(segment) ? 'word' : /^\s/u.test(segment) ? 'space' : 'other';
     const last = out[out.length - 1];
-    if (last && last.kind === kind && kind !== 'other') {
+    if (last && last.kind === kind && kind !== 'other' && !unspaced.test(segment) && !unspaced.test(last.text)) {
       last.end += segment.length;
       last.text += segment;
     } else out.push({ start: index, end: index + segment.length, text: segment, kind });
@@ -312,19 +322,40 @@ function changeOptions(before: string, after: string): Hunk[][] {
   return [out];
 }
 
-const codePointAt = (text: string, i: number) => String.fromCodePoint(text.codePointAt(i)!);
-const codePointBefore = (text: string, i: number) => {
-  const low = text.charCodeAt(i - 1);
-  return low >= 0xdc00 && low <= 0xdfff && i >= 2 ? text.slice(i - 2, i) : text[i - 1]!;
-};
+/** The graphemes of a text where letters added at an edge of a span stand next to it. */
+interface Edges { starting: Map<number, string>; ending: Map<number, string> }
+function edgesOf(text: string): Edges {
+  const starting = new Map<number, string>();
+  const ending = new Map<number, string>();
+  for (const { segment, index } of graphemeSplitter.segment(text)) {
+    starting.set(index, segment);
+    ending.set(index + segment.length, segment);
+  }
+  return { starting, ending };
+}
+
+/** The length of the letters at the end (or start) of added text that continue a word they touch. */
+function continuing(inserted: string, atEnd: boolean): number {
+  const parts = clusters(inserted);
+  if (atEnd) parts.reverse();
+  let length = 0;
+  for (const [i, part] of parts.entries()) {
+    // A mark alone at the start of added text combines with the letter before it, whatever that is.
+    if (!atEnd && i === 0 && /^\p{M}/u.test(part)) { length += part.length; continue; }
+    if (!joinable(part)) break;
+    length += part.length;
+  }
+  return length;
+}
 
 /**
  * Where a span of the old text stands in the new one: on its own words, with what changed inside it, and with the letters added
- * right at its edge that continue a word of it ("site" becoming "sites", not "site. P.S."). No span when its words are gone, taken
- * away or replaced by other words, null
- * when a change covers part of it and part of the text outside, or changes a span that only a replacement of the whole can change.
+ * right at its edge that continue a word of it ("site" becoming "sites", not "site. P.S."). Words taken away at an edge of it leave
+ * it shorter. No span when its words are gone, taken away or replaced by other words; null when a change replaces part of it and
+ * part of the text outside, or changes a span that only a replacement of the whole can change. `leftTaken`: letters added before
+ * the span go to another span that ends there.
  */
-function carry(before: string, hunks: Hunk[], s: Span): { span?: Span; changed: boolean } | null {
+function carry(edges: Edges, hunks: Hunk[], s: Span, leftTaken: boolean): { span?: Span; changed: boolean } | null {
   const first = s.offset;
   const last = s.offset + s.length;
   let shiftStart = 0;
@@ -346,10 +377,21 @@ function carry(before: string, hunks: Hunk[], s: Span): { span?: Span; changed: 
       kept -= h.end - h.start;
       added += h.inserted.length;
     } else if (h.start <= first && last <= h.end) return { changed: true };
-    else return null;
+    else if (h.inserted !== '') return null;
+    else if (h.start < first) {
+      // Words taken away from before the span into its start: the span begins where they were.
+      shiftStart += h.start - first;
+      shiftEnd += delta;
+      kept -= h.end - first;
+    } else {
+      // Words taken away from inside the span past its end: the span ends where they began.
+      shiftEnd += h.start - last;
+      kept -= last - h.start;
+    }
   }
-  const joinLeft = left && wordChar.test(codePointAt(before, first)) ? /[\p{L}\p{N}_\p{M}]*$/u.exec(left.inserted)![0].length : 0;
-  const joinRight = right ? (wordChar.test(codePointBefore(before, last)) ? /^[\p{L}\p{N}_\p{M}]*/u : /^\p{M}*/u).exec(right.inserted)![0].length : 0;
+  // Only letters added, not ones that take the place of others, continue a word; letters added between two spans go to the first.
+  const joinLeft = left && left.start === left.end && !leftTaken && joinable(edges.starting.get(first)) ? continuing(left.inserted, true) : 0;
+  const joinRight = right && right.start === right.end ? (joinable(edges.ending.get(last)) ? continuing(right.inserted, false) : /^\p{M}*/u.exec(right.inserted)![0].length) : 0;
   // A span none of whose own characters are left, taken away or replaced by other words, goes with them.
   if (kept === 0) return { changed: true };
   const changed = kept !== s.length || added > 0 || joinLeft > 0 || joinRight > 0;
@@ -358,39 +400,48 @@ function carry(before: string, hunks: Hunk[], s: Span): { span?: Span; changed: 
   return { span: { ...s, offset: start, length: last + shiftEnd + joinRight - start }, changed };
 }
 
-/** The change chosen from its options, the one that keeps the most spans as they are, and the spans of the new text it gives. */
-function fit(before: string, after: string, spans: Span[]): { hunks: Hunk[]; spans: Span[] | null } {
+/**
+ * The change chosen from its options, the one that keeps the most spans as they are; the spans of the new text it gives, and those
+ * of the old text that go with their words.
+ */
+function fit(before: string, after: string, spans: Span[]): { hunks: Hunk[]; spans: Span[] | null; dropped: Span[] } {
   const points = boundaries(after);
-  let best: { hunks: Hunk[]; spans: Span[] | null; changed: number } | undefined;
+  const edges = edgesOf(before);
+  const resizable = (s: Span) => isStyle(s.type) || s.type === 'text_url';
+  let best: { hunks: Hunk[]; spans: Span[] | null; dropped: Span[]; changed: number } | undefined;
   for (const hunks of changeOptions(before, after)) {
     let result: Span[] | null = [];
+    const dropped: Span[] = [];
     let changed = 0;
     for (const s of spans) {
-      const carried = carry(before, hunks, s);
+      const leftTaken = spans.some(other => other !== s && resizable(other) && other.offset + other.length === s.offset);
+      const carried = carry(edges, hunks, s, leftTaken);
       if (carried === null) {
         result = null;
         break;
       }
       if (carried.changed) changed++;
-      if (!carried.span) continue;
       // Telegram drops whitespace at the edges of a styled range.
-      let start = carried.span.offset;
-      let end = start + carried.span.length;
-      if (!KEEPS_INDENT.has(s.type)) {
+      let start = carried.span?.offset ?? 0;
+      let end = carried.span ? start + carried.span.length : 0;
+      if (carried.span && !KEEPS_INDENT.has(s.type)) {
         while (start < end && /\s/u.test(after[start]!)) start++;
         while (end > start && /\s/u.test(after[end - 1]!)) end--;
       }
-      if (start === end) continue;
+      if (start === end) {
+        dropped.push(s);
+        continue;
+      }
       if (!points.has(start) || !points.has(end)) {
         result = null;
         break;
       }
-      result.push({ ...carried.span, offset: start, length: end - start });
+      result.push({ ...carried.span!, offset: start, length: end - start });
     }
     const score = result === null ? Infinity : changed;
-    if (!best || score < best.changed) best = { hunks, spans: result, changed: score };
+    if (!best || score < best.changed) best = { hunks, spans: result, dropped, changed: score };
   }
-  return { hunks: best!.hunks, spans: best!.spans };
+  return { hunks: best!.hunks, spans: best!.spans, dropped: best!.spans ? best!.dropped : [] };
 }
 
 /**
@@ -434,7 +485,7 @@ function edits(before: string, after: string, fitted: { hunks: Hunk[]; spans: Sp
   const previous = [...points.keys()].filter(at => at < start).reduce((x, y) => Math.max(x, y), -1);
   const list = [
     grow(c => !/\s/u.test(c)),
-    grow(c => wordChar.test(c)),
+    grow(c => /[\p{L}\p{N}_\p{M}]/u.test(c)),
     place(start, end),
     ...(start === end && previous >= 0 ? [place(previous, start)] : []),
     ...(start === end && end < before.length ? [place(end, points.get(end)!)] : []),
@@ -461,10 +512,15 @@ export function editLeaves(plan: { value: string; spans: Span[] }, after: string
 /**
  * The edit of a whole new text that keeps the formatting of a post: the first of its edits that Telegram's rules for this post take
  * and that leaves the new text with each span on its words. Null when the post has no formatting the gateway can keep, the new text
- * is one Telegram changes on its own (whitespace at its edges, carriage returns), no formatted words are left, or no edit keeps them.
+ * is one Telegram changes on its own (whitespace at its edges, carriage returns and other control characters), no formatted words
+ * are left, or no edit keeps them.
  */
-export function formattedTextEdit(state: PostEditState, after: string): { args: ContentArgs; spans: Span[] } | null {
-  if (state.contentUnsupported || !state.post.entities?.length || after !== after.trim() || after.includes('\r')) return null;
+/** Formatting of the old text that goes with its words: its kind, the words it was on and, for a hidden link, where it led. */
+export interface RemovedFormatting { type: string; text: string; url?: string }
+
+export function formattedTextEdit(state: PostEditState, after: string): { args: ContentArgs; spans: Span[]; removed: RemovedFormatting[] } | null {
+  // Telegram may also drop control and direction-override characters: such a text keeps the older plain edit, which reads nothing back.
+  if (state.contentUnsupported || !state.post.entities?.length || after !== after.trim() || /[\0-\x08\x0B-\x1F\x7F\u202A-\u202E]/u.test(after)) return null;
   const before = state.post.message ?? '';
   let original: Span[];
   try {
@@ -477,7 +533,10 @@ export function formattedTextEdit(state: PostEditState, after: string): { args: 
   for (const args of edits(before, after, fitted)) {
     try {
       const prepared = prepareContent(state, args, Number.MAX_SAFE_INTEGER);
-      if (prepared.status === 'preview' && editLeaves(prepared.plan, after, fitted.spans)) return { args, spans: fitted.spans };
+      if (prepared.status === 'preview' && editLeaves(prepared.plan, after, fitted.spans)) {
+        const removed = fitted.dropped.map(d => ({ type: d.type, text: before.slice(d.offset, d.offset + d.length), ...(d.url ? { url: d.url } : {}) }));
+        return { args, spans: fitted.spans, removed };
+      }
     } catch (err) {
       if (!(err instanceof GatewayError && err.code === 'INVALID_ARGUMENT')) throw err;
     }

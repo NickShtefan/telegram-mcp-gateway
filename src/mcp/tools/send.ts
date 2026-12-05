@@ -247,7 +247,7 @@ function sameChat(chat: string, link: ParsedRef): boolean {
   try { named = parseRef(chat); } catch { return false; }
   if (named.messageId !== undefined) return false;
   if (named.chat.type === 'username' && link.chat.type === 'username') {
-    return /^(@|https?:\/\/|t\.me\/|tg:)/i.test(chat.trim()) && named.chat.username.toLowerCase() === link.chat.username.toLowerCase();
+    return !/^\w+$/.test(chat.trim()) && named.chat.username.toLowerCase() === link.chat.username.toLowerCase();
   }
   return named.chat.type === 'peer' && link.chat.type === 'peer' && named.chat.peerKey === link.chat.peerKey;
 }

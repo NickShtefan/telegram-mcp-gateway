@@ -622,6 +622,12 @@ describe('a reply by the link of the message', () => {
     const before = gw.tg.callsOf('contacts.ResolveUsername').length;
     expect((await prepare('Once.', { reply_to: 'https://t.me/fixture_group/92' }, '@fixture_group')).isError).toBe(false);
     expect(gw.tg.callsOf('contacts.ResolveUsername').length - before).toBe(1);
+    // A link to the chat, with or without its scheme, is the chat of the link too.
+    for (const chat of ['https://t.me/fixture_group', 't.me/fixture_group']) {
+      const count = gw.tg.callsOf('contacts.ResolveUsername').length;
+      expect((await prepare('Linked.', { reply_to: 'https://t.me/fixture_group/92' }, chat)).isError).toBe(false);
+      expect(gw.tg.callsOf('contacts.ResolveUsername').length - count, chat).toBe(1);
+    }
     // A bare word may be the title of a chat of the account: it is looked up as any "chat" is, not taken as the handle of the link.
     const bare = gw.tg.callsOf('contacts.ResolveUsername').length;
     await prepare('Bare.', { reply_to: 'https://t.me/fixture_group/92' }, 'fixture_group');

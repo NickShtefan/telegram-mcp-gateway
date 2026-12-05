@@ -350,7 +350,7 @@ const tgEditPost = defineTool({
       if (kept !== null) {
         try {
           return await contentEdit(ctx, { link: args.link, chat: args.chat, id: args.id, account: args.account, response_format: args.response_format }, kept.args,
-            plan => editLeaves(plan, wanted, kept.spans));
+            plan => editLeaves(plan, wanted, kept.spans), kept.removed);
         } catch (err) {
           if (!isGatewayError(err, 'INVALID_ARGUMENT')) throw err;
         }

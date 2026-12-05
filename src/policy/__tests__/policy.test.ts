@@ -190,5 +190,8 @@ describe('Audit', () => {
     const [nested, prepared] = storage.audit.recent();
     expect(prepared!.args).toEqual({ op: 'prepare' });
     expect(nested!.args).toEqual({ chat: '@news', text: 'hi', poll: '{…}', parts: ['{…}', 'a'] });
+    // Another tool without op keeps its arguments as before: op=prepare is no op of it.
+    audit.record({ userId: 'user_a', accountId: 'agent', tool: 'tg_edit_post', args: { link: 'https://t.me/x/1', request_json: '{"find":"a"}' }, startedAt: 3 });
+    expect(storage.audit.recent()[0]!.args).toEqual({ link: 'https://t.me/x/1', request_json: '{"find":"a"}' });
   });
 });

@@ -4,6 +4,7 @@ import type { Span } from '../postEntities.js';
 
 const bold = (offset: number, length: number): Span => ({ type: 'bold', offset, length });
 const link = (offset: number, length: number): Span => ({ type: 'text_url', offset, length, url: 'https://example.org/' });
+const italic = (offset: number, length: number): Span => ({ type: 'italic', offset, length });
 
 /** Applies an edit to the text the way op=replace_range does: the occurrence-th equal place of "find" at grapheme boundaries. */
 function apply(before: string, edit: ContentArgs): string {
@@ -70,6 +71,45 @@ describe('keptSpans word by word', () => {
   it('takes a repeated word away from the place that leaves the formatting', () => {
     expect(keptSpans('Hi there there', 'Hi there', [bold(9, 5)])).toEqual([bold(3, 5)]);
     expect(keptSpans('Hi there there', 'Hi there', [bold(3, 5)])).toEqual([bold(3, 5)]);
+  });
+});
+
+describe('keptSpans with several changes and other scripts', () => {
+  it('shortens a span whose last words are taken away, also beside another change', () => {
+    expect(keptSpans('Registration closes on Friday at noon.', 'Registration closes at noon.', [bold(0, 29)])).toEqual([bold(0, 19)]);
+    expect(keptSpans('Registration closes on Friday at noon. Plese share.', 'Registration closes at noon. Please share.', [bold(0, 29)])).toEqual([bold(0, 19)]);
+    expect(keptSpans('See the release notes today. Thanks', 'See the release today. Thanks!', [link(4, 17)])).toEqual([link(4, 11)]);
+    expect(keptSpans('Big news here and there', 'news here and there', [bold(0, 13)])).toEqual([bold(0, 9)]);
+  });
+
+  it('leaves outside a span the letters that replace others next to it and an emoji written against it', () => {
+    expect(keptSpans('Raised 100k so far', 'Raised 100m so far', [bold(7, 3)])).toEqual([bold(7, 3)]);
+    expect(keptSpans('Telegram', 'Telexram', [bold(0, 4)])).toEqual([bold(0, 4)]);
+    expect(keptSpans('Important: read', '\u26a0\ufe0fImportant: read', [bold(0, 9)])).toEqual([bold(2, 9)]);
+    expect(keptSpans('Sale now', '1\ufe0f\u20e3Sale now', [bold(0, 4)])).toEqual([bold(3, 4)]);
+    expect(keptSpans('Sale now', 'Sale\u2757\ufe0f now', [bold(0, 4)])).toEqual([bold(0, 4)]);
+  });
+
+  it('gives letters added between two spans of one word to the first', () => {
+    expect(keptSpans('abcdef', 'abcxdef', [italic(0, 3), bold(3, 3)])).toEqual([italic(0, 4), bold(4, 3)]);
+  });
+
+  it('reads each character of a script without spaces as a word of its own', () => {
+    expect(keptSpans('\u6211\u4eec\u53d1\u5e03\u4e86\u65b0\u7248\u672c\u3002\u6b22\u8fce', '\u6211\u4eec\u5f88\u9ad8\u5174\u53d1\u5e03\u4e86\u65b0\u7248\u672c\u3002\u6b22\u8fce',
+      [bold(5, 3), italic(9, 2)])).toEqual([bold(8, 3), italic(12, 2)]);
+    // Characters added next to a span stay outside it: there is no word for them to continue.
+    expect(keptSpans('\u65b0\u7248\u672c', '\u65b0\u7248\u672c\u53d1\u5e03', [bold(0, 3)])).toEqual([bold(0, 3)]);
+    const clause = '\u6211'.repeat(130) + '\u529f\u80fd';
+    expect(keptSpans(clause, clause.slice(0, -1) + '\u7528', [bold(17, 3)])).toEqual([bold(17, 3)]);
+  });
+
+  it('stays fast on long repetitive texts with many spans', () => {
+    const words = Array.from({ length: 1000 }, (_, i) => (i % 2 ? 'a' : 'b')).join(' ');
+    const spans = Array.from({ length: 100 }, (_, i) => bold(i * 40, 1));
+    const started = Date.now();
+    keptSpans(words, words.replace('a b a', 'a b c a') + ' end', spans);
+    wholeTextEdits(words, 'x ' + words + words.slice(0, 2000), spans);
+    expect(Date.now() - started).toBeLessThan(5000);
   });
 });
 

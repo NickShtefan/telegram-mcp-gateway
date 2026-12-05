@@ -710,12 +710,15 @@ function commonForms(raw: Record<string, unknown>): string | undefined {
   if (typeof schedule === 'string') {
     // "2h" or "2 hours" is a delay; what else starts with a digit a date, which "at" reads and refuses with its own message.
     const delay = delayOf(schedule);
+    if (delay !== null && /^\d{7}/.test(delay)) invalid(`request_json.schedule "${schedule.trim().slice(0, 20)}" is longer than a delay may be: at most 6 digits, such as "48h" or "2w".`);
     if (delay === null && /^\d+\s*\p{L}+$/u.test(schedule.trim())) invalid(`request_json.schedule "${schedule.trim().slice(0, 20)}": a delay takes the units m, h, d and w, such as "2h" or "30m".`);
     if (delay === null && !/^\d/.test(schedule.trim())) invalid('request_json.schedule is a delay such as "2h" or "30m", or a date-time such as "2030-01-15T09:00:00Z" (no zone means UTC).');
     raw.schedule = delay !== null ? { in: delay } : { at: schedule };
   } else if (typeof schedule === 'number') raw.schedule = { at: schedule };
   else if (schedule !== null && typeof schedule === 'object' && typeof (schedule as { in?: unknown }).in === 'string') {
-    const delay = delayOf((schedule as { in: string }).in);
+    const written = (schedule as { in: string }).in;
+    const delay = delayOf(written);
+    if (delay !== null && /^\d{7}/.test(delay)) invalid(`request_json.schedule.in "${written.trim().slice(0, 20)}" is longer than a delay may be: at most 6 digits, such as "48h" or "2w".`);
     if (delay !== null) raw.schedule = { ...schedule, in: delay };
   }
   return link;

@@ -485,6 +485,38 @@ describe('the settings of an edit in request_json', () => {
     expect(crlf.text).toContain('with plain text. Existing formatting and hidden links are removed.');
   });
 
+  it('names in the preview the formatting that goes with words replaced by other words', async () => {
+    setPost('Details here. Sale today', [new Api.MessageEntityTextUrl({ offset: 8, length: 4, url: 'https://example.org/x' }), new Api.MessageEntityBold({ offset: 14, length: 4 })]);
+    const reply = await client.call('tg_edit_post', { link, text: 'Details below. Sale today' });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('formatting_removed');
+    expect(reply.text).toContain('https://example.org/x');
+    expect(reply.text).toContain('say that formatting_removed goes with the words it was on');
+    expect((await approve(/approval_id (ap_[0-9a-f]+)/.exec(reply.text)![1]!)).text).toContain('verified');
+    expect((post.entities as Api.TypeMessageEntity[]).map(e => [e.className, e.offset, e.length])).toEqual([['MessageEntityBold', 15, 4]]);
+  });
+
+  it('still reports a link of the plan that Telegram changes, while ignoring one it adds', async () => {
+    gw.tg.on('messages.EditMessage', req => {
+      const decoded = new BinaryReader(req.getBytes()).tgReadObject();
+      post.message = decoded.message;
+      post.entities = decoded.entities.map((e: Api.TypeMessageEntity) => e.className === 'MessageEntityUrl' ? new Api.MessageEntityUrl({ offset: e.offset, length: e.length - 1 }) : e);
+      post.editDate = 999;
+      return {};
+    });
+    setPost('Visit https://a.org today', [new Api.MessageEntityBold({ offset: 0, length: 5 }), new Api.MessageEntityUrl({ offset: 6, length: 13 })]);
+    const reply = await client.call('tg_edit_post', { link, text: 'Visit https://a.org tomorrow' });
+    expect(reply.isError, reply.text).toBe(false);
+    expect((await approve(/approval_id (ap_[0-9a-f]+)/.exec(reply.text)![1]!)).text).toContain('conflict');
+  });
+
+  it('keeps the older plain edit for a text with a control or direction-override character', async () => {
+    for (const text of ['Check the\u000b.', 'Check \u202ethe.']) {
+      setPost('Check teh.', [new Api.MessageEntityBold({ offset: 6, length: 3 })]);
+      expect((await client.call('tg_edit_post', { link, text })).text).toContain('with plain text. Existing formatting and hidden links are removed.');
+    }
+  });
+
   it('asks for a new edit, not a changed text at tg_confirm, for an edit that keeps the formatting', async () => {
     setPost('Check teh.', [new Api.MessageEntityBold({ offset: 6, length: 3 })]);
     const reply = await client.call('tg_edit_post', { link, text: 'Check the.' });

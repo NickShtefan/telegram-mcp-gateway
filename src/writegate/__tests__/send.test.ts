@@ -819,8 +819,8 @@ describe('scheduled delivery', () => {
     expect((await prepare('Soon', { schedule: '1M' })).text).toContain('a delay takes the units m, h, d and w');
     expect((await prepare('Soon', { schedule: '90s' })).text).toContain('request_json.schedule "90s": a delay takes the units m, h, d and w, such as "2h" or "30m".');
     // A delay with too many digits is refused for its length, not for a unit it has.
-    expect((await prepare('Soon', { schedule: '1000000h' })).text).toContain('schedule.in "1000000h" is longer than a delay may be: at most 6 digits');
-    expect((await prepare('Soon', { schedule: { in: '1000000 hours' } })).text).toContain('schedule.in "1000000h" is longer than a delay may be');
+    expect((await prepare('Soon', { schedule: '1000000h' })).text).toContain('request_json.schedule "1000000h" is longer than a delay may be: at most 6 digits');
+    expect((await prepare('Soon', { schedule: { in: '1000000 hours' } })).text).toContain('request_json.schedule.in "1000000 hours" is longer than a delay may be');
     expect((await prepare('Never', { schedule: 'tomorrow' })).text).toContain('request_json.schedule is a delay such as "2h" or "30m", or a date-time');
   });
 });
