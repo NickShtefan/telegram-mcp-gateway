@@ -228,7 +228,7 @@ const tgEditPost = defineTool({
     preview_size: z.enum(cardSizes).optional(),
     preview_position: z.enum(cardPositions).optional(),
     find: z.string().optional().describe('Exact fragment for range or formatting edits.'),
-    occurrence: z.number().int().positive().optional().describe('One-based exact match, in reading order.'),
+    occurrence: z.number().int().positive().max(2_147_483_647).optional().describe('One-based exact match, in reading order.'),
     replacement: z.string().optional().describe('New literal text for replace_range or replace_content.'),
     style: z.enum(styles).optional(),
     entities_json: z.string().optional().describe('replace_content only: JSON array of type, UTF-16 offset, length and type attributes. [] explicitly removes all entities.'),

@@ -79,6 +79,23 @@ describe('compact read output', () => {
     expect(failed.text).toMatch(/^Error: [A-Z_]+\n[\s\S]*\nNote: Ignored argument "query": tg_read_history takes /);
   });
 
+  it('takes a number outside its bounds as the nearest bound and says so before the answer', async () => {
+    const full = await client.call('tg_read_history', { chat, mode: 'full', limit: 80 });
+    expect(full.isError).toBe(false);
+    expect(full.text.split('\n')[0]).toBe('Note: limit 80 is over the maximum of 50 with mode=full; used 50.');
+    const zero = await client.call('tg_read_history', { chat, mode: 'compact', limit: 0 });
+    expect(zero.text.split('\n')[0]).toBe('Note: limit 0 is under the minimum; used 1.');
+    expect(shownIds(zero.text)).toEqual([35]);
+    // Two notes of one call come one per line, the argument the tool does not take first.
+    const both = await client.call('tg_read_history', { chat, limit: 500, unread: true });
+    expect(both.text.split('\n').slice(0, 2)).toEqual([
+      'Note: Ignored argument "unread": tg_read_history takes chat, mode, limit, since, until, topic, direct, cursor, account.',
+      'Note: limit 500 is over the maximum of 100; used 100.',
+    ]);
+    // A number within its bounds adds nothing.
+    expect((await client.call('tg_read_history', { chat, mode: 'full', limit: 50 })).text).not.toMatch(/^Note:/);
+  });
+
   it('keeps batch IDs and missing results while reducing repeated details', async () => {
     const args = { chat, ids: [34, 118, 35] };
     const ordinary = await client.call('tg_get_message', args);

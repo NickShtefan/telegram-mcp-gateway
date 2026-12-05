@@ -59,6 +59,8 @@ export interface ToolContext {
    * write to a chat without displaying its messages.
    */
   openChat(ref: string, accountId: string, action?: ScopeAction): Promise<{ parsed: ParsedRef; chat: EntityRecord }>;
+  /** Adds a line to the answer of this call, before its text: what the tool did other than asked, such as a limit it lowered. */
+  note(text: string): void;
 }
 
 export type ToolShape = Record<string, z.ZodTypeAny>;
@@ -131,6 +133,7 @@ function createToolContext(options: RegisterOptions): ToolContext {
       assertNotDirect(found.chat);
       return found;
     },
+    note: () => {},
   };
 }
 
@@ -164,10 +167,11 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
         const extra = Object.keys(input).filter(key => !Object.hasOwn(tool.input, key));
         const args = extra.length === 0 ? input : Object.fromEntries(Object.entries(input).filter(([key]) => Object.hasOwn(tool.input, key)));
         const unknown = extra.length === 0 ? '' : unknownArguments(tool, extra);
+        const notes = unknown ? [unknown] : [];
         try {
           if (unknown && !tool.readOnly) throw new GatewayError('INVALID_ARGUMENT', unknown + (tool.strictInputHint ? ' ' + tool.strictInputHint : ''));
-          const output = await tool.handler(args as never, context);
-          if (unknown) output.text = `Note: ${unknown}\n${output.text}`;
+          const output = await tool.handler(args as never, { ...context, note: text => { notes.push(text); } });
+          if (notes.length > 0) output.text = `${notes.map(note => `Note: ${note}`).join('\n')}\n${output.text}`;
           options.services.audit.record({
             userId: options.principal.userId,
             accountId: output.accountId ?? null,

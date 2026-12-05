@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { GatewayError } from '../../core/errors.js';
 import { quotedLabel, safeLabel } from '../../policy/envelope.js';
 import { FIND_MAX, FORWARD_SCAN_MAX, type FoundChat } from '../../services/discover.js';
-import { clampLimit, describeWindow, parseWindow } from '../args.js';
+import { boundedInt, clampLimit, describeWindow, parseWindow } from '../args.js';
 import { compactNumber, formatDate } from '../format.js';
 import { defineTool, isDirectChat, type ToolContext, type ToolDef } from '../tool.js';
 import { accountArg, chatArg, chatLabel, sinceArg } from './shared.js';
@@ -40,13 +40,13 @@ const tgFindChannels = defineTool({
     'Searches public channels and groups by words in their title or username, plus matching chats of the account. Telegram matches names only, not post contents: search for a topic word the way a channel would be named. To find posts use tg_search_messages.',
   input: {
     query: z.string().min(2).describe('Words from the title or username, for example "crypto news" or "marketplace".'),
-    limit: z.number().int().optional().describe(`Default 20, max ${FIND_MAX}.`),
+    limit: boundedInt(1, FIND_MAX).optional().describe('Default 20.'),
     account: accountArg,
   },
   readOnly: true,
   handler: async (args, ctx) => {
     const accountId = ctx.account(args.account);
-    const limit = clampLimit(args.limit, 20, FIND_MAX);
+    const limit = clampLimit(args.limit, 20, FIND_MAX, ctx.note);
     const found = visible(ctx, accountId, await ctx.services.discover.find(accountId, args.query.trim(), limit));
     const lines = [`Channels and groups matching "${safeLabel(args.query, 60)}": ${found.length}`, TITLES_NOTICE];
     for (const f of found) lines.push(foundLine(f));
@@ -95,7 +95,7 @@ const tgForwardSources = defineTool({
     'Counts the channels and groups whose posts were forwarded into this chat, over its latest posts. Shows what the chat reads and promotes: a way to find related channels that the search by name misses.',
   input: {
     chat: chatArg,
-    posts: z.number().int().optional().describe(`How many latest posts to scan: default 200, max ${FORWARD_SCAN_MAX}. Every 100 posts is one request.`),
+    posts: boundedInt(1, FORWARD_SCAN_MAX).optional().describe('How many latest posts to scan, default 200. Every 100 posts is one request.'),
     since: sinceArg,
     account: accountArg,
   },
@@ -105,7 +105,7 @@ const tgForwardSources = defineTool({
     const { chat } = await ctx.openChat(args.chat, accountId);
     if (chat.kind === 'user') throw new GatewayError('INVALID_ARGUMENT', 'Pass a channel or a group, not a person.');
     const window = parseWindow(args.since, undefined, ctx.now());
-    const posts = clampLimit(args.posts, 200, FORWARD_SCAN_MAX);
+    const posts = clampLimit(args.posts, 200, FORWARD_SCAN_MAX, ctx.note, 'posts');
     const result = await ctx.services.discover.forwardSources(accountId, chat, { posts, minDate: window.minDate });
 
     const share = result.scanned > 0 ? Math.round((result.forwards / result.scanned) * 100) : 0;

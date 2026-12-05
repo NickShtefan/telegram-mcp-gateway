@@ -250,6 +250,10 @@ describe('case 2: channel summary', () => {
     expect(reply.text).toContain('29 comments: read them with tg_get_comments');
     // Context runs oldest to newest.
     expect(reply.text.indexOf('#28 |')).toBeLessThan(reply.text.indexOf('#30 |'));
+    // A count outside its bounds is taken as the nearest bound, with a note per count.
+    const wide = await user_a.call('tg_get_message', { link: 'https://t.me/fixture_channel/29', before: 30, after: -2 });
+    expect(wide.text.split('\n').slice(0, 2)).toEqual(['Note: before 30 is over the maximum of 20; used 20.', 'Note: after -2 is under the minimum; used 0.']);
+    expect(wide.text).toContain('The requested message is #29');
   });
 
   it('ranks comments by reactions and searches comments', async () => {

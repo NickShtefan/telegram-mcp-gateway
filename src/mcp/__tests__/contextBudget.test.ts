@@ -7,9 +7,9 @@ import { makeTestGateway, type TestGateway } from '../../__tests__/helpers/gatew
  * Sizes are UTF-8 bytes of the serialized `tools/list` result, not model tokens.
  */
 const PROFILES: Array<{ name: string; toolsets: string[]; tools: number; catalogBytes: number; instructionBytes: number }> = [
-  { name: 'core', toolsets: ['core'], tools: 11, catalogBytes: 14_960, instructionBytes: 260 },
-  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 26_340, instructionBytes: 500 },
-  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 33_390, instructionBytes: 500 },
+  { name: 'core', toolsets: ['core'], tools: 11, catalogBytes: 14_900, instructionBytes: 260 },
+  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 26_270, instructionBytes: 500 },
+  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 33_130, instructionBytes: 500 },
 ];
 
 let gw: TestGateway;
@@ -25,6 +25,15 @@ describe('context cost of connecting to the gateway', () => {
     expect(tools).toHaveLength(profile.tools);
     expect(bytes({ tools })).toBeLessThanOrEqual(profile.catalogBytes);
     expect(bytes(client.instructions() ?? '')).toBeLessThanOrEqual(profile.instructionBytes);
+    await client.close();
+  });
+
+  it('advertises the real bounds of every number, not the bounds of any safe integer', async () => {
+    const client = await gw.client('user_a', ['core', 'discover', 'analytics', 'index', 'write']);
+    const tools = await client.tools();
+    expect(JSON.stringify(tools)).not.toContain('9007199254740991');
+    const limit = (tools.find(tool => tool.name === 'tg_read_history')!.inputSchema as { properties: Record<string, object> }).properties.limit;
+    expect(limit).toMatchObject({ type: 'integer', minimum: 1, maximum: 100 });
     await client.close();
   });
 

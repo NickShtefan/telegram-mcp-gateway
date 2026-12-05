@@ -2,11 +2,10 @@
  * `analytics` toolset: channel statistics from public counters. The gateway
  * calculates numbers; the agent interprets them (decision 7).
  */
-import { z } from 'zod';
 import { GatewayError } from '../../core/errors.js';
 import { messageLink } from '../../services/links.js';
 import { STATS_MAX_DAYS, STATS_MAX_POSTS } from '../../services/stats.js';
-import { clampLimit } from '../args.js';
+import { boundedInt, clampLimit } from '../args.js';
 import { compactNumber, formatDate } from '../format.js';
 import { defineTool, type ToolDef } from '../tool.js';
 import { accountArg, chatArg, chatHeader } from './shared.js';
@@ -21,8 +20,8 @@ const tgChannelStats = defineTool({
     'Numbers about a channel over a period, counted from its public counters: subscribers and their change, posts per week, average and median views, reach (views to subscribers), engagement (reactions to views), comments and shares per post, share of reposts, views trend, weekly breakdown, top posts. Subscriber change appears once the gateway has seen the channel on an earlier day.',
   input: {
     chat: chatArg,
-    days: z.number().int().optional().describe(`Period in days: default 30, max ${STATS_MAX_DAYS}.`),
-    max_posts: z.number().int().optional().describe(`Stop after this many posts: default 300, max ${STATS_MAX_POSTS}. Every 100 posts is one request.`),
+    days: boundedInt(1, STATS_MAX_DAYS).optional().describe('Period in days, default 30.'),
+    max_posts: boundedInt(1, STATS_MAX_POSTS).optional().describe('Stop after this many posts, default 300. Every 100 posts is one request.'),
     account: accountArg,
   },
   readOnly: true,
@@ -30,8 +29,8 @@ const tgChannelStats = defineTool({
     const accountId = ctx.account(args.account);
     const { chat } = await ctx.openChat(args.chat, accountId);
     if (chat.kind === 'user') throw new GatewayError('INVALID_ARGUMENT', 'Statistics exist for channels and groups, not for people.');
-    const days = clampLimit(args.days, 30, STATS_MAX_DAYS);
-    const report = await ctx.services.stats.channel(accountId, chat, { days, maxPosts: clampLimit(args.max_posts, 300, STATS_MAX_POSTS) });
+    const days = clampLimit(args.days, 30, STATS_MAX_DAYS, ctx.note, 'days');
+    const report = await ctx.services.stats.channel(accountId, chat, { days, maxPosts: clampLimit(args.max_posts, 300, STATS_MAX_POSTS, ctx.note, 'max_posts') });
     const s = report.stats;
     const fresh = ctx.services.runtime.storage.entities.get(accountId, chat.peerKey) ?? chat;
     const isChannel = fresh.meta.broadcast === true;

@@ -14,7 +14,7 @@ import { messageLink, parseRef } from '../../services/links.js';
 import type { MessageDto } from '../../services/messages.js';
 import { richFileSources } from '../../services/richMessage.js';
 import type { EntityRecord, JobRecord } from '../../storage/port.js';
-import { clampCount, clampLimit, describeWindow, parseWindow } from '../args.js';
+import { boundedInt, clampCount, clampLimit, describeWindow, parseWindow } from '../args.js';
 import { contentEdit, linkEdit, mediaEdit, previewCard, specialEdit } from './postEdit.js';
 import { decodeCursor, encodeCursor } from '../cursor.js';
 import { compactNumber, formatCard, formatDate, formatMessageList } from '../format.js';
@@ -203,7 +203,7 @@ const tgListDialogs = defineTool({
       .optional()
       .describe('all (default: channels and groups), channels (broadcast channels), groups (groups, supergroups, forums) or private (chats with people and bots that the owner opened for reading).'),
     query: z.string().optional().describe('Keep only chats whose title or username contains this text.'),
-    limit: z.number().int().optional().describe('Chats per call: default 50, max 100.'),
+    limit: boundedInt(1, 100).optional().describe('Chats per call, default 50.'),
     cursor: cursorArg,
     account: accountArg,
   },
@@ -212,7 +212,7 @@ const tgListDialogs = defineTool({
     const accountId = ctx.account(args.account);
     const { dialogs: service, scopes } = ctx.services;
     const userId = ctx.principal.userId;
-    const limit = clampLimit(args.limit, 50, 100);
+    const limit = clampLimit(args.limit, 50, 100, ctx.note);
     const type = args.type ?? 'all';
     const query = (args.query ?? '').trim().toLowerCase();
 
@@ -390,7 +390,7 @@ const tgReadHistory = defineTool({
   input: {
     chat: chatArg,
     mode: z.enum(['brief', 'full', 'compact']).optional().describe('brief (default), full, or compact snippets.'),
-    limit: z.number().int().optional().describe('Default 30, max 100; full max 50; compact default 10, max 30.'),
+    limit: boundedInt(1, 100).optional().describe('Default 30; full max 50; compact default 10, max 30.'),
     since: sinceArg,
     until: untilArg,
     topic: topicArg,
@@ -402,7 +402,8 @@ const tgReadHistory = defineTool({
   handler: async (args, ctx) => {
     const accountId = ctx.account(args.account);
     const mode = args.mode ?? 'brief';
-    const limit = mode === 'compact' ? clampLimit(args.limit, 10, 30) : clampLimit(args.limit, 30, mode === 'full' ? 50 : 100);
+    const limit = mode === 'compact' ? clampLimit(args.limit, 10, 30, ctx.note, 'limit', ' with mode=compact')
+      : mode === 'full' ? clampLimit(args.limit, 30, 50, ctx.note, 'limit', ' with mode=full') : clampLimit(args.limit, 30, 100, ctx.note);
     const window = parseWindow(args.since, args.until, ctx.now());
     if (args.direct !== undefined) {
       if (args.topic !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Direct messages have no topics: omit "topic".');
@@ -455,7 +456,7 @@ const tgSearchChat = defineTool({
     from: z.string().optional().describe('Only messages of this author: @username or id.'),
     since: sinceArg,
     until: untilArg,
-    limit: z.number().int().optional().describe('Results per page: default 20, max 50.'),
+    limit: boundedInt(1, 50).optional().describe('Results per page, default 20.'),
     cursor: cursorArg,
     account: accountArg,
   },
@@ -463,7 +464,7 @@ const tgSearchChat = defineTool({
   handler: async (args, ctx) => {
     const accountId = ctx.account(args.account);
     const { chat, parsed } = await ctx.openChat(args.chat, accountId);
-    const limit = clampLimit(args.limit, 20, 50);
+    const limit = clampLimit(args.limit, 20, 50, ctx.note);
     const window = parseWindow(args.since, args.until, ctx.now());
     const topicId = args.topic ?? parsed.topicId;
     const from = args.from ? (await ctx.services.resolver.resolve(accountId, args.from)).chat : undefined;
@@ -510,7 +511,7 @@ const tgSearchMessages = defineTool({
     where: z.enum(['channels', 'groups', 'private']).optional().describe('channels (default), groups, or private (chats with people that the owner opened for reading). One kind per call.'),
     since: sinceArg,
     until: untilArg,
-    limit: z.number().int().optional().describe('Results per page: default 20, max 50.'),
+    limit: boundedInt(1, 50).optional().describe('Results per page, default 20.'),
     cursor: cursorArg,
     account: accountArg,
   },
@@ -518,7 +519,7 @@ const tgSearchMessages = defineTool({
   handler: async (args, ctx) => {
     const accountId = ctx.account(args.account);
     const { services, principal } = ctx;
-    const limit = clampLimit(args.limit, 20, 50);
+    const limit = clampLimit(args.limit, 20, 50, ctx.note);
     const window = parseWindow(args.since, args.until, ctx.now());
     const hashtag = /^#[\p{L}\p{N}_]+$/u.test(args.query.trim());
 
@@ -593,9 +594,9 @@ const tgGetMessage = defineTool({
     link: z.string().optional().describe('t.me link to the message.'),
     chat: z.string().optional().describe('Chat, when "link" is not given.'),
     id: z.number().int().positive().max(2_147_483_647).optional().describe('Message id, when "link" is not given.'),
-    ids: z.array(z.number().int().positive().max(2_147_483_647)).optional().describe('Several message ids of the same chat (with "chat"), max 100.'),
-    before: z.number().int().optional().describe('How many older messages to add, 0-20.'),
-    after: z.number().int().optional().describe('How many newer messages to add, 0-20.'),
+    ids: z.array(z.number().int().positive().max(2_147_483_647)).meta({ maxItems: 100 }).optional().describe('Several message ids of the same chat (with "chat").'),
+    before: boundedInt(0, 20).optional().describe('How many older messages to add, default 0.'),
+    after: boundedInt(0, 20).optional().describe('How many newer messages to add, default 0.'),
     account: accountArg,
   },
   readOnly: true,
@@ -643,8 +644,8 @@ const tgGetMessage = defineTool({
     }
 
     const where = await locateMessage(ctx, args);
-    const before = clampCount(args.before, 20);
-    const after = clampCount(args.after, 20);
+    const before = clampCount(args.before, 20, ctx.note, 'before');
+    const after = clampCount(args.after, 20, ctx.note, 'after');
     const wantContext = before > 0 || after > 0;
     const read = wantContext
       ? await services.history.around(where.accountId, where.chat, where.messageId, before, after, where.topicId)
@@ -699,7 +700,7 @@ const tgGetComments = defineTool({
     id: z.number().int().positive().max(2_147_483_647).optional().describe('Post id, when "link" is not given.'),
     sort: z.enum(['recent', 'top']).optional().describe('recent (default, newest first) or top (most reactions).'),
     query: z.string().optional().describe('Search for these words inside the comments.'),
-    limit: z.number().int().optional().describe('Comments per page: default 30, max 100.'),
+    limit: boundedInt(1, 100).optional().describe('Comments per page, default 30.'),
     cursor: cursorArg,
     account: accountArg,
   },
@@ -708,7 +709,7 @@ const tgGetComments = defineTool({
     const where = await locateMessage(ctx, args);
     const { services } = ctx;
     const post = where.commentOf ?? { chat: where.chat, postId: where.messageId };
-    const limit = clampLimit(args.limit, 30, 100);
+    const limit = clampLimit(args.limit, 30, 100, ctx.note);
     const sort = args.sort ?? 'recent';
 
     let offsetId = 0;
@@ -766,14 +767,14 @@ const tgListTopics = defineTool({
   input: {
     chat: chatArg,
     query: z.string().optional().describe('Filter topics by title.'),
-    limit: z.number().int().optional().describe('Default 50, max 100.'),
+    limit: boundedInt(1, 100).optional().describe('Topics per call, default 50.'),
     account: accountArg,
   },
   readOnly: true,
   handler: async (args, ctx) => {
     const accountId = ctx.account(args.account);
     const { chat } = await ctx.openChat(args.chat, accountId);
-    const page = await ctx.services.topics.list(accountId, chat, { query: args.query, limit: clampLimit(args.limit, 50, 100) });
+    const page = await ctx.services.topics.list(accountId, chat, { query: args.query, limit: clampLimit(args.limit, 50, 100, ctx.note) });
     const lines = [`${chatHeader(chat)}: ${page.topics.length} of ${page.total ?? page.topics.length} topics`];
     if (page.topics.length === 0) lines.push('No topics.');
     for (const t of page.topics) {
@@ -835,7 +836,7 @@ const tgExport = defineTool({
     since: sinceArg,
     until: untilArg,
     format: z.enum(['jsonl', 'csv']).optional().describe('Default jsonl.'),
-    max_rows: z.number().int().optional().describe(`Default 1000, max ${EXPORT_MAX_ROWS}.`),
+    max_rows: boundedInt(1, EXPORT_MAX_ROWS).optional().describe('Default 1000.'),
     photos: z.enum(['none', 'thumb']).optional().describe('thumb also downloads small photo previews (up to 300) and writes their paths to photo_path. Default none.'),
     include_contacts: z.boolean().optional().describe('Keep author names and phone numbers. Default false: authors are hashed and phones masked.'),
     job_id: z.string().optional().describe('Check a running export instead of starting a new one.'),
@@ -861,7 +862,7 @@ const tgExport = defineTool({
       minDate: window.minDate,
       maxDate: window.maxDate,
       format: args.format ?? 'jsonl',
-      maxRows: clampLimit(args.max_rows, 1000, EXPORT_MAX_ROWS),
+      maxRows: clampLimit(args.max_rows, 1000, EXPORT_MAX_ROWS, ctx.note, 'max_rows'),
       photos: args.photos ?? 'none',
       includeContacts: args.include_contacts === true,
     };
