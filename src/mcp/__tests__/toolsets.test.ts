@@ -871,6 +871,8 @@ describe('all toolset contracts', () => {
   it('gives each tool a flat schema, short description, and correct read hint', async () => {
     const everything = await gw.client('user_a', ['core', 'discover', 'analytics', 'index', 'write']);
     const tools = await everything.tools();
+    // tg_reply is answered for clients that call it by name, but no longer listed: tg_send comments under a post by its link.
+    expect((await everything.call('tg_reply', { link: 'not a link', text: 'x' })).text).toContain('Invalid chat or message reference "not a link"');
     await everything.close();
     expect(tools.map(t => t.name).sort()).toEqual([
       'tg_channel_stats',
@@ -890,7 +892,6 @@ describe('all toolset contracts', () => {
       'tg_press_button',
       'tg_react',
       'tg_read_history',
-      'tg_reply',
       'tg_resolve',
       'tg_search_chat',
       'tg_search_messages',
@@ -912,6 +913,6 @@ describe('all toolset contracts', () => {
     }
     // The gateway only provides tools; it never launches agents, watches chats, or manages assignments.
     expect(tools.map(t => t.name).filter(n => /watch|inbox|rule|task|runner/.test(n))).toEqual([]);
-    expect(tools).toHaveLength(24);
+    expect(tools).toHaveLength(23);
   });
 });

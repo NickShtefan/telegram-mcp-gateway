@@ -90,7 +90,7 @@ const status = (reply: ToolReply) => agent.call('tg_send', { op: 'status', reque
 const shownText = (text: string) => /<<<([0-9a-f]{6})\n([\s\S]*)\n\1>>>/.exec(text)![2]!;
 
 describe('contract and compatibility with the plain tg_send', () => {
-  it('keeps the legacy call unchanged and refuses to mix it with op', async () => {
+  it('keeps the legacy call unchanged, and reads every other form as a request to prepare', async () => {
     const legacy = await agent.call('tg_send', { chat: '@fixture_channel', text: 'Plain announcement' });
     expect(legacy.isError, legacy.text).toBe(false);
     expect(legacy.text).toContain('Text, exactly as it will be sent:\nPlain announcement');
@@ -99,13 +99,33 @@ describe('contract and compatibility with the plain tg_send', () => {
     expect(done.text).toBe('Done: Sent: https://t.me/fixture_channel/100');
     expect(sends()[0]!.request.entities).toBeUndefined();
 
-    for (const mixed of [{ text: 'x' }, { reply_to: 5 }, { link_preview: true }]) {
-      const reply = await agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', content: 'x', ...mixed });
-      expect(reply.text).toContain('With op, omit the legacy text, reply_to and link_preview arguments');
-    }
-    expect((await agent.call('tg_send', { chat: '@fixture_channel', content: 'x' })).text).toContain('content and request_json need op');
-    expect((await agent.call('tg_send', { chat: '@fixture_channel', text: 'x', request_json: '{}' })).text).toContain('content and request_json need op');
-    expect((await agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', content: 'x', format: 'markdown' })).text).toContain('Unknown argument "format": tg_send takes');
+    // Content without op is a request to prepare, in Markdown; the plain text beside a setting stays plain.
+    const formatted = await agent.call('tg_send', { chat: '@fixture_channel', content: '**x**' });
+    expect(formatted.text).toMatch(/^Prepared, nothing sent yet: tg_send v1/);
+    expect(formatted.text).toContain('<b>x</b>');
+    const plain = await agent.call('tg_send', { chat: '@fixture_channel', text: '**y**', request_json: '{}' });
+    expect(plain.text).toMatch(/^Prepared, nothing sent yet: tg_send v1/);
+    expect(plain.text).toContain('**y**');
+    // The older arguments beside op are read as the keys of request_json they stand for.
+    gw.tg.on('messages.GetWebPagePreview', () => ({ media: new Api.MessageMediaEmpty() }));
+    const card = await agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', content: 'No link', link_preview: true });
+    expect(card.text).toContain('Telegram found no link to preview in this text');
+    expect((await agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', content: 'x', text: 'x' })).text).toContain('Pass the message once: "content" (Markdown) or "text" (plain).');
+    expect((await agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', content: 'x', format: 'plain', request_json: json({ format: 'html' }) })).text).toContain('"format" is given both as an argument and in request_json. Pass it once.');
+    expect((await agent.call('tg_send', { op: 'status', reply_to: 5, request_json: json({ intent_id: 'in_0123456789ab' }) })).text).toContain('"reply_to" is a setting of a message to prepare, not of op=status.');
+    // A status is read by the approval_id of the preview as well as by its intent.
+    const byApproval = await agent.call('tg_send', { op: 'status', request_json: json({ approval_id: /approval_id (ap_[0-9a-f]+)/.exec(formatted.text)![1]! }) });
+    expect(byApproval.text).toContain(/intent (in_[0-9a-f]{12})/.exec(formatted.text)![1]!);
+    expect((await agent.call('tg_send', { op: 'status', request_json: json({ approval_id: 'ap_0123456789' }) })).text).toContain('Error: NOT_FOUND');
+    const shownApproval = /approval_id (ap_[0-9a-f]+)/.exec(formatted.text)![1]!;
+    const shownIntent = /intent (in_[0-9a-f]{12})/.exec(formatted.text)![1]!;
+    expect((await agent.call('tg_send', { op: 'preview', request_json: json({ approval_id: shownApproval, page: 0 }) })).text)
+      .toBe((await agent.call('tg_send', { op: 'preview', request_json: json({ intent_id: shownIntent, page: 0 }) })).text);
+    // Another profile does not reach the plan by its approval.
+    const other = await gw.client('user_b', ALL);
+    expect((await other.call('tg_send', { op: 'status', request_json: json({ approval_id: shownApproval }) })).text).toContain('Error: NOT_FOUND');
+    await other.close();
+    expect((await agent.call('tg_send', { op: 'status', request_json: json({ intent_id: 'in_0123456789ab', approval_id: 'ap_0123456789' }) })).text).toContain('request_json needs "intent_id"');
     expect((await agent.call('tg_send', { chat: '@fixture_channel' })).text).toContain('Message text is empty');
     expect(sends()).toHaveLength(1);
   });
@@ -184,7 +204,7 @@ describe('contract and compatibility with the plain tg_send', () => {
     const schema = (await agent.tools()).find(tool => tool.name === 'tg_send')!.inputSchema as { required?: string[]; properties: Record<string, unknown> };
     expect(schema.required ?? []).toEqual([]);
     // The argument for programs is taken but not advertised: a model that took it would lose the preview in some clients.
-    expect(Object.keys(schema.properties)).toEqual(['chat', 'text', 'op', 'content', 'request_json', 'reply_to', 'link_preview', 'account']);
+    expect(Object.keys(schema.properties)).toEqual(['chat', 'content', 'text', 'reply_to', 'request_json', 'op', 'account']);
   });
 
   it('marks every structured response with the operation, contract version, kind and intent', async () => {
@@ -784,6 +804,25 @@ describe('scheduled delivery', () => {
     expect((await prepare('past', { schedule: { at: '2026-01-01T00:00:00Z' } })).text).toContain('Error: SCHEDULE_WINDOW_EXPIRED');
     expect((await prepare('too far', { schedule: { at: '2028-01-01T00:00:00Z' } })).text).toContain('Telegram schedules messages at most 367 days ahead');
   });
+
+  it('reads a delay or a date written as the schedule itself, as an argument or in request_json', async () => {
+    const delay = await prepare('Later', { schedule: { in: '2h' } });
+    expect((await prepare('Later', { schedule: '2h' })).text).toContain('Nothing new was prepared');
+    expect((await agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', content: 'Later', schedule: '2h' })).text).toContain('Nothing new was prepared');
+    expect(intentOf(delay)).toMatch(/^in_/);
+    const date = await prepare('At noon', { schedule: { at: '2026-12-01T12:00:00Z' } });
+    expect((await prepare('At noon', { schedule: '2026-12-01T12:00:00Z' })).text).toContain('Nothing new was prepared');
+    expect((await prepare('At noon', { schedule: Date.UTC(2026, 11, 1, 12) / 1000 })).text).toContain('Nothing new was prepared');
+    expect(date.text).toContain('When: scheduled for 2026-12-01 12:00 UTC');
+    for (const written of ['2 hours', '2 Hours', '120min', '2hr']) expect((await prepare('Later', { schedule: written })).text, written).toContain('Nothing new was prepared');
+    expect((await prepare('Later', { schedule: { in: '2 hours' } })).text).toContain('Nothing new was prepared');
+    expect((await prepare('Soon', { schedule: '1M' })).text).toContain('a delay takes the units m, h, d and w');
+    expect((await prepare('Soon', { schedule: '90s' })).text).toContain('request_json.schedule "90s": a delay takes the units m, h, d and w, such as "2h" or "30m".');
+    // A delay with too many digits is refused for its length, not for a unit it has.
+    expect((await prepare('Soon', { schedule: '1000000h' })).text).toContain('request_json.schedule "1000000h" is longer than a delay may be: at most 6 digits');
+    expect((await prepare('Soon', { schedule: { in: '1000000 hours' } })).text).toContain('request_json.schedule.in "1000000 hours" is longer than a delay may be');
+    expect((await prepare('Never', { schedule: 'tomorrow' })).text).toContain('request_json.schedule is a delay such as "2h" or "30m", or a date-time');
+  });
 });
 
 describe('link preview cards', () => {
@@ -1169,13 +1208,18 @@ describe('access to previews and status', () => {
     expect(gw.tg.callsOf('messages.SendMessage').map(call => [call.request.message, call.request.replyTo?.replyToMsgId])).toEqual([['One', undefined], ['Two', 100], ['Two', 100], ['Three', 12345]]);
   });
 
-  it('names an argument that belongs inside request_json', async () => {
+  it('reads a setting passed as an argument as the key of request_json, and refuses one it does not know', async () => {
     const reply = await agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', content: 'x', silent: true, schedule: '2h' });
-    expect(reply.text).toBe('Error: INVALID_ARGUMENT\nUnknown arguments "silent", "schedule": tg_send takes chat, text, op, content, request_json, reply_to, link_preview, account. Settings such as format, silent, quote or schedule are keys of request_json, with op=prepare and the text as content.');
-    // Without op too: a setting written beside the plain text is refused, not dropped, so a post meant for later is never prepared to go now.
-    const plain = await agent.call('tg_send', { chat: '@fixture_channel', text: 'x', schedule: { in: '2h' } });
-    expect(plain.text).toBe('Error: INVALID_ARGUMENT\nUnknown argument "schedule": tg_send takes chat, text, op, content, request_json, reply_to, link_preview, account. Settings such as format, silent, quote or schedule are keys of request_json, with op=prepare and the text as content.');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('silent');
+    expect(reply.text).toContain('scheduled for');
+    // Without op too: a setting written beside the plain text is never dropped, so a post meant for later is never prepared to go now.
+    const plain = await agent.call('tg_send', { chat: '@fixture_channel', text: 'x', schedule: { in: '3h' } });
+    expect(plain.isError, plain.text).toBe(false);
+    expect(plain.text).toContain('scheduled for');
     expect(gw.services.writeGate.store.listApprovals('user_a', ['pending']).filter(a => a.kind === 'send')).toHaveLength(0);
+    const unknown = await agent.call('tg_send', { chat: '@fixture_channel', text: 'x', later: '2h' });
+    expect(unknown.text).toBe('Error: INVALID_ARGUMENT\nUnknown argument "later": tg_send takes chat, content, text, reply_to, request_json, op, account. Settings such as format, silent, quote or schedule are keys of request_json; op=capabilities lists them.');
     expect((await prepare('x', { schedule: { in: '1M' } })).text).toContain('schedule.in is a delay in lowercase units');
     expect((await prepare('x', { schedule: { at: START + 3_600_000 } })).text).toContain('schedule.at looks like milliseconds');
   });

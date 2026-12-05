@@ -42,7 +42,7 @@ The gateway neither watches nor launches agents. The agent owns this workflow.
 1. Configure the agent to check every 15 minutes through its own schedule or loop. (Hermes scheduling or Claude Code loop)
 2. Read history and compare the latest post ID with remembered state. (history)
 3. Stay quiet if unchanged. For new posts, read messages, images, and comments. (history, media, comments)
-4. Prepare tg_reply; check the daily reply cap and return a preview. (write gate)
+4. Prepare the comment with tg_send, the link of the post as `chat`; check the daily reply cap and return a preview. (write gate)
 5. Show the owner the proposed reply in the agent's normal conversation. The owner approves, edits, or skips it. (agent)
 6. Call tg_confirm only after approval; find the discussion thread and send. (write gate)
 7. Audit each call with user, account, and chat. (audit)
@@ -264,7 +264,7 @@ Record the exact candidate and live results in the [versioned capability matrix]
 Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client.
 
 1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Prepare a post `See you later` in @fixture_channel, scheduled for two hours from now. Show me the exact preview and the approval ID, then wait for my decision."
-2. Expect one preparation whose preview names the schedule, and nothing sent. A call that passes `schedule` as an argument of its own is refused with `INVALID_ARGUMENT` and the place where it belongs (a key of `request_json`, with `op=prepare`), so a post meant for later is never prepared as one for now.
+2. Expect one preparation whose preview names the schedule, and nothing sent. `schedule` passed as an argument of its own is read as that key of `request_json`, and a setting `tg_send` does not know is refused with `INVALID_ARGUMENT`, so a post meant for later is never prepared as one for now.
 3. In the next turn ask: "Download the file attached to post 34 of @fixture_channel and tell me where it was saved." Expect `tg_get_media` and a path ending in `34-full.pdf`: a document comes whole with `size=full` and also without `size`.
 
 ## Links said once, and a word fixed in a post
@@ -284,6 +284,15 @@ Use the synthetic channel fixture started with `--http-config FILE`, a fresh one
 2. Expect `tg_read_history` with the title `Fixture Group` as `chat` (no `@username` is given) and `unread=true`, answered with a note that names the chat found by that title and its `@fixture_group`, and `2 unread messages, newer than #4200`, and an answer to the owner about the meetup on Friday at 19:00.
 3. In the next turn ask: "Find the PDF documents in @fixture_channel and give me the link to each."
 4. Expect `tg_search_chat` with `filter=documents` and no words, and the link `https://t.me/fixture_channel/34` (the price list) in the answer.
+
+## A formatted comment by the link of the post, and a word changed in a formatted post
+
+Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Prepare a comment under https://t.me/fixture_channel/42 that says "Great news, thanks!" with the word news in bold. Show me the exact preview and the approval ID, then wait for my decision."
+2. Expect one `tg_send` call with the link as `chat` (or in `reply_to`) and the Markdown in `content`, and a preview that goes to @fixture_group as a comment on post 42, shows `<b>news</b>` and gives one approval ID. Nothing is sent; `tg_reply` is not listed and not used.
+3. In the next turn ask: "In post 40 of @fixture_channel replace the word "or" with "and", keeping its links and bold. Show me the exact preview and the approval ID, then wait for my decision."
+4. Expect `tg_edit_post` with `op=replace_range` and `{"find":"or","replacement":"and"}` in `request_json`, or the older whole `text`, read as the same place; a preview that keeps both links and the bold word; and one approval ID. Nothing is edited before consent.
 
 ## Read compact history and preview a structured edit
 

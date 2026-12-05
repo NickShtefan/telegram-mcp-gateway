@@ -8,6 +8,7 @@ import { peerKey } from '../core/chatId.js';
 import { sha256Hex } from '../core/crypto.js';
 import { GatewayError } from '../core/errors.js';
 import { cardPositions, type Position, type Size } from './webPreview.js';
+import { parseRef } from './links.js';
 import type { Span } from './postEntities.js';
 import { withFiles, type Inline, type RichDoc } from './richMessage.js';
 
@@ -367,11 +368,14 @@ const prepareSchema = z.strictObject({
 });
 /** A request as it was written: "reply_to" may still name a message of another chat or a story. */
 type WrittenRequest = z.infer<typeof prepareSchema>;
+/** Every key of a request of op=prepare. tg_send also takes them as arguments of its own, and reads them as keys of request_json. */
+export const REQUEST_KEYS: readonly string[] = Object.keys(prepareSchema.shape);
 /**
  * A request as the gateway reads it. "reply_to" is the ID of a message; a message of another chat adds the chat as it was written
- * in "reply_chat", and a story is "reply_story" without "reply_to".
+ * in "reply_chat", and a story is "reply_story" without "reply_to". A t.me link to a message is "reply_link", until the tool has
+ * found where it leads: a reply in that chat, in another chat, or a comment under a post.
  */
-export type PrepareRequest = Omit<WrittenRequest, 'reply_to'> & { reply_to?: number; reply_chat?: string | number; reply_story?: number };
+export type PrepareRequest = Omit<WrittenRequest, 'reply_to'> & { reply_to?: number; reply_chat?: string | number; reply_story?: number; reply_link?: string };
 /**
  * One part of a request of several parts: a text, media or album request of its own. `text` stands for what `content` is to a
  * request sent on its own; `reply_part` is the earlier part it answers, counted from 0.
@@ -488,7 +492,7 @@ const DRAFT_KEYS = new Set(['schema_version', 'kind', 'draft', 'format', 'entiti
 /** Rules of a draft that need no network. A draft is text in the input field of the chat: nothing of it reaches the chat. */
 function checkDraft(request: PrepareRequest): PrepareRequest {
   if (request.kind !== undefined && request.kind !== 'draft') invalid(`request_json.draft belongs to "kind":"draft", not "kind":"${request.kind}".`);
-  if (request.reply_chat !== undefined || request.reply_story !== undefined) invalid('A draft answers a message of its own chat: its reply_to is the ID of that message.');
+  if (request.reply_chat !== undefined || request.reply_story !== undefined || request.reply_link !== undefined) invalid('A draft answers a message of its own chat: its reply_to is the ID of that message.');
   const stray = Object.keys(request).find(key => !DRAFT_KEYS.has(key) && request[key as keyof PrepareRequest] !== undefined);
   if (stray) invalid(`request_json.${stray} does not apply to a draft. A draft takes format, entities, reply_to and link_preview ("off" or "auto").`);
   if (request.entities && request.format !== 'plain') invalid('request_json.entities needs "format":"plain". Markdown and HTML carry their own formatting.');
@@ -517,7 +521,7 @@ function checkForward(request: PrepareRequest): PrepareRequest {
   const forward = request.forward;
   if (forward === undefined) invalid('"kind":"forward" needs "forward", for example {"from":"@source","ids":[120]}.');
   const stray = [...MEDIA_KEYS, 'album' as const, 'format' as const, 'entities' as const, 'link_preview' as const, 'preview_size' as const, 'preview_position' as const,
-    'reply_to' as const, 'reply_chat' as const, 'reply_story' as const, 'quote' as const, 'quote_occurrence' as const, 'poll_option' as const, 'checklist_item' as const,
+    'reply_to' as const, 'reply_chat' as const, 'reply_story' as const, 'reply_link' as const, 'quote' as const, 'quote_occurrence' as const, 'poll_option' as const, 'checklist_item' as const,
     'comment_on' as const, 'clear_draft' as const].find(key => request[key] !== undefined && !(key === 'link_preview' && request.link_preview === 'off'));
   // A forward goes to the chat, or to a topic of a forum: it answers nothing and goes to no comments.
   if (stray) invalid(`request_json.${writtenKey(stray)} does not apply to "kind":"forward".${stray === 'comment_on' ? ' A forward goes to the chat itself, or to a forum topic with "topic".' : ''}`);
@@ -593,6 +597,7 @@ function readParts(request: PrepareRequest): PrepareRequest {
     const about = (['poll_option', 'checklist_item'] as const).find(key => rest[key] !== undefined);
     if (about) invalid(`${where}.${about}: a reply about one answer of a poll or one item of a checklist is sent with a request of its own.`);
     const parsed = inPart(index, () => readRequest(rest, PART_KEYS));
+    if (parsed.reply_link !== undefined) invalid(`${where}.reply_to is the ID of a message of the chat, or an earlier part of this request written as {"part":1}.`);
     if (!(partKinds as readonly string[]).includes(parsed.kind!)) invalid(`${where}: a part is a text, a media message or an album.`);
     if (parsed.kind === 'text' && (text === undefined || text === '')) invalid(`${where} needs "text": the text of the message.`);
     return { ...(text === undefined ? {} : { text }), ...(reply_part === undefined ? {} : { reply_part }), request: parsed };
@@ -602,7 +607,7 @@ function readParts(request: PrepareRequest): PrepareRequest {
 
 /** The key a request wrote for one the gateway reads: a message of another chat and a story are both written as "reply_to". */
 function writtenKey(key: string): string {
-  return key === 'reply_chat' || key === 'reply_story' ? 'reply_to' : key;
+  return key === 'reply_chat' || key === 'reply_story' || key === 'reply_link' ? 'reply_to' : key;
 }
 
 /** "reply_to" as the gateway reads it: the ID of a message, with the chat of a message elsewhere, or a story. */
@@ -618,7 +623,7 @@ function readReply(written: WrittenRequest): PrepareRequest {
  * Where a message goes besides its chat, and what of the answered message it is about. A message is about one thing: a message, a
  * story, one answer of a poll or one item of a checklist; it goes to a forum topic or to the comments of a post, not both.
  */
-function checkRoute(request: PrepareRequest): void {
+export function checkRoute(request: PrepareRequest): void {
   if (request.reply_story !== undefined) {
     const other = (['quote', 'quote_occurrence', 'poll_option', 'checklist_item', 'topic', 'comment_on'] as const).find(key => request[key] !== undefined);
     if (other) invalid(`request_json.${other} does not apply to a reply to a story: it answers the story itself, in the private chat with its author.`);
@@ -630,12 +635,12 @@ function checkRoute(request: PrepareRequest): void {
   if (about !== undefined) {
     const what = about === 'poll_option' ? 'an answer of the poll' : 'an item of the checklist';
     // A comment without reply_to answers the post, which may be a poll or a checklist itself.
-    if (request.reply_to === undefined && request.comment_on === undefined) invalid(`request_json.${about} picks ${what} that "reply_to" names: add "reply_to" with the ID of that message.`);
+    if (request.reply_to === undefined && request.reply_link === undefined && request.comment_on === undefined) invalid(`request_json.${about} picks ${what} that "reply_to" names: add "reply_to" with the ID of that message.`);
     if (request.quote !== undefined) invalid(`request_json.quote takes words of a text; a reply about ${what} quotes none. Omit "quote".`);
   }
   if (request.comment_on !== undefined) {
     if (request.topic !== undefined) invalid('request_json.comment_on sends the message to the comments of a post, and "topic" names a topic of a forum. Omit one of them.');
-    if (request.reply_chat !== undefined) invalid('In the comments of a post, "reply_to" is the ID of a comment there; without it the message answers the post.');
+    if (request.reply_chat !== undefined || request.reply_link !== undefined) invalid('In the comments of a post, "reply_to" is the ID of a comment there; without it the message answers the post.');
   }
   checkDirect(request);
 }
@@ -645,13 +650,94 @@ function checkDirect(request: PrepareRequest): void {
   if (request.direct === undefined) return;
   const other = (['comment_on', 'topic'] as const).find(key => request[key] !== undefined);
   if (other) invalid(`request_json.direct sends the message to the direct messages of the channel, and "${other}" ${other === 'topic' ? 'names a topic of a forum' : 'to the comments of a post'}. Omit one of them.`);
-  if (request.reply_chat !== undefined || request.reply_story !== undefined) invalid('In the direct messages of a channel, "reply_to" is the ID of a message of that conversation.');
+  if (request.reply_chat !== undefined || request.reply_story !== undefined || request.reply_link !== undefined) invalid('In the direct messages of a channel, "reply_to" is the ID of a message of that conversation.');
   if (request.send_as !== undefined) invalid('In the direct messages of a channel Telegram picks the sender: the channel for an account that manages them, the account itself for a reader. Omit "send_as".');
   if (request.schedule !== undefined) invalid('This build sends to the direct messages of a channel at once: it schedules none there. Omit "schedule".');
 }
 
-export function parsePrepareRequest(json: string | undefined): PrepareRequest {
-  return readRequest(parseObject(json));
+/** Keys of "reply_to" written as an object, for the message about an unknown one. */
+const REPLY_KEYS = ['id', 'message_id', 'chat', 'chat_id', 'quote', 'quote_occurrence', 'story'];
+
+/** Whether a text is a link to Telegram: such a link in "reply_to" names one message. */
+function telegramLink(text: string): boolean {
+  return /^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\//i.test(text.trim()) || /^tg:/i.test(text.trim());
+}
+
+/**
+ * The forms of "reply_to" and "schedule" that models write besides the ones of the schema, read as the schema's own: a message ID
+ * written as a string, an object with the quote inside it, a t.me link to the message, a delay or a date as a string. Returns the
+ * link, which only the tool can follow: where it leads is known once its chat is.
+ */
+function commonForms(raw: Record<string, unknown>): string | undefined {
+  const written = raw.reply_to;
+  let link: string | undefined;
+  if (typeof written === 'string') {
+    if (/^\d{1,10}$/.test(written.trim())) raw.reply_to = Number(written.trim());
+    else if (telegramLink(written)) {
+      let parsed;
+      try { parsed = parseRef(written); } catch { parsed = undefined; }
+      if (parsed?.messageId === undefined) invalid('request_json.reply_to is a link to a chat, not to one message. Give the link of the message, such as https://t.me/channel/120, or its ID.');
+      link = written.trim();
+      delete raw.reply_to;
+    } else invalid('request_json.reply_to is a message ID, a t.me link to the message, {"chat":"@other","id":N} for a message of another chat, or {"story":N} for a story.');
+  } else if (written !== null && typeof written === 'object' && !Array.isArray(written)) {
+    const reply = written as Record<string, unknown>;
+    const unknown = Object.keys(reply).filter(key => !REPLY_KEYS.includes(key));
+    if (unknown.length) invalid(`request_json.reply_to: unknown key ${unknown.map(key => `"${key}"`).join(', ')}. Keys: id, chat, quote, quote_occurrence, story.`);
+    const twice = [['id', 'message_id'], ['chat', 'chat_id']].find(([one, other]) => reply[one!] !== undefined && reply[other!] !== undefined);
+    if (twice) invalid(`request_json.reply_to names "${twice[0]}" and "${twice[1]}": they are one key. Give one of them.`);
+    // The words quoted belong to the reply: written inside "reply_to", they are read as the request's own.
+    for (const key of ['quote', 'quote_occurrence']) {
+      if (reply[key] === undefined) continue;
+      if (raw[key] !== undefined) invalid(`request_json gives "${key}" twice, inside "reply_to" and next to it. Give it once.`);
+      raw[key] = reply[key];
+    }
+    const id = reply.id ?? reply.message_id;
+    const chat = reply.chat ?? reply.chat_id;
+    const number = typeof id === 'string' && /^\d{1,10}$/.test(id.trim()) ? Number(id.trim()) : id;
+    if (reply.story !== undefined) {
+      if (id !== undefined || chat !== undefined) invalid('request_json.reply_to answers a message or a story: {"id":N} or {"story":N}, not both.');
+      raw.reply_to = { story: reply.story };
+    } else if (typeof number === 'string' && telegramLink(number) && chat === undefined) {
+      // A link written as the ID of an object is the link itself.
+      raw.reply_to = number;
+      return commonForms(raw);
+    } else if (number === undefined) {
+      invalid('request_json.reply_to needs "id", the ID of the message it answers, such as {"id":120,"quote":"exact words"}.');
+    } else raw.reply_to = chat === undefined ? number : { chat, id: number };
+  }
+  const schedule = raw.schedule;
+  if (typeof schedule === 'string') {
+    // "2h" or "2 hours" is a delay; what else starts with a digit a date, which "at" reads and refuses with its own message.
+    const delay = delayOf(schedule);
+    if (delay !== null && /^\d{7}/.test(delay)) invalid(`request_json.schedule "${schedule.trim().slice(0, 20)}" is longer than a delay may be: at most 6 digits, such as "48h" or "2w".`);
+    if (delay === null && /^\d+\s*\p{L}+$/u.test(schedule.trim())) invalid(`request_json.schedule "${schedule.trim().slice(0, 20)}": a delay takes the units m, h, d and w, such as "2h" or "30m".`);
+    if (delay === null && !/^\d/.test(schedule.trim())) invalid('request_json.schedule is a delay such as "2h" or "30m", or a date-time such as "2030-01-15T09:00:00Z" (no zone means UTC).');
+    raw.schedule = delay !== null ? { in: delay } : { at: schedule };
+  } else if (typeof schedule === 'number') raw.schedule = { at: schedule };
+  else if (schedule !== null && typeof schedule === 'object' && typeof (schedule as { in?: unknown }).in === 'string') {
+    const written = (schedule as { in: string }).in;
+    const delay = delayOf(written);
+    if (delay !== null && /^\d{7}/.test(delay)) invalid(`request_json.schedule.in "${written.trim().slice(0, 20)}" is longer than a delay may be: at most 6 digits, such as "48h" or "2w".`);
+    if (delay !== null) raw.schedule = { ...schedule, in: delay };
+  }
+  return link;
+}
+
+/**
+ * `chatLink`: "chat" was the t.me link of one message. That message is the one answered, read as a link in "reply_to" is,
+ * so the request names nothing else the message answers.
+ */
+export function parsePrepareRequest(json: string | undefined, chatLink?: { link: string; messageId: number }): PrepareRequest {
+  const raw = parseObject(json);
+  if (chatLink !== undefined) {
+    const answers = (['reply_to', 'comment_on', 'direct'] as const).find(key => raw[key] !== undefined);
+    if (answers) invalid(`"chat" is a link to message ${chatLink.messageId}, and request_json names ${answers === 'direct' ? 'the direct messages of a channel' : 'what the message answers'} as well. Give the chat itself as "chat".`);
+    if (raw.forward !== undefined || raw.kind === 'forward') invalid(`"chat" is a link to message ${chatLink.messageId}: a forward goes to a chat, given as "chat" itself.`);
+    if (Array.isArray(raw.parts) || raw.kind === 'parts') invalid(`"chat" is a link to message ${chatLink.messageId}: a request of several parts goes to the chat itself. Give the chat as "chat", and "reply_to" inside the part that answers it.`);
+    raw.reply_to = chatLink.link;
+  }
+  return readRequest(raw);
 }
 
 /** One request as it was written, with its kind found and the rules of that kind applied. `keys` are the keys that exist at its place. */
@@ -663,7 +749,8 @@ function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequ
     for (const key of ['media', 'solution_media']) if (typeof poll[key] === 'string') poll[key] = { media: poll[key] };
     if (Array.isArray(poll.answer_media)) poll.answer_media = poll.answer_media.map(item => (typeof item === 'string' ? { media: item } : item));
   }
-  const request = readReply(check(prepareSchema, raw, 'request_json', keys));
+  const link = commonForms(raw);
+  const request: PrepareRequest = { ...readReply(check(prepareSchema, raw, 'request_json', keys)), ...(link !== undefined ? { reply_link: link } : {}) };
   if (request.schedule && (request.schedule.at === undefined) === (request.schedule.in === undefined)) {
     invalid('request_json.schedule takes exactly one of "at" (a date-time) or "in" (a delay such as "2h").');
   }
@@ -679,7 +766,7 @@ function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequ
   // The kind is known before any key is judged, so no refusal points to a key the kind does not take.
   if (kind !== 'forward') checkRoute(request);
   // A quote is a part of the message that is answered; a forward answers none and refuses both keys by its own rule.
-  if (kind !== 'forward' && request.quote !== undefined && request.reply_to === undefined && request.comment_on === undefined) invalid('request_json.quote is taken from the message this one answers: add "reply_to" with the ID of that message.');
+  if (kind !== 'forward' && request.quote !== undefined && request.reply_to === undefined && request.reply_link === undefined && request.comment_on === undefined) invalid('request_json.quote is taken from the message this one answers: add "reply_to" with the ID of that message.');
   if (kind !== 'forward' && request.quote_occurrence !== undefined && request.quote === undefined) invalid('request_json.quote_occurrence picks one of several equal places of "quote". Omit it, or add "quote".');
   if ((specialKinds as readonly string[]).includes(kind)) return { ...checkSpecial(request, kind as SpecialKind), kind };
   if (kind === 'forward') return { ...checkForward(request), kind };
@@ -733,14 +820,20 @@ function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequ
 }
 
 const lookupSchema = z.strictObject({
-  intent_id: z.string().regex(/^in_[0-9a-f]{12}$/, 'expected an intent ID such as in_1a2b3c4d5e6f'),
+  intent_id: z.string().regex(/^in_[0-9a-f]{12}$/, 'expected an intent ID such as in_1a2b3c4d5e6f').optional(),
+  // The approval of the intent names it as well: a model holds the approval_id the preview gave.
+  approval_id: z.string().regex(/^ap_[0-9a-f]{10}$/, 'expected an approval ID such as ap_1a2b3c4d5e').optional(),
   page: z.number().int().min(0).max(999).optional(),
   digest: z.string().regex(/^[0-9a-f]{12,64}$/).optional(),
 });
 export type LookupRequest = z.infer<typeof lookupSchema>;
 
 export function parseLookupRequest(json: string | undefined): LookupRequest {
-  return check(lookupSchema, parseObject(json), 'request_json');
+  const lookup = check(lookupSchema, parseObject(json), 'request_json');
+  if ((lookup.intent_id === undefined) === (lookup.approval_id === undefined)) {
+    invalid('request_json needs "intent_id", such as {"intent_id":"in_1a2b3c4d5e6f"}, or the "approval_id" its preview gave.');
+  }
+  return lookup;
 }
 
 /** Places of items of a checklist, counted from 1 as tg_get_message numbers them. */
@@ -788,11 +881,26 @@ export function parseCapabilitiesRequest(json: string | undefined): { kind?: str
 export const SCHEDULE_HORIZON_SECONDS = 367 * 86_400;
 /** Lowercase units only: an uppercase M could as well mean months. */
 const DELAY = /^(\d{1,6})\s*(m|min|h|d|w)$/;
+/** The units of a delay as models write them, by the unit of DELAY they stand for. */
+const DELAY_UNITS: Record<string, string> = { m: 'm', min: 'm', mins: 'm', minute: 'm', minutes: 'm', h: 'h', hr: 'h', hrs: 'h', hour: 'h', hours: 'h',
+  d: 'd', day: 'd', days: 'd', w: 'w', wk: 'w', wks: 'w', week: 'w', weeks: 'w' };
+
+/**
+ * A delay written with a unit models use, such as "2 hours", as DELAY reads it ("2h"); null for anything else. A unit of one letter
+ * stays lowercase: "1M" may mean a month.
+ */
+function delayOf(text: string): string | null {
+  const found = /^(\d+)\s*([a-z]+)$/i.exec(text.trim());
+  if (!found) return null;
+  const unit = found[2]!.length === 1 ? DELAY_UNITS[found[2]!] : DELAY_UNITS[found[2]!.toLowerCase()];
+  return unit ? `${found[1]}${unit}` : null;
+}
 const DELAY_SECONDS: Record<string, number> = { m: 60, min: 60, h: 3600, d: 86_400, w: 604_800 };
 
 /** Seconds of a delay such as "2h". `what` names the key in a refusal. */
 export function delaySeconds(value: string, what = 'schedule.in'): number {
   const delay = DELAY.exec(value.trim());
+  if (!delay && /^\d{7,}\s*(m|min|h|d|w)$/.test(value.trim())) invalid(`${what} "${value.trim().slice(0, 20)}" is longer than a delay may be: at most 6 digits, such as "48h" or "2w".`);
   if (!delay) invalid(`${what} is a delay in lowercase units: "30m", "2h", "3d" or "1w".`);
   return Number(delay[1]) * DELAY_SECONDS[delay[2]!]!;
 }

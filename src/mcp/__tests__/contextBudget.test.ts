@@ -16,8 +16,8 @@ import { WRITE_TOOLS } from '../tools/write.js';
  */
 const PROFILES: Array<{ name: string; toolsets: string[]; tools: number; catalogBytes: number; instructionBytes: number }> = [
   { name: 'core', toolsets: ['core'], tools: 11, catalogBytes: 14_900, instructionBytes: 260 },
-  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 24_200, instructionBytes: 500 },
-  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 30_900, instructionBytes: 500 },
+  { name: 'core and write', toolsets: ['core', 'write'], tools: 17, catalogBytes: 22_900, instructionBytes: 500 },
+  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 23, catalogBytes: 29_600, instructionBytes: 500 },
 ];
 
 let gw: TestGateway;
@@ -54,7 +54,7 @@ describe('context cost of connecting to the gateway', () => {
     const tools = await writer.tools();
     const send = tools.find(tool => tool.name === 'tg_send')!;
     // The reference of each message kind is served by op=capabilities, not carried in the catalog.
-    expect(bytes(send)).toBeLessThanOrEqual(1_990);
+    expect(bytes(send)).toBeLessThanOrEqual(1_900);
     // The argument for programs is not advertised: a model that took it would lose the preview in some clients.
     expect(JSON.stringify(tools)).not.toContain('response_format');
     expect(JSON.stringify(send)).not.toMatch(/tg-spoiler|formatted_date|idempotency/);
@@ -70,7 +70,7 @@ describe('context cost of connecting to the gateway', () => {
     const writer = await gw.client('user_a', ['core', 'write']);
     const edit = (await writer.tools()).find(tool => tool.name === 'tg_edit_post')!;
     expect(Object.keys((edit.inputSchema as { properties: object }).properties)).toEqual(['link', 'chat', 'id', 'op', 'request_json', 'account']);
-    expect(bytes(edit)).toBeLessThanOrEqual(1_450);
+    expect(bytes(edit)).toBeLessThanOrEqual(1_510);
     const reference = await writer.call('tg_edit_post', { op: 'capabilities' });
     expect(reference.isError).toBe(false);
     expect(reference.text).toContain('- replace_range {"find":"teh","replacement":"the"}');
@@ -82,7 +82,7 @@ describe('context cost of connecting to the gateway', () => {
     gw.storage.accounts.revoke('user_b', 'user_b');
     const single = await gw.client('user_b', ['core', 'discover', 'analytics', 'index', 'write']);
     const tools = await single.tools();
-    expect(bytes({ tools })).toBeLessThanOrEqual(28_500);
+    expect(bytes({ tools })).toBeLessThanOrEqual(27_300);
     expect(tools.filter(tool => Object.hasOwn((tool.inputSchema as { properties?: object }).properties ?? {}, 'account')).map(tool => tool.name)).toEqual([]);
     const status = await single.call('tg_status', {});
     expect(status.isError).toBe(false);
@@ -104,8 +104,8 @@ describe('context cost of connecting to the gateway', () => {
     const kind = await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"text"}' });
     expect(index.text).toContain('kind=text: one message.');
     // Each ceiling sits a few percent above the measured size, so a reference that grows is noticed.
-    expect(bytes(index.text)).toBeLessThanOrEqual(3_620);
-    expect(bytes(kind.text)).toBeLessThanOrEqual(2_270);
+    expect(bytes(index.text)).toBeLessThanOrEqual(3_850);
+    expect(bytes(kind.text)).toBeLessThanOrEqual(2_400);
     // The media reference is fetched only by a session that sends a file.
     expect(index.text).not.toContain('kind=media: one message');
     const media = await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"media"}' });
@@ -126,7 +126,7 @@ describe('context cost of connecting to the gateway', () => {
     expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"forward"}' })).text)).toBeLessThanOrEqual(1_220);
     // Reply targets beyond a message of the chat have a reference of their own, fetched only by a session that needs one.
     expect(index.text).not.toContain('comment_on: a post ID');
-    expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"routes"}' })).text)).toBeLessThanOrEqual(2_200);
+    expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"routes"}' })).text)).toBeLessThanOrEqual(2_500);
     // A rich message has a reference of its own, its Markdown and its HTML together, fetched only by a session that sends one.
     expect(index.text).not.toContain('kind=rich:');
     expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"rich"}' })).text)).toBeLessThanOrEqual(5_150);

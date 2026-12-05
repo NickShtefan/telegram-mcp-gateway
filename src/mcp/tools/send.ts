@@ -9,8 +9,8 @@ import { chatTypeOf } from '../../services/resolve.js';
 import { capabilitiesIndex, destinationReference, kindReference } from '../../services/sendCapabilities.js';
 import type { AssetView } from '../../services/assets.js';
 import { PART_BYTES, UPLOAD_PARTS_PER_MINUTE } from '../../services/sendMedia.js';
-import { parseAssetRequest, parseCapabilitiesRequest, parseChecklistRequest, parseLookupRequest, parsePrepareRequest, SEND_CONTRACT, type SendOp } from '../../services/sendPayload.js';
-import { messageLink } from '../../services/links.js';
+import { checkRoute, parseStrictJson, parseAssetRequest, parseCapabilitiesRequest, parseChecklistRequest, parseLookupRequest, parsePrepareRequest, SEND_CONTRACT, type PrepareRequest, type SendOp } from '../../services/sendPayload.js';
+import { messageLink, parseRef, type ParsedRef } from '../../services/links.js';
 import { describeAsset } from '../../transport/upload.js';
 import { journaledParts } from '../../services/send.js';
 import { cancellationOf, cancellationState, cancellationView, describeCancellation, type Cancellation, type CancelPlan } from '../../services/sendCancel.js';
@@ -26,9 +26,6 @@ export interface SendArgs {
   content?: string;
   request_json?: string;
   account?: string;
-  text?: string;
-  reply_to?: number;
-  link_preview?: boolean;
   /** Also return the fields of the reply as structuredContent, for programs. */
   response_format?: 'structured';
 }
@@ -209,6 +206,92 @@ function textOnly(output: ToolOutput): ToolOutput {
   return text;
 }
 
+/**
+ * request_json with the settings a call passed as arguments of their own: a setting is read as the key of the same name. One given
+ * both ways is refused, so the request shown is the one that was meant.
+ */
+/** `defaults` apply to a request that has none of those keys and for which `applies` holds. */
+export function withSettings(json: string | undefined, settings: Record<string, unknown>, defaults: Record<string, unknown> = {},
+  applies: (request: Record<string, unknown>) => boolean = () => true): string | undefined {
+  const given = Object.entries(settings).filter(([, value]) => value !== undefined);
+  if (given.length === 0 && Object.keys(defaults).length === 0) return json;
+  const parsed = json === undefined || json.trim() === '' ? {} : parseStrictJson(json);
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) invalid('request_json must be a JSON object.');
+  const request = parsed as Record<string, unknown>;
+  for (const [key, value] of given) {
+    if (request[key] !== undefined) invalid(`"${key}" is given both as an argument and in request_json. Pass it once.`);
+    request[key] = value;
+  }
+  if (applies(request)) for (const [key, value] of Object.entries(defaults)) if (request[key] === undefined) request[key] = value;
+  return JSON.stringify(request);
+}
+
+/** Whether a reference is a t.me link to one message rather than to a chat. */
+export function isMessageLink(ref: string): boolean {
+  return messageOf(ref) !== null;
+}
+
+/** The message a reference names, when it is a t.me link to one message; null for a chat, a title or anything else. */
+function messageOf(ref: string): (ParsedRef & { messageId: number }) | null {
+  let parsed: ParsedRef;
+  try { parsed = parseRef(ref); } catch { return null; }
+  return parsed.messageId === undefined ? null : parsed as ParsedRef & { messageId: number };
+}
+
+/**
+ * Whether "chat" names the chat of a link as the link does: the same handle, written as one, or the same ID. A bare word may also be
+ * the title of a chat of the account, so it is looked up as any "chat" is.
+ */
+function sameChat(chat: string, link: ParsedRef): boolean {
+  let named: ParsedRef;
+  try { named = parseRef(chat); } catch { return false; }
+  if (named.messageId !== undefined) return false;
+  if (named.chat.type === 'username' && link.chat.type === 'username') {
+    return !/^\w+$/.test(chat.trim()) && named.chat.username.toLowerCase() === link.chat.username.toLowerCase();
+  }
+  return named.chat.type === 'peer' && link.chat.type === 'peer' && named.chat.peerKey === link.chat.peerKey;
+}
+
+/**
+ * Where a t.me link to the answered message leads, with "chat" the destination as written, if it was. A link to a post of a channel
+ * comments under the post, and one to a comment answers that comment in the comments; a link to a message of the chat answers it
+ * there. With "chat" naming another chat, the message goes there and answers the message of the link, as {"chat","id"} does.
+ */
+async function followLink(ctx: ToolContext, accountId: string, request: PrepareRequest, chat: string | undefined): Promise<{ request: PrepareRequest; chat: string }> {
+  const { reply_link: link, ...rest } = request;
+  const parsed = messageOf(link!)!;
+  // parseRef gives a message ID only for a link with a handle or a chat ID, never for an invite.
+  const ref = parsed.chat.type === 'username' ? `@${parsed.chat.username}` : parsed.chat.type === 'peer' ? parsed.chat.peerKey : invalid('request_json.reply_to is a link to a chat.');
+  const of = (await ctx.findChat(ref, accountId, 'write')).chat;
+  // The chat named as "chat" is often the chat of the link itself: it is looked up once.
+  const destination = chat === undefined || sameChat(chat, parsed) ? of : (await ctx.findChat(chat, accountId, 'write')).chat;
+  // The rights of the profile on the chat of the link come before anything the link says of it: a chat it may not use stays unnamed.
+  // A message of the destination is answered there, under the right to write to it; a post or a message elsewhere is read.
+  const there = destination.peerKey === of.peerKey && parsed.commentId === undefined && !(of.kind === 'channel' && of.meta.broadcast === true);
+  ctx.services.scopes.assertAllowed(ctx.principal.userId, accountId, of, there ? 'write' : 'read');
+  let routed: PrepareRequest;
+  if (destination.peerKey !== of.peerKey) {
+    if (parsed.commentId !== undefined) {
+      invalid(`request_json.reply_to is comment ${parsed.commentId} under post ${parsed.messageId} of ${destinationLabel(of)}: the reply goes to the comments of that post. Leave "chat" out, or name that channel.`);
+    }
+    routed = { ...rest, reply_to: parsed.messageId, reply_chat: of.peerKey };
+  } else if (parsed.commentId !== undefined) {
+    routed = { ...rest, comment_on: parsed.messageId, reply_to: parsed.commentId };
+  } else if (of.kind === 'channel' && of.meta.broadcast === true) {
+    // A post of a channel is answered in its comments. A post that answers another post of the channel takes that post's ID.
+    routed = { ...rest, comment_on: parsed.messageId };
+  } else {
+    // The topic of a link counts in a forum; elsewhere a thread of replies is no place a message is sent to.
+    const topic = of.meta.forum === true ? parsed.topicId : undefined;
+    if (topic !== undefined && rest.topic !== undefined && rest.topic !== topic) {
+      invalid(`request_json.reply_to is a message of topic ${topic}, and "topic" names topic ${rest.topic}. Give one of them.`);
+    }
+    routed = { ...rest, reply_to: parsed.messageId, ...(topic !== undefined ? { topic } : {}) };
+  }
+  checkRoute(routed);
+  return { request: routed, chat: destination.peerKey };
+}
+
 export async function structuredSend(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> {
   const output = await sendReply(ctx, args);
   const structured = args.response_format === 'structured';
@@ -221,9 +304,6 @@ export async function structuredSend(ctx: ToolContext, args: SendArgs): Promise<
 async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> {
   const { sendPlans, send, write, assets } = ctx.services.writeGate;
   const userId = ctx.principal.userId;
-  if (args.text !== undefined || args.reply_to !== undefined || args.link_preview !== undefined) {
-    invalid('With op, omit the legacy text, reply_to and link_preview arguments. Pass the text in "content" and settings in request_json.');
-  }
 
   if (args.op === 'upload_status' || args.op === 'upload_abort') {
     if (args.chat !== undefined || args.content !== undefined) invalid(`op=${args.op} takes request_json only.`);
@@ -285,15 +365,20 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
   }
 
   if (args.op === 'prepare') {
-    if (!args.chat) invalid('op=prepare needs "chat": the destination.');
+    // A link to one message given as the chat is the message the new one answers, as a link in reply_to is.
+    const named = args.chat === undefined ? undefined : messageOf(args.chat);
     // Refuse a malformed request before any Telegram call.
-    const request = parsePrepareRequest(args.request_json);
+    let request = parsePrepareRequest(args.request_json, named ? { link: args.chat!, messageId: named.messageId } : undefined);
+    let target = named ? undefined : args.chat;
+    if (target === undefined && request.reply_link === undefined) invalid('op=prepare needs "chat": the destination, or a t.me link to the message it answers.');
     const accountId = ctx.account(args.account);
+    if (request.reply_link !== undefined) ({ request, chat: target } = await followLink(ctx, accountId, request, target));
+    const destination = target!;
     // A comment goes to the discussion group of the channel: the group is the destination, found from the post before anything else.
-    const thread = request.comment_on !== undefined ? await openThread(ctx, args.chat, accountId, request.comment_on) : undefined;
+    const thread = request.comment_on !== undefined ? await openThread(ctx, destination, accountId, request.comment_on) : undefined;
     // So do the direct messages of a channel: the supergroup that holds them is the destination.
-    const direct = request.direct !== undefined ? await openDirect(ctx, args.chat, accountId, request.direct) : undefined;
-    const chat = thread?.group ?? direct?.monoforum ?? (await ctx.openChat(args.chat, accountId, 'write')).chat;
+    const direct = request.direct !== undefined ? await openDirect(ctx, destination, accountId, request.direct) : undefined;
+    const chat = thread?.group ?? direct?.monoforum ?? (await ctx.openChat(destination, accountId, 'write')).chat;
     // The source of a forward is opened under the read rights of the profile, like any chat it reads.
     // Its handle is looked up afresh, as the destination's is: a name that moved to another chat must not point at the former one.
     const source = request.kind === 'forward' ? await openSource(ctx, String(request.forward!.from), accountId) : undefined;
@@ -332,7 +417,9 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
   }
 
   if (args.chat !== undefined || args.content !== undefined) invalid(`op=${args.op} takes request_json with "intent_id" only.`);
-  const lookup = parseLookupRequest(args.request_json);
+  const written = parseLookupRequest(args.request_json);
+  // The approval of a preview names its intent as well.
+  const lookup = { ...written, intent_id: written.intent_id ?? sendPlans.journal(written.approval_id!, userId).intent.id };
   if (args.op === 'cancel_scheduled') {
     if (lookup.digest !== undefined) invalid('op=cancel_scheduled takes "intent_id", and "page" for the pages after the first.');
     const shown = await ctx.services.writeGate.sendCancel.prepare(userId, lookup.intent_id, lookup.page ?? 0, destinationLabel, args.account === undefined ? undefined : ctx.account(args.account));

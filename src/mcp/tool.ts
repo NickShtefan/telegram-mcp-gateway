@@ -4,6 +4,7 @@
  * user context, and errors as `isError` with clear text and `retry_after`.
  */
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { classifyError, GatewayError, isGatewayError } from '../core/errors.js';
 import type { Logger } from '../core/log.js';
@@ -80,6 +81,8 @@ export interface ToolDef<S extends ToolShape = ToolShape, H extends ToolShape = 
   toolset: string;
   /** Always available regardless of toolset selection, so agents can inspect gateway status. */
   always?: boolean;
+  /** An older name of a call another tool makes now: still answered, but left out of tools/list, so the catalog does not pay for it. */
+  unlisted?: boolean;
   title: string;
   description: string;
   input: S;
@@ -269,6 +272,17 @@ function createToolContext(options: RegisterOptions, note: (text: string) => voi
 export function registerTools(server: McpServer, tools: ToolDef[], options: RegisterOptions): string[] {
   const context = createToolContext(options);
   const registered: string[] = [];
+  const unlisted = new Set(tools.filter(tool => tool.unlisted).map(tool => tool.name));
+  if (unlisted.size > 0) {
+    // The SDK lists every registered tool and answers only registered ones: its list is narrowed as it is installed.
+    const protocol = server.server;
+    const install = protocol.setRequestHandler.bind(protocol) as (schema: unknown, handler: (request: unknown, extra: unknown) => unknown) => void;
+    (protocol as unknown as { setRequestHandler: typeof install }).setRequestHandler = (schema, handler) => install(schema, schema !== ListToolsRequestSchema ? handler
+      : async (request, extra) => {
+        const listed = await handler(request, extra) as { tools: Array<{ name: string }> };
+        return { ...listed, tools: listed.tools.filter(tool => !unlisted.has(tool.name)) };
+      });
+  }
 
   for (const tool of tools) {
     if (!tool.always && !options.toolsets.includes(tool.toolset)) continue;
