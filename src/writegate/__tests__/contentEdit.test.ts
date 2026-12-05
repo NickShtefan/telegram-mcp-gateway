@@ -506,6 +506,19 @@ describe('the settings of an edit in request_json', () => {
     expect((post.entities as Api.TypeMessageEntity[]).map(e => [e.className, e.offset, e.length])).toEqual([['MessageEntityBold', 0, 4]]);
   });
 
+  it('keeps a link on a word split by an apostrophe, and names only the nested formatting that goes', async () => {
+    setPost('Title. We dont stop', [new Api.MessageEntityBold({ offset: 0, length: 5 }), new Api.MessageEntityTextUrl({ offset: 10, length: 4, url: 'https://example.org/d' })]);
+    const reply = await client.call('tg_edit_post', { link, text: "Title. We don't stop" });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).not.toContain('formatting_removed');
+    expect((await approve(/approval_id (ap_[0-9a-f]+)/.exec(reply.text)![1]!)).text).toContain('verified');
+    expect((post.entities as Api.TypeMessageEntity[]).map(e => [e.className, e.offset, e.length])).toEqual([['MessageEntityBold', 0, 5], ['MessageEntityTextUrl', 10, 5]]);
+    setPost('Read the docs now', [new Api.MessageEntityTextUrl({ offset: 5, length: 8, url: 'https://example.org/n' }), new Api.MessageEntityBold({ offset: 9, length: 4 })]);
+    const nested = await client.call('tg_edit_post', { link, text: 'Read the guide now' });
+    expect(nested.text).toMatch(/formatting_removed[^\n]*"type":"bold","text":"docs"/);
+    expect(nested.text).not.toMatch(/formatting_removed[^\n]*text_url/);
+  });
+
   it('still reports a link of the plan that Telegram changes, while ignoring one it adds', async () => {
     gw.tg.on('messages.EditMessage', req => {
       const decoded = new BinaryReader(req.getBytes()).tgReadObject();
@@ -520,8 +533,9 @@ describe('the settings of an edit in request_json', () => {
     expect((await approve(/approval_id (ap_[0-9a-f]+)/.exec(reply.text)![1]!)).text).toContain('conflict');
   });
 
-  it('keeps the older plain edit for a text with a control, separator, stripped mark or direction-override character', async () => {
-    for (const text of ['Check the\u000b.', 'Check \u202ethe.', 'Check the\u2028notes.', 'Check the\u030d.']) {
+  it('keeps the older plain edit for a text with a control, separator, stripped mark or direction-override character, or an invisible one at an edge', async () => {
+    for (const text of ['Check the\u000b.', 'Check \u202ethe.', 'Check the\u2028notes.', 'Check the\u2029notes.', 'Check the\u030d.',
+      'Check the\u030e.', 'Check the\u0085.', 'Check the.\u200b', '\u2060Check the.']) {
       setPost('Check teh.', [new Api.MessageEntityBold({ offset: 6, length: 3 })]);
       expect((await client.call('tg_edit_post', { link, text })).text).toContain('with plain text. Existing formatting and hidden links are removed.');
     }

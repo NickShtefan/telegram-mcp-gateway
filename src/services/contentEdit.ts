@@ -167,8 +167,11 @@ const unspaced = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Scrip
 const joinable = (grapheme: string | undefined) => grapheme !== undefined && wordy(grapheme) && !unspaced.test(grapheme);
 
 interface Token { start: number; end: number; text: string; kind: 'word' | 'space' | 'other' }
-/** A part [start, end) of the old text and the text that takes its place in the new one; `coarse` when it was too long to compare. */
-interface Hunk { start: number; end: number; inserted: string; coarse?: boolean }
+/**
+ * A part [start, end) of the old text and the text that takes its place in the new one; `coarse` when it was too long to compare,
+ * `number` when it changes digits of a number that became another one (a price or a date changed).
+ */
+interface Hunk { start: number; end: number; inserted: string; coarse?: boolean; number?: boolean }
 
 /** A text as words, runs of whitespace and single other characters, each of whole graphemes. A letter of a script without spaces is a word. */
 function tokens(value: string): Token[] {
@@ -288,11 +291,26 @@ function runs(steps: Step[], from: number, a: { end: number }[], b: { text: stri
 
 const clusters = (value: string) => [...graphemeSplitter.segment(value)].map(s => s.segment);
 
-/** How many letters two words share in order, when they share at least half of the longer one: a typo fixed, not another word. */
+const prefix = (x: string[], y: string[]) => x.length > 0 && x.length <= y.length && x.every((g, i) => g === y[i]);
+const number = (x: string[]) => x.length > 0 && x.every(g => /^\p{N}+$/u.test(g));
+
+/**
+ * How many letters two words share in order, when one is like the other: they share at least half of the longer one (a typo fixed),
+ * one begins with the other (a word grown or cut) or both are numbers (a price or a date changed). Null for another word.
+ */
 function likeness(left: string[], right: string[]): { steps: Step[]; shared: number } | null {
   const steps = pairUp(left.length, right.length, (i, j) => (left[i] === right[j] ? 1 : 0), WORD_CELLS);
-  const shared = steps?.filter(s => s.a !== undefined && s.b !== undefined).length ?? 0;
-  return steps && shared * 2 >= Math.max(left.length, right.length) ? { steps, shared } : null;
+  if (!steps) return null;
+  const shared = steps.filter(s => s.a !== undefined && s.b !== undefined).length;
+  const like = shared * 2 >= Math.max(left.length, right.length) || prefix(left, right) || prefix(right, left) || (number(left) && number(right));
+  return like ? { steps, shared } : null;
+}
+
+/** The letters that changed between two like texts, from position `from` of the old one. */
+function likeHunks(steps: Step[], from: number, left: string[], right: string[]): Hunk[] {
+  let at = from;
+  const hunks = runs(steps, from, left.map(g => ({ end: (at += g.length) })), right.map(text => ({ text })), () => []);
+  return number(left) && number(right) ? hunks.map(h => ({ ...h, number: true })) : hunks;
 }
 
 /** The letters that changed in a word that became a like one; a word unlike the old one replaces it whole. */
@@ -301,16 +319,21 @@ function letters(x: Token, y: Token): Hunk[] {
   const right = clusters(y.text);
   if (left.length * right.length > WORD_CELLS) return [{ start: x.start, end: x.end, inserted: y.text, coarse: true }];
   const like = likeness(left, right);
-  if (!like) return [{ start: x.start, end: x.end, inserted: y.text }];
-  let at = x.start;
-  return runs(like.steps, x.start, left.map(g => ({ end: (at += g.length) })), clusters(y.text).map(text => ({ text })), () => []);
+  return like ? likeHunks(like.steps, x.start, left, right) : [{ start: x.start, end: x.end, inserted: y.text }];
 }
 
 /**
  * A changed run of tokens: a word of it is paired with the new word most like it, or else with the first one in its place, and the
- * letters that changed inside a like word are a hunk of their own.
+ * letters that changed inside a like word are a hunk of their own. A run that stays like itself as a whole, such as a word split by an
+ * apostrophe or a space, or two words joined, is compared letter by letter, its signs and spaces included.
  */
 function changedRun(ta: Token[], tb: Token[], from: number): Hunk[] {
+  if (ta.length && tb.length && ta.length + tb.length > 2) {
+    const left = clusters(ta.map(t => t.text).join(''));
+    const right = clusters(tb.map(t => t.text).join(''));
+    const like = left.length * right.length <= WORD_CELLS ? likeness(left, right) : null;
+    if (like) return likeHunks(like.steps, ta[0]!.start, left, right);
+  }
   const known = new Map<number, number>();
   const score = (i: number, j: number) => {
     const x = ta[i]!;
@@ -354,24 +377,76 @@ function changeOptions(before: string, after: string): Hunk[][] {
   }
   const exact = sameItems(ta.length, tb.length, (i, j) => ta[i]!.text === tb[j]!.text, TOKEN_EDITS);
   if (!exact) return [changedRun(ta, tb, position(head))];
-  const out: Hunk[] = [];
-  let ga: Token[] = [];
-  let gb: Token[] = [];
-  let from = position(head);
-  const flush = () => {
-    if (ga.length || gb.length) out.push(...changedRun(ga, gb, from));
-    ga = [];
-    gb = [];
+  // The tokens left as they are, by index of either text, and the changed runs between them.
+  const matchA = new Int32Array(a.length).fill(-1);
+  const matchB = new Int32Array(b.length).fill(-1);
+  const pair = (i: number, j: number) => {
+    matchA[i] = j;
+    matchB[j] = i;
+  };
+  for (let i = 0; i < head; i++) pair(i, i);
+  for (let t = 1; t <= tail; t++) pair(a.length - t, b.length - t);
+  const gaps: { as: number; ae: number; bs: number; be: number; from: number; hunks: Hunk[] }[] = [];
+  let open = { as: head, bs: head, from: position(head) };
+  const flush = (ae: number, be: number) => {
+    if (ae > open.as || be > open.bs) gaps.push({ ...open, ae, be, hunks: changedRun(a.slice(open.as, ae), b.slice(open.bs, be), open.from) });
   };
   for (const step of exact) {
-    if (step.a !== undefined && step.b !== undefined) {
-      flush();
-      from = ta[step.a]!.end;
-    } else if (step.a !== undefined) ga.push(ta[step.a]!);
-    else gb.push(tb[step.b!]!);
+    if (step.a === undefined || step.b === undefined) continue;
+    const i = head + step.a;
+    const j = head + step.b;
+    flush(i, j);
+    pair(i, j);
+    open = { as: i + 1, bs: j + 1, from: a[i]!.end };
   }
-  flush();
-  return [out];
+  flush(a.length - tail, b.length - tail);
+  // Words only added or only taken away in one run may stand at other places that give the same text, next to equal words.
+  const options: Hunk[][] = [gaps.flatMap(g => g.hunks)];
+  for (const [index, g] of gaps.entries()) {
+    for (const moved of slides(a, b, matchA, matchB, g)) {
+      if (options.length >= SLID_OPTIONS) return options;
+      options.push(gaps.flatMap((other, k) => (k === index ? [moved] : other.hunks)));
+    }
+  }
+  return options;
+}
+
+/** Options of a changed text past the first, where words only added or only taken away may also stand elsewhere. */
+const SLID_OPTIONS = 64;
+
+/**
+ * The other places of a run of words only added or only taken away, as hunks of the old text: the run moves over equal words left
+ * as they are, which then pair with the words it held.
+ */
+function slides(a: Token[], b: Token[], matchA: Int32Array, matchB: Int32Array, g: { as: number; ae: number; bs: number; be: number; from: number }): Hunk[] {
+  const out: Hunk[] = [];
+  if (g.ae > g.as && g.be === g.bs) {
+    for (const step of [-1, 1]) {
+      let s = g.as;
+      let e = g.ae;
+      for (;;) {
+        const next = step < 0 ? s - 1 : e;
+        if (next < 0 || next >= a.length || matchA[next]! < 0 || a[next]!.text !== a[step < 0 ? e - 1 : s]!.text) break;
+        s += step;
+        e += step;
+        out.push({ start: a[s]!.start, end: a[e - 1]!.end, inserted: '' });
+      }
+    }
+  } else if (g.be > g.bs && g.ae === g.as) {
+    for (const step of [-1, 1]) {
+      let s = g.bs;
+      let e = g.be;
+      for (;;) {
+        const next = step < 0 ? s - 1 : e;
+        if (next < 0 || next >= b.length || matchB[next]! < 0 || b[next]!.text !== b[step < 0 ? e - 1 : s]!.text) break;
+        const at = step < 0 ? a[matchB[next]!]!.start : a[matchB[next]!]!.end;
+        s += step;
+        e += step;
+        out.push({ start: at, end: at, inserted: b.slice(s, e).map(t => t.text).join('') });
+      }
+    }
+  }
+  return out;
 }
 
 /**
@@ -412,8 +487,9 @@ function continuing(inserted: string, atEnd: boolean): number {
 /**
  * Where a span of the old text stands in the new one: on its own words, with what changed inside it, and with the letters added
  * right at its edge that continue a word of it ("site" becoming "sites", not "site. P.S."). Words taken away at an edge of it leave
- * it shorter. No span when none of its words is left, taken away or replaced by other words; null when a change replaces part of it
- * and part of the text outside, was too long to compare, or changes a span that only a replacement of the whole can change.
+ * it shorter. No span when none of its letters is left, taken away or replaced by other words (a number changed into another stays);
+ * null when a change replaces part of it and part of the text outside, crosses its edge and was too long to compare, or changes a
+ * span that only a replacement of the whole can change.
  * `takers`: positions where another span ends that takes letters added there, which then go to it.
  */
 function carry(edges: Edges, hunks: Hunk[], s: Span, takers: Set<number>): { span?: Span; changed: boolean } | null {
@@ -424,6 +500,8 @@ function carry(edges: Edges, hunks: Hunk[], s: Span, takers: Set<number>): { spa
   let shiftEnd = 0;
   let kept = s.length;
   let lostWords = 0;
+  // Whether every change inside the span only changed a number into another.
+  let renumbered = true;
   let added = 0;
   let left: Hunk | undefined;
   let right: Hunk | undefined;
@@ -435,13 +513,17 @@ function carry(edges: Edges, hunks: Hunk[], s: Span, takers: Set<number>): { spa
       if (h.end === first) left = h;
     } else if (h.start >= last) {
       if (h.start === last) right ??= h;
-    } else if (h.coarse) return null;
-    else if (first <= h.start && h.end <= last) {
+    } else if (first <= h.start && h.end <= last) {
       shiftEnd += delta;
       kept -= h.end - h.start;
-      lostWords += words(h.start, h.end);
       added += h.inserted.length;
-    } else if (h.start <= first && last <= h.end) return { changed: true };
+      // A number changed into another stays the span's own: a price or a date that changed.
+      if (!h.number) {
+        lostWords += words(h.start, h.end);
+        renumbered = false;
+      }
+    } else if (h.coarse) return null;
+    else if (h.start <= first && last <= h.end) return { changed: true };
     else if (h.inserted !== '') return null;
     else if (h.start < first) {
       // Words taken away from before the span into its start: the span begins where they were.
@@ -449,11 +531,13 @@ function carry(edges: Edges, hunks: Hunk[], s: Span, takers: Set<number>): { spa
       shiftEnd += delta;
       kept -= h.end - first;
       lostWords += words(first, h.end);
+      renumbered = false;
     } else {
       // Words taken away from inside the span past its end: the span ends where they began.
       shiftEnd += h.start - last;
       kept -= last - h.start;
       lostWords += words(h.start, last);
+      renumbered = false;
     }
   }
   // Only letters added, not ones that take the place of others, continue a word; letters added between two spans go to the first,
@@ -464,11 +548,19 @@ function carry(edges: Edges, hunks: Hunk[], s: Span, takers: Set<number>): { spa
   const joinRight = insertion(right) ? (joinable(edges.ending.get(last)) ? continuing(right.inserted, false) : /^\p{M}*/u.exec(right.inserted)![0].length) : 0;
   // A span none of whose letters are left, taken away or replaced by other words, goes with them, whatever spaces or signs stay.
   const ownWords = words(first, last);
-  if (kept === 0 || (ownWords > 0 && lostWords >= ownWords)) return { changed: true };
+  if ((kept === 0 && !renumbered) || (ownWords > 0 && lostWords >= ownWords)) return { changed: true };
   const changed = kept !== s.length || added > 0 || joinLeft > 0 || joinRight > 0;
   if (changed && !isStyle(s.type) && s.type !== 'text_url') return null;
   const start = first + shiftStart - joinLeft;
   return { span: { ...s, offset: start, length: last + shiftEnd + joinRight - start }, changed };
+}
+
+/** A range without the whitespace Telegram drops at the edges of a styled range; code and quotes keep their indentation. */
+function trimmed(text: string, s: Span, start: number, end: number): [number, number] {
+  if (s.type === 'custom_emoji') return [start, end];
+  while (!KEEPS_INDENT.has(s.type) && start < end && /\s/u.test(text[start]!)) start++;
+  while (end > start && /\s/u.test(text[end - 1]!)) end--;
+  return [start, end];
 }
 
 /**
@@ -476,6 +568,15 @@ function carry(edges: Edges, hunks: Hunk[], s: Span, takers: Set<number>): { spa
  * text it gives, and those of the old text that go with their words.
  */
 function fit(before: string, after: string, spans: Span[]): { hunks: Hunk[]; spans: Span[] | null; dropped: Span[] } {
+  // Formatting the gateway would not write itself, such as ranges that cross each other, keeps the older plain edit.
+  try {
+    checkSpans(before, spans.flatMap(s => {
+      const [start, end] = trimmed(before, s, s.offset, s.offset + s.length);
+      return start < end ? [{ ...s, offset: start, length: end - start }] : [];
+    }));
+  } catch {
+    return { hunks: [], spans: null, dropped: [] };
+  }
   const points = boundaries(after);
   const edges = edgesOf(before);
   const resizable = (s: Span) => isStyle(s.type) || s.type === 'text_url';
@@ -492,13 +593,7 @@ function fit(before: string, after: string, spans: Span[]): { hunks: Hunk[]; spa
         break;
       }
       if (carried.changed) changed++;
-      // Telegram drops whitespace at the edges of a styled range; code and quotes keep their indentation.
-      let start = carried.span?.offset ?? 0;
-      let end = carried.span ? start + carried.span.length : 0;
-      if (carried.span && s.type !== 'custom_emoji') {
-        while (!KEEPS_INDENT.has(s.type) && start < end && /\s/u.test(after[start]!)) start++;
-        while (end > start && /\s/u.test(after[end - 1]!)) end--;
-      }
+      const [start, end] = carried.span ? trimmed(after, s, carried.span.offset, carried.span.offset + carried.span.length) : [0, 0];
       if (start === end) {
         dropped.push(s);
         continue;
@@ -513,7 +608,7 @@ function fit(before: string, after: string, spans: Span[]): { hunks: Hunk[]; spa
     // Spans Telegram would refuse, such as code cut to end in a space, make an option no better than none.
     if (result !== null && score < (best?.changed ?? Infinity)) {
       try {
-        checkSpans(after, result);
+        checkSpans(after, result, points);
       } catch {
         result = null;
         score = Infinity;
@@ -526,10 +621,9 @@ function fit(before: string, after: string, spans: Span[]): { hunks: Hunk[]; spa
 
 /**
  * The formatting of the new text when each span keeps its words: a span stays on them, grows or shrinks with what changes inside it,
- * takes the letters added at its edge that continue a word of it, and goes with its words when they are taken away or replaced by
- * other words. Words added
- * next to a span stay outside it. Null when a change covers part of a span and part of the text outside it, or changes a span that
- * only a replacement of the whole span can change, such as a mention.
+ * takes the letters added at its edge that continue a word of it, and goes when none of its letters is left. Words added next to a
+ * span stay outside it. Null when a change covers part of a span and part of the text outside it, changes a span that only a
+ * replacement of the whole span can change, such as a mention, or the old formatting is one the gateway would not write.
  */
 export function keptSpans(before: string, after: string, spans: Span[]): Span[] | null {
   return fit(before, after, spans).spans;
@@ -595,12 +689,14 @@ export interface RemovedFormatting { type: string; text: string; url?: string }
 /**
  * The edit of a whole new text that keeps the formatting of a post: the first of its edits that Telegram's rules for this post take
  * and that leaves the new text with each span on its words. Null when the post has no formatting the gateway can keep, the new text
- * is one Telegram changes on its own (whitespace at its edges, carriage returns and other control characters), no formatted words
- * are left, or no edit keeps them.
+ * is one Telegram changes on its own (whitespace or invisible characters at its edges, carriage returns and other control
+ * characters), no formatted words are left, or no edit keeps them.
  */
 export function formattedTextEdit(state: PostEditState, after: string): { args: ContentArgs; spans: Span[]; removed: RemovedFormatting[] } | null {
-  // Telegram may also drop control and direction-override characters: such a text keeps the older plain edit, which reads nothing back.
-  if (state.contentUnsupported || !state.post.entities?.length || after !== after.trim() || /[\0-\x08\x0B-\x1F\x7F\u030D\u030E\u2028-\u202E]/u.test(after)) return null;
+  // Telegram may also drop control and direction-override characters, and invisible ones at the edges: such a text keeps the older
+  // plain edit, which reads nothing back.
+  if (state.contentUnsupported || !state.post.entities?.length || after !== after.trim() || /[\0-\x08\x0B-\x1F\x7F-\x9F\u030D\u030E\u2028-\u202E]/u.test(after)
+    || /^[\u00AD\u200B-\u200F\u2060-\u206F]|[\u00AD\u200B-\u200F\u2060-\u206F]$/u.test(after)) return null;
   const before = state.post.message ?? '';
   let original: Span[];
   try {

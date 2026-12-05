@@ -129,6 +129,56 @@ describe('keptSpans with several changes and other scripts', () => {
     expect(keptSpans(words + ' end', rewritten + ' end', [bold(words.length + 1, 3), italic(0, 2)])).toBeNull();
   });
 
+  it('compares a word split by an apostrophe, a space or a hyphen, or two words joined, letter by letter', () => {
+    expect(keptSpans('Title. We dont stop', 'Title. We don' + "'" + 't stop', [bold(0, 5), link(10, 4)])).toEqual([bold(0, 5), link(10, 5)]);
+    expect(keptSpans('Read theend.', 'Read the end.', [bold(5, 6)])).toEqual([bold(5, 7)]);
+    expect(keptSpans('Clickhere to join', 'Click here to join', [link(0, 9)])).toEqual([link(0, 10)]);
+    expect(keptSpans('A wellknown fact', 'A well-known fact', [bold(2, 9)])).toEqual([bold(2, 10)]);
+    expect(keptSpans('foobar', 'foo bar', [italic(0, 3), bold(3, 3)])).toEqual([italic(0, 3), bold(4, 3)]);
+    expect(keptSpans('foo bar', 'foobar', [italic(0, 3), bold(4, 3)])).toEqual([italic(0, 3), bold(3, 3)]);
+    // Letters next to signs added between two spans go to the span they touch.
+    expect(keptSpans('foobar', 'fooX-Ybar', [italic(0, 3), bold(3, 3)])).toEqual([italic(0, 4), bold(5, 4)]);
+  });
+
+  it('grows a span with a word that begins with its own, and keeps a number changed into another', () => {
+    expect(keptSpans('We run daily', 'We running daily', [bold(3, 3)])).toEqual([bold(3, 7)]);
+    expect(keptSpans('Our web page', 'Our website page', [link(4, 3)])).toEqual([link(4, 7)]);
+    expect(keptSpans('We go up now', 'We going upward now', [bold(3, 5)])).toEqual([bold(3, 12)]);
+    expect(keptSpans('Price: $100 today', 'Price: $90 today', [bold(7, 4)])).toEqual([bold(7, 3)]);
+    expect(keptSpans('Due March 3 ok', 'Due April 5 ok', [bold(4, 7)])).toEqual([bold(4, 7)]);
+    // A sign replaced by others is no number: the span goes.
+    expect(keptSpans('Price !!! now', 'Price ??? now', [bold(6, 3)])).toEqual([]);
+  });
+
+  it('takes a repeated word away from the place that keeps the formatting, also beside another change', () => {
+    expect(keptSpans('Hi all. Read docs docs', 'Hello all. Read docs', [bold(13, 4)])).toEqual([bold(16, 4)]);
+    expect(keptSpans('the the cat sat', 'the cat slept', [bold(4, 3)])).toEqual([bold(0, 3)]);
+    expect(keptSpans('see docs here', 'see docs docs there', [link(4, 4)])).toEqual([link(4, 4)]);
+  });
+
+  it('keeps the plain edit for formatting the gateway would not write, such as ranges that cross', () => {
+    expect(keptSpans('Go go go go now', 'Go go go now', [bold(0, 5), italic(3, 5)])).toBeNull();
+    // Nested ranges are fine: the inner one goes with its word, the outer one stays.
+    expect(keptSpans('Read the docs now', 'Read the guide now', [link(5, 8), bold(9, 4)])).toEqual([link(5, 9)]);
+  });
+
+  it('keeps a span that holds a long word changed whole, and gives up on one that holds part of it', () => {
+    const word = 'a'.repeat(60) + 'b'.repeat(60);
+    const changed = 'a'.repeat(60) + 'c'.repeat(60);
+    expect(keptSpans(`Hash: ${word} ok`, `Hash: ${changed} ok`, [bold(0, 129)])).toEqual([bold(0, 129)]);
+    expect(keptSpans(`Hash: ${word} ok`, `Hash: ${changed} ok`, [bold(0, 4)])).toEqual([bold(0, 4)]);
+    expect(keptSpans(`Hash: ${word} ok`, `Hash: ${changed} ok`, [bold(6, 60)])).toBeNull();
+  });
+
+  it('compares words exactly up to 1,500 tokens added or taken away, and past that gives up on a span between changes', () => {
+    const text = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => `${prefix}${i}`).join(' ');
+    // Each word replaced is one token taken away and one added; the spaces stay.
+    const mid = text('a', 375).length + 1;
+    const moved = text('c', 375).length + 1;
+    expect(keptSpans(`${text('a', 375)} MID ${text('b', 375)}`, `${text('c', 375)} MID ${text('d', 375)}`, [bold(mid, 3)])).toEqual([bold(moved, 3)]);
+    expect(keptSpans(`${text('a', 375)} MID ${text('b', 376)}`, `${text('c', 375)} MID ${text('d', 376)}`, [bold(mid, 3)])).toBeNull();
+  });
+
   it('stays fast on long repetitive texts with many spans', () => {
     const words = Array.from({ length: 1000 }, (_, i) => (i % 2 ? 'a' : 'b')).join(' ');
     const spans = Array.from({ length: 100 }, (_, i) => bold(i * 40, 1));
@@ -138,6 +188,8 @@ describe('keptSpans with several changes and other scripts', () => {
     const many = Array.from({ length: 400 }, (_, i) => bold(i * 4, 1));
     keptSpans('a '.repeat(2000), 'a '.repeat(1999), many);
     keptSpans('\u6211'.repeat(4000), '\u6211'.repeat(3999), many);
+    // Ranges that cross each other are found before any comparison.
+    keptSpans('a '.repeat(2000).trim(), 'a '.repeat(1999).trim(), [...many, italic(1, 3)]);
     expect(Date.now() - started).toBeLessThan(5000);
   });
 });

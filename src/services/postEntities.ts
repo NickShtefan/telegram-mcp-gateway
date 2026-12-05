@@ -148,8 +148,7 @@ export function boundaries(value: string): Map<number, number> {
   return points;
 }
 
-export function checkSpans(value: string, spans: Span[]) {
-  const points = boundaries(value);
+export function checkSpans(value: string, spans: Span[], points = boundaries(value)) {
   const ordered = [...spans].sort((a, b) => a.offset - b.offset || b.length - a.length ||
     Number(b.type === 'blockquote') - Number(a.type === 'blockquote'));
   for (const [i, s] of ordered.entries()) {
