@@ -362,7 +362,7 @@ describe('TopicsService', () => {
       count: 3,
       topics: [
         { className: 'ForumTopic', id: 1, title: 'General', topMessage: 900, pinned: true, date: 1_700_000_000 },
-        { className: 'ForumTopic', id: 5, title: 'Selling', topMessage: 950, closed: false },
+        { className: 'ForumTopic', id: 5, title: 'Selling', topMessage: 950, closed: false, unreadCount: 4 },
         { className: 'ForumTopicDeleted', id: 7 },
       ],
       messages: [],
@@ -372,8 +372,8 @@ describe('TopicsService', () => {
     const all = await new TopicsService(tg).list(ACC, forum, { limit: 50 });
     expect(all.total).toBe(3);
     expect(all.topics).toEqual([
-      { id: 1, title: 'General', topMessageId: 900, closed: false, pinned: true, hidden: false, date: 1_700_000_000 },
-      { id: 5, title: 'Selling', topMessageId: 950, closed: false, pinned: false, hidden: false, date: null },
+      { id: 1, title: 'General', topMessageId: 900, closed: false, pinned: true, hidden: false, date: 1_700_000_000, unread: 0 },
+      { id: 5, title: 'Selling', topMessageId: 950, closed: false, pinned: false, hidden: false, date: null, unread: 4 },
     ]);
   });
 

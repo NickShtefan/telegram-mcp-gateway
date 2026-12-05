@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { removeAccount } from '../../cli/admin.js';
+import { GatewayError } from '../../core/errors.js';
 import { createLogger } from '../../core/log.js';
 import { writePrivateMode } from '../../policy/scopes.js';
 import { HistoryService } from '../../services/history.js';
@@ -118,6 +119,179 @@ describe('tg_list_dialogs: account chats', () => {
     writePrivateMode(gw.storage, 'user_a', 'agent', 'closed');
     gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: 'friend', effect: 'allow' });
     expect((await user_a.call('tg_list_dialogs', { type: 'private' })).text).toContain('@friend');
+  });
+
+  it('takes the title of a chat of the account where a chat is asked for, when one chat has it or holds it as words', async () => {
+    gw.tg.on('messages.GetHistory', () => ({ count: 0, messages: [], chats, users: [] }));
+    // No one holds the bare words below as usernames.
+    gw.tg.on('contacts.ResolveUsername', () => { throw new GatewayError('CHAT_NOT_FOUND', 'not found'); });
+    const read = (chat: string) => user_a.call('tg_read_history', { chat });
+    // The very title, in any case, and the answer names the chat to pass next time.
+    const market = await read('cyprus marketplace');
+    expect(market.text.split('\n').slice(0, 2)).toEqual(['Note: Chat "cyprus marketplace" found by its title: "Cyprus Marketplace", @fixture_market_cy.', '@fixture_market_cy [forum]: 0 messages']);
+    // Whole words of one title; an archived chat counts as well.
+    expect((await read('News without')).text).toContain('Note: Chat "News without" found by its title: "News without a link", id -1000000000800.\n"News without a link" (id -1000000000800) [channel]: 0 messages');
+    expect((await read('Old channel')).text).toContain('@old_channel [channel]: 0 messages');
+    // The list of chats is read once for all of these.
+    expect(gw.tg.callsOf('messages.GetDialogs')).toHaveLength(2);
+
+    const several = await read('channel');
+    expect(several.isError).toBe(true);
+    expect(several.text).toContain('"channel" matches 2 chats of this account: "Fixture Channel" (@fixture_channel), "Old channel" (@old_channel). Pass the @username or id of one.');
+    // A part of a word is not a title, nor is a word shorter than three letters.
+    for (const part of ['Marketpl', 'News wi', 'of']) {
+      const missed = await read(part);
+      expect(missed.isError, part).toBe(true);
+      expect(missed.text).toContain(part === 'Marketpl' ? 'Nothing found by username @Marketpl, and no chat of this account is titled "Marketpl".' : `No chat of this account is titled "${part}".`);
+    }
+    // A title not found reads the list again, in case the chat is new, but not twice within a minute.
+    expect(gw.tg.callsOf('messages.GetDialogs')).toHaveLength(2);
+    clock += 61_000;
+    expect((await read('Marketpl')).isError).toBe(true);
+    expect(gw.tg.callsOf('messages.GetDialogs')).toHaveLength(4);
+    // The very title found in a list of a few minutes ago is taken from it; after ten minutes the list is read again.
+    expect((await read('cyprus marketplace')).isError).toBe(false);
+    expect(gw.tg.callsOf('messages.GetDialogs')).toHaveLength(4);
+    clock += 10 * 60_000;
+    expect((await read('cyprus marketplace')).isError).toBe(false);
+    expect(gw.tg.callsOf('messages.GetDialogs')).toHaveLength(6);
+    const none = await read('Berlin flea market');
+    expect(none.isError).toBe(true);
+    expect(none.text).toContain('No chat of this account is titled "Berlin flea market". Pass its @username, t.me link or id; tg_list_dialogs lists the chats of the account.');
+    // The account logged in as another Telegram user since: the list kept is not its list, and is read again.
+    const listed = gw.tg.callsOf('messages.GetDialogs').length;
+    expect((await read('cyprus marketplace')).isError).toBe(false);
+    expect(gw.tg.callsOf('messages.GetDialogs').length).toBe(listed);
+    const whoami = gw.tg.whoami.bind(gw.tg);
+    gw.tg.whoami = async (accountId: string) => ({ ...(await whoami(accountId)), tgUserId: '2002' });
+    expect((await read('cyprus marketplace')).isError).toBe(false);
+    expect(gw.tg.callsOf('messages.GetDialogs').length).toBe(listed + 2);
+  });
+
+  it('finds neither a closed private chat nor one the owner blocked by its title', async () => {
+    gw.tg.on('messages.GetHistory', () => ({ count: 0, messages: [], chats, users: [] }));
+    gw.tg.on('messages.GetDialogs', (req: DialogsRequest) => req.folderId === 1
+      ? { className: 'messages.Dialogs', dialogs: [], messages: [], chats: [], users: [] }
+      : { className: 'messages.Dialogs', dialogs: [friend.dialog, flea.dialog], messages: [friend.message, flea.message], chats, users: [rawUser(42, { username: 'friend', firstName: 'Friend', lastName: 'Jones' })] });
+    const closed = await user_a.call('tg_read_history', { chat: 'Friend Jones' });
+    expect(closed.isError).toBe(true);
+    expect(closed.text).toContain('No chat of this account is titled "Friend Jones".');
+    writePrivateMode(gw.storage, 'user_a', 'agent', 'open');
+    expect((await user_a.call('tg_read_history', { chat: 'Friend Jones' })).isError).toBe(false);
+
+    gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: '-1000000000700', effect: 'deny' });
+    const blocked = await user_a.call('tg_read_history', { chat: 'Cyprus Marketplace' });
+    expect(blocked.isError).toBe(true);
+    expect(blocked.text).toContain('No chat of this account is titled "Cyprus Marketplace".');
+    expect(blocked.text).not.toContain('fixture_market_cy');
+  });
+
+  it('takes a bare word as the username of a chat of the account, or as a title, and never reaches someone else by it', async () => {
+    gw.tg.on('messages.GetHistory', () => ({ count: 0, messages: [], chats, users: [] }));
+    gw.tg.on('contacts.ResolveUsername', () => { throw new GatewayError('CHAT_NOT_FOUND', 'not found'); });
+    const read = await user_a.call('tg_read_history', { chat: 'Marketplace' });
+    expect(read.isError, read.text).toBe(false);
+    expect(read.text).toContain('@fixture_market_cy [forum]: 0 messages');
+    // A word no one holds is not looked up again for ten minutes.
+    await user_a.call('tg_read_history', { chat: 'marketplace' });
+    expect(gw.tg.callsOf('contacts.ResolveUsername')).toHaveLength(1);
+    // Free for this account as the Telegram user it was: logged in as another, the word is looked up again.
+    const whoami = gw.tg.whoami.bind(gw.tg);
+    gw.tg.whoami = async (accountId: string) => ({ ...(await whoami(accountId)), tgUserId: '2002' });
+    await user_a.call('tg_read_history', { chat: 'marketplace' });
+    expect(gw.tg.callsOf('contacts.ResolveUsername')).toHaveLength(2);
+    await user_a.call('tg_read_history', { chat: 'marketplace' });
+    expect(gw.tg.callsOf('contacts.ResolveUsername')).toHaveLength(2);
+    gw.tg.whoami = whoami;
+    clock += 10 * 60_000 + 1;
+    await user_a.call('tg_read_history', { chat: 'marketplace' });
+    expect(gw.tg.callsOf('contacts.ResolveUsername')).toHaveLength(3);
+    const neither = await user_a.call('tg_read_history', { chat: 'Bicycles' });
+    expect(neither.text).toContain('Nothing found by username @Bicycles, and no chat of this account is titled "Bicycles".');
+
+    // A channel the account is not in holds the word "Cycling", which is also the very title of a group of the account: the group.
+    const titled = channelDialog(1100, 5, NOW_SEC - 60);
+    const own = rawChannel(1100, { title: 'Cycling', broadcast: false, megagroup: true });
+    gw.tg.on('messages.GetDialogs', (req: DialogsRequest) => req.folderId === 1
+      ? { className: 'messages.Dialogs', dialogs: [], messages: [], chats: [], users: [] }
+      : { className: 'messages.Dialogs', dialogs: [titled.dialog, pinned.dialog, flea.dialog, friend.dialog], messages: [titled.message, pinned.message, flea.message, friend.message], chats: [own, ...chats], users: [rawUser(42, { username: 'friend', firstName: 'Friend' })] });
+    const stranger = (id: number, username: string, title: string) => () => ({ peer: { className: 'PeerChannel', channelId: BigInt(id) }, chats: [rawChannel(id, { username, title, left: true })], users: [] });
+    gw.tg.on('contacts.ResolveUsername', stranger(1201, 'cycling', 'Bike shop'));
+    // The list read before the group was joined is older than ten minutes by now.
+    clock += 10 * 60_000 + 1;
+    const cycling = await user_a.call('tg_read_history', { chat: 'Cycling' });
+    expect(cycling.isError, cycling.text).toBe(false);
+    expect(cycling.text.split('\n').slice(0, 2)).toEqual(['Note: Chat "Cycling" found by its title: "Cycling", id -1000000001100.', '"Cycling" (id -1000000001100) [supergroup]: 0 messages']);
+    // Words of a title count as well: "Marketplace" is in "Cyprus Marketplace", whoever holds @marketplace.
+    gw.tg.on('contacts.ResolveUsername', stranger(1202, 'marketplace', 'Big Market'));
+    expect((await user_a.call('tg_read_history', { chat: 'Marketplace' })).text).toContain('Note: Chat "Marketplace" found by its title: "Cyprus Marketplace", @fixture_market_cy.');
+    // A word that is no title of the account's chats is refused, and "@" named as the way to the one who holds it.
+    gw.tg.on('contacts.ResolveUsername', stranger(1203, 'market_x', 'Big Market'));
+    expect((await user_a.call('tg_read_history', { chat: 'market_x' })).text).toContain('@market_x is "Big Market" [channel], not a chat of this account: pass "@market_x" to mean it. No chat of this account is titled "market_x".');
+    expect((await user_a.call('tg_read_history', { chat: '@market_x' })).text).toContain('@market_x [channel]: 0 messages');
+    // Checks of a word held by someone else take the list read within the last minutes, however often they miss.
+    const listed = gw.tg.callsOf('messages.GetDialogs').length;
+    clock += 2 * 60_000;
+    for (let i = 0; i < 3; i++) await user_a.call('tg_read_history', { chat: 'marketplace_y' });
+    expect(gw.tg.callsOf('messages.GetDialogs').length).toBe(listed);
+
+    // A person the account has a chat with is taken by username; one it has none with is not.
+    writePrivateMode(gw.storage, 'user_a', 'agent', 'open');
+    gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerUser', userId: 42n }, chats: [], users: [rawUser(42, { username: 'friend', firstName: 'Friend' })] }));
+    expect((await user_a.call('tg_read_history', { chat: 'friend' })).isError).toBe(false);
+    gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerUser', userId: 43n }, chats: [], users: [rawUser(43, { username: 'maria', firstName: 'Maria' })] }));
+    const maria = await user_a.call('tg_read_history', { chat: 'maria' });
+    expect(maria.isError).toBe(true);
+    expect(maria.text).toContain('@maria is "Maria" [user], not a chat of this account: pass "@maria" to mean it.');
+
+    // The username of a channel the account is in is taken as it is, without reading the list.
+    const before = gw.tg.callsOf('messages.GetDialogs').length;
+    clock += 20 * 60_000;
+    gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: 500n }, chats: [chats[0]], users: [] }));
+    expect((await user_a.call('tg_read_history', { chat: 'fixture_channel' })).isError).toBe(false);
+    expect(gw.tg.callsOf('messages.GetDialogs').length).toBe(before);
+
+    // A wait on usernames still finds a chat of the account by its title, and is returned when none has it.
+    gw.tg.on('contacts.ResolveUsername', () => { throw new GatewayError('FLOOD_WAIT', 'Wait', { retryAfter: 600 }); });
+    expect((await user_a.call('tg_read_history', { chat: 'Cycling' })).text).toContain('Note: Chat "Cycling" found by its title');
+    expect((await user_a.call('tg_read_history', { chat: 'Cycling_x' })).text).toContain('FLOOD_WAIT');
+  });
+
+  it('reads every page of a long list to find a title, and stops where Telegram repeats a page', async () => {
+    gw.tg.on('messages.GetHistory', () => ({ count: 0, messages: [], chats: [], users: [] }));
+    const many = Array.from({ length: 150 }, (_, i) => channelDialog(2000 + i, 10 + i, NOW_SEC - i * 600));
+    const manyChats = many.map((_, i) => rawChannel(2000 + i, { username: `chan${i}`, title: `Channel ${i}` }));
+    gw.tg.on('messages.GetDialogs', (req: DialogsRequest) => {
+      if (req.folderId === 1) return { className: 'messages.Dialogs', dialogs: [], messages: [], chats: [], users: [] };
+      // The archive entry stands first and counts within the limit, as Telegram gives it.
+      const start = req.offsetId === 0 ? 0 : many.findIndex(d => d.dialog.topMessage === req.offsetId) + 1;
+      const slice = many.slice(start, start + req.limit - (start === 0 ? 1 : 0));
+      const dialogs = [...(start === 0 ? [{ className: 'DialogFolder', folder: { id: 1 } }] : []), ...slice.map(d => d.dialog)];
+      return { className: 'messages.DialogsSlice', count: 150, dialogs, messages: slice.map(d => d.message), chats: manyChats, users: [] };
+    });
+    const late = await user_a.call('tg_read_history', { chat: 'Channel 120' });
+    expect(late.isError, late.text).toBe(false);
+    expect(late.text).toContain('@chan120 [channel]');
+    // "Channel 12" is the title of one chat, not words of "Channel 120".
+    expect((await user_a.call('tg_read_history', { chat: 'Channel 12' })).text).toContain('@chan12 [channel]');
+
+    const same = many.slice(0, 100);
+    gw.tg.on('messages.GetDialogs', (req: DialogsRequest) => req.folderId === 1
+      ? { className: 'messages.Dialogs', dialogs: [], messages: [], chats: [], users: [] }
+      : { className: 'messages.DialogsSlice', count: 1000, dialogs: same.map(d => d.dialog), messages: same.map(d => d.message), chats: manyChats, users: [] });
+    const calls = gw.tg.callsOf('messages.GetDialogs').length;
+    clock += 61_000;
+    expect((await user_a.call('tg_read_history', { chat: 'Nothing like this' })).isError).toBe(true);
+    expect(gw.tg.callsOf('messages.GetDialogs').length - calls).toBe(3);
+
+    // A chat Telegram gives twice, on two pages or in both lists, is one chat.
+    gw.tg.on('messages.GetDialogs', () => ({ className: 'messages.Dialogs', dialogs: [many[140]!.dialog], messages: [many[140]!.message], chats: manyChats, users: [] }));
+    const listed = gw.tg.callsOf('messages.GetDialogs').length;
+    clock += 61_000;
+    const twice = await user_a.call('tg_read_history', { chat: 'Channel 140' });
+    expect(gw.tg.callsOf('messages.GetDialogs').length - listed).toBe(2);
+    expect(twice.isError, twice.text).toBe(false);
+    expect(twice.text).toContain('@chan140 [channel]');
   });
 
   it('filters by title and type and resolves listed chats by ID', async () => {

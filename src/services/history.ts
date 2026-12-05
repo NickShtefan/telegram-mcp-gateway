@@ -25,6 +25,8 @@ export interface HistoryParams {
   topicId?: number;
   /** In the supergroup of the direct messages of a channel, the reader whose thread is read. */
   reader?: EntityRecord;
+  /** Only messages newer than this ID: the read mark of the account, for its unread messages. */
+  minId?: number;
 }
 
 export interface HistoryPage {
@@ -60,7 +62,7 @@ export class HistoryService {
     const offsetDate = offsetId === 0 && params.maxDate ? params.maxDate : 0;
     const peer = toInputPeer(chat);
 
-    const common = { peer, offsetId, offsetDate, addOffset: 0, limit, maxId: 0, minId: 0, hash: bigInt.zero };
+    const common = { peer, offsetId, offsetDate, addOffset: 0, limit, maxId: 0, minId: params.minId ?? 0, hash: bigInt.zero };
     const { peer: parentPeer, ...from } = common;
     const result = params.reader
       ? await this.tg.invoke(accountId, new Api.messages.GetSavedHistory({ ...from, parentPeer, peer: toInputPeer(params.reader) }), options)

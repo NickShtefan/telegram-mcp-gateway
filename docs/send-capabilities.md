@@ -100,11 +100,11 @@ Sizes are UTF-8 bytes of the serialized `tools/list` result, measured on the in-
 
 | Profile | Tools | Catalog bytes, several accounts | Catalog bytes, one account | Instruction bytes |
 | --- | ---: | ---: | ---: | ---: |
-| core | 11 | 14,384 | 13,324 | 239 |
-| core and write | 18 | 23,653 | 21,842 | 478 |
-| all toolsets | 24 | 30,370 | 27,923 | 478 |
+| core | 11 | 14,745 | 13,685 | 239 |
+| core and write | 18 | 24,002 | 22,191 | 478 |
+| all toolsets | 24 | 30,734 | 28,287 | 478 |
 
-`tg_send` takes 1,845 bytes of the catalog: three optional arguments beyond the plain call. `tg_edit_post` takes 1,393: its target, `op` and `request_json`; the settings of each op, 2,630 bytes with an example each, are served by its `op=capabilities`. `tg_confirm` has no argument for structured sends. The field reference is served by `op=capabilities` and is absent from the catalog and from read-only profiles. Without a kind it returns the index together with the `text` kind, 3,602 bytes in all; the `text` kind alone is 2,217. The other kinds are fetched only by a session that sends one: 2,071 bytes for `media`, 1,643 for `album`, 2,055 for `poll`, 548 for `contact`, 742 for `location`, 519 for `dice`, 1,179 for `forward`, 1,652 for `parts`, 683 for `draft`, 1,528 for `checklist` and 5,145 for `rich`. Staging a file costs the model one shell command and one line of output per file: the upload helper prints the asset ID and never passes file bytes through the conversation. `src/mcp/__tests__/contextBudget.test.ts` holds the ceilings.
+`tg_send` takes 1,839 bytes of the catalog: three optional arguments beyond the plain call. `tg_edit_post` takes 1,393: its target, `op` and `request_json`; the settings of each op, 2,630 bytes with an example each, are served by its `op=capabilities`. `tg_confirm` has no argument for structured sends. The field reference is served by `op=capabilities` and is absent from the catalog and from read-only profiles. Without a kind it returns the index together with the `text` kind, 3,602 bytes in all; the `text` kind alone is 2,217. The other kinds are fetched only by a session that sends one: 2,071 bytes for `media`, 1,643 for `album`, 2,055 for `poll`, 548 for `contact`, 742 for `location`, 519 for `dice`, 1,179 for `forward`, 1,652 for `parts`, 683 for `draft`, 1,528 for `checklist` and 5,145 for `rich`. Staging a file costs the model one shell command and one line of output per file: the upload helper prints the asset ID and never passes file bytes through the conversation. `src/mcp/__tests__/contextBudget.test.ts` holds the ceilings.
 
 ## Recording a live result
 

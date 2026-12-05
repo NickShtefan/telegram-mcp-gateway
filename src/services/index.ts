@@ -88,7 +88,7 @@ export function buildServices(runtime: Runtime, options: BuildOptions = {}): Gat
     search,
     comments,
     direct,
-    dialogs: new DialogsService(tg, storage.entities),
+    dialogs: new DialogsService(tg, storage.entities, now),
     discover: new DiscoverService(tg, storage.entities, history),
     stats: new StatsService({ history, resolver, snapshots, now }),
     snapshots,

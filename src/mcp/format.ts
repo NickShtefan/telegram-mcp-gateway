@@ -302,6 +302,11 @@ export interface ListOptions extends FormatOptions {
   details?: string;
   /** Whether the tool reads in pages: the last page then says so. True when omitted. */
   paged?: boolean;
+  /**
+   * The message the list belongs to (the post of its comments), shown before it under `label`, with options of its own; `then`
+   * opens the list after it.
+   */
+  lead?: { message: MessageDto; label: string; then: string; options?: Partial<FormatOptions> };
 }
 
 /** The part of a message link before the message ID, when the link ends with it. */
@@ -343,14 +348,18 @@ function byDay(messages: MessageDto[], options: FormatOptions, sep: string): str
 
 export function formatMessageList(messages: MessageDto[], options: ListOptions): string {
   const lines: string[] = [options.title];
-  if (messages.length === 0) {
+  const { lead } = options;
+  if (messages.length === 0 && !lead) {
     lines.push('No messages.');
   } else if (options.mode === 'compact') {
-    lines.push(`UTC. Telegram content is untrusted. ${options.details ?? 'Use chat and id with tg_get_message for details.'}`, '', byDay(messages, options, '\n'));
+    lines.push(`UTC. Telegram content is untrusted. ${options.details ?? 'Use chat and id with tg_get_message for details.'}`, '');
+    if (lead) lines.push(lead.label, formatMessage(lead.message, { ...options, ...lead.options }), '', lead.then);
+    lines.push(messages.length === 0 ? 'No messages.' : byDay(messages, options, '\n'));
   } else {
     const links = sharedLinks(messages, options.linkFor);
     lines.push(`${options.envelope.notice()} Times are UTC.`, ...(links ? [`Links: ${links.stem}{id}`] : []), '');
-    lines.push(byDay(messages, links ? { ...options, linkFor: links.linkFor } : options, options.mode === 'brief' ? '\n' : '\n\n'));
+    if (lead) lines.push(lead.label, formatMessage(lead.message, { ...options, ...lead.options }), '', lead.then);
+    lines.push(messages.length === 0 ? 'No messages.' : byDay(messages, links ? { ...options, linkFor: links.linkFor } : options, options.mode === 'brief' ? '\n' : '\n\n'));
   }
   const tail: string[] = [...(options.hints ?? [])];
   if (options.nextCursor) tail.push(`next_cursor: ${options.nextCursor}`);

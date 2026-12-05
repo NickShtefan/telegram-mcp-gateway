@@ -171,6 +171,17 @@ describe('a forward', () => {
     expect(callsOf('messages.Forward')).toHaveLength(1);
   });
 
+  it('takes the source chat by its title, and names the chat it found', async () => {
+    const dialog = (id: number) => ({ className: 'Dialog', peer: peerOf(id), topMessage: 1, unreadCount: 0 });
+    gw.tg.on('messages.GetDialogs', (req: { folderId: number }) => req.folderId === 1
+      ? { className: 'messages.Dialogs', dialogs: [], messages: [], chats: [], users: [] }
+      : { className: 'messages.Dialogs', dialogs: [dialog(CHANNEL), dialog(SOURCE)], messages: [], chats: [channel(), source()], users: [] });
+    const reply = await prepare({ from: 'Source Channel', ids: [120] });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('Note: Chat "Source Channel" found by its title: "Source Channel", @source.');
+    expect(reply.text).toContain('Forward: 1 message of @source (channel, ID -1000000000800)');
+  });
+
   it('sends copies without the origin and, when asked, without the captions of attachments', async () => {
     put(SOURCE, 130, { message: 'Chart of the week', media: photo(31), entities: [new Api.MessageEntityItalic({ offset: 0, length: 5 })] });
     const reply = await prepare({ ids: [120, 130], as: 'copy', drop_captions: true });

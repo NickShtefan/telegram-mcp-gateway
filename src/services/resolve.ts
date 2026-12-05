@@ -51,6 +51,9 @@ export interface InviteCard {
 
 /** Time until cached usernames are revalidated through Telegram. */
 const USERNAME_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** How long a username found free is not looked up again, when a bare word may be a title instead. */
+const FREE_USERNAME_TTL_MS = 10 * 60_000;
+const FREE_USERNAMES_MAX = 1000;
 
 export function chatTypeOf(entity: Pick<EntityRecord, 'kind' | 'meta'>): ChatType {
   if (entity.kind === 'user') return entity.meta.bot === true ? 'bot' : 'user';
@@ -70,6 +73,8 @@ export class Resolver {
   private readonly tg: Tg;
   private readonly entities: EntitiesRepo;
   private readonly now: () => number;
+  /** Usernames found free, by account: until when, and by which Telegram user the account was then. */
+  private readonly free = new Map<string, { until: number; user: string }>();
 
   constructor(deps: ResolverDeps) {
     this.tg = deps.tg;
@@ -139,6 +144,24 @@ export class Resolver {
       throw new GatewayError('CHAT_NOT_FOUND', `Nothing found by username @${clean}.`);
     }
     return entity;
+  }
+
+  /** Whether `username` was found free by this account, as the Telegram user it is now, a few minutes ago. */
+  async isFree(accountId: string, username: string): Promise<boolean> {
+    const key = `${accountId}:${username.replace(/^@/, '').toLowerCase()}`;
+    const found = this.free.get(key);
+    if (found === undefined) return false;
+    if (found.until > this.now() && found.user === (await this.tg.whoami(accountId)).tgUserId) return true;
+    this.free.delete(key);
+    return false;
+  }
+
+  /** Remembers for a few minutes that no one holds `username`, so a word tried as one is not looked up again at once. */
+  async markFree(accountId: string, username: string): Promise<void> {
+    // Bounded: entries live minutes, and a long-running process must not keep every word ever tried.
+    if (this.free.size >= FREE_USERNAMES_MAX) this.free.clear();
+    const user = (await this.tg.whoami(accountId)).tgUserId;
+    this.free.set(`${accountId}:${username.replace(/^@/, '').toLowerCase()}`, { until: this.now() + FREE_USERNAME_TTL_MS, user });
   }
 
   /** Resolves keys from cache only; Telegram requires the cached accessHash. */

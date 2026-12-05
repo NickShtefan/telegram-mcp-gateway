@@ -535,7 +535,7 @@ describe('reading the direct messages of a channel', () => {
     const compact = await read({ direct: '@ann_user', mode: 'compact' });
     expect(compact.text).toContain('Read the same thread with mode=full for whole messages.');
     expect(compact.text).not.toContain('tg_get_message');
-    expect((await read({ cursor })).text).toContain('This cursor belongs to another chat or topic.');
+    expect((await read({ cursor })).text).toContain('This cursor belongs to another chat or topic, or to a read with another "unread".');
   });
 
   it('shows a long rich message of a thread whole, and where Telegram returned only its start, points nowhere else', async () => {

@@ -8,10 +8,13 @@ import { z } from 'zod';
 import { classifyError, GatewayError, isGatewayError } from '../core/errors.js';
 import type { Logger } from '../core/log.js';
 import type { Principal } from '../policy/access.js';
+import { quotedLabel } from '../policy/envelope.js';
 import type { ScopeAction } from '../policy/scopes.js';
 import type { GatewayServices } from '../services/index.js';
 import type { EntityRecord } from '../storage/port.js';
-import type { ParsedRef } from '../services/links.js';
+import { chatTitleOf, isBareUsername, type ParsedRef } from '../services/links.js';
+import type { DialogDto } from '../services/dialogs.js';
+import { chatTypeOf } from '../services/resolve.js';
 
 /** Whether the chat is the supergroup of the direct messages of a channel. Lists and searches leave it out. */
 export function isDirectChat(chat: Pick<EntityRecord, 'meta'>): boolean {
@@ -59,6 +62,11 @@ export interface ToolContext {
    * write to a chat without displaying its messages.
    */
   openChat(ref: string, accountId: string, action?: ScopeAction): Promise<{ parsed: ParsedRef; chat: EntityRecord }>;
+  /**
+   * Finds a chat as openChat does, a title included, without checking scopes: for a tool that checks them its own way. `action`
+   * is `write` when the chat is written to, so a username is looked up afresh.
+   */
+  findChat(ref: string, accountId: string, action?: ScopeAction): Promise<{ parsed: ParsedRef; chat: EntityRecord }>;
   /** Adds a line to the answer of this call, before its text: what the tool did other than asked, such as a limit it lowered. */
   note(text: string): void;
 }
@@ -168,7 +176,76 @@ export interface RegisterOptions {
   now?: () => number;
 }
 
-function createToolContext(options: RegisterOptions): ToolContext {
+/**
+ * A chat by any form of reference, or by the title of a chat of the account. A title is taken only when exactly one chat of the
+ * account's list (main and archive) the profile may read has it or holds it as whole words; otherwise the candidates are named. The
+ * answer then says which chat it was, by the reference to pass next time.
+ */
+async function findChat(services: GatewayServices, principal: Principal, ref: string, accountId: string, action: ScopeAction, note: (text: string) => void): Promise<{ parsed: ParsedRef; chat: EntityRecord }> {
+  const title = chatTitleOf(ref);
+  if (title !== null) return chatTitled(services, principal, title, accountId, note);
+  const resolve = (): Promise<{ parsed: ParsedRef; chat: EntityRecord }> => services.resolver.resolve(accountId, ref, { refreshUsername: action === 'write' });
+  if (!isBareUsername(ref)) return resolve();
+
+  // A bare word is the username of a chat of the account, or the title of one; it never reaches someone the account has no chat
+  // with, who takes "@". A word no one holds is remembered for a few minutes, so a paged read by title does not look it up again.
+  const word = ref.trim();
+  let held: { parsed: ParsedRef; chat: EntityRecord } | null = null;
+  if (!(await services.resolver.isFree(accountId, word))) {
+    try {
+      held = await resolve();
+    } catch (err) {
+      if (isGatewayError(err, 'FLOOD_WAIT')) {
+        // Usernames have a tight budget of their own: a chat of the account may still be found by its title.
+        return chatTitled(services, principal, word, accountId, note).catch(titled => { throw isGatewayError(titled, 'CHAT_NOT_FOUND') ? err : titled; });
+      }
+      if (!isGatewayError(err, 'CHAT_NOT_FOUND')) throw err;
+      await services.resolver.markFree(accountId, word);
+    }
+  }
+  if (held === null) return chatTitled(services, principal, word, accountId, note, `Nothing found by username @${word}, and no chat`);
+  if (await accountHas(services, accountId, held.chat)) return held;
+  const holder = held.chat;
+  return chatTitled(services, principal, word, accountId, note,
+    `@${word} is ${quotedLabel(holder.title, 60) || 'untitled'} [${chatTypeOf(holder)}], not a chat of this account: pass "@${word}" to mean it. No chat`, { cachedOnly: true });
+}
+
+/** Whether a chat is one of the account's: a channel or group it is in, or a person it has a chat with. */
+async function accountHas(services: GatewayServices, accountId: string, chat: EntityRecord): Promise<boolean> {
+  if (chat.kind === 'chat') return true;
+  if (chat.kind === 'channel' && chat.meta.member !== undefined) return chat.meta.member === true;
+  return services.dialogs.listed(accountId, chat.peerKey);
+}
+
+/** The chats of the account's list a profile may find by title: neither closed private chats nor ones it may not read. */
+function readableBy(services: GatewayServices, principal: Principal, accountId: string): (d: DialogDto) => boolean {
+  return d => d.chat.meta.forbidden !== true && d.chat.meta.member !== false && !isDirectChat(d.chat)
+    && services.scopes.isAllowed(principal.userId, accountId, d.chat);
+}
+
+function candidate(d: DialogDto): string {
+  return `${quotedLabel(d.chat.title, 60)} (${d.chat.username ? `@${d.chat.username}` : `id ${d.chat.peerKey}`})`;
+}
+
+async function chatTitled(
+  services: GatewayServices, principal: Principal, title: string, accountId: string, note: (text: string) => void, none = 'No chat',
+  options?: { cachedOnly?: boolean },
+): Promise<{ parsed: ParsedRef; chat: EntityRecord }> {
+  const { exact, partial } = await services.dialogs.byTitle(accountId, title, readableBy(services, principal, accountId), options);
+  const found = [...exact, ...partial];
+  const shown = JSON.stringify(title.slice(0, 80));
+  if (found.length === 0) {
+    throw new GatewayError('CHAT_NOT_FOUND', `${none} of this account is titled ${shown}. Pass its @username, t.me link or id; tg_list_dialogs lists the chats of the account.`);
+  }
+  if (found.length > 1) {
+    throw new GatewayError('INVALID_ARGUMENT', `${shown} matches ${found.length} chats of this account: ${found.slice(0, 5).map(candidate).join(', ')}${found.length > 5 ? ', ...' : ''}. Pass the @username or id of one.`);
+  }
+  const chat = found[0]!.chat;
+  note(`Chat ${shown} found by its title: ${quotedLabel(chat.title, 60)}, ${chat.username ? `@${chat.username}` : `id ${chat.peerKey}`}.`);
+  return { parsed: { chat: { type: 'peer', peerKey: chat.peerKey } }, chat: services.resolver.byKey(accountId, chat.peerKey) };
+}
+
+function createToolContext(options: RegisterOptions, note: (text: string) => void = () => {}): ToolContext {
   const { services, principal } = options;
   const now = options.now ?? (() => Date.now());
   return {
@@ -178,12 +255,13 @@ function createToolContext(options: RegisterOptions): ToolContext {
     now,
     account: requested => services.access.resolveAccount(principal, requested || undefined),
     openChat: async (ref, accountId, action = 'read') => {
-      const found = await services.resolver.resolve(accountId, ref, { refreshUsername: action === 'write' });
+      const found = await findChat(services, principal, ref, accountId, action, note);
       services.scopes.assertAllowed(principal.userId, accountId, found.chat, action);
       assertNotDirect(found.chat);
       return found;
     },
-    note: () => {},
+    findChat: (ref, accountId, action = 'read') => findChat(services, principal, ref, accountId, action, note),
+    note,
   };
 }
 
@@ -227,7 +305,7 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
         try {
           if (unknown && strict) throw new GatewayError('INVALID_ARGUMENT', unknown + (tool.strictInputHint ? ' ' + tool.strictInputHint : ''));
           args = checkHidden(hidden, args);
-          const output = await tool.handler(args as never, { ...context, note: text => { notes.push(text); } });
+          const output = await tool.handler(args as never, createToolContext(options, text => { notes.push(text); }));
           if (notes.length > 0) {
             output.text = output.error ? `${output.text}\n${noted()}` : `${noted()}\n${output.text}`;
             // A client may show the model only structuredContent: the notes go there too.

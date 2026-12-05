@@ -18,6 +18,23 @@ import type { EntitiesRepo, EntityRecord } from '../storage/port.js';
 import { PAGE_MAX } from './history.js';
 import { normalizeMessages, totalCount, type MessageDto } from './messages.js';
 
+/** Kinds of message a search can keep alone, with or without words. Mentions of the account are searched in one chat only. */
+export const SEARCH_FILTERS = ['photos', 'videos', 'documents', 'links', 'voice', 'music', 'mentions'] as const;
+export type SearchFilter = (typeof SEARCH_FILTERS)[number];
+
+function messagesFilter(filter: SearchFilter | undefined): Api.TypeMessagesFilter {
+  switch (filter) {
+    case 'photos': return new Api.InputMessagesFilterPhotos();
+    case 'videos': return new Api.InputMessagesFilterVideo();
+    case 'documents': return new Api.InputMessagesFilterDocument();
+    case 'links': return new Api.InputMessagesFilterUrl();
+    case 'voice': return new Api.InputMessagesFilterVoice();
+    case 'music': return new Api.InputMessagesFilterMusic();
+    case 'mentions': return new Api.InputMessagesFilterMyMentions();
+    default: return new Api.InputMessagesFilterEmpty();
+  }
+}
+
 export interface GlobalPosition {
   offsetRate: number;
   offsetPeerKey: string;
@@ -25,15 +42,17 @@ export interface GlobalPosition {
 }
 
 export interface GlobalSearchParams {
+  /** Words to search for; empty with a filter. */
   query: string;
   limit: number;
   minDate?: number;
   maxDate?: number;
   /**
-   * Search channels, groups, or private chats. Tools check scopes before
+   * Search channels, groups, private chats, or all of them. Tools check scopes before
    * returning private results and discard closed conversations.
    */
-  where: 'channels' | 'groups' | 'private';
+  where: 'channels' | 'groups' | 'private' | 'all';
+  filter?: Exclude<SearchFilter, 'mentions'>;
   position?: GlobalPosition;
 }
 
@@ -43,7 +62,9 @@ export interface GlobalSearchPage {
 }
 
 export interface ChatSearchParams {
+  /** Words to search for; empty with an author or a filter. */
   query: string;
+  filter?: SearchFilter;
   limit: number;
   offsetId?: number;
   minDate?: number;
@@ -77,7 +98,7 @@ export class SearchService {
       accountId,
       new Api.messages.SearchGlobal({
         q: params.query,
-        filter: new Api.InputMessagesFilterEmpty(),
+        filter: messagesFilter(params.filter),
         minDate: params.minDate ?? 0,
         maxDate: params.maxDate ?? 0,
         offsetRate: params.position?.offsetRate ?? 0,
@@ -91,7 +112,7 @@ export class SearchService {
       options,
     );
     // Outgoing private messages omit authors and are attributed to the account.
-    return this.globalPage(result, params.where === 'private' ? await this.tg.whoami(accountId) : undefined);
+    return this.globalPage(result, params.where === 'private' || params.where === 'all' ? await this.tg.whoami(accountId) : undefined);
   }
 
   /** Searches hashtags in public channel posts. */
@@ -118,7 +139,7 @@ export class SearchService {
       new Api.messages.Search({
         peer: toInputPeer(chat),
         q: params.query,
-        filter: new Api.InputMessagesFilterEmpty(),
+        filter: messagesFilter(params.filter),
         minDate: params.minDate ?? 0,
         maxDate: params.maxDate ?? 0,
         offsetId: params.offsetId ?? 0,

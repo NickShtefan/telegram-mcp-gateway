@@ -83,7 +83,32 @@ for (const id of [35,36,38]) {
 posts.set(34, rawMessage(500, 34, { post: true, message: 'Price list', media: new Api.MessageMediaDocument({ document: new Api.Document({ id: bigInt(34), accessHash: bigInt(1),
   fileReference: Buffer.from('fixture'), date: 1, mimeType: 'application/pdf', size: bigInt(300_000), dcId: 1,
   thumbs: [new Api.PhotoSize({ type: 'm', w: 320, h: 452, size: 20_000 })], attributes: [new Api.DocumentAttributeFilename({ fileName: 'price.pdf' })] }) }) }));
-gw.tg.on('messages.GetHistory',()=>({messages:[...posts.values()],chats:[channel]}));
+/** What the group said after the account last read it: the unread messages of the group. */
+const GROUP_READ = ROOT;
+const groupChat = [
+  { ...rawMessage(700, 4202, { message: 'Yes, 19:00 at the usual place.' }), fromId: new Api.PeerUser({ userId: bigInt(1301) }) },
+  { ...rawMessage(700, 4201, { message: 'Is the meetup still on Friday?' }), fromId: readerPeer() },
+  groupPosts.get(ROOT)!,
+];
+const host = rawUser(1301, { username: 'fixture_host', firstName: 'Host' });
+const peerId = (peer: { channelId?: unknown } | undefined) => String(peer?.channelId);
+gw.tg.on('messages.GetHistory', req => peerId(req.peer) === '700'
+  ? { messages: groupChat.filter(m => (m as { id: number }).id > (req.minId ?? 0)), chats: [group], users: [reader, host] }
+  : { messages: [...posts.values()].filter(m => (m as { id: number }).id > (req.minId ?? 0)), chats: [channel] });
+// The chats of the account, by which a model finds a chat by its title.
+gw.tg.on('messages.GetDialogs', req => req.folderId === 1
+  ? { className: 'messages.Dialogs', dialogs: [], messages: [], chats: [], users: [] }
+  : { className: 'messages.Dialogs', chats: [channel, group], users: [],
+    dialogs: [{ className: 'Dialog', peer: new Api.PeerChannel({ channelId: bigInt(700) }), topMessage: 4202, unreadCount: 2 },
+      { className: 'Dialog', peer: new Api.PeerChannel({ channelId: bigInt(500) }), topMessage: 42, unreadCount: 0 }],
+    messages: [groupChat[0], posts.get(42)] });
+// A search by kind of message: the price list is the one document of the channel.
+gw.tg.on('messages.Search', req => {
+  const inGroup = peerId(req.peer) === '700';
+  const kept = (inGroup ? groupChat : [...posts.values()]).filter(m => req.filter?.className === 'InputMessagesFilterDocument' ? !inGroup && (m as { id: number }).id === 34
+    : String((m as { message?: string }).message ?? '').toLowerCase().includes(String(req.q).toLowerCase()));
+  return { className: 'messages.Messages', messages: kept, chats: [inGroup ? group : channel], users: inGroup ? [reader, host] : [] };
+});
 function fixtureCard(url: string, manual = false, forceSmallMedia = false, forceLargeMedia = false) {
   return new Api.MessageMediaWebPage({manual,forceSmallMedia,forceLargeMedia,webpage:new Api.WebPage({
     id:bigInt(40),hash:0,url,displayUrl:url,hasLargeMedia:true,
@@ -163,8 +188,10 @@ function replyHeader(replyTo: { replyToMsgId: number; topMsgId?: number; quoteTe
 }
 /** The draft of the fixture channel for the account, as Telegram returns it in its dialog. */
 let fixtureDraft: Api.DraftMessage | undefined;
-gw.tg.on('messages.GetPeerDialogs', () => ({ dialogs: [{ className: 'Dialog', peer: new Api.PeerChannel({ channelId: bigInt(500) }), ...(fixtureDraft ? { draft: fixtureDraft } : {}) }],
-  messages: [], chats: [channel], users: [] }));
+gw.tg.on('messages.GetPeerDialogs', req => peerId(req.peers?.[0]?.peer) === '700'
+  ? { dialogs: [{ className: 'Dialog', peer: new Api.PeerChannel({ channelId: bigInt(700) }), readInboxMaxId: GROUP_READ, unreadCount: 2 }], messages: [], chats: [group], users: [] }
+  : { dialogs: [{ className: 'Dialog', peer: new Api.PeerChannel({ channelId: bigInt(500) }), readInboxMaxId: 42, unreadCount: 0, ...(fixtureDraft ? { draft: fixtureDraft } : {}) }],
+    messages: [], chats: [channel], users: [] });
 gw.tg.on('messages.SaveDraft', req => {
   fixtureDraft = req.message === '' ? undefined : new Api.DraftMessage({ message: req.message, entities: req.entities, noWebpage: req.noWebpage, date: Math.floor(Date.now() / 1000),
     ...(req.replyTo ? { replyTo: new Api.InputReplyToMessage({ replyToMsgId: req.replyTo.replyToMsgId }) } : {}) });

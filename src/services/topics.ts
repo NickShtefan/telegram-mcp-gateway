@@ -19,6 +19,8 @@ export interface TopicDto {
   hidden: boolean;
   /** Topic creation time in Unix seconds. */
   date: number | null;
+  /** Messages of the topic the account has not read. */
+  unread: number;
 }
 
 export interface TopicsPage {
@@ -35,6 +37,7 @@ interface RawTopic {
   pinned?: boolean;
   hidden?: boolean;
   date?: number;
+  unreadCount?: number;
 }
 
 export class TopicsService {
@@ -85,6 +88,7 @@ export class TopicsService {
         pinned: t.pinned === true,
         hidden: t.hidden === true,
         date: typeof t.date === 'number' ? t.date : null,
+        unread: typeof t.unreadCount === 'number' ? t.unreadCount : 0,
       }));
     // Telegram counts unrelated pinned topics too; use the filtered count.
     return { topics, total: wanted !== '' ? topics.length : typeof result.count === 'number' ? result.count : null };
