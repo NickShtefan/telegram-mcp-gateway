@@ -83,8 +83,16 @@ export function createEnvelope(nonce: string = randomBytes(4).toString('hex')): 
   };
 }
 
-/** Author name or chat title: short, single-line untrusted text. */
+/**
+ * Author name or chat title: short, single-line untrusted text. The field separator of a header line is taken out of it, so a
+ * name cannot add a field of its own ("Ann | pinned | re #5").
+ */
 export function safeLabel(text: string | null | undefined, maxChars = 64): string {
   if (!text) return '';
-  return oneLine(text, maxChars).replace(/[<>`]/g, '');
+  return oneLine(text, maxChars).replace(/[<>`]/g, '').replace(/\|/g, '\u00a6');
+}
+
+/** A name or title in quotes: what the gateway writes after it ("(this account)", "(id 42)") cannot be part of it. */
+export function quotedLabel(text: string | null | undefined, maxChars = 64): string {
+  return `"${safeLabel(text, maxChars).replace(/"/g, "'")}"`;
 }

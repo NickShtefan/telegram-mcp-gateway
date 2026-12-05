@@ -6,7 +6,7 @@
 import { z } from 'zod';
 import { GatewayError } from '../../core/errors.js';
 import type { ConnectionState } from '../../core/clientPool.js';
-import { createEnvelope, safeLabel } from '../../policy/envelope.js';
+import { createEnvelope, quotedLabel, safeLabel } from '../../policy/envelope.js';
 import type { PrivateMode } from '../../policy/scopes.js';
 import type { DialogDto, DialogFolder, DialogsPosition } from '../../services/dialogs.js';
 import { EXPORT_MAX_ROWS, type ExportParams, type ExportResult } from '../../services/export.js';
@@ -177,9 +177,8 @@ const tgResolve = defineTool({
 const DIALOG_PAGES_PER_CALL = 5;
 
 function dialogLine(d: DialogDto): string {
-  const title = safeLabel(d.chat.title, 60);
   return [
-    d.chat.username && title ? `${chatLabel(d.chat)} "${title}"` : chatLabel(d.chat),
+    d.chat.username && safeLabel(d.chat.title, 60) ? `${chatLabel(d.chat)} ${quotedLabel(d.chat.title, 60)}` : chatLabel(d.chat),
     d.type,
     d.members !== null ? `${compactNumber(d.members)} members` : '',
     d.unread > 0 ? `unread ${compactNumber(d.unread)}` : '',
@@ -780,7 +779,7 @@ const tgListTopics = defineTool({
     for (const t of page.topics) {
       const flags = [t.pinned ? 'pinned' : '', t.closed ? 'closed' : '', t.hidden ? 'hidden' : ''].filter(Boolean).join(', ');
       lines.push(
-        [`topic ${t.id}`, `"${safeLabel(t.title, 80)}"`, t.topMessageId ? `last message #${t.topMessageId}` : '', t.date ? `created ${formatDate(t.date)}` : '', flags]
+        [`topic ${t.id}`, quotedLabel(t.title, 80), t.topMessageId ? `last message #${t.topMessageId}` : '', t.date ? `created ${formatDate(t.date)}` : '', flags]
           .filter(Boolean)
           .join(' | '),
       );
