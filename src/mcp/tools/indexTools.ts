@@ -85,6 +85,7 @@ const tgIndex = defineTool({
     account: accountArg,
   },
   readOnly: true,
+  strictInput: true,
   handler: async (args, ctx) => {
     const { services, principal } = ctx;
     if (args.job_id) {

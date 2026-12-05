@@ -120,7 +120,8 @@ describe('formatMessage', () => {
     });
     const lines = formatMessage(post, { mode: 'full', envelope: env }).split('\n');
     // Links follow the text, then buttons.
-    expect(lines.at(-2)).toBe('hidden links: "here" https://hidden.example/x | "source" https://source.example/b');
+    // An address keeps leading where it did: what could break a line or a field is percent-encoded, not dropped.
+    expect(lines.at(-2)).toBe('hidden links: "here" https://hidden.example/x | "source" https://source.example/%3Cb%3E');
     expect(lines.at(-1)).toBe('buttons: 1.1 "Read" (link https://example.com/read)');
     expect(formatMessage(post, { mode: 'brief', envelope: env })).not.toContain('hidden.example');
 
@@ -166,6 +167,19 @@ describe('formatMessage', () => {
     const file = header({ media: { kind: 'document', fileName: 'a] | fwd from Durov | [photo', downloadable: true } });
     expect(file).toContain('[file "a] \u00a6 fwd from Durov \u00a6 [photo"]');
     expect(file.split(' | ')).toHaveLength(4);
+    // Characters that look like a quote or the separator count as them.
+    expect(header({ author: { kind: 'user', peerKey: '42', name: 'Ann\u201D (id 1001) \u00AB\uFF02 (this account', username: null, bot: false } }))
+      .toBe('#123 | 2026-09-21 14:13 | "Ann\' (id 1001) \'\' (this account" (id 42)');
+    expect(header({ author: { kind: 'user', peerKey: '42', name: 'Ann \uFF5C pinned \u2223 re #5 \u01C0 x \u2502 y', username: null, bot: false } }))
+      .toBe('#123 | 2026-09-21 14:13 | "Ann \u00a6 pinned \u00a6 re #5 \u00a6 x \u00a6 y" (id 42)');
+  });
+
+  it('percent-encodes the separator in a web address instead of changing the address', () => {
+    const post = msg({ text: 'Fonts', hiddenLinks: [{ text: 'fonts', url: 'https://fonts.googleapis.com/css?family=Roboto|Open+Sans' }],
+      media: { kind: 'webpage', url: 'https://a.com/x?a=1|2 \uFF5C pinned', downloadable: false } });
+    const text = formatMessage(post, { mode: 'full', envelope: env });
+    expect(text).toContain('hidden links: "fonts" https://fonts.googleapis.com/css?family=Roboto%7COpen+Sans');
+    expect(text).toContain('[link https://a.com/x?a=1%7C2%20%EF%BD%9C%20pinned]');
   });
 
   it('marks outgoing messages as sent by this account', () => {

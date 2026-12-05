@@ -75,6 +75,11 @@ export interface ToolDef<S extends ToolShape = ToolShape> {
   input: S;
   /** Where a setting passed as an argument of its own belongs, appended to the refusal of an unknown argument. */
   strictInputHint?: string;
+  /**
+   * Refuses an argument it does not take, as a write tool does, though it changes nothing in Telegram: the call starts work that
+   * costs many requests or a job, which a guessed argument ("limit" for "max_rows") would spend on something other than asked.
+   */
+  strictInput?: boolean;
   /** Whether the tool leaves Telegram state unchanged. */
   readOnly: boolean;
   handler(args: { [K in keyof S]: z.infer<S[K]> }, context: ToolContext): Promise<ToolOutput>;
@@ -86,9 +91,9 @@ export function defineTool<S extends ToolShape>(def: ToolDef<S>): ToolDef<S> {
 }
 
 /** Names the arguments a tool does not take and the ones it does. */
-function unknownArguments(tool: ToolDef, extra: string[]): string {
+function unknownArguments(tool: ToolDef, extra: string[], strict: boolean): string {
   const names = extra.slice(0, 5).map(key => JSON.stringify(key.slice(0, 40))).join(', ') + (extra.length > 5 ? ` and ${extra.length - 5} more` : '');
-  const verb = tool.readOnly ? 'Ignored' : 'Unknown';
+  const verb = strict ? 'Unknown' : 'Ignored';
   return `${verb} argument${extra.length === 1 ? '' : 's'} ${names}: ${tool.name} takes ${Object.keys(tool.input).join(', ')}.`;
 }
 
@@ -166,12 +171,15 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
         // a write would do something other than asked (a post meant for later sent now), so it is refused; a read answers with a note.
         const extra = Object.keys(input).filter(key => !Object.hasOwn(tool.input, key));
         const args = extra.length === 0 ? input : Object.fromEntries(Object.entries(input).filter(([key]) => Object.hasOwn(tool.input, key)));
-        const unknown = extra.length === 0 ? '' : unknownArguments(tool, extra);
-        const notes = unknown ? [unknown] : [];
+        const strict = !tool.readOnly || tool.strictInput === true;
+        const unknown = extra.length === 0 ? '' : unknownArguments(tool, extra, strict);
+        // Notes come before the answer, and after an error, which is read first.
+        const notes = unknown && !strict ? [unknown] : [];
+        const noted = (): string => notes.map(note => `Note: ${note}`).join('\n');
         try {
-          if (unknown && !tool.readOnly) throw new GatewayError('INVALID_ARGUMENT', unknown + (tool.strictInputHint ? ' ' + tool.strictInputHint : ''));
+          if (unknown && strict) throw new GatewayError('INVALID_ARGUMENT', unknown + (tool.strictInputHint ? ' ' + tool.strictInputHint : ''));
           const output = await tool.handler(args as never, { ...context, note: text => { notes.push(text); } });
-          if (notes.length > 0) output.text = `${notes.map(note => `Note: ${note}`).join('\n')}\n${output.text}`;
+          if (notes.length > 0) output.text = output.error ? `${output.text}\n${noted()}` : `${noted()}\n${output.text}`;
           options.services.audit.record({
             userId: options.principal.userId,
             accountId: output.accountId ?? null,
@@ -200,7 +208,7 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
             startedAt,
             error,
           });
-          return { content: [{ type: 'text' as const, text: formatToolError(error) + (unknown && tool.readOnly ? `\nNote: ${unknown}` : '') }], isError: true };
+          return { content: [{ type: 'text' as const, text: formatToolError(error) + (notes.length > 0 ? `\n${noted()}` : '') }], isError: true };
         }
       },
     );

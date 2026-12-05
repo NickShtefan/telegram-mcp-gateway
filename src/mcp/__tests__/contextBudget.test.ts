@@ -8,8 +8,8 @@ import { makeTestGateway, type TestGateway } from '../../__tests__/helpers/gatew
  */
 const PROFILES: Array<{ name: string; toolsets: string[]; tools: number; catalogBytes: number; instructionBytes: number }> = [
   { name: 'core', toolsets: ['core'], tools: 11, catalogBytes: 14_900, instructionBytes: 260 },
-  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 26_270, instructionBytes: 500 },
-  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 33_130, instructionBytes: 500 },
+  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 26_380, instructionBytes: 500 },
+  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 33_240, instructionBytes: 500 },
 ];
 
 let gw: TestGateway;
@@ -52,8 +52,9 @@ describe('context cost of connecting to the gateway', () => {
     expect(JSON.stringify(send)).not.toMatch(/tg-spoiler|formatted_date|idempotency/);
     // File bytes never travel through MCP: the catalog offers no operation that hands out an upload route.
     expect(JSON.stringify(send)).not.toMatch(/upload_prepare|\/upload/);
-    // Confirmation takes no new argument: the approval ID itself is only issued after the full preview.
-    expect(Object.keys((tools.find(tool => tool.name === 'tg_confirm')!.inputSchema as { properties: object }).properties)).toEqual(['approval_id', 'action', 'text']);
+    // Confirmation takes no argument of structured sends: the approval ID itself is only issued after the full preview. It takes the
+    // account that every other Telegram tool takes, only to refuse another one than the request's.
+    expect(Object.keys((tools.find(tool => tool.name === 'tg_confirm')!.inputSchema as { properties: object }).properties)).toEqual(['approval_id', 'action', 'text', 'account']);
     await writer.close();
   });
 

@@ -442,6 +442,7 @@ const tgConfirm = defineTool({
     approval_id: z.string().describe('Request id like ap_1a2b3c4d5e, returned by the write tool.'),
     action: z.enum(['approve', 'reject', 'status']).optional().describe('approve (default), reject, or status (read only).'),
     text: z.string().optional().describe("For approve: the owner's own wording that replaces the prepared text, up to 4096 characters."),
+    account: z.string().optional().describe('Not needed: the request knows its account. Another account is refused.'),
   },
   readOnly: false,
   handler: async (args, ctx) => {
@@ -449,6 +450,10 @@ const tgConfirm = defineTool({
     const userId = ctx.principal.userId;
     const before = approvals.status(args.approval_id, userId);
     const audit = { accountId: before.accountId, peerKey: typeof before.payload.chatKey === 'string' ? before.payload.chatKey : null };
+    // Other tools take an account, so a model passes one here too: the one of the request is accepted, another is not acted upon.
+    if (args.account !== undefined && before.accountId !== null && args.account !== before.accountId) {
+      throw new GatewayError('INVALID_ARGUMENT', `Request ${before.id} was prepared for account ${before.accountId}, not ${args.account}. Nothing was done.`);
+    }
 
     // An owner can discard their own pending request even after losing the account grant.
     if (args.action === 'reject' && before.state === 'pending') {

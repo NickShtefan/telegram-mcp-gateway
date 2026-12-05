@@ -255,6 +255,19 @@ describe('case 2: channel summary', () => {
     expect(wrong.text).toContain('belongs to another chat');
   });
 
+  it('names the chat of a message replied to in another chat, as Telegram gives it', async () => {
+    const news = rawChannel(501, { username: 'news', title: 'News' });
+    gw.tg.on('messages.GetHistory', () => ({ messages: [
+      rawMessage(CHANNEL, 31, { post: true, message: 'See there', replyTo: { replyToMsgId: 80, replyToPeerId: { className: 'PeerChannel', channelId: 501n } } }),
+      rawMessage(CHANNEL, 30, { post: true, message: 'See above', replyTo: { replyToMsgId: 29, replyToPeerId: { className: 'PeerChannel', channelId: BigInt(CHANNEL) } } }),
+    ], chats: [channel(), news] }));
+    const read = await user_a.call('tg_read_history', { chat: '@fixture_channel', limit: 2 });
+    expect(read.text).toMatch(/\n#31 \| [^\n]*\| re #80 in @news\b/);
+    // A reply that names its own chat is an ordinary reply.
+    expect(read.text).toMatch(/\n#30 \| [^\n]*\| re #29\b/);
+    expect(read.text).not.toMatch(/re #29 in/);
+  });
+
   it('returns a full post with context and a comment hint', async () => {
     gw.tg.on('messages.GetHistory', () => ({ messages: posts, chats: [channel()] }));
     const reply = await user_a.call('tg_get_message', { link: 'https://t.me/fixture_channel/29', before: 1, after: 1 });

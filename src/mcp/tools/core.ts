@@ -73,7 +73,7 @@ const tgStatus = defineTool({
     for (const id of principal.accounts) {
       const account = storage.accounts.get(id);
       const lane = services.runtime.tg.laneStatus(id);
-      const who = account?.username ? `@${account.username}` : (account?.displayName ?? 'not logged in');
+      const who = account?.username ? `@${safeLabel(account.username, 40)}` : account?.displayName ? quotedLabel(account.displayName) : 'not logged in';
       const hasSession = storage.sessions.get(id) !== null;
       const state = !hasSession ? 'no session: owner must run tg-mcp login' : (account?.status ?? 'unknown');
       const parts = [
@@ -843,6 +843,7 @@ const tgExport = defineTool({
     account: accountArg,
   },
   readOnly: true,
+  strictInput: true,
   handler: async (args, ctx) => {
     const { services, principal } = ctx;
     if (args.job_id) {

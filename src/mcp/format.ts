@@ -4,7 +4,7 @@
  * content. Avoid pretty-printed JSON to conserve agent context.
  */
 import type { ReactionCount } from '../core/reactions.js';
-import { quotedLabel, safeLabel, type Envelope } from '../policy/envelope.js';
+import { quotedLabel, safeLabel, safeUrl, type Envelope } from '../policy/envelope.js';
 import type { ButtonDto } from '../services/buttons.js';
 import type { AuthorDto, ChecklistDto, MediaDto, MessageDto, RichDto } from '../services/messages.js';
 
@@ -131,7 +131,7 @@ function formatMediaTag(media: MediaDto | null, grouped: boolean): string {
     case 'document':
       return `[file${media.fileName && safeLabel(media.fileName, 40) ? ' ' + quotedLabel(media.fileName, 40) : ''}]`;
     case 'webpage':
-      return media.url ? `[link ${safeLabel(media.url, 80)}]` : '[link]';
+      return media.url ? `[link ${safeUrl(media.url, 80)}]` : '[link]';
     case 'poll':
       return '[poll]';
     case 'checklist':
@@ -177,7 +177,7 @@ function formatButtons(m: MessageDto): string {
   const items: string[] = [];
   m.buttons.forEach((row, r) => {
     row.forEach((button, p) => {
-      const kind = BUTTON_KIND[button.kind] + (button.needsPassword ? ', asks for the 2FA password' : '') + (button.url ? ` ${safeLabel(button.url, URL_MAX_CHARS)}` : '');
+      const kind = BUTTON_KIND[button.kind] + (button.needsPassword ? ', asks for the 2FA password' : '') + (button.url ? ` ${safeUrl(button.url, URL_MAX_CHARS)}` : '');
       items.push(`${r + 1}.${p + 1} ${quoted(button.text, 48)} (${kind})`);
     });
   });
@@ -190,7 +190,7 @@ const HIDDEN_LINKS_MAX = 20;
 /** Hidden links on one line: linked words and their destinations. */
 function formatHiddenLinks(m: MessageDto): string {
   if (m.hiddenLinks.length === 0) return '';
-  const shown = m.hiddenLinks.slice(0, HIDDEN_LINKS_MAX).map(link => `${quoted(link.text, 48)} ${safeLabel(link.url, URL_MAX_CHARS)}`);
+  const shown = m.hiddenLinks.slice(0, HIDDEN_LINKS_MAX).map(link => `${quoted(link.text, 48)} ${safeUrl(link.url, URL_MAX_CHARS)}`);
   const rest = m.hiddenLinks.length - shown.length;
   return `hidden links: ${shown.join(' | ')}${rest > 0 ? ` | +${rest} more` : ''}`;
 }

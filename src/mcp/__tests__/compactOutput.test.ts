@@ -73,10 +73,38 @@ describe('compact read output', () => {
     expect(read.isError).toBe(false);
     expect(read.text.split('\n')[0]).toBe('Note: Ignored arguments "query", "unread": tg_read_history takes chat, mode, limit, since, until, topic, direct, cursor, account.');
     expect(shownIds(read.text)).toEqual([35,34,33,32,31,30,29,28,27,26]);
-    // A failing read keeps the note too, after the error.
-    const failed = await client.call('tg_read_history', { chat, cursor: 'c1.bad', query: 'bike' });
+    // A failing read keeps its notes too, after the error, which is read first.
+    const failed = await client.call('tg_read_history', { chat, cursor: 'c1.bad', query: 'bike', limit: 500 });
     expect(failed.isError).toBe(true);
-    expect(failed.text).toMatch(/^Error: [A-Z_]+\n[\s\S]*\nNote: Ignored argument "query": tg_read_history takes /);
+    expect(failed.text).toMatch(/^Error: [A-Z_]+\n[\s\S]*\nNote: Ignored argument "query": tg_read_history takes [^\n]+\nNote: limit 500 is over the maximum of 100; used 100\.$/);
+  });
+
+  it('refuses an argument that a write tool, or a tool that starts costly work, does not take, before anything is done', async () => {
+    const calls = gateway.tg.calls.length;
+    for (const [tool, args] of [
+      ['tg_reply', { link, text: 'hi', schedule: '1h' }],
+      ['tg_react', { link, emoji: '👍', big: true }],
+      ['tg_join', { ref: chat, silent: true }],
+      ['tg_press_button', { link, row: 1, button: 1, data: 'x' }],
+      ['tg_confirm', { approval_id: 'ap_0000000000', schedule: '1h' }],
+      ['tg_export', { chat, limit: 50 }],
+    ] as const) {
+      const reply = await client.call(tool, args);
+      expect(reply.isError, tool).toBe(true);
+      expect(reply.text, tool).toMatch(new RegExp(`^Error: INVALID_ARGUMENT\\nUnknown argument "\\w+": ${tool} takes [^\\n]+$`));
+    }
+    expect(gateway.tg.calls.length).toBe(calls);
+  });
+
+  it('confirms with the account of the request and refuses another account', async () => {
+    const prepared = await client.call('tg_send', { chat, text: 'Hello' });
+    const id = prepared.text.match(/ap_[0-9a-z]+/)![0];
+    const account = (await client.call('tg_status', {})).text.match(/^account (\S+):/m)![1]!;
+    const wrong = await client.call('tg_confirm', { approval_id: id, action: 'status', account: 'other' });
+    expect(wrong.text).toBe(`Error: INVALID_ARGUMENT\nRequest ${id} was prepared for account ${account}, not other. Nothing was done.`);
+    const right = await client.call('tg_confirm', { approval_id: id, action: 'status', account });
+    expect(right.isError).toBe(false);
+    expect(right.text).toContain(id);
   });
 
   it('takes a number outside its bounds as the nearest bound and says so before the answer', async () => {

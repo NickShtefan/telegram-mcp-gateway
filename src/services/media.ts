@@ -195,8 +195,8 @@ export class MediaService {
   }
 
   /**
-   * Downloads media from raw teleproto messages. Previews are the default;
-   * full images consume model context and require an explicit request.
+   * Downloads media from raw teleproto messages. Under `auto` pictures come as previews, since a full image costs model context,
+   * and other files whole up to AUTO_WHOLE_BYTES.
    * With `rich`, a rich message is downloaded as the files it shows, numbered in their order.
    */
   async download(accountId: string, chatKey: string, rawMessages: unknown[], size: MediaRequest, options?: TgCallOptions, rich?: RichPick): Promise<MediaResult> {

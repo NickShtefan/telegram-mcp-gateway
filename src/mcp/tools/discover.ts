@@ -100,6 +100,7 @@ const tgForwardSources = defineTool({
     account: accountArg,
   },
   readOnly: true,
+  strictInput: true,
   handler: async (args, ctx) => {
     const accountId = ctx.account(args.account);
     const { chat } = await ctx.openChat(args.chat, accountId);
