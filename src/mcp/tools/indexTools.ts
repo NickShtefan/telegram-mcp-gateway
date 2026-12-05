@@ -191,6 +191,8 @@ const tgLocalSearch = defineTool({
     );
     const chats = new Map(targets.map(t => [`${t.item.accountId}:${t.item.chatKey}`, t.chat]));
     const accountOf = new Map(found.messages.map(f => [f.message, f.accountId]));
+    // Accounts number the messages of private chats and basic groups each their own way: a message answered is one of the same account.
+    const stored = new Map(found.messages.map(f => [`${f.accountId}:${f.message.chatKey}/${f.message.id}`, f.message]));
     const chatFor = (m: MessageDto): EntityRecord | null => chats.get(`${accountOf.get(m) ?? ''}:${m.chatKey}`) ?? null;
 
     const stalest = targets.reduce<number | null>((min, t) => (t.item.syncedAt === null ? min : min === null ? t.item.syncedAt : Math.min(min, t.item.syncedAt)), null);
@@ -207,6 +209,7 @@ const tgLocalSearch = defineTool({
           maxTextChars: 700,
           envelope: createEnvelope(),
           now: Math.floor(ctx.now() / 1000),
+          onPage: (reply, id) => stored.get(`${accountOf.get(reply) ?? ''}:${reply.chatKey}/${id}`),
           linkFor: m => {
             const chat = chatFor(m);
             return chat ? messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: m.id, topicId: m.topicId ?? undefined }) : null;

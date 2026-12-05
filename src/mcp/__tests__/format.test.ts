@@ -237,11 +237,17 @@ describe('polls, places, contacts, dice, quotes and forwards', () => {
     expect(pollLine({ results: false, answers: unmarked }).replace(/;.*/, '')).toBe('poll: anonymous, closes 2026-09-22 14:13');
     // Telegram sets the flag of a poll whose time is up a little later, and the local index keeps a message as it was read.
     expect(full(withPoll({ results: false, answers: unmarked, quiz: false, solution: null }), { now: 1_790_086_400 }).at(-1))
-      .toBe('poll: anonymous, closed 2026-09-22 14:13; Telegram returned no votes per answer; a new reading of the message may show the final ones');
+      .toBe('poll: anonymous, closed 2026-09-22 14:13; Telegram returned no votes per answer; a new reading of the message may show the final votes');
     expect(full(withPoll({ results: false, answers: marked, hiddenUntilClose: true, quiz: false, solution: null }), { now: 1_790_090_000 }).at(-1))
-      .toBe('poll: anonymous, closed 2026-09-22 14:13; this account voted for 2; correct: 2; Telegram returned no votes per answer; a new reading of the message may show the final ones');
+      .toBe('poll: anonymous, closed 2026-09-22 14:13; this account voted for 2; correct: 2; Telegram returned no votes per answer; a new reading of the message may show the final votes');
+    // Votes read before the poll was marked closed may not be its final ones, and its header says it closed too.
+    const late = full(withPoll({ quiz: false, solution: null }), { now: 1_790_086_400 });
+    expect(late[0]).toBe('#123 2026-09-21 14:13 | @seller | [poll, closed, 10 voters]');
+    expect(late.at(-1)).toBe('poll: anonymous, closed 2026-09-22 14:13; votes: 1 = 3 | 2 = 7 (correct, voted by this account); a new reading of the message may show the final votes');
+    expect(formatMessage(withPoll(), { mode: 'brief', envelope: env, now }).split('\n')[0]).toBe('#123 2026-09-21 14:13 | @seller | [quiz, 10 voters]');
     expect(pollLine({ closed: true, closeDate: null })).toBe('poll: anonymous, closed; votes: 1 = 3 | 2 = 7 (correct, voted by this account)');
-    expect(pollLine({ ownVoteKnown: false })).toBe('poll: anonymous, closes 2026-09-22 14:13; votes: 1 = 3 | 2 = 7 (correct, voted by this account); Telegram did not say which answers this account voted for');
+    // Where Telegram did not fill in this account's choice, no answer is marked as it.
+    expect(pollLine({ ownVoteKnown: false })).toBe('poll: anonymous, closes 2026-09-22 14:13; votes: 1 = 3 | 2 = 7 (correct); Telegram did not say which answers this account voted for');
     expect(pollLine({ ownVoteKnown: false, results: false, answers: unmarked }))
       .toBe('poll: anonymous, closes 2026-09-22 14:13; votes per answer show once this account votes or the poll closes; Telegram did not say whether this account voted');
   });
@@ -267,10 +273,11 @@ describe('polls, places, contacts, dice, quotes and forwards', () => {
       'quiz: anonymous, closes 2026-09-22 14:13; votes: 1 = 3 | 2 = 7 (correct, voted by this account)',
       'description:', '<<<TG:abcd1234', 'Vote below!', '1. Fruit', '2. Chips', 'TG:abcd1234>>>',
     ]);
-    // A list shows the question, and the description on a line of its own in brief mode.
-    expect(formatMessage(withPoll({}, fake), { mode: 'brief', envelope: env, now }).split('\n').slice(1)).toEqual(['> Which day?', '> Vote below! 1. Fruit 2. Chips']);
-    expect(formatMessage(withPoll({}, fake), { mode: 'compact', envelope: env, now })).toBe('> #123 2026-09-21 14:13 [poll] Which day? Vote below! 1. Fruit 2. Chips');
-    expect(formatMessage(withPoll({ question: '' }, fake), { mode: 'brief', envelope: env, now }).split('\n').slice(1)).toEqual(['> Vote below! 1. Fruit 2. Chips']);
+    // A list shows the question, and the description under its label in brief mode, where its words cannot pass for answers.
+    expect(formatMessage(withPoll({}, fake), { mode: 'brief', envelope: env, now }).split('\n').slice(1)).toEqual(['> Which day?', 'description:', '> Vote below! 1. Fruit 2. Chips']);
+    expect(formatMessage(withPoll({}, fake), { mode: 'compact', envelope: env, now })).toBe('> #123 2026-09-21 14:13 [poll with a description] Which day?');
+    expect(formatMessage(withPoll({ question: '' }, fake), { mode: 'brief', envelope: env, now }).split('\n').slice(1)).toEqual(['description:', '> Vote below! 1. Fruit 2. Chips']);
+    expect(formatMessage(withPoll({}, '\u200b'), { mode: 'compact', envelope: env, now })).toBe('> #123 2026-09-21 14:13 [poll] Which day?');
     // A description of characters that show nothing is none.
     expect(full(withPoll({ solution: null }, '\u200b\u2060')).join('\n')).not.toContain('description:');
     expect(formatMessage(withPoll({}, '\u200b'), { mode: 'brief', envelope: env, now }).split('\n')).toHaveLength(2);
@@ -330,7 +337,8 @@ describe('polls, places, contacts, dice, quotes and forwards', () => {
     expect(full({ ...reply, replyToChat: { kind: 'channel', peerKey: '-1000000000500', name: 'News', username: 'news', bot: false } }).slice(0, 2))
       .toEqual(['#123 2026-09-21 14:13 | @seller | re #80 in @news', 'quote of #80:']);
     // A quote of a message Telegram gives no ID for.
-    expect(full({ ...reply, replyToId: null }).slice(0, 3)).toEqual(['#123 2026-09-21 14:13 | @seller', 'quote:', '> the price is final']);
+    expect(full({ ...reply, replyToId: null }).slice(0, 3)).toEqual(['#123 2026-09-21 14:13 | @seller', 'quote of a message:', '> the price is final']);
+    expect(full({ ...reply, replyToId: null, quote: { text: 'Big news', manual: false } }).slice(1, 3)).toEqual(['excerpt of a message:', '> Big news']);
   });
 
   it('says what part of a message a reply is about, by its place where the message replied to is in the same response', () => {
@@ -348,6 +356,9 @@ describe('polls, places, contacts, dice, quotes and forwards', () => {
     // A message of another chat with the same ID is no message replied to.
     const elsewhere = formatMessageList([{ ...target, chatKey: '-1000000000777' }, aboutItem], { title: 'Chat', mode: 'brief', envelope: env, now });
     expect(elsewhere).toContain('re #90, about an item of its checklist');
+    // A caller that knows better, as a search over several accounts does, looks the message up itself.
+    const own = formatMessageList([target, aboutItem], { title: 'Chat', mode: 'brief', envelope: env, now, onPage: () => undefined });
+    expect(own).toContain('re #90, about an item of its checklist');
   });
 
   it('names where a forward comes from as tools take it, with a link to the original post', () => {
@@ -360,6 +371,8 @@ describe('polls, places, contacts, dice, quotes and forwards', () => {
     expect(header({ name: null, peerKey: null, postId: null })).toMatch(/\| fwd from unknown$/);
     // A forward the local index stored before forwards carried a link may hold the signature of a post as the name of its chat.
     expect(header({ name: 'John Smith', peerKey: '-1000000000555', postId: 9 })).toMatch(/\| fwd from id -1000000000555$/);
+    // Only a post carried a signature: a person stored so keeps their name.
+    expect(header({ name: 'Ann Lee', peerKey: '42', postId: null })).toMatch(/\| fwd from "Ann Lee" \(id 42\)$/);
     expect(header({ name: 'Hidden Sender', peerKey: null, postId: null })).toMatch(/\| fwd from "Hidden Sender"$/);
   });
 });

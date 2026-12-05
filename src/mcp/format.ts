@@ -35,8 +35,11 @@ export interface FormatOptions {
   richElsewhere?: (message: MessageDto) => boolean;
   /** Unix seconds now, which says whether a live location ended and a poll closed. The clock when omitted. */
   now?: number;
-  /** A message of the same response, by its chat and ID: a reply about an answer or an item names its place when its message is there. */
-  onPage?: (chatKey: string, id: number) => MessageDto | undefined;
+  /**
+   * The message a reply answers, by its ID in the chat of the reply, when it stands in the same response: a reply about an answer or
+   * an item names its place then. A list looks it up by chat and ID unless its caller knows better, as for several accounts.
+   */
+  onPage?: (reply: MessageDto, id: number) => MessageDto | undefined;
 }
 
 const DEFAULT_MAX_TEXT_CHARS = 1500;
@@ -155,7 +158,7 @@ function formatMediaTag(media: MediaDto | null, grouped: boolean, now: number): 
     case 'webpage':
       return media.url ? `[link ${safeUrl(media.url, 80)}]` : '[link]';
     case 'poll':
-      return media.poll ? pollTag(media.poll) : '[poll]';
+      return media.poll ? pollTag(media.poll, now) : '[poll]';
     case 'checklist':
       return media.checklist ? `[checklist, ${media.checklist.items.filter(item => item.done).length} of ${media.checklist.items.length} done]` : '[checklist]';
     case 'geo':
@@ -170,8 +173,8 @@ function formatMediaTag(media: MediaDto | null, grouped: boolean, now: number): 
   }
 }
 
-function pollTag(poll: PollDto): string {
-  const facts = [poll.quiz ? 'quiz' : 'poll', ...(poll.closed ? ['closed'] : []), ...(poll.voters !== null ? [`${compactNumber(poll.voters)} voter${poll.voters === 1 ? '' : 's'}`] : [])];
+function pollTag(poll: PollDto, now: number): string {
+  const facts = [poll.quiz ? 'quiz' : 'poll', ...(pollEnded(poll, now) ? ['closed'] : []), ...(poll.voters !== null ? [`${compactNumber(poll.voters)} voter${poll.voters === 1 ? '' : 's'}`] : [])];
   return `[${facts.join(', ')}]`;
 }
 
@@ -281,6 +284,14 @@ function formatChecklist(checklist: ChecklistDto): string {
     + (marked.length ? `; done: ${marked.join(' | ')}` : '');
 }
 
+/**
+ * Whether a poll is closed: by its flag, or by its closing time. Telegram sets the flag of a poll whose time is up a little later, and
+ * a message of the local index keeps it as it was read.
+ */
+function pollEnded(poll: PollDto, now: number): boolean {
+  return poll.closed || (poll.closeDate !== null && poll.closeDate <= now);
+}
+
 /** A poll as text written in Telegram: its question, then its answers, one line each, numbered. */
 function pollText(poll: PollDto): string {
   // A question written over several lines must not pass for answers.
@@ -293,36 +304,37 @@ function pollText(poll: PollDto): string {
  * unsaid; whether votes are public is always said, as a vote shows the account's choice there.
  */
 function formatPoll(poll: PollDto, now: number): string {
-  // Telegram sets the flag of a poll whose time is up a little later, and a message from the local index keeps it as it was read.
-  const ended = poll.closed || (poll.closeDate !== null && poll.closeDate <= now);
+  const ended = pollEnded(poll, now);
+  // Votes read before the poll was marked closed may not be its final ones.
+  const later = ended && !poll.closed ? ['a new reading of the message may show the final votes'] : [];
   const how = [
     poll.publicVoters ? 'votes are public' : 'anonymous', ...(poll.multiple ? ['several answers per voter'] : []),
     ...(poll.openAnswers ? ['voters may add answers'] : []), ...(poll.revoteDisabled ? ['a vote cannot be changed'] : []),
     ...(poll.closed ? ['closed'] : poll.closeDate === null ? [] : poll.closeDate <= now ? [`closed ${formatDate(poll.closeDate)}`] : [`closes ${formatDate(poll.closeDate)}`]),
   ];
   const places = (mark: (answer: PollDto['answers'][number]) => boolean): number[] => poll.answers.flatMap((answer, index) => (mark(answer) ? [index + 1] : []));
-  const chosen = places(answer => answer.chosen);
+  // Where Telegram did not fill in this account's choice, no answer is marked as it.
+  const chosen = poll.ownVoteKnown ? places(answer => answer.chosen) : [];
   const correct = places(answer => answer.correct);
   const unknownVote = poll.ownVoteKnown ? [] : [`Telegram did not say ${poll.results ? 'which answers' : 'whether'} this account voted${poll.results ? ' for' : ''}`];
   const votes = poll.results
     ? [`votes: ${poll.answers.map((answer, index) => {
-      const marks = [...(answer.correct ? ['correct'] : []), ...(answer.chosen ? ['voted by this account'] : [])];
+      const marks = [...(answer.correct ? ['correct'] : []), ...(answer.chosen && poll.ownVoteKnown ? ['voted by this account'] : [])];
       return `${index + 1} = ${answer.voters ?? 0}${marks.length ? ` (${marks.join(', ')})` : ''}`;
-    }).join(' | ')}`, ...unknownVote]
+    }).join(' | ')}`, ...unknownVote, ...later]
     // Without the votes of each answer, what is known of this account's choice and of the key of a quiz is said by the places.
     : [...(chosen.length ? [`this account voted for ${chosen.join(', ')}`] : []), ...(correct.length ? [`correct: ${correct.join(', ')}`] : []),
-      ended && !poll.closed ? 'Telegram returned no votes per answer; a new reading of the message may show the final ones'
-        : poll.closed || (chosen.length && !poll.hiddenUntilClose) ? 'Telegram returned no votes per answer'
+      ended || (chosen.length && !poll.hiddenUntilClose) ? 'Telegram returned no votes per answer'
           : poll.hiddenUntilClose ? 'votes per answer show once the poll closes' : 'votes per answer show once this account votes or the poll closes',
-      ...unknownVote];
+      ...unknownVote, ...later];
   const unshown = poll.attachments.length ? [`not shown: ${poll.attachments.join(', ')}`] : [];
   return [`${poll.quiz ? 'quiz' : 'poll'}: ${how.join(', ')}`, ...votes, ...unshown].join('; ');
 }
 
 /** Where a forward comes from: the chat or user first sent it, as tools take it, and the original post when it has a link. */
 function forwardSource(from: ForwardDto): string {
-  // A message the local index stored before forwards carried a link may hold the signature of a post as the name of its chat.
-  const named = from.link === undefined && from.peerKey ? null : from.name;
+  // A post the local index stored before forwards carried a link may hold its signature as the name of its chat.
+  const named = from.link === undefined && from.peerKey && from.postId !== null ? null : from.name;
   const who = from.username ? `@${safeLabel(from.username, 40)}`
     : safeLabel(named, 40) ? `${quotedLabel(named, 40)}${from.peerKey ? ` (id ${from.peerKey})` : ''}`
       : from.peerKey ? `id ${from.peerKey}` : 'unknown';
@@ -331,7 +343,7 @@ function forwardSource(from: ForwardDto): string {
 
 /** The answer or the item a reply is about: by its place when the message replied to is in the same response, as reads number them. */
 function partOf(m: MessageDto, part: NonNullable<MessageDto['replyToPart']>, options: FormatOptions): string {
-  const target = !m.replyToChat && m.replyToId !== null ? options.onPage?.(m.chatKey, m.replyToId) : undefined;
+  const target = !m.replyToChat && m.replyToId !== null ? options.onPage?.(m, m.replyToId) : undefined;
   if ('answer' in part) {
     const place = target?.media?.poll?.answers.findIndex(answer => answer.option === part.answer) ?? -1;
     return place >= 0 ? `answer ${place + 1} of its poll` : 'an answer of its poll';
@@ -372,10 +384,11 @@ function formatHeader(m: MessageDto, options: FormatOptions): string {
 
 export function formatMessage(m: MessageDto, options: FormatOptions): string {
   if (options.mode === 'compact') {
-    const media = m.media ? ` [${m.media.kind}]` : m.rich ? ' [rich]' : '';
-    // A rich message is its document: its first words stand for it. So do the title of a checklist and the question of a poll,
-    // followed by the description written above the poll.
-    const words = (m.media?.poll ? [m.media.poll.question, m.text].filter(Boolean).join('\n') : (m.rich ? m.rich.title : m.text) || m.media?.checklist?.title) ?? '';
+    // A description written above a poll is said to be there: on the one line of a message, its words could pass for the answers.
+    const described = m.media?.poll && sanitizeText(m.text).trim() ? ' with a description' : '';
+    const media = m.media ? ` [${m.media.kind}${described}]` : m.rich ? ' [rich]' : '';
+    // A rich message is its document: its first words stand for it. So do the title of a checklist and the question of a poll.
+    const words = (m.media?.poll ? m.media.poll.question : (m.rich ? m.rich.title : m.text) || m.media?.checklist?.title) ?? '';
     const snippet = words ? ' ' + options.envelope.inline(words, COMPACT_SNIPPET_CHARS).slice(2) : '';
     return `> #${m.id} ${headerDate(m.date, options.timeOnly)}${media}${snippet}`;
   }
@@ -384,13 +397,14 @@ export function formatMessage(m: MessageDto, options: FormatOptions): string {
   const poll = m.media?.poll;
   if (options.mode === 'brief') {
     // A checklist has no text of its own: its title stands in its place, and the header counts what is done.
-    // So does the first heading or paragraph of a rich message. A poll is its question, and a description above it a line of its own.
+    // So does the first heading or paragraph of a rich message. A poll is its question, and a description above it a line under its
+    // label, as in full mode: its words cannot pass for answers, which a list does not show.
     const chars = options.briefChars ?? DEFAULT_BRIEF_CHARS;
-    const description = poll && sanitizeText(m.text).trim() ? `\n${options.envelope.inline(m.text, chars)}` : '';
+    const description = poll && sanitizeText(m.text).trim() ? `\ndescription:\n${options.envelope.inline(m.text, chars)}` : '';
     const brief = (poll ? poll.question : (m.rich ? m.rich.title : m.text) || checklist?.title) ?? '';
     return brief ? `${header}\n${options.envelope.inline(brief, chars)}${description}` : header + description;
   }
-  // Hidden links and buttons appear only in full mode; brief mode keeps two lines.
+  // Hidden links and buttons appear only in full mode; brief mode keeps to the header and a line of text.
   const base = options.maxTextChars ?? DEFAULT_MAX_TEXT_CHARS;
   const textCut = (max: number, length: number): string => `\n(text cut at ${max} of ${length} chars; read it in full with tg_get_message)`;
   // A block shows text without the characters that hide words, and with plain line ends: a note of a cut counts what it shows.
@@ -406,7 +420,7 @@ export function formatMessage(m: MessageDto, options: FormatOptions): string {
   ].filter(Boolean).map(line => `\n${line}`).join('');
   // The words a reply quotes come before it, as Telegram shows them. Words Telegram attached by itself are no quote of the author.
   const head = m.quote
-    ? `${header}\n${m.quote.manual ? 'quote' : 'excerpt'}${m.replyToId !== null ? ` of #${m.replyToId}` : ''}:\n${options.envelope.inline(m.quote.text, QUOTE_MAX_CHARS)}` : header;
+    ? `${header}\n${m.quote.manual ? 'quote' : 'excerpt'} of ${m.replyToId !== null ? `#${m.replyToId}` : 'a message'}:\n${options.envelope.inline(m.quote.text, QUOTE_MAX_CHARS)}` : header;
   const list = checklist ? checklistText(checklist) : poll ? pollText(poll) : '';
   // A rich message is shown as its Markdown: the text Telegram keeps beside it is not what readers see. A poll is its question and answers.
   const text = m.rich ? m.rich.markdown : poll ? list : [m.text, list].filter(Boolean).join('\n\n');
@@ -478,7 +492,7 @@ export function formatMessageList(messages: MessageDto[], given: ListOptions): s
   const lines: string[] = [given.title];
   const { lead } = given;
   const page = new Map([...(lead ? [lead.message] : []), ...messages].map(m => [`${m.chatKey}/${m.id}`, m] as const));
-  const options: ListOptions = { ...given, onPage: (chatKey, id) => page.get(`${chatKey}/${id}`) };
+  const options: ListOptions = { ...given, onPage: given.onPage ?? ((reply, id) => page.get(`${reply.chatKey}/${id}`)) };
   if (messages.length === 0 && !lead) {
     lines.push('No messages.');
   } else if (options.mode === 'compact') {
