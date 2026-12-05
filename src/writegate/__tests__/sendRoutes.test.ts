@@ -197,6 +197,14 @@ describe('request keys of the routes', () => {
     expect(routes.text).toContain('{"story":7} answers a story of the person of a private chat.');
     expect((await agent.call('tg_send', { op: 'capabilities' })).text).toContain('Comments, other chats, stories, poll answers, checklist items: {"kind":"routes"}.');
     expect((await agent.call('tg_send', { op: 'capabilities', request_json: json({ kind: 'nope' }) })).text).toContain('reply targets and routes: "routes"');
+    // The kind may be an argument of its own, as the settings of a message may.
+    expect((await agent.call('tg_send', { op: 'capabilities', kind: 'routes' })).text).toBe(routes.text);
+    expect((await agent.call('tg_send', { op: 'capabilities', kind: 'routes', request_json: json({ kind: 'text' }) })).text).toContain('"kind" is given both as an argument and in request_json.');
+    expect((await agent.call('tg_send', { op: 'status', kind: 'text', request_json: json({ intent_id: 'in_0123456789ab' }) })).text).toContain('"kind" is a setting of a message to prepare, not of op=status.');
+    // "text" beside a kind that takes no format is refused for being content, not for a format the call never wrote.
+    const forward = await agent.call('tg_send', { chat: '@fixture_group', text: 'x', forward: { from: '@other_group', ids: [80] } });
+    expect(forward.isError).toBe(true);
+    expect(forward.text).not.toContain('format');
   });
 });
 
@@ -547,6 +555,16 @@ describe('a reply by the link of the message', () => {
     expect(sent().replyTo.replyToPeerId).toBeUndefined();
     expect((await prepare('Same chat.', { reply_to: 92 }, '@fixture_group')).text).toContain('Nothing new was prepared');
     expect((await prepare('Same chat.', { reply_to: '92' }, '@fixture_group')).text).toContain('Nothing new was prepared');
+    // The same forms are taken as the argument reply_to, which the schema shows as the ID it mostly is.
+    for (const reply_to of ['92', 'https://t.me/fixture_group/92', { id: 92 }, { message_id: '92' }]) {
+      expect((await agent.call('tg_send', { chat: '@fixture_group', content: 'Same chat.', reply_to })).text, JSON.stringify(reply_to)).toContain('Nothing new was prepared');
+    }
+    // The plain call answers a message by its ID as before; another form of it is a request to prepare, in plain text.
+    expect((await agent.call('tg_send', { chat: '@fixture_group', text: 'Plain.', reply_to: 1.5 })).text).toContain('"reply_to" is the ID of a message: a whole number from 1, not 1.5.');
+    const plain = await agent.call('tg_send', { chat: '@fixture_group', text: '**Plain.**', reply_to: '92' });
+    expect(plain.text).toMatch(/^Prepared, nothing sent yet: tg_send v1/);
+    expect(plain.text).toContain('**Plain.**');
+    expect(plain.text).toContain('reply to message 92.');
   });
 
   it('takes the chat from the link when "chat" is left out, or is the link itself', async () => {
@@ -577,6 +595,29 @@ describe('a reply by the link of the message', () => {
     // The comment named by "chat" goes to the comments; another chat with a comment link is refused.
     expect((await prepare('Elsewhere.', { reply_to: `https://t.me/fixture_channel/${POST}?comment=3100` }, '@other_group')).text)
       .toContain(`request_json.reply_to is comment 3100 under post ${POST} of @fixture_channel`);
+  });
+
+  it('needs the rights of the profile on the chat of the link before it says anything of that chat', async () => {
+    revoke(CHANNEL);
+    for (const call of [
+      send({ chat: `https://t.me/fixture_channel/${POST}` }),
+      prepare('Elsewhere.', { reply_to: `https://t.me/fixture_channel/${POST}?comment=3100` }, '@other_group'),
+      prepare('Elsewhere.', { reply_to: `https://t.me/fixture_channel/${POST}` }, '@fixture_group'),
+    ]) {
+      const reply = await call;
+      expect(reply.text).toContain('Error: ACCESS_DENIED');
+      expect(reply.text).not.toContain('Fixture Channel');
+    }
+    revoke(OTHER);
+    expect((await prepare('About that:', { reply_to: 'https://t.me/other_group/80' }, '@fixture_group')).text).toContain('Error: ACCESS_DENIED');
+    expect(sends()).toHaveLength(0);
+    expect(gw.tg.callsOf('messages.GetDiscussionMessage')).toHaveLength(0);
+  });
+
+  it('looks the chat up once when "chat" names the chat of the link', async () => {
+    const before = gw.tg.callsOf('contacts.ResolveUsername').length;
+    expect((await prepare('Once.', { reply_to: 'https://t.me/fixture_group/92' }, '@fixture_group')).isError).toBe(false);
+    expect(gw.tg.callsOf('contacts.ResolveUsername').length - before).toBe(1);
   });
 
   it('answers a message of another chat named by the link, with words of it quoted', async () => {

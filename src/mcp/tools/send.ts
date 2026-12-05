@@ -210,7 +210,9 @@ function textOnly(output: ToolOutput): ToolOutput {
  * request_json with the settings a call passed as arguments of their own: a setting is read as the key of the same name. One given
  * both ways is refused, so the request shown is the one that was meant.
  */
-export function withSettings(json: string | undefined, settings: Record<string, unknown>, defaults: Record<string, unknown> = {}): string | undefined {
+/** `defaults` apply to a request that has none of those keys and for which `applies` holds. */
+export function withSettings(json: string | undefined, settings: Record<string, unknown>, defaults: Record<string, unknown> = {},
+  applies: (request: Record<string, unknown>) => boolean = () => true): string | undefined {
   const given = Object.entries(settings).filter(([, value]) => value !== undefined);
   if (given.length === 0 && Object.keys(defaults).length === 0) return json;
   const parsed = json === undefined || json.trim() === '' ? {} : parseStrictJson(json);
@@ -220,7 +222,7 @@ export function withSettings(json: string | undefined, settings: Record<string, 
     if (request[key] !== undefined) invalid(`"${key}" is given both as an argument and in request_json. Pass it once.`);
     request[key] = value;
   }
-  for (const [key, value] of Object.entries(defaults)) if (request[key] === undefined) request[key] = value;
+  if (applies(request)) for (const [key, value] of Object.entries(defaults)) if (request[key] === undefined) request[key] = value;
   return JSON.stringify(request);
 }
 
@@ -236,6 +238,15 @@ function messageOf(ref: string): (ParsedRef & { messageId: number }) | null {
   return parsed.messageId === undefined ? null : parsed as ParsedRef & { messageId: number };
 }
 
+/** Whether "chat" names the chat of a link as the link does: the same handle or the same ID. */
+function sameChat(chat: string, link: ParsedRef): boolean {
+  let named: ParsedRef;
+  try { named = parseRef(chat); } catch { return false; }
+  if (named.messageId !== undefined) return false;
+  if (named.chat.type === 'username' && link.chat.type === 'username') return named.chat.username.toLowerCase() === link.chat.username.toLowerCase();
+  return named.chat.type === 'peer' && link.chat.type === 'peer' && named.chat.peerKey === link.chat.peerKey;
+}
+
 /**
  * Where a t.me link to the answered message leads, with "chat" the destination as written, if it was. A link to a post of a channel
  * comments under the post, and one to a comment answers that comment in the comments; a link to a message of the chat answers it
@@ -244,9 +255,15 @@ function messageOf(ref: string): (ParsedRef & { messageId: number }) | null {
 async function followLink(ctx: ToolContext, accountId: string, request: PrepareRequest, chat: string | undefined): Promise<{ request: PrepareRequest; chat: string }> {
   const { reply_link: link, ...rest } = request;
   const parsed = messageOf(link!)!;
-  if (parsed.chat.type === 'invite') invalid('request_json.reply_to is a link to a message of a public chat or of a chat by its id, such as https://t.me/c/1234567890/120.');
-  const of = (await ctx.findChat(parsed.chat.type === 'username' ? `@${parsed.chat.username}` : parsed.chat.peerKey, accountId, 'write')).chat;
-  const destination = chat === undefined ? of : (await ctx.findChat(chat, accountId, 'write')).chat;
+  // parseRef gives a message ID only for a link with a handle or a chat ID, never for an invite.
+  const ref = parsed.chat.type === 'username' ? `@${parsed.chat.username}` : parsed.chat.type === 'peer' ? parsed.chat.peerKey : invalid('request_json.reply_to is a link to a chat.');
+  const of = (await ctx.findChat(ref, accountId, 'write')).chat;
+  // The chat named as "chat" is often the chat of the link itself: it is looked up once.
+  const destination = chat === undefined || sameChat(chat, parsed) ? of : (await ctx.findChat(chat, accountId, 'write')).chat;
+  // The rights of the profile on the chat of the link come before anything the link says of it: a chat it may not use stays unnamed.
+  // A message of the destination is answered there, under the right to write to it; a post or a message elsewhere is read.
+  const there = destination.peerKey === of.peerKey && parsed.commentId === undefined && !(of.kind === 'channel' && of.meta.broadcast === true);
+  ctx.services.scopes.assertAllowed(ctx.principal.userId, accountId, of, there ? 'write' : 'read');
   let routed: PrepareRequest;
   if (destination.peerKey !== of.peerKey) {
     if (parsed.commentId !== undefined) {

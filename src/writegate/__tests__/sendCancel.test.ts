@@ -133,6 +133,10 @@ describe('cancelling what waits in the schedule queue', () => {
     expect(asked.text).not.toContain('no longer kept');
     // Preparing reads the queue for the approved Telegram user, and removes nothing.
     expect(gw.tg.calls.map(call => call.className)).toEqual(['messages.GetScheduledMessages']);
+    // The approval the send was confirmed with names the same request.
+    const sent = store().get(intent as string)!.approvalId!;
+    const byApproval = await agent.call('tg_send', { op: 'cancel_scheduled', request_json: json({ approval_id: sent }) });
+    expect(byApproval.structured).toMatchObject({ intent_id: intent, approval_id: asked.structured!.approval_id });
     expect(reads()[0]).toMatchObject({ request: { id: [30] }, options: { expectedTelegramUserId: '1001' } });
     // Asking again for the same entry is the same request, not a second approval.
     expect((await cancel(intent)).structured!.approval_id).toBe(asked.structured!.approval_id);

@@ -660,7 +660,7 @@ const REPLY_KEYS = ['id', 'message_id', 'chat', 'chat_id', 'quote', 'quote_occur
 
 /** Whether a text is a link to Telegram: such a link in "reply_to" names one message. */
 function telegramLink(text: string): boolean {
-  return /^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\//i.test(text.trim()) || /^tg:\/\//i.test(text.trim());
+  return /^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\//i.test(text.trim()) || /^tg:/i.test(text.trim());
 }
 
 /**
@@ -708,10 +708,16 @@ function commonForms(raw: Record<string, unknown>): string | undefined {
   }
   const schedule = raw.schedule;
   if (typeof schedule === 'string') {
-    // "2h" is a delay; what starts with a digit a date, which "at" reads and refuses with its own message.
-    if (!DELAY.test(schedule.trim()) && !/^\d/.test(schedule.trim())) invalid('request_json.schedule is a delay such as "2h" or "30m", or a date-time such as "2030-01-15T09:00:00Z" (no zone means UTC).');
-    raw.schedule = DELAY.test(schedule.trim()) ? { in: schedule.trim() } : { at: schedule };
+    // "2h" or "2 hours" is a delay; what else starts with a digit a date, which "at" reads and refuses with its own message.
+    const delay = delayOf(schedule);
+    if (delay === null && /^\d+\s*\p{L}+$/u.test(schedule.trim())) invalid(`request_json.schedule "${schedule.trim().slice(0, 20)}": a delay takes the units m, h, d and w, such as "2h" or "30m".`);
+    if (delay === null && !/^\d/.test(schedule.trim())) invalid('request_json.schedule is a delay such as "2h" or "30m", or a date-time such as "2030-01-15T09:00:00Z" (no zone means UTC).');
+    raw.schedule = delay !== null ? { in: delay } : { at: schedule };
   } else if (typeof schedule === 'number') raw.schedule = { at: schedule };
+  else if (schedule !== null && typeof schedule === 'object' && typeof (schedule as { in?: unknown }).in === 'string') {
+    const delay = delayOf((schedule as { in: string }).in);
+    if (delay !== null) raw.schedule = { ...schedule, in: delay };
+  }
   return link;
 }
 
@@ -724,6 +730,7 @@ export function parsePrepareRequest(json: string | undefined, chatLink?: { link:
   if (chatLink !== undefined) {
     const answers = (['reply_to', 'comment_on', 'direct'] as const).find(key => raw[key] !== undefined);
     if (answers) invalid(`"chat" is a link to message ${chatLink.messageId}, and request_json names ${answers === 'direct' ? 'the direct messages of a channel' : 'what the message answers'} as well. Give the chat itself as "chat".`);
+    if (raw.forward !== undefined || raw.kind === 'forward') invalid(`"chat" is a link to message ${chatLink.messageId}: a forward goes to a chat, given as "chat" itself.`);
     if (Array.isArray(raw.parts) || raw.kind === 'parts') invalid(`"chat" is a link to message ${chatLink.messageId}: a request of several parts goes to the chat itself. Give the chat as "chat", and "reply_to" inside the part that answers it.`);
     raw.reply_to = chatLink.link;
   }
@@ -871,6 +878,20 @@ export function parseCapabilitiesRequest(json: string | undefined): { kind?: str
 export const SCHEDULE_HORIZON_SECONDS = 367 * 86_400;
 /** Lowercase units only: an uppercase M could as well mean months. */
 const DELAY = /^(\d{1,6})\s*(m|min|h|d|w)$/;
+/** The units of a delay as models write them, by the unit of DELAY they stand for. */
+const DELAY_UNITS: Record<string, string> = { m: 'm', min: 'm', mins: 'm', minute: 'm', minutes: 'm', h: 'h', hr: 'h', hrs: 'h', hour: 'h', hours: 'h',
+  d: 'd', day: 'd', days: 'd', w: 'w', wk: 'w', wks: 'w', week: 'w', weeks: 'w' };
+
+/**
+ * A delay written with a unit models use, such as "2 hours", as DELAY reads it ("2h"); null for anything else. A unit of one letter
+ * stays lowercase: "1M" may mean a month.
+ */
+function delayOf(text: string): string | null {
+  const found = /^(\d{1,6})\s*([a-z]+)$/i.exec(text.trim());
+  if (!found) return null;
+  const unit = found[2]!.length === 1 ? DELAY_UNITS[found[2]!] : DELAY_UNITS[found[2]!.toLowerCase()];
+  return unit ? `${found[1]}${unit}` : null;
+}
 const DELAY_SECONDS: Record<string, number> = { m: 60, min: 60, h: 3600, d: 86_400, w: 604_800 };
 
 /** Seconds of a delay such as "2h". `what` names the key in a refusal. */

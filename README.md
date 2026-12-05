@@ -30,7 +30,7 @@ The maintainer reported successful installations on Apple Silicon and Intel Macs
 
 The gateway is a tool for an agent. It does not run models, watch chats, start agents or manage negotiation goals. Every Telegram operation begins with a tool call. This project is independent of Telegram.
 
-24 tools in five toolsets; `core` is enabled by default.
+23 listed tools in five toolsets, and `tg_reply`, answered but not listed; `core` is enabled by default.
 
 | Toolset | Capabilities |
 | --- | --- |

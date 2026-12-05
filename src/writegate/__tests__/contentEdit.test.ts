@@ -425,9 +425,38 @@ describe('the settings of an edit in request_json', () => {
     expect((post.entities as Api.TypeMessageEntity[]).map(e => [e.className, e.offset, e.length])).toEqual([['MessageEntityBold', 0, 5], ['MessageEntityItalic', 12, 5]]);
     // A change across the edge of the formatting cannot keep it: the older edit replaces the text, and its preview says so.
     setPost('hello wrld', [new Api.MessageEntityBold({ offset: 0, length: 8 })]);
-    const across = await client.call('tg_edit_post', { link, text: 'hello world' });
+    const across = await client.call('tg_edit_post', { link, text: 'hello planet' });
     expect(across.isError, across.text).toBe(false);
     expect(across.text).toContain('with plain text. Existing formatting and hidden links are removed.');
+  });
+
+  it.each([
+    ['words added after a link at the end', 'Read at our site', [new Api.MessageEntityTextUrl({ offset: 8, length: 8, url: 'https://example.org/' })], 'Read at our site\n\nP.S. thanks', [['MessageEntityTextUrl', 8, 8]]],
+    ['words added before a bold title', 'Title\nbody', [new Api.MessageEntityBold({ offset: 0, length: 5 })], 'Update: Title\nbody', [['MessageEntityBold', 8, 5]]],
+    ['a word added before a link', 'Read the docs now', [new Api.MessageEntityTextUrl({ offset: 5, length: 8, url: 'https://example.org/' })], 'Read all the docs now', [['MessageEntityTextUrl', 9, 8]]],
+    ['a typo inside a bold word before a full stop', 'Check teh.', [new Api.MessageEntityBold({ offset: 6, length: 3 })], 'Check the.', [['MessageEntityBold', 6, 3]]],
+    ['words taken away after a bold word', 'Hello world', [new Api.MessageEntityBold({ offset: 0, length: 5 })], 'Hello', [['MessageEntityBold', 0, 5]]],
+  ] as const)('keeps each span on its own words with the older whole text: %s', async (_name, value, entities, text, kept) => {
+    setPost(value, [...entities]);
+    const reply = await client.call('tg_edit_post', { link, text });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).not.toContain('Existing formatting and hidden links are removed');
+    expect((await approve(/approval_id (ap_[0-9a-f]+)/.exec(reply.text)![1]!)).text).toContain('verified');
+    expect(post.message).toBe(text);
+    expect((post.entities as Api.TypeMessageEntity[]).map(e => [e.className, e.offset, e.length])).toEqual(kept);
+  });
+
+  it('prepares the older whole text as plain text when the post changed between the two reads of it', async () => {
+    setPost('hello wrld', [new Api.MessageEntityBold({ offset: 0, length: 5 })]);
+    let reads = 0;
+    gw.tg.on('channels.GetMessages', () => {
+      // The second read of the post, by the content edit, finds another text.
+      if (++reads === 2) setPost('hello there wrld', [new Api.MessageEntityBold({ offset: 0, length: 5 })]);
+      return { messages: [post], chats: [channel] };
+    });
+    const reply = await client.call('tg_edit_post', { link, text: 'hello world' });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('with plain text. Existing formatting and hidden links are removed.');
   });
 
   it('takes the entities as the array itself or written as a string, under either name', async () => {

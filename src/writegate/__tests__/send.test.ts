@@ -116,7 +116,15 @@ describe('contract and compatibility with the plain tg_send', () => {
     // A status is read by the approval_id of the preview as well as by its intent.
     const byApproval = await agent.call('tg_send', { op: 'status', request_json: json({ approval_id: /approval_id (ap_[0-9a-f]+)/.exec(formatted.text)![1]! }) });
     expect(byApproval.text).toContain(/intent (in_[0-9a-f]{12})/.exec(formatted.text)![1]!);
-    expect((await agent.call('tg_send', { op: 'status', request_json: json({ approval_id: 'ap_0123456789' }) })).isError).toBe(true);
+    expect((await agent.call('tg_send', { op: 'status', request_json: json({ approval_id: 'ap_0123456789' }) })).text).toContain('Error: NOT_FOUND');
+    const shownApproval = /approval_id (ap_[0-9a-f]+)/.exec(formatted.text)![1]!;
+    const shownIntent = /intent (in_[0-9a-f]{12})/.exec(formatted.text)![1]!;
+    expect((await agent.call('tg_send', { op: 'preview', request_json: json({ approval_id: shownApproval, page: 0 }) })).text)
+      .toBe((await agent.call('tg_send', { op: 'preview', request_json: json({ intent_id: shownIntent, page: 0 }) })).text);
+    // Another profile does not reach the plan by its approval.
+    const other = await gw.client('user_b', ALL);
+    expect((await other.call('tg_send', { op: 'status', request_json: json({ approval_id: shownApproval }) })).text).toContain('Error: NOT_FOUND');
+    await other.close();
     expect((await agent.call('tg_send', { op: 'status', request_json: json({ intent_id: 'in_0123456789ab', approval_id: 'ap_0123456789' }) })).text).toContain('request_json needs "intent_id"');
     expect((await agent.call('tg_send', { chat: '@fixture_channel' })).text).toContain('Message text is empty');
     expect(sends()).toHaveLength(1);
@@ -806,6 +814,10 @@ describe('scheduled delivery', () => {
     expect((await prepare('At noon', { schedule: '2026-12-01T12:00:00Z' })).text).toContain('Nothing new was prepared');
     expect((await prepare('At noon', { schedule: Date.UTC(2026, 11, 1, 12) / 1000 })).text).toContain('Nothing new was prepared');
     expect(date.text).toContain('When: scheduled for 2026-12-01 12:00 UTC');
+    for (const written of ['2 hours', '2 Hours', '120min', '2hr']) expect((await prepare('Later', { schedule: written })).text, written).toContain('Nothing new was prepared');
+    expect((await prepare('Later', { schedule: { in: '2 hours' } })).text).toContain('Nothing new was prepared');
+    expect((await prepare('Soon', { schedule: '1M' })).text).toContain('a delay takes the units m, h, d and w');
+    expect((await prepare('Soon', { schedule: '90s' })).text).toContain('request_json.schedule "90s": a delay takes the units m, h, d and w, such as "2h" or "30m".');
     expect((await prepare('Never', { schedule: 'tomorrow' })).text).toContain('request_json.schedule is a delay such as "2h" or "30m", or a date-time');
   });
 });

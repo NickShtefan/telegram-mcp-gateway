@@ -62,6 +62,10 @@ describe('prepare request', () => {
 
   it('points at the wrong value', () => {
     expect(parsePrepareRequest('{"reply_to":"5"}')).toMatchObject({ reply_to: 5 });
+    for (const link of ['https://t.me/news/5', 't.me/news/5', 'tg://resolve?domain=news&post=5', 'tg:resolve?domain=news&post=5']) {
+      expect(parsePrepareRequest(JSON.stringify({ reply_to: link }))).toMatchObject({ reply_link: link });
+    }
+    expect(failure(() => parsePrepareRequest('{"forward":{"from":"@a","ids":[1]}}', { link: 'https://t.me/news/5', messageId: 5 }))).toContain('"chat" is a link to message 5: a forward goes to a chat');
     expect(failure(() => parsePrepareRequest('{"reply_to":true}'))).toContain('request_json.reply_to:');
     expect(failure(() => parsePrepareRequest('{"entities":[{"type":"url","offset":0,"length":1}],"format":"plain"}'))).toContain('request_json.entities.0.type:');
     expect(failure(() => parsePrepareRequest('{"schema_version":2}'))).toContain('request_json.schema_version:');

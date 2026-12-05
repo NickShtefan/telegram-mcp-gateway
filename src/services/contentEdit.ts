@@ -144,37 +144,119 @@ function formatRange(value: string, spans: Span[], r: Range, style: Style, add: 
   });
 }
 
-/**
- * The one place where a whole new text differs from the old one, as op=replace_range takes it: the words changed, grown to the spaces
- * around them, what replaces them, and which of the equal places of those words it is. Null when the texts are the same, or the old
- * one is empty and holds no place. Text outside the place is the same in both, so the formatting over it stays where it is.
- */
-export function changedPlace(before: string, after: string): { find: string; replacement: string; occurrence: number } | null {
-  if (before === after) return null;
+/** The smallest change from one text to another, grown to grapheme boundaries of the old one: [start, end) of it and what replaces it. */
+function smallestChange(before: string, after: string): { start: number; end: number; inserted: string } {
   const shorter = Math.min(before.length, after.length);
   let start = 0;
   while (start < shorter && before[start] === after[start]) start++;
   let tail = 0;
   while (tail < shorter - start && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail++;
   let end = before.length - tail;
-  // Whole words: what is found is what changed, not a letter that also stands in other words.
-  const space = /\s/u;
-  while (start > 0 && !space.test(before[start - 1]!)) start--;
-  while (end < before.length && !space.test(before[end]!)) end++;
-  // Words added between two spaces replace the space after them.
-  if (start === end) {
-    if (end < before.length) end++;
-    else if (start > 0) start--;
+  // Text outside the change is the same in both, so the change only grows into it.
+  const points = boundaries(before);
+  while (start > 0 && !points.has(start)) start--;
+  while (end < before.length && !points.has(end)) end++;
+  return { start, end, inserted: after.slice(start, after.length - (before.length - end)) };
+}
+
+const wordLike = /[\p{L}\p{N}_]/u;
+
+/**
+ * The formatting of the new text when each span keeps what it covered: a span before or after the change stays on its words, one
+ * that holds the change grows or shrinks with it, and words added right at its edge join it only when they continue a word of it
+ * ("site" becoming "sites", not "site. P.S."), and one inside the words that change goes with them. Null when a span covers part of
+ * the change and part of what stays, or holds a change that only a replacement of the whole span can make, such as a mention.
+ */
+export function keptSpans(before: string, after: string, spans: Span[]): Span[] | null {
+  const { start, end, inserted } = smallestChange(before, after);
+  const delta = inserted.length - (end - start);
+  const joins = (left: string | undefined, right: string | undefined) => left !== undefined && right !== undefined && wordLike.test(left) && wordLike.test(right);
+  const resizable = (s: Span) => isStyle(s.type) || s.type === 'text_url';
+  const kept: Span[] = [];
+  for (const s of spans) {
+    const last = s.offset + s.length;
+    const grows = (s.offset < start && last > end) || (start !== end && s.offset <= start && last >= end)
+      || (start === end && inserted !== '' && ((last === start && joins(before[last - 1], inserted[0])) || (s.offset === end && joins(inserted[inserted.length - 1], before[end]))));
+    if (grows) {
+      if (!resizable(s)) return null;
+      // A span whose words are all taken away goes with them.
+      if (s.length + delta > 0) kept.push({ ...s, offset: Math.min(s.offset, start), length: s.length + delta });
+    } else if (last <= start) kept.push(s);
+    else if (s.offset >= end) kept.push({ ...s, offset: s.offset + delta });
+    // So does a span inside the words that change: the words it covered are gone.
+    else if (s.offset >= start && last <= end) continue;
     else return null;
   }
-  const find = before.slice(start, end);
-  const replacement = after.slice(start, after.length - (before.length - end));
+  return kept;
+}
+
+/**
+ * Edits that turn a whole old text into a new one, as op=replace_range of one place or, where no place can, op=replace_content with
+ * the formatting kept: the most readable first. A place is the words that changed, the letters that changed, or for words added
+ * alone, the character next to them; each with the one of its equal places it is.
+ */
+export function wholeTextEdits(before: string, after: string, spans: Span[]): ContentArgs[] {
+  if (before === after || before === '') return [];
+  const { start, end } = smallestChange(before, after);
   const points = boundaries(before);
-  let occurrence = 0;
-  for (let at = before.indexOf(find); at >= 0 && at <= start; at = before.indexOf(find, at + 1)) {
-    if (points.has(at) && points.has(at + find.length)) occurrence++;
+  const tail = before.length - end;
+  const place = (from: number, to: number): ContentArgs | null => {
+    if (from >= to || !points.has(from) || !points.has(to)) return null;
+    const find = before.slice(from, to);
+    let occurrence = 0;
+    for (let at = before.indexOf(find); at >= 0 && at <= from; at = before.indexOf(find, at + 1)) {
+      if (points.has(at) && points.has(at + find.length)) occurrence++;
+      if (at === from) return { op: 'replace_range', find, replacement: after.slice(from, after.length - (before.length - to)), occurrence };
+    }
+    return null;
+  };
+  const grow = (test: (c: string) => boolean) => {
+    let from = start; let to = end;
+    while (from > 0 && test(before[from - 1]!)) from--;
+    while (to < before.length && test(before[to]!)) to++;
+    return place(from, to);
+  };
+  const previous = [...points.keys()].filter(at => at < start).reduce((a, b) => Math.max(a, b), -1);
+  const kept = keptSpans(before, after, spans);
+  const edits = [
+    grow(c => !/\s/u.test(c)),
+    grow(c => wordLike.test(c)),
+    place(start, end),
+    ...(start === end && previous >= 0 ? [place(previous, start)] : []),
+    ...(start === end && tail > 0 ? [place(end, points.get(end)!)] : []),
+    ...(kept ? [{ op: 'replace_content' as const, replacement: after, entities_json: JSON.stringify(kept) }] : []),
+  ].filter((edit): edit is ContentArgs => edit !== null);
+  // The same place may come from several of the ways above.
+  return edits.filter((edit, index) => edits.findIndex(other => JSON.stringify(other) === JSON.stringify(edit)) === index);
+}
+
+/** Whether a prepared edit leaves exactly the new text with the spans expected of it. */
+export function editLeaves(plan: { value: string; spans: Span[] }, after: string, spans: Span[]): boolean {
+  const key = (list: Span[]) => list.map(s => JSON.stringify(Object.fromEntries(Object.entries(s).filter(([, v]) => v !== undefined).sort(([a], [b]) => a.localeCompare(b))))).sort();
+  return plan.value === after && JSON.stringify(key(plan.spans)) === JSON.stringify(key(spans));
+}
+
+/**
+ * The edit of a whole new text that keeps the formatting of a post: the first of wholeTextEdits that Telegram's rules for this post
+ * take and that leaves the new text with each span on its words. Null when the post has no formatting to keep, none is left on the
+ * words of the new text, or no edit keeps it.
+ */
+export function formattedTextEdit(state: PostEditState, after: string): { args: ContentArgs; spans: Span[] } | null {
+  const before = state.post.message ?? '';
+  const original = (state.post.entities ?? []).map(describeEntity);
+  if (!original.length || state.contentUnsupported) return null;
+  const spans = keptSpans(before, after, original);
+  // A text whose formatted words are all gone has no formatting left to keep: it is the older plain edit.
+  if (!spans?.length) return null;
+  for (const args of wholeTextEdits(before, after, original)) {
+    try {
+      const prepared = prepareContent(state, args, Number.MAX_SAFE_INTEGER);
+      if (prepared.status === 'preview' && editLeaves(prepared.plan, after, spans)) return { args, spans };
+    } catch (err) {
+      if (!(err instanceof GatewayError && err.code === 'INVALID_ARGUMENT')) throw err;
+    }
   }
-  return { find, replacement, occurrence };
+  return null;
 }
 
 export function assertContentLength(count: number, limit: number): void {

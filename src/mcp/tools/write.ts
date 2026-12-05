@@ -13,7 +13,7 @@ import { createEnvelope, unquotable } from '../../policy/envelope.js';
 import { messageLink, parseRef } from '../../services/links.js';
 import { assertMessageText, normalizeReactionEmoji } from '../../services/write.js';
 import type { ApprovalRecord } from '../../writegate/store.js';
-import { changedPlace, CONTENT_EDIT, contentOps, prepareContent } from '../../services/contentEdit.js';
+import { CONTENT_EDIT, contentOps, editLeaves, formattedTextEdit } from '../../services/contentEdit.js';
 import { MEDIA_EDIT } from '../../services/mediaPayload.js';
 import { CARD_EDIT } from '../../services/cardEdit.js';
 import { LINK_EDIT } from '../../services/linkEdit.js';
@@ -87,16 +87,6 @@ function messageTarget(where: MessageLocation): string {
   return link ?? `message #${where.messageId} in ${chatLabel(where.chat)}`;
 }
 
-/** Whether replacing one place of a post keeps its formatting, judged before any call: the place crosses no formatting it would break. */
-function keepsFormatting(state: Parameters<typeof prepareContent>[0], place: { find: string; replacement: string; occurrence: number }): boolean {
-  try {
-    return prepareContent(state, { op: 'replace_range', ...place }, Number.MAX_SAFE_INTEGER).status === 'preview';
-  } catch (err) {
-    if (isGatewayError(err, 'INVALID_ARGUMENT')) return false;
-    throw err;
-  }
-}
-
 const linkPreviewArg = z.boolean().optional().describe('true shows a preview card for the first link in the text. Default false.');
 
 const tgReply = defineTool({
@@ -160,6 +150,8 @@ const tgReply = defineTool({
   },
 });
 
+/** Kinds of message that take no "format": "text" beside them is no plain content of a text. */
+const NO_FORMAT = ['forward', 'poll', 'contact', 'location', 'dice', 'checklist', 'rich'];
 /** Arguments of tg_send that are no settings of a request. */
 const SEND_ARGUMENTS = new Set(['chat', 'text', 'op', 'content', 'request_json', 'reply_to', 'link_preview', 'account', 'response_format']);
 /** The settings of a request, taken as arguments of their own too and read as keys of request_json. Not advertised. */
@@ -176,7 +168,9 @@ const tgSend = defineTool({
     chat: z.string().optional().describe(chatArg.description!),
     content: z.string().optional().describe('The message in Markdown: **bold** *italic* __underline__ ~~strike~~ ||spoiler|| `code` [label](https://url), > quote. request_json "format" may say "html" or "plain".'),
     text: z.string().optional().describe('The message as plain text, instead of content.'),
-    reply_to: z.number().int().positive().max(2_147_483_647).optional().describe('ID of the message in this chat that this one answers.'),
+    // Advertised as the ID it mostly is; the forms a request takes (a t.me link, "120", {"id":120,"quote":"..."}) are read as well.
+    // A flat schema has one type per argument, so the others stay unlisted, as the settings of a request do.
+    reply_to: z.unknown().meta({ type: 'integer' }).describe('ID of the message in this chat that this one answers.').optional(),
     request_json: z.string().optional().describe('Settings: a JSON object written as a string, such as {"quote":"exact words","silent":true,"schedule":"2h"}. op=capabilities lists them.'),
     op: z.enum(sendOps).optional().describe('prepare (default), capabilities, preview, status and the like.'),
     account: accountArg,
@@ -196,18 +190,24 @@ const tgSend = defineTool({
     // so that no setting is lost and the preview shows every one.
     const older = op === undefined && content === undefined && request_json === undefined && Object.keys(settings).length === 0
       && (link_preview === undefined || typeof link_preview === 'boolean')
+      && (reply_to === undefined || typeof reply_to === 'number')
       && (target === undefined || !isMessageLink(target));
     if (!older) {
       const operation = op ?? 'prepare';
       if (operation !== 'prepare') {
-        const stray = [...(plain !== undefined ? ['text'] : []), ...(reply_to !== undefined ? ['reply_to'] : []), ...(link_preview !== undefined ? ['link_preview'] : []), ...Object.keys(settings)];
+        // The reference of one kind is asked for with the kind as an argument as well.
+        const kind = operation === 'capabilities' ? settings.kind : undefined;
+        const other = Object.keys(settings).filter(key => !(operation === 'capabilities' && key === 'kind'));
+        const stray = [...(plain !== undefined ? ['text'] : []), ...(reply_to !== undefined ? ['reply_to'] : []), ...(link_preview !== undefined ? ['link_preview'] : []), ...other];
         if (stray.length) throw new GatewayError('INVALID_ARGUMENT', `${stray.map(key => `"${key}"`).join(', ')} ${stray.length === 1 ? 'is a setting' : 'are settings'} of a message to prepare, not of op=${operation}.`);
-        return structuredSend(ctx, { op: operation, chat: target, content, request_json, account, response_format });
+        return structuredSend(ctx, { op: operation, chat: target, content, request_json: withSettings(request_json, { kind }), account, response_format });
       }
       if (plain !== undefined && content !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Pass the message once: "content" (Markdown) or "text" (plain).');
       const card = typeof link_preview === 'boolean' ? (link_preview ? 'auto' : 'off') : link_preview;
       // Plain text stays plain unless the request says otherwise.
-      const json = withSettings(request_json, { ...settings, reply_to, link_preview: card }, plain !== undefined ? { format: 'plain' } : {});
+      // A kind that takes no format is refused for its content, not for a format the call never wrote.
+      const json = withSettings(request_json, { ...settings, reply_to, link_preview: card }, plain !== undefined ? { format: 'plain' } : {},
+        request => !NO_FORMAT.some(key => request[key] !== undefined || request.kind === key));
       return structuredSend(ctx, { op: 'prepare', chat: target, content: content ?? plain, request_json: json, account, response_format });
     }
     if (response_format !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Structured output requires op.');
@@ -222,7 +222,10 @@ const tgSend = defineTool({
       await writeGate.send.assertPosts({ account: accountId, telegram_user_id: (await runtime.tg.whoami(accountId)).tgUserId }, chat);
     }
 
-    const replyToId = reply_to;
+    const replyToId = reply_to as number | undefined;
+    if (replyToId !== undefined && !(Number.isInteger(replyToId) && replyToId >= 1 && replyToId <= 2_147_483_647)) {
+      throw new GatewayError('INVALID_ARGUMENT', `"reply_to" is the ID of a message: a whole number from 1, not ${replyToId}.`);
+    }
     if (replyToId !== undefined) {
       // Check existence only; do not expose message text to the agent here.
       const found = await history.byIds(accountId, chat, [replyToId]);
@@ -340,10 +343,12 @@ const tgEditPost = defineTool({
       const state = await write.readPostEditState(ctx.principal.userId, target);
       const before = state.post.message ?? '';
       if (before === text) throw new GatewayError('INVALID_ARGUMENT', 'The text is the text of the post as it is: nothing changes. op=capabilities lists the edits of its formatting.');
-      const place = (state.post.entities ?? []).length > 0 && !state.contentUnsupported ? changedPlace(before, text) : null;
-      if (place !== null && keepsFormatting(state, place)) {
+      // A formatted post keeps its formatting where the new text leaves its words: the edit is the one place that changed.
+      const kept = formattedTextEdit(state, text);
+      if (kept !== null) {
         try {
-          return await contentEdit(ctx, { link: args.link, chat: args.chat, id: args.id, account: args.account, response_format: args.response_format }, { op: 'replace_range', ...place });
+          return await contentEdit(ctx, { link: args.link, chat: args.chat, id: args.id, account: args.account, response_format: args.response_format }, kept.args,
+            plan => editLeaves(plan, text, kept.spans));
         } catch (err) {
           if (!isGatewayError(err, 'INVALID_ARGUMENT')) throw err;
         }
