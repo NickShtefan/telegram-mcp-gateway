@@ -396,3 +396,63 @@ describe('content edits through MCP', () => {
     expect(gw.tg.callsOf('messages.EditMessage')).toHaveLength(0);
   });
 });
+
+describe('the settings of an edit in request_json', () => {
+  const settings = (op: string, value: unknown, extra = {}) => draft(op, { request_json: typeof value === 'string' ? value : JSON.stringify(value), ...extra });
+  const pending = () => gw.services.writeGate.store.listApprovals('user_a', ['pending']);
+
+  it('prepares the same edit as the arguments of the older form, keeping the formatting around it', async () => {
+    setPost('hello wrld', [new Api.MessageEntityBold({ offset: 0, length: 5 })]);
+    const flat = await draft('replace_range', { find: 'wrld', replacement: 'world' });
+    const json = await settings('replace_range', { find: 'wrld', replacement: 'world' });
+    expect(json.isError, json.text).toBe(false);
+    const { approval_id: id, ...shown } = json.structured!;
+    const { approval_id: _flatId, ...flatShown } = flat.structured!;
+    expect(shown).toEqual(flatShown);
+    expect((await approve(id)).structured?.outcome).toBe('verified');
+    expect(post.message).toBe('hello world');
+    expect((post.entities as Api.TypeMessageEntity[]).map(e => [e.className, e.offset, e.length])).toEqual([['MessageEntityBold', 0, 5]]);
+  });
+
+  it('takes the entities as the array itself or written as a string, under either name', async () => {
+    const entities = [{ type: 'bold', offset: 0, length: 2 }];
+    for (const value of [{ replacement: 'Hi there', entities }, { replacement: 'Hi there', entities_json: entities }, { replacement: 'Hi there', entities_json: JSON.stringify(entities) }]) {
+      const p = await settings('replace_content', value);
+      expect(p.isError, p.text).toBe(false);
+      expect(p.structured).toMatchObject({ status: 'preview' });
+    }
+    expect(pending()).toHaveLength(3);
+  });
+
+  it('refuses what it cannot take whole, before anything is prepared', async () => {
+    const refusals: Array<[Promise<{ isError: boolean; text: string }>, string]> = [
+      [settings('replace_range', '{"find":"hello",', {}), 'request_json is not valid JSON'],
+      [settings('replace_range', ['find']), 'request_json must be a JSON object'],
+      [settings('replace_range', { find: 'hello', replacement: 'Hi', schedule: '2h' }), 'request_json has no key "schedule". It takes old_url, new_url,'],
+      [settings('replace_range', { op: 'replace_range', find: 'hello', replacement: 'Hi' }), '"op" is an argument of tg_edit_post of its own, not a key of request_json.'],
+      [settings('replace_range', { find: 'hello', replacement: 'Hi' }, { find: 'world' }), 'find is given both as an argument and in request_json'],
+      [settings('replace_content', { replacement: 'Hi', entities: [], entities_json: '[]' }), 'request_json gives entities_json twice.'],
+      [settings('replace_range', { find: 'hello', occurrence: 0 }), 'request_json key "occurrence"'],
+      [settings('add_format', { find: 'hello', style: 'loud' }), 'request_json key "style"'],
+      [client.call('tg_edit_post', { link, request_json: '{"find":"hello","replacement":"Hi"}' }), 'request_json holds the settings of op: pass op too.'],
+      // A setting of another op is refused by the op, as an argument of its own is.
+      [settings('replace_range', { find: 'hello', replacement: 'Hi', preview_size: 'large' }), 'Card settings require op=set_link_preview.'],
+    ];
+    for (const [call, message] of refusals) {
+      const reply = await call;
+      expect(reply.isError, message).toBe(true);
+      expect(reply.text, message).toContain(message);
+    }
+    expect(pending()).toEqual([]);
+  });
+
+  it('serves the settings of every op on request, without asking Telegram', async () => {
+    const before = gw.tg.calls.length;
+    const reference = await client.call('tg_edit_post', { op: 'capabilities' });
+    expect(reference.isError).toBe(false);
+    expect(gw.tg.calls.length).toBe(before);
+    for (const op of ['replace_range', 'add_format', 'remove_format', 'replace_content', 'clear_caption', 'replace_visible_url', 'replace_link_url', 'set_link_preview', 'replace_media', 'edit_scheduled', 'edit_keyboard', 'close_poll']) {
+      expect(reference.text, op).toMatch(new RegExp(`^- (.*, )?${op}\\b`, 'm'));
+    }
+  });
+});

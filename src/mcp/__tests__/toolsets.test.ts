@@ -471,7 +471,7 @@ describe('index toolset: local indexing and search', () => {
     expect(bikes.text).toContain('Local search "bicycle": 2 of 2 matches in 1 indexed chat(s)');
     expect(bikes.text).toContain('#110');
     expect(bikes.text).toContain('#108');
-    expect(bikes.text).toContain('https://t.me/fixture_market/110');
+    expect(bikes.text).toContain('\nLinks: https://t.me/fixture_market/{id}\n');
     expect(bikes.text).toMatch(/> Selling bicycles Stels/);
     expect(bikes.text).toContain('Index last synced: 2026-10-01 12:00 UTC');
     // Messages outside the selected period were not indexed.

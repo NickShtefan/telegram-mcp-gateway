@@ -270,7 +270,7 @@ describe('a rich message with files', () => {
     expect([sent().richMessage.photos?.length, sent().richMessage.documents?.length]).toEqual([1, 1]);
     // A reader counts its places, as file=N of tg_get_media does.
     gw.tg.on('messages.GetHistory', () => ({ messages: [...posts.values()].reverse(), chats: [channel()], users: [] }));
-    expect((await agent.call('tg_read_history', { chat: '@fixture_channel', limit: 1 })).text).toContain('| [rich, 2 blocks, 2 media] |');
+    expect((await agent.call('tg_read_history', { chat: '@fixture_channel', limit: 1 })).text).toMatch(/\| \[rich, 2 blocks, 2 media\]\n/);
   });
 
   it('sends nothing when a file is stored as something else, was replaced, or is over the upload limit at confirmation', async () => {

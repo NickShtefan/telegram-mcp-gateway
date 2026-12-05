@@ -240,12 +240,12 @@ For model-client status compatibility, use the synthetic gateway only:
 
 ## Replace a single attachment in a channel album
 
-Use a fresh synthetic channel fixture in each MCP client. Prepare `replace_media` on fixture post 35 using the photo from post 38 and `media_options_json='{"spoiler":true}'`. Show the owner the original and proposed photo, selected item, sibling IDs and approval ID. Wait for a decision. On separate consent, confirm and inspect posts 35 and 36. Expect photo 38 with a spoiler on item 35, the original caption and bold span on 35, and the original photo on 36. For live qualification use the real IDs and settings shown in each owner-authorized preview.
+Use a fresh synthetic channel fixture in each MCP client. Prepare `replace_media` on fixture post 35 using the photo from post 38 and `media_options_json` `{"spoiler":true}`, both in `request_json`. Show the owner the original and proposed photo, selected item, sibling IDs and approval ID. Wait for a decision. On separate consent, confirm and inspect posts 35 and 36. Expect photo 38 with a spoiler on item 35, the original caption and bold span on 35, and the original photo on 36. For live qualification use the real IDs and settings shown in each owner-authorized preview.
 
 
 ## Edit the queue and close a published poll
 
-1. On a fresh synthetic gateway, read `tg_get_message(view="scheduled",chat="@fixture_channel")`. Prepare `edit_scheduled` on the returned queue ID 32 with replacement `Updated fixture queue` and `entities_json="[]"`. Present the separate schedule ID, its current and proposed text/date and the approval ID.
+1. On a fresh synthetic gateway, read `tg_get_message(view="scheduled",chat="@fixture_channel")`. Prepare `edit_scheduled` on the returned queue ID 32 with `request_json` `{"replacement":"Updated fixture queue","entities_json":[]}`. Present the separate schedule ID, its current and proposed text/date and the approval ID.
 2. On explicit consent, call `tg_confirm`. Verify the queue through a new read. Its published ID counterpart still has the original text.
 3. Prepare `close_poll` on fixture published post 33. Present the poll, voting state and the separate approval ID. After consent, verify the poll is still in the same post and voting is closed.
 4. Use the same previews in `claude -p`, `codex exec` and `opencode run`. For live qualification use owner-authorized fixtures and a separate gateway login. Queue preparations need a future date far enough away for the owner to review them.
@@ -270,5 +270,5 @@ Use the synthetic channel fixture started with `--http-config FILE`, a fresh one
 ## Read compact history and preview a structured edit
 
 1. Use the synthetic channel fixture in each client. Read `tg_read_history(chat="@fixture_channel", mode="compact", limit=3)`. Continue with its `next_cursor` and expand one ID with the ordinary `tg_get_message`.
-2. Prepare `tg_edit_post(link="https://t.me/fixture_channel/41", op="replace_range", find="channel", replacement="updates", response_format="structured")`. Verify the client can show the full proposed range and entity changes from `structuredContent`. A client that shows only the short note needs the default text preview before consent.
+2. Prepare `tg_edit_post(link="https://t.me/fixture_channel/41", op="replace_range", request_json='{"find":"channel","replacement":"updates"}', response_format="structured")`. Verify the client can show the full proposed range and entity changes from `structuredContent`. A client that shows only the short note needs the default text preview before consent.
 3. After separate synthetic owner consent, confirm that exact approval and reread the post. Check that the hidden link and surrounding text were preserved.

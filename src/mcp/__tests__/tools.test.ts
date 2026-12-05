@@ -150,7 +150,7 @@ describe('case 1: marketplace listings', () => {
     const found = await user_a.call('tg_search_chat', { chat: '@fixture_market', query: 'iphone 15', topic: 5, since: '30d' });
     expect(found.isError).toBe(false);
     expect(found.text).toContain('Search "iphone 15" in @fixture_market [forum], topic 5: 3 of 3 matches since');
-    expect(found.text).toContain('https://t.me/fixture_market/5/31');
+    expect(found.text).toContain('Links: https://t.me/fixture_market/5/{id}');
     expect(gw.tg.last('messages.Search').request).toMatchObject({ q: 'iphone 15', topMsgId: 5 });
     expect(gw.tg.last('messages.Search').request.minDate).toBeGreaterThan(0);
     // Resolve the username once across all calls.
@@ -239,16 +239,18 @@ describe('case 2: channel summary', () => {
     gw.tg.on('messages.GetHistory', () => ({ count: 900, messages: posts, chats: [channel()], users: [] }));
     const first = await user_a.call('tg_read_history', { chat: '@fixture_channel', limit: 3, since: '2026-09-01' });
     expect(first.text).toContain('@fixture_channel [channel]: 3 messages since');
-    expect(first.text).toContain('#30 | ');
-    expect(first.text).toContain('views 30k | comments 30 | 🔥30 | https://t.me/fixture_channel/30');
-    expect(first.text).toContain('> Post 30: market is rising');
-    expect(first.text).toContain('use tg_export');
+    // The link and the day stand once; a header keeps the time and the counters.
+    expect(first.text).toContain('\nLinks: https://t.me/fixture_channel/{id}\n');
+    expect(first.text).toMatch(/\n2026-09-\d\d\n#30 \d\d:\d\d \| views 30k \| comments 30 \| 🔥30\n> Post 30: market is rising\n/);
+    // The export hint waits for the next page: a first read of a large chat does not need it.
+    expect(first.text).not.toContain('tg_export');
     // Do not repeat the author on channel posts.
-    expect(first.text).not.toMatch(/#30 \| [^|]+ \| @fixture_channel/);
+    expect(first.text).not.toMatch(/#30 [^\n]*@fixture_channel/);
     const cursor = first.text.match(/next_cursor: (\S+)/)![1]!;
 
-    await user_a.call('tg_read_history', { chat: '@fixture_channel', limit: 3, since: '2026-09-01', cursor });
+    const next = await user_a.call('tg_read_history', { chat: '@fixture_channel', limit: 3, since: '2026-09-01', cursor });
     expect(gw.tg.last('messages.GetHistory').request.offsetId).toBe(28);
+    expect(next.text).toContain('This chat has about 900 messages. For analysis over many messages use tg_export.');
 
     const wrong = await user_a.call('tg_read_history', { chat: '@fixture_market', cursor });
     expect(wrong.isError).toBe(true);
@@ -262,9 +264,9 @@ describe('case 2: channel summary', () => {
       rawMessage(CHANNEL, 30, { post: true, message: 'See above', replyTo: { replyToMsgId: 29, replyToPeerId: { className: 'PeerChannel', channelId: BigInt(CHANNEL) } } }),
     ], chats: [channel(), news] }));
     const read = await user_a.call('tg_read_history', { chat: '@fixture_channel', limit: 2 });
-    expect(read.text).toMatch(/\n#31 \| [^\n]*\| re #80 in @news\b/);
+    expect(read.text).toMatch(/\n#31 [^\n]*\| re #80 in @news\b/);
     // A reply that names its own chat is an ordinary reply.
-    expect(read.text).toMatch(/\n#30 \| [^\n]*\| re #29\b/);
+    expect(read.text).toMatch(/\n#30 [^\n]*\| re #29\b/);
     expect(read.text).not.toMatch(/re #29 in/);
   });
 
@@ -275,7 +277,11 @@ describe('case 2: channel summary', () => {
     expect(reply.text).toContain('The requested message is #29');
     expect(reply.text).toContain('29 comments: read them with tg_get_comments');
     // Context runs oldest to newest.
-    expect(reply.text.indexOf('#28 |')).toBeLessThan(reply.text.indexOf('#30 |'));
+    expect(reply.text.indexOf('\n#28 ')).toBeGreaterThan(0);
+    expect(reply.text.indexOf('\n#28 ')).toBeLessThan(reply.text.indexOf('\n#30 '));
+    // The channel is not named as the author of its own posts, and a read of one message has no pages to end.
+    expect(reply.text).not.toMatch(/\n#29 [^\n]*@fixture_channel/);
+    expect(reply.text).not.toContain('End of results.');
     // A count outside its bounds is taken as the nearest bound, with a note per count.
     const wide = await user_a.call('tg_get_message', { link: 'https://t.me/fixture_channel/29', before: 30, after: -2 });
     expect(wide.text.split('\n').slice(0, 2)).toEqual(['Note: before 30 is over the maximum of 20; used 20.', 'Note: after -2 is under the minimum; used 0.']);
@@ -290,7 +296,7 @@ describe('case 2: channel summary', () => {
     const top = await user_a.call('tg_get_comments', { link: 'https://t.me/fixture_channel/30', sort: 'top', limit: 2 });
     expect(top.text).toContain('Comments under post #30 of @fixture_channel: 2 of 3, top by reactions among the latest 3');
     expect(top.text.indexOf('best comment')).toBeLessThan(top.text.indexOf('average'));
-    expect(top.text).toContain('https://t.me/fixture_channel/30?comment=89');
+    expect(top.text).toContain('\nLinks: https://t.me/fixture_channel/30?comment={id}\n');
     expect(top.text).not.toContain('few likes');
 
     gw.tg.on('messages.GetDiscussionMessage', () => ({ messages: [rawMessage(GROUP, 300, { fwdFrom: { savedFromMsgId: 30 } })], chats: [group], users: [] }));
@@ -346,8 +352,8 @@ describe('security', () => {
     gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: 'seller', effect: 'allow' });
     const reply = await user_a.call('tg_read_history', { chat: '@seller' });
     expect(reply.isError).toBe(false);
-    expect(reply.text).toContain('#6 | 2026-09-21 14:15 | @agent_acc (this account)');
-    expect(reply.text).toContain('#5 | 2026-09-21 14:13 | @seller');
+    expect(reply.text).toContain('\n2026-09-21\n#6 14:15 | @agent_acc (this account)\n');
+    expect(reply.text).toContain('\n#5 14:13 | @seller\n');
     expect(reply.text).not.toContain('anonymous');
   });
 

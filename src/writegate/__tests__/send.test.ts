@@ -183,7 +183,8 @@ describe('contract and compatibility with the plain tg_send', () => {
     expect(released.safeParse({ op: 'status', request_json: '{"intent_id":"in_0123456789ab"}' }).success).toBe(false);
     const schema = (await agent.tools()).find(tool => tool.name === 'tg_send')!.inputSchema as { required?: string[]; properties: Record<string, unknown> };
     expect(schema.required ?? []).toEqual([]);
-    expect(Object.keys(schema.properties)).toEqual(['chat', 'text', 'op', 'content', 'request_json', 'response_format', 'reply_to', 'link_preview', 'account']);
+    // The argument for programs is taken but not advertised: a model that took it would lose the preview in some clients.
+    expect(Object.keys(schema.properties)).toEqual(['chat', 'text', 'op', 'content', 'request_json', 'reply_to', 'link_preview', 'account']);
   });
 
   it('marks every structured response with the operation, contract version, kind and intent', async () => {
@@ -1170,10 +1171,10 @@ describe('access to previews and status', () => {
 
   it('names an argument that belongs inside request_json', async () => {
     const reply = await agent.call('tg_send', { op: 'prepare', chat: '@fixture_channel', content: 'x', silent: true, schedule: '2h' });
-    expect(reply.text).toBe('Error: INVALID_ARGUMENT\nUnknown arguments "silent", "schedule": tg_send takes chat, text, op, content, request_json, response_format, reply_to, link_preview, account. Settings such as format, silent, quote or schedule are keys of request_json, with op=prepare and the text as content.');
+    expect(reply.text).toBe('Error: INVALID_ARGUMENT\nUnknown arguments "silent", "schedule": tg_send takes chat, text, op, content, request_json, reply_to, link_preview, account. Settings such as format, silent, quote or schedule are keys of request_json, with op=prepare and the text as content.');
     // Without op too: a setting written beside the plain text is refused, not dropped, so a post meant for later is never prepared to go now.
     const plain = await agent.call('tg_send', { chat: '@fixture_channel', text: 'x', schedule: { in: '2h' } });
-    expect(plain.text).toBe('Error: INVALID_ARGUMENT\nUnknown argument "schedule": tg_send takes chat, text, op, content, request_json, response_format, reply_to, link_preview, account. Settings such as format, silent, quote or schedule are keys of request_json, with op=prepare and the text as content.');
+    expect(plain.text).toBe('Error: INVALID_ARGUMENT\nUnknown argument "schedule": tg_send takes chat, text, op, content, request_json, reply_to, link_preview, account. Settings such as format, silent, quote or schedule are keys of request_json, with op=prepare and the text as content.');
     expect(gw.services.writeGate.store.listApprovals('user_a', ['pending']).filter(a => a.kind === 'send')).toHaveLength(0);
     expect((await prepare('x', { schedule: { in: '1M' } })).text).toContain('schedule.in is a delay in lowercase units');
     expect((await prepare('x', { schedule: { at: START + 3_600_000 } })).text).toContain('schedule.at looks like milliseconds');

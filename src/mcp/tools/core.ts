@@ -21,6 +21,7 @@ import { compactNumber, formatCard, formatDate, formatMessageList } from '../for
 import { assertNotDirect, defineTool, isDirectChat, type ToolContext, type ToolDef, type ToolImage, type ToolOutput } from '../tool.js';
 import {
   accountArg,
+  authorShown,
   chatArg,
   chatHeader,
   chatLabel,
@@ -59,7 +60,7 @@ const tgStatus = defineTool({
   toolset: 'core',
   always: true,
   title: 'Gateway status',
-  description: 'Who you are for the gateway, accessible accounts, session and live connection state, rate limits, private chat mode, toolsets and daily write limits. Does not connect to Telegram. Call it first.',
+  description: 'Who you are for the gateway, accessible accounts, session and live connection state, rate limits, private chat mode, toolsets and daily write limits. Does not connect to Telegram.',
   input: {},
   readOnly: true,
   handler: async (_args, ctx) => {
@@ -423,7 +424,8 @@ const tgReadHistory = defineTool({
 
     const page = await ctx.services.history.page(accountId, chat, { limit, offsetId, topicId, ...window });
     const hints: string[] = [];
-    if (page.total !== null && page.total > 300 && !args.cursor) {
+    // Paging on through a large chat: one export reads it at a fraction of the context.
+    if (page.total !== null && page.total > 300 && args.cursor) {
       hints.push(`This chat has about ${compactNumber(page.total)} messages. For analysis over many messages use tg_export.`);
     }
     return {
@@ -435,7 +437,7 @@ const tgReadHistory = defineTool({
         mode,
         envelope: createEnvelope(),
         linkFor: linkBuilder(chat, topicId),
-        showAuthor: chat.meta.broadcast !== true,
+        showAuthor: authorShown(chat),
         richWhole: () => true,
         nextCursor: page.nextOffsetId !== null ? encodeCursor('history', { c: chat.peerKey, o: page.nextOffsetId, t: topicId ?? 0 }) : null,
         hints,
@@ -480,8 +482,8 @@ const tgSearchChat = defineTool({
 
     const page = await ctx.services.search.inChat(accountId, chat, { query: args.query, limit, offsetId, topicId, from, ...window });
     const hints: string[] = [];
-    if (page.total !== null && page.total > limit * 3 && !args.cursor) {
-      hints.push(`${page.total} matches in total. To analyze all of them (prices, counts) use tg_export with the same filters.`);
+    if (page.total !== null && page.total > limit * 3 && args.cursor) {
+      hints.push(`To analyze all ${page.total} matches (prices, counts) use tg_export with the same filters.`);
     }
     return {
       accountId,
@@ -493,6 +495,7 @@ const tgSearchChat = defineTool({
         briefChars: 320,
         envelope: createEnvelope(),
         linkFor: linkBuilder(chat, topicId),
+        showAuthor: authorShown(chat),
         nextCursor: page.nextOffsetId !== null ? encodeCursor('chatsearch', { c: chat.peerKey, o: page.nextOffsetId, q: args.query }) : null,
         hints,
       }),
@@ -571,6 +574,7 @@ const tgSearchMessages = defineTool({
           const chat = chatOf(m);
           return chat ? chatLabel(chat) : `id ${m.chatKey}`;
         },
+        showAuthor: m => authorShown(chatOf(m))(m),
         linkFor: m => {
           const chat = chatOf(m);
           return chat ? messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: m.id, topicId: m.topicId ?? undefined }) : null;
@@ -589,7 +593,6 @@ const tgGetMessage = defineTool({
   description:
     'One message in full by its t.me link (also a comment link with ?comment=), or by chat and id. "ids" fetches up to 100 messages at once; "before" and "after" add surrounding messages for context. Links hidden under words and inline buttons (row.position, label, kind) are listed after the text.',
   input: {
-    response_format: z.enum(['compact', 'structured']).optional().describe('compact for ids; structured for view when the client exposes structuredContent.'),
     view: z.enum(['edit','content','preview','media','scheduled','special']).optional().describe('Broadcast post detail. scheduled reads the queue by chat and optional scheduled ID. special inspects the keyboard or poll.'),
     link: z.string().optional().describe('t.me link to the message.'),
     chat: z.string().optional().describe('Chat, when "link" is not given.'),
@@ -598,6 +601,10 @@ const tgGetMessage = defineTool({
     before: boundedInt(0, 20).optional().describe('How many older messages to add, default 0.'),
     after: boundedInt(0, 20).optional().describe('How many newer messages to add, default 0.'),
     account: accountArg,
+  },
+  hiddenInput: {
+    // For programs: compact lists of ids, or the structured data of a post view. Not advertised to models.
+    response_format: z.enum(['compact', 'structured']).optional(),
   },
   readOnly: true,
   handler: async (args, ctx) => {
@@ -637,6 +644,8 @@ const tgGetMessage = defineTool({
             maxTextChars: 4096,
             envelope: createEnvelope(),
             linkFor: linkBuilder(chat),
+            showAuthor: authorShown(chat),
+            paged: false,
             hints: missing.length > 0 ? [`Not found (deleted or wrong id): ${missing.slice(0, 30).join(', ')}`] : [],
           },
         ),
@@ -679,6 +688,8 @@ const tgGetMessage = defineTool({
         richWhole: m => m.id === where.messageId,
         // The hint above says how reading the target whole went.
         richElsewhere: m => m.id !== where.messageId,
+        showAuthor: authorShown(where.chat),
+        paged: false,
         linkFor: where.commentOf
           ? m => messageLink({ username: where.commentOf!.chat.username, peerKey: where.commentOf!.chat.peerKey, messageId: where.commentOf!.postId, commentId: m.id })
           : linkBuilder(where.chat, where.topicId),

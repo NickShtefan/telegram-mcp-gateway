@@ -4,12 +4,13 @@ import { makeTestGateway, type TestGateway } from '../../__tests__/helpers/gatew
 /**
  * Every session pays for the tool catalog and the server instructions before its first call.
  * These ceilings keep that cost from growing unnoticed: raise one only together with the tool it pays for.
- * Sizes are UTF-8 bytes of the serialized `tools/list` result, not model tokens.
+ * Sizes are UTF-8 bytes of the serialized `tools/list` result, not model tokens. The test users have two accounts each, so the
+ * catalog offers them the choice of account; a profile with one account pays less (see below).
  */
 const PROFILES: Array<{ name: string; toolsets: string[]; tools: number; catalogBytes: number; instructionBytes: number }> = [
-  { name: 'core', toolsets: ['core'], tools: 11, catalogBytes: 14_900, instructionBytes: 260 },
-  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 26_380, instructionBytes: 500 },
-  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 33_240, instructionBytes: 500 },
+  { name: 'core', toolsets: ['core'], tools: 11, catalogBytes: 14_500, instructionBytes: 260 },
+  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 23_800, instructionBytes: 500 },
+  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 30_500, instructionBytes: 500 },
 ];
 
 let gw: TestGateway;
@@ -47,8 +48,8 @@ describe('context cost of connecting to the gateway', () => {
     const send = tools.find(tool => tool.name === 'tg_send')!;
     // The reference of each message kind is served by op=capabilities, not carried in the catalog.
     expect(bytes(send)).toBeLessThanOrEqual(1_990);
-    // The argument for programs says so: a model that took it would lose the preview in some clients.
-    expect((send.inputSchema as { properties: Record<string, { description?: string }> }).properties.response_format?.description).toBe('Programs only: adds structuredContent.');
+    // The argument for programs is not advertised: a model that took it would lose the preview in some clients.
+    expect(JSON.stringify(tools)).not.toContain('response_format');
     expect(JSON.stringify(send)).not.toMatch(/tg-spoiler|formatted_date|idempotency/);
     // File bytes never travel through MCP: the catalog offers no operation that hands out an upload route.
     expect(JSON.stringify(send)).not.toMatch(/upload_prepare|\/upload/);
@@ -56,6 +57,37 @@ describe('context cost of connecting to the gateway', () => {
     // account that every other Telegram tool takes, only to refuse another one than the request's.
     expect(Object.keys((tools.find(tool => tool.name === 'tg_confirm')!.inputSchema as { properties: object }).properties)).toEqual(['approval_id', 'action', 'text', 'account']);
     await writer.close();
+  });
+
+  it('an edit of a post advertises its target, op and request_json, and serves the settings of each op on request', async () => {
+    const writer = await gw.client('user_a', ['core', 'write']);
+    const edit = (await writer.tools()).find(tool => tool.name === 'tg_edit_post')!;
+    expect(Object.keys((edit.inputSchema as { properties: object }).properties)).toEqual(['link', 'chat', 'id', 'op', 'request_json', 'account']);
+    expect(bytes(edit)).toBeLessThanOrEqual(1_450);
+    const reference = await writer.call('tg_edit_post', { op: 'capabilities' });
+    expect(reference.isError).toBe(false);
+    expect(reference.text).toContain('- replace_range {"find":"teh","replacement":"the"}');
+    expect(bytes(reference.text)).toBeLessThanOrEqual(2_700);
+    await writer.close();
+  });
+
+  it('a profile with one account is not offered the choice of account, and may still name it', async () => {
+    gw.storage.accounts.revoke('user_b', 'user_b');
+    const single = await gw.client('user_b', ['core', 'discover', 'analytics', 'index', 'write']);
+    const tools = await single.tools();
+    expect(bytes({ tools })).toBeLessThanOrEqual(28_100);
+    expect(tools.filter(tool => Object.hasOwn((tool.inputSchema as { properties?: object }).properties ?? {}, 'account')).map(tool => tool.name)).toEqual([]);
+    const status = await single.call('tg_status', {});
+    expect(status.isError).toBe(false);
+    const named = await single.call('tg_list_topics', { chat: '@fixture_market', account: 'agent' });
+    expect(named.text).not.toContain('Ignored argument');
+    // A hidden argument is checked as an advertised one is.
+    const wrong = await single.call('tg_list_topics', { chat: '@fixture_market', account: 5 });
+    expect(wrong.isError).toBe(true);
+    expect(wrong.text).toContain('Invalid argument "account"');
+    const other = await single.call('tg_list_topics', { chat: '@fixture_market', account: 'user_a' });
+    expect(other.text).toContain('Account "user_a" is not available to you.');
+    await single.close();
   });
 
   it('a first structured post needs one reference call, one preparation and one confirmation', async () => {
