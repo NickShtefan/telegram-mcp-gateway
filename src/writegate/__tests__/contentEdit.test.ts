@@ -414,6 +414,22 @@ describe('the settings of an edit in request_json', () => {
     expect((post.entities as Api.TypeMessageEntity[]).map(e => [e.className, e.offset, e.length])).toEqual([['MessageEntityBold', 0, 5]]);
   });
 
+  it('reads the whole new text of the older call as the one place that changed, and keeps the formatting outside it', async () => {
+    setPost('hello wrld, hello wrld', [new Api.MessageEntityBold({ offset: 0, length: 5 }), new Api.MessageEntityItalic({ offset: 12, length: 5 })]);
+    const typo = await client.call('tg_edit_post', { link, text: 'hello wrld, hello world' });
+    expect(typo.isError, typo.text).toBe(false);
+    expect(typo.text).toContain('wrld');
+    const id = /approval_id (ap_[0-9a-f]+)/.exec(typo.text)![1]!;
+    expect((await approve(id)).text).toContain('verified');
+    expect(post.message).toBe('hello wrld, hello world');
+    expect((post.entities as Api.TypeMessageEntity[]).map(e => [e.className, e.offset, e.length])).toEqual([['MessageEntityBold', 0, 5], ['MessageEntityItalic', 12, 5]]);
+    // A change across the edge of the formatting cannot keep it: the older edit replaces the text, and its preview says so.
+    setPost('hello wrld', [new Api.MessageEntityBold({ offset: 0, length: 8 })]);
+    const across = await client.call('tg_edit_post', { link, text: 'hello world' });
+    expect(across.isError, across.text).toBe(false);
+    expect(across.text).toContain('with plain text. Existing formatting and hidden links are removed.');
+  });
+
   it('takes the entities as the array itself or written as a string, under either name', async () => {
     const entities = [{ type: 'bold', offset: 0, length: 2 }];
     for (const value of [{ replacement: 'Hi there', entities }, { replacement: 'Hi there', entities_json: entities }, { replacement: 'Hi there', entities_json: JSON.stringify(entities) }]) {

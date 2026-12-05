@@ -64,7 +64,7 @@ Compact history and ID batches bound each snippet and retain the existing pagina
 
 Code: `src/writegate/` and `services/write.ts`.
 
-1. `tg_reply`, `tg_send`, `tg_edit_post`, `tg_react`, `tg_join`, or `tg_press_button` checks scopes/limits, stores the request, and returns a preview with `approval_id`.
+1. `tg_send`, `tg_edit_post`, `tg_react`, `tg_join`, `tg_press_button` or the unlisted `tg_reply` checks scopes/limits, stores the request, and returns a preview with `approval_id`.
 2. The agent shows the preview to the owner.
 3. `tg_confirm` rechecks scopes/limits, sends the action to Telegram, and journals its outcome.
 

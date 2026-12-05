@@ -8,12 +8,12 @@ import { SPECIAL_EDIT, specialOps } from '../../services/specialPayload.js';
  * `tg_confirm`, called by the agent once the owner has consented.
  */
 import { z } from 'zod';
-import { GatewayError, type GatewayErrorCode } from '../../core/errors.js';
+import { GatewayError, isGatewayError, type GatewayErrorCode } from '../../core/errors.js';
 import { createEnvelope, unquotable } from '../../policy/envelope.js';
 import { messageLink, parseRef } from '../../services/links.js';
 import { assertMessageText, normalizeReactionEmoji } from '../../services/write.js';
 import type { ApprovalRecord } from '../../writegate/store.js';
-import { CONTENT_EDIT, contentOps } from '../../services/contentEdit.js';
+import { changedPlace, CONTENT_EDIT, contentOps, prepareContent } from '../../services/contentEdit.js';
 import { MEDIA_EDIT } from '../../services/mediaPayload.js';
 import { CARD_EDIT } from '../../services/cardEdit.js';
 import { LINK_EDIT } from '../../services/linkEdit.js';
@@ -22,8 +22,8 @@ import { EDIT_CAPABILITIES, EDIT_SETTINGS, SCHEDULED_SCOPE, cardGoes, editSettin
 import { formatAuthor, formatDate } from '../format.js';
 import { defineTool, type ToolContext, type ToolDef } from '../tool.js';
 import { accountArg, chatArg, chatLabel, locateMessage, type MessageLocation } from './shared.js';
-import { SEND_CANCEL, SEND_CHECKLIST, SEND_CONTRACT, SEND_INTENT, sendOps } from '../../services/sendPayload.js';
-import { cancelApprovalResult, sendApprovalResult, structuredSend } from './send.js';
+import { REQUEST_KEYS, SEND_CANCEL, SEND_CHECKLIST, SEND_CONTRACT, SEND_INTENT, sendOps } from '../../services/sendPayload.js';
+import { cancelApprovalResult, isMessageLink, sendApprovalResult, structuredSend, withSettings } from './send.js';
 
 const STATE_TEXT: Record<ApprovalRecord['state'], string> = {
   pending: 'waiting for a decision',
@@ -87,11 +87,23 @@ function messageTarget(where: MessageLocation): string {
   return link ?? `message #${where.messageId} in ${chatLabel(where.chat)}`;
 }
 
+/** Whether replacing one place of a post keeps its formatting, judged before any call: the place crosses no formatting it would break. */
+function keepsFormatting(state: Parameters<typeof prepareContent>[0], place: { find: string; replacement: string; occurrence: number }): boolean {
+  try {
+    return prepareContent(state, { op: 'replace_range', ...place }, Number.MAX_SAFE_INTEGER).status === 'preview';
+  } catch (err) {
+    if (isGatewayError(err, 'INVALID_ARGUMENT')) return false;
+    throw err;
+  }
+}
+
 const linkPreviewArg = z.boolean().optional().describe('true shows a preview card for the first link in the text. Default false.');
 
 const tgReply = defineTool({
   name: 'tg_reply',
   toolset: 'write',
+  // tg_send comments under a post with reply_to the link of the post, formatted or quoting: this older call is still answered.
+  unlisted: true,
   title: 'Reply in comments to a post',
   description:
     'Prepares a reply in the comments of a channel post and returns a preview with an approval_id. Nothing is posted until tg_confirm, which you call after the owner agrees. A link to the post replies to the post itself; a link to a comment (...?comment=N, as printed by tg_get_comments) replies to that comment.',
@@ -148,46 +160,69 @@ const tgReply = defineTool({
   },
 });
 
+/** Arguments of tg_send that are no settings of a request. */
+const SEND_ARGUMENTS = new Set(['chat', 'text', 'op', 'content', 'request_json', 'reply_to', 'link_preview', 'account', 'response_format']);
+/** The settings of a request, taken as arguments of their own too and read as keys of request_json. Not advertised. */
+const SEND_SETTINGS = Object.fromEntries(REQUEST_KEYS.filter(key => !SEND_ARGUMENTS.has(key)).map(key => [key, z.unknown().optional()]));
+
 const tgSend = defineTool({
   name: 'tg_send',
   toolset: 'write',
   title: 'Send a message',
   description:
-    'Prepares a message and returns a preview; nothing is sent until tg_confirm, called after the owner agrees. Plain text: chat and text. Formatting, link cards, a reply that quotes, scheduling, silent delivery and an unsent draft ({"draft":true}): op=prepare with content and request_json; op=capabilities returns the fields on demand. "chat" is a group, a channel where the account may post, or a person. People can be messaged only if the owner opened that chat or allowed private messages (tg_status shows the mode).',
-  strictInputHint: 'Settings such as format, silent, quote or schedule are keys of request_json, with op=prepare and the text as content.',
+    'Prepares a message and returns a preview; nothing is sent until tg_confirm, called after the owner agrees. "chat" is a group, a channel where the account may post, a person, or the t.me link of the message answered (a link to a channel post comments under it). People can be messaged only if the owner opened that chat or allowed private messages (tg_status shows the mode). op=capabilities lists files, polls, drafts and link cards.',
+  strictInputHint: 'Settings such as format, silent, quote or schedule are keys of request_json; op=capabilities lists them.',
   input: {
     chat: z.string().optional().describe(chatArg.description!),
-    text: z.string().optional().describe('Without op: plain message text, up to 4096 characters.'),
-    op: z.enum(sendOps).optional().describe('Structured operation. Omit "text" with op.'),
-    content: z.string().optional().describe('op=prepare: the message text, Markdown by default.'),
-    request_json: z.string().optional().describe('Settings for op: a JSON object written as a string. See op=capabilities.'),
-    reply_to: z.number().int().positive().max(2_147_483_647).optional().describe('Without op: id of a message in this chat to reply to.'),
-    link_preview: linkPreviewArg,
+    content: z.string().optional().describe('The message in Markdown: **bold** *italic* __underline__ ~~strike~~ ||spoiler|| `code` [label](https://url), > quote. request_json "format" may say "html" or "plain".'),
+    text: z.string().optional().describe('The message as plain text, instead of content.'),
+    reply_to: z.number().int().positive().max(2_147_483_647).optional().describe('ID of the message in this chat that this one answers.'),
+    request_json: z.string().optional().describe('Settings: a JSON object written as a string, such as {"quote":"exact words","silent":true,"schedule":"2h"}. op=capabilities lists them.'),
+    op: z.enum(sendOps).optional().describe('prepare (default), capabilities, preview, status and the like.'),
     account: accountArg,
   },
   hiddenInput: {
+    // The older form shows a link card for "true"; a request takes "off", "auto" or a URL.
+    link_preview: z.union([z.boolean(), z.string()]).optional(),
+    ...SEND_SETTINGS,
     // For programs: adds structuredContent. Not advertised to models.
     response_format: z.enum(['structured']).optional(),
   },
   readOnly: false,
   handler: async (args, ctx) => {
-    if (args.op !== undefined) return structuredSend(ctx, { ...args, op: args.op });
-    if (args.response_format !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Structured output requires op.');
-    if (args.content !== undefined || args.request_json !== undefined) {
-      throw new GatewayError('INVALID_ARGUMENT', 'content and request_json need op. For plain text pass "text".');
+    const { chat: target, text: plain, op, content, request_json, reply_to, link_preview, account, response_format, ...rest } = args;
+    const settings = Object.fromEntries(Object.entries(rest).filter(([key, value]) => Object.hasOwn(SEND_SETTINGS, key) && value !== undefined));
+    // The older plain form: a chat, a text and a message of that chat answered by its ID. Anything more is a request of op=prepare,
+    // so that no setting is lost and the preview shows every one.
+    const older = op === undefined && content === undefined && request_json === undefined && Object.keys(settings).length === 0
+      && (link_preview === undefined || typeof link_preview === 'boolean')
+      && (target === undefined || !isMessageLink(target));
+    if (!older) {
+      const operation = op ?? 'prepare';
+      if (operation !== 'prepare') {
+        const stray = [...(plain !== undefined ? ['text'] : []), ...(reply_to !== undefined ? ['reply_to'] : []), ...(link_preview !== undefined ? ['link_preview'] : []), ...Object.keys(settings)];
+        if (stray.length) throw new GatewayError('INVALID_ARGUMENT', `${stray.map(key => `"${key}"`).join(', ')} ${stray.length === 1 ? 'is a setting' : 'are settings'} of a message to prepare, not of op=${operation}.`);
+        return structuredSend(ctx, { op: operation, chat: target, content, request_json, account, response_format });
+      }
+      if (plain !== undefined && content !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Pass the message once: "content" (Markdown) or "text" (plain).');
+      const card = typeof link_preview === 'boolean' ? (link_preview ? 'auto' : 'off') : link_preview;
+      // Plain text stays plain unless the request says otherwise.
+      const json = withSettings(request_json, { ...settings, reply_to, link_preview: card }, plain !== undefined ? { format: 'plain' } : {});
+      return structuredSend(ctx, { op: 'prepare', chat: target, content: content ?? plain, request_json: json, account, response_format });
     }
+    if (response_format !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Structured output requires op.');
     const { writeGate, history, runtime } = ctx.services;
-    const text = assertMessageText(args.text);
-    if (!args.chat) throw new GatewayError('INVALID_ARGUMENT', 'Pass "chat": the destination.');
-    const accountId = ctx.account(args.account);
-    const { chat } = await ctx.openChat(args.chat, accountId, 'write');
+    const text = assertMessageText(plain);
+    if (!target) throw new GatewayError('INVALID_ARGUMENT', 'Pass "chat": the destination.');
+    const accountId = ctx.account(account);
+    const { chat } = await ctx.openChat(target, accountId, 'write');
     writeGate.write.assertCanMessage(accountId, chat);
     // A post the account may not make is refused now, as op=prepare refuses it, not after the owner approved it.
     if (chat.kind === 'channel' && chat.meta.broadcast === true) {
       await writeGate.send.assertPosts({ account: accountId, telegram_user_id: (await runtime.tg.whoami(accountId)).tgUserId }, chat);
     }
 
-    const replyToId = args.reply_to;
+    const replyToId = reply_to;
     if (replyToId !== undefined) {
       // Check existence only; do not expose message text to the agent here.
       const found = await history.byIds(accountId, chat, [replyToId]);
@@ -195,7 +230,7 @@ const tgSend = defineTool({
         throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${replyToId} not found in ${chatLabel(chat)}: it was deleted or the id is wrong.`);
       }
     }
-    const linkPreview = args.link_preview === true;
+    const linkPreview = link_preview === true;
     const replyLink = replyToId !== undefined ? messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: replyToId }) : null;
     const destination = chat.meta.broadcast === true
       ? `Publish to ${chatLabel(chat)} (channel ID ${chat.peerKey})`
@@ -217,7 +252,7 @@ const tgEditPost = defineTool({
   title: 'Edit a published channel post',
   strictInputHint: 'The settings of an op are keys of request_json; op=capabilities lists them.',
   description:
-    'Prepares an edit of a published channel post in place and returns a preview; nothing changes until tg_confirm, called after the owner agrees. op names the edit (replace_range fixes words and keeps the formatting), request_json holds its settings; op=capabilities lists them.',
+    'Prepares an edit of a published channel post in place and returns a preview; nothing changes until tg_confirm, called after the owner agrees. A typo: op=replace_range with request_json {"find":"teh","replacement":"the"}; the formatting stays. Other edits (formatting, the whole text, links, the card, media, a scheduled post): op=capabilities lists them.',
   input: {
     link: z.string().optional().describe('Link to the published post.'),
     chat: z.string().optional().describe('Broadcast channel when using "id".'),
@@ -296,8 +331,24 @@ const tgEditPost = defineTool({
       throw new GatewayError('INVALID_ARGUMENT', 'Pass op, the edit to make (replace_range fixes words and keeps the formatting, set_link_preview changes the link card), with its settings in request_json; op=capabilities lists them.');
     }
     const text = assertMessageText(args.text);
-    const { accountId, chatKey, postId } = await locatePost(ctx, args);
+    const target = await locatePost(ctx, args);
+    const { accountId, chatKey, postId } = target;
     const { write, approvals } = ctx.services.writeGate;
+    // A whole new text that differs from a formatted post in one place changes that place: the formatting stays. Where the change
+    // crosses formatting, the older form replaces the whole text and says that the formatting goes.
+    if (args.link_preview === undefined) {
+      const state = await write.readPostEditState(ctx.principal.userId, target);
+      const before = state.post.message ?? '';
+      if (before === text) throw new GatewayError('INVALID_ARGUMENT', 'The text is the text of the post as it is: nothing changes. op=capabilities lists the edits of its formatting.');
+      const place = (state.post.entities ?? []).length > 0 && !state.contentUnsupported ? changedPlace(before, text) : null;
+      if (place !== null && keepsFormatting(state, place)) {
+        try {
+          return await contentEdit(ctx, { link: args.link, chat: args.chat, id: args.id, account: args.account, response_format: args.response_format }, { op: 'replace_range', ...place });
+        } catch (err) {
+          if (!isGatewayError(err, 'INVALID_ARGUMENT')) throw err;
+        }
+      }
+    }
     const post = await write.inspectPost({ accountId, userId: ctx.principal.userId }, chatKey, postId);
     const chat = post.chat;
     if (post.caption && args.link_preview) throw new GatewayError('INVALID_ARGUMENT', 'Link previews apply only to text posts.');
@@ -448,7 +499,7 @@ const tgConfirm = defineTool({
   toolset: 'write',
   title: 'Confirm or reject a write request',
   description:
-    'Second step of every write tool (tg_reply, tg_send, tg_edit_post, tg_react, tg_join, tg_press_button): those only prepare a request and return a preview with an approval_id, and nothing happens in Telegram until tg_confirm approves it. Call it only after the owner has seen the preview and clearly agreed. A request lives for 30 minutes.',
+    'Second step of every write tool (tg_send, tg_edit_post, tg_react, tg_join, tg_press_button): those only prepare a request and return a preview with an approval_id, and nothing happens in Telegram until tg_confirm approves it. Call it only after the owner has seen the preview and clearly agreed. A request lives for 30 minutes.',
   input: {
     approval_id: z.string().describe('Request id like ap_1a2b3c4d5e, returned by the write tool.'),
     action: z.enum(['approve', 'reject', 'status']).optional().describe('approve (default), reject, or status (read only).'),

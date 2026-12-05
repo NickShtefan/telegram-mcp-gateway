@@ -470,10 +470,15 @@ describe('a quote in a reply', () => {
     const reply = await prepare('In the topic.', { reply_to: 9, topic: 3, quote: 'message of the topic' }, '@fixture_forum');
     expect(reply.isError, reply.text).toBe(false);
     expect(reply.text).toContain('reply to message 9 with a quote of it; forum topic 3');
+    // The link of the message names its topic: the same request, with the chat taken from the link.
+    const byLink = await agent.call('tg_send', { chat: 'https://t.me/fixture_forum/3/9', content: 'In the topic.', response_format: 'structured', request_json: json({ quote: 'message of the topic' }) });
+    expect(byLink.text).toContain('Nothing new was prepared');
+    const other = await agent.call('tg_send', { content: 'In the topic.', request_json: json({ reply_to: 'https://t.me/fixture_forum/3/9', topic: 4 }) });
+    expect(other.text).toContain('request_json.reply_to is a message of topic 3, and "topic" names topic 4.');
     expect((await confirm(reply)).structured).toMatchObject({ state: 'verified', differences: [] });
     expect(gw.tg.last('messages.SendMessage').request.replyTo).toMatchObject({ replyToMsgId: 9, topMsgId: 3, quoteText: 'message of the topic', quoteOffset: 2 });
     // A model that fetched the reference of one kind learns the key there.
-    expect((await agent.call('tg_send', { op: 'capabilities' })).text).toContain('quote: its exact words to show above the reply');
+    expect((await agent.call('tg_send', { op: 'capabilities' })).text).toContain('quote: exact words of that message to show above the reply');
     for (const kind of ['media', 'album', 'poll', 'contact', 'location', 'dice']) {
       expect((await agent.call('tg_send', { op: 'capabilities', request_json: json({ kind }) })).text, kind).toContain('reply_to, quote, topic,');
     }

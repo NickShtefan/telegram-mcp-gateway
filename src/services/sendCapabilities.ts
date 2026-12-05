@@ -16,9 +16,9 @@ const INDEX = [
   `Kinds in this build: ${sendKinds.join(', ')} (parts: several messages under one approval; draft: into the input field, not sent). op=capabilities with request_json {"kind":"..."} returns one kind; a top-level "chat" adds the limits and rights there.`,
   'op=prepare: chat, content (the text) and optional request_json (a JSON object written as a string; unknown keys are refused). Returns the preview.',
   'A long preview continues with op=preview and request_json {"intent_id":"in_...","page":1}. The approval_id arrives with the last page; then tg_confirm.',
-  'op=status with request_json {"intent_id":"in_..."} reads the state and re-checks a delivered message. It never sends. op=cancel_scheduled with the same prepares, for an approval of its own, to take it out of the schedule queue.',
+  'op=status with request_json {"intent_id":"in_..."} (or the {"approval_id":"ap_..."} of its preview) reads the state and re-checks a delivered message. It never sends. op=cancel_scheduled with the same prepares, for an approval of its own, to take it out of the schedule queue.',
   'Files: run "tg-mcp upload --client <codex|claude|cursor|hermes|opencode|openclaw> <file>..." in a shell, naming the client you run in; it prints one asset ID (as_...) per file for "kind":"media" or "album" and for the files of a poll. op=upload_status lists the staged files, or one with request_json {"asset_id":"as_..."}; op=upload_abort removes one.',
-  'Omit the legacy text, reply_to and link_preview arguments whenever op is set.',
+  'Keys of request_json are also taken as arguments of their own; "text" is plain content.',
 ].join('\n');
 
 const KINDS: Record<SendKind, string> = {
@@ -27,9 +27,9 @@ const KINDS: Record<SendKind, string> = {
     'format: "markdown" (default), "html" or "plain".',
     'entities: with "plain" only, an array of {type, offset, length} in UTF-16 units. Types: bold, italic, underline, strike, spoiler, code, pre (language), blockquote (collapsed), text_url (url), mention_name (user_id), custom_emoji (document_id), formatted_date (date, flags). IDs are decimal strings.',
     'link_preview: "off" (default), "auto" (Telegram picks the card; the preview names it) or one https URL. preview_size: "small" or "large". preview_position: "top" or "bottom".',
-    'reply_to: message ID in this chat; quote: its exact words to show above the reply. topic: forum topic ID from tg_list_topics. Comments, other chats, stories, poll answers, checklist items: {"kind":"routes"}.',
+    'reply_to: message ID in this chat, or its t.me link (then "chat" may be left out); a link to a channel post comments under it. quote: exact words of that message to show above the reply. topic: forum topic ID from tg_list_topics. Comments, other chats, stories, poll answers, checklist items: {"kind":"routes"}.',
     'silent: true sends without a notification. clear_draft: true clears the draft of this chat. send_as: in a group, a channel to post as (op=capabilities with the chat lists them).',
-    'schedule: {"in":"2h"} (units m, h, d, w) or {"at":"YYYY-MM-DDTHH:MM:SSZ"} (no zone means UTC; Unix seconds also work).',
+    'schedule: "2h" or {"in":"2h"} (units m, h, d, w), or a date "YYYY-MM-DDTHH:MM:SSZ" or {"at":...} (no zone means UTC; Unix seconds also work).',
     'verify: "required" (default) reads the delivered message back; "receipt_only" for a chat this profile may write but not read.',
     'idempotency_key: your own key. Without one, an identical request for the same chat within 24 hours returns the earlier result instead of a second message.',
     'Markdown: **bold** *italic* __underline__ ~~strike~~ ||spoiler|| `code`, fenced ```lang blocks, [label](https://url), [name](tg://user?id=1), ![🙂](tg://emoji?id=1), ![label](tg://time?unix=1790000000&format=wDT). Lines starting with > form a quote; a first line "> [!collapsed]" makes it expandable. A backslash escapes a marker. Line breaks are kept. Web addresses and file paths are never changed. Headings, lists and tables stay literal text. Styles do not apply inside code.',
@@ -144,7 +144,7 @@ const KINDS: Record<SendKind, string> = {
 /** What a message answers and where it goes besides its chat: served on its own, for a model that needs more than reply_to. */
 const ROUTES = [
   'Reply targets and routes: request_json keys of kind=text, media, album, poll, checklist, contact, location and dice.',
-  'reply_to: a message ID of this chat. {"chat":"@other","id":120} answers a message of another chat this profile may read, unless its content is protected; Telegram shows its author, and its attachment or the quoted words, to the readers of this chat. {"story":7} answers a story of the person of a private chat.',
+  'reply_to: a message ID of this chat, or a t.me link: to a message of the chat (then "chat" may be left out), to a post of a channel (a comment under it, as comment_on), to a comment (?comment=N: an answer to it in the comments), or to a message of another chat when "chat" names this one. {"chat":"@other","id":120} answers a message of another chat this profile may read, unless its content is protected; Telegram shows its author, and its attachment or the quoted words, to the readers of this chat. {"story":7} answers a story of the person of a private chat.',
   'quote: exact words of the answered message, shown above the reply. quote_occurrence: which of several equal places, from 1.',
   'poll_option: N is about answer N of the poll that reply_to names; checklist_item: N about item N of the checklist there. Both count from 1, take no quote, and the preview shows the words.',
   'comment_on: a post ID of the channel in chat. The message goes to the comments of that post, in the discussion group of the channel; reply_to is then a comment there, and without it the message answers the post (poll_option and checklist_item then pick from the post). This profile needs to read the channel and to write to the group; comments count toward the daily limit of replies. With "parts" it stands next to them.',

@@ -14,7 +14,8 @@ export async function probeConfiguredGateway(port: number, token: string, manage
     const catalog = await withTimeout(client.listTools(), 10000, 'MCP tools/list');
     const actual = new Set(catalog.tools.map(tool => tool.name));
     const matches = (writes: boolean): boolean => {
-      const expected = writes ? [...CORE_TOOLS, ...WRITE_TOOLS] : CORE_TOOLS;
+      // A tool still answered for older clients but no longer listed is not in the catalog.
+      const expected = (writes ? [...CORE_TOOLS, ...WRITE_TOOLS] : CORE_TOOLS).filter(tool => tool.unlisted !== true);
       return actual.size === expected.length && expected.every(tool => actual.has(tool.name));
     };
     if (!(managedWrites === 'either' ? matches(false) || matches(true) : matches(managedWrites))) return false;

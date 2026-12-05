@@ -169,8 +169,11 @@ describe('published channel posts', () => {
   it('surfaces Telegram edit permissions and treats an identical edit as a no-op', async () => {
     gw.tg.on('messages.EditMessage', () => { throw classifyError({ errorMessage: 'CHAT_ADMIN_REQUIRED' }, { write: true }); });
     expect((await approve(approval((await draft()).text))).text).toContain('WRITE_FORBIDDEN');
+    // The text of the post as it is changes nothing: refused before an approval.
+    expect((await draft({ text: 'Original text' })).text).toContain('The text is the text of the post as it is: nothing changes.');
+    // Telegram finds the text the same when someone else made the edit meanwhile.
     gw.tg.on('messages.EditMessage', () => { throw classifyError({ errorMessage: 'MESSAGE_NOT_MODIFIED' }, { write: true }); });
-    expect((await approve(approval((await draft({ text: 'Original text' })).text))).text).toContain('Already up to date');
+    expect((await approve(approval((await draft({ text: 'Original text, edited' })).text))).text).toContain('Already up to date');
     expect(gw.services.writeGate.store.writesSince('agent', 'edit', 0)).toBe(0);
   });
 });

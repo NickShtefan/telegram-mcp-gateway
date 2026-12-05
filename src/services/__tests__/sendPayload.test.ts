@@ -61,7 +61,8 @@ describe('prepare request', () => {
   });
 
   it('points at the wrong value', () => {
-    expect(failure(() => parsePrepareRequest('{"reply_to":"5"}'))).toContain('request_json.reply_to:');
+    expect(parsePrepareRequest('{"reply_to":"5"}')).toMatchObject({ reply_to: 5 });
+    expect(failure(() => parsePrepareRequest('{"reply_to":true}'))).toContain('request_json.reply_to:');
     expect(failure(() => parsePrepareRequest('{"entities":[{"type":"url","offset":0,"length":1}],"format":"plain"}'))).toContain('request_json.entities.0.type:');
     expect(failure(() => parsePrepareRequest('{"schema_version":2}'))).toContain('request_json.schema_version:');
     expect(failure(() => parsePrepareRequest('{"kind":"html"}'))).toContain('request_json.kind:');
@@ -90,7 +91,8 @@ describe('prepare request', () => {
   it('validates intent lookups', () => {
     expect(parseLookupRequest('{"intent_id":"in_0123456789ab","page":2}')).toEqual({ intent_id: 'in_0123456789ab', page: 2 });
     expect(failure(() => parseLookupRequest('{"intent_id":"ap_0123456789"}'))).toContain('expected an intent ID such as in_1a2b3c4d5e6f');
-    expect(failure(() => parseLookupRequest('{}'))).toContain('request_json.intent_id:');
+    expect(failure(() => parseLookupRequest('{}'))).toContain('request_json needs "intent_id"');
+    expect(parseLookupRequest('{"approval_id":"ap_0123456789"}')).toEqual({ approval_id: 'ap_0123456789' });
   });
 });
 

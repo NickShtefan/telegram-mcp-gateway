@@ -144,6 +144,39 @@ function formatRange(value: string, spans: Span[], r: Range, style: Style, add: 
   });
 }
 
+/**
+ * The one place where a whole new text differs from the old one, as op=replace_range takes it: the words changed, grown to the spaces
+ * around them, what replaces them, and which of the equal places of those words it is. Null when the texts are the same, or the old
+ * one is empty and holds no place. Text outside the place is the same in both, so the formatting over it stays where it is.
+ */
+export function changedPlace(before: string, after: string): { find: string; replacement: string; occurrence: number } | null {
+  if (before === after) return null;
+  const shorter = Math.min(before.length, after.length);
+  let start = 0;
+  while (start < shorter && before[start] === after[start]) start++;
+  let tail = 0;
+  while (tail < shorter - start && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail++;
+  let end = before.length - tail;
+  // Whole words: what is found is what changed, not a letter that also stands in other words.
+  const space = /\s/u;
+  while (start > 0 && !space.test(before[start - 1]!)) start--;
+  while (end < before.length && !space.test(before[end]!)) end++;
+  // Words added between two spaces replace the space after them.
+  if (start === end) {
+    if (end < before.length) end++;
+    else if (start > 0) start--;
+    else return null;
+  }
+  const find = before.slice(start, end);
+  const replacement = after.slice(start, after.length - (before.length - end));
+  const points = boundaries(before);
+  let occurrence = 0;
+  for (let at = before.indexOf(find); at >= 0 && at <= start; at = before.indexOf(find, at + 1)) {
+    if (points.has(at) && points.has(at + find.length)) occurrence++;
+  }
+  return { find, replacement, occurrence };
+}
+
 export function assertContentLength(count: number, limit: number): void {
   if (count > limit) invalid('The content exceeds the account limit of ' + limit + ' Unicode code points.');
 }

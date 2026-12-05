@@ -176,9 +176,13 @@ describe('request keys of the routes', () => {
     expect(await refusal({ forward: { from: '@other_group', ids: [80] }, comment_on: POST }, '@fixture_channel', undefined)).toContain('request_json.comment_on does not apply to "kind":"forward". A forward goes to the chat itself, or to a forum topic with "topic".');
     expect(await refusal({ forward: { from: '@other_group', ids: [80] }, reply_to: { chat: '@other_group', id: 80 } }, '@fixture_channel', undefined)).toContain('request_json.reply_to does not apply to "kind":"forward"');
     expect(await refusal({ draft: true, reply_to: { story: 7 } })).toContain('A draft answers a message of its own chat');
-    for (const written of [{ chat: '@other_group' }, { story: '7' }, '5']) {
-      expect(await refusal({ reply_to: written })).toContain('request_json.reply_to: a message ID of this chat, {"chat":"@other","id":N} for a message of another chat, or {"story":N} for a story.');
-    }
+    expect(await refusal({ reply_to: { story: '7' } })).toContain('request_json.reply_to: a message ID of this chat, {"chat":"@other","id":N} for a message of another chat, or {"story":N} for a story.');
+    expect(await refusal({ reply_to: { chat: '@other_group' } })).toContain('request_json.reply_to needs "id", the ID of the message it answers');
+    expect(await refusal({ reply_to: 'the last one' })).toContain('request_json.reply_to is a message ID, a t.me link to the message,');
+    expect(await refusal({ reply_to: { id: 5, msg: 1 } })).toContain('request_json.reply_to: unknown key "msg". Keys: id, chat, quote, quote_occurrence, story.');
+    expect(await refusal({ reply_to: 'https://t.me/fixture_channel' })).toContain('request_json.reply_to is a link to a chat, not to one message.');
+    expect(await refusal({ draft: true, reply_to: 'https://t.me/fixture_group/5' })).toContain('A draft answers a message of its own chat');
+    expect(await refusal({ parts: [{ text: 'a' }, { text: 'b', reply_to: 'https://t.me/fixture_group/5' }] }, '@fixture_group', undefined)).toContain('request_json.parts.1.reply_to is the ID of a message of the chat');
     expect(await refusal({ parts: [{ text: 'a' }, { text: 'b', reply_to: 90, poll_option: 1 }] }, '@fixture_group', undefined)).toContain('request_json.parts.1.poll_option: a reply about one answer of a poll or one item of a checklist is sent with a request of its own');
     expect(await refusal({ parts: [{ text: 'a' }, { text: 'b', reply_to: { chat: '@other_group', id: 80 } }] }, '@fixture_group', undefined)).toContain('request_json.parts.1.reply_to is the ID of a message of the chat');
     expect(await refusal({ parts: [{ text: 'a', comment_on: POST }, { text: 'b' }] }, '@fixture_channel', undefined)).toContain('request_json.parts.0.comment_on holds for the whole request');
@@ -528,6 +532,63 @@ describe('a reply to a message of another chat, checked to the end', () => {
     const here = await prepare('About that:', { reply_to: 80 }, '@fixture_group');
     expect(here.structured, here.text).toMatchObject({ state: 'prepared' });
     expect(here.structured!.intent_id).not.toBe(there.structured!.intent_id);
+  });
+});
+
+describe('a reply by the link of the message', () => {
+  const send = (args: Record<string, unknown>) => agent.call('tg_send', { content: 'Yes.', response_format: 'structured', ...args });
+
+  it('answers a message of the same chat, the same request as its ID', async () => {
+    const reply = await prepare('Same chat.', { reply_to: 'https://t.me/fixture_group/92' }, '@fixture_group');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('reply to message 92.');
+    expect((await confirm(reply)).structured).toMatchObject({ state: 'verified', differences: [] });
+    expect(sent().replyTo).toMatchObject({ replyToMsgId: 92 });
+    expect(sent().replyTo.replyToPeerId).toBeUndefined();
+    expect((await prepare('Same chat.', { reply_to: 92 }, '@fixture_group')).text).toContain('Nothing new was prepared');
+    expect((await prepare('Same chat.', { reply_to: '92' }, '@fixture_group')).text).toContain('Nothing new was prepared');
+  });
+
+  it('takes the chat from the link when "chat" is left out, or is the link itself', async () => {
+    const byLink = await send({ chat: 'https://t.me/fixture_group/92' });
+    expect(byLink.isError, byLink.text).toBe(false);
+    expect(byLink.text).toContain(`To: @fixture_group (supergroup, ID ${key(GROUP)}).`);
+    expect(byLink.text).toContain('reply to message 92.');
+    const inRequest = await agent.call('tg_send', { content: 'Yes.', request_json: json({ reply_to: 'https://t.me/fixture_group/92' }) });
+    expect(inRequest.text).toContain('Nothing new was prepared');
+    // A link as "chat" names the message answered: the request names none of its own.
+    expect((await send({ chat: 'https://t.me/fixture_group/92', request_json: json({ reply_to: 90 }) })).text).toContain('"chat" is a link to message 92');
+    expect((await agent.call('tg_send', { content: 'Yes.' })).text).toContain('op=prepare needs "chat": the destination, or a t.me link to the message it answers.');
+    expect(sends()).toHaveLength(0);
+  });
+
+  it('comments under a channel post by its link, and answers a comment by its link', async () => {
+    const comment = await send({ chat: `https://t.me/fixture_channel/${POST}`, content: '**Nice** post!' });
+    expect(comment.isError, comment.text).toBe(false);
+    expect(comment.text).toContain(`To: @fixture_group (supergroup, ID ${key(GROUP)}).`);
+    expect(comment.text).toContain(`comment on post ${POST} of @fixture_channel (channel, ID ${key(CHANNEL)}).`);
+    expect((await confirm(comment)).structured).toMatchObject({ state: 'verified', differences: [] });
+    expect(chatOf(sent().peer)).toBe(GROUP);
+    expect(sent().replyTo).toMatchObject({ replyToMsgId: ROOT });
+    expect((gw.tg.last('messages.SendMessage').request as { entities: Array<{ className: string }> }).entities.map(e => e.className)).toEqual(['MessageEntityBold']);
+    const answer = await send({ chat: `https://t.me/fixture_channel/${POST}?comment=3100`, content: 'Agreed.' });
+    expect(answer.isError, answer.text).toBe(false);
+    expect(answer.text).toContain(`comment on post ${POST} of @fixture_channel (channel, ID ${key(CHANNEL)}); reply to comment 3100.`);
+    // The comment named by "chat" goes to the comments; another chat with a comment link is refused.
+    expect((await prepare('Elsewhere.', { reply_to: `https://t.me/fixture_channel/${POST}?comment=3100` }, '@other_group')).text)
+      .toContain(`request_json.reply_to is comment 3100 under post ${POST} of @fixture_channel`);
+  });
+
+  it('answers a message of another chat named by the link, with words of it quoted', async () => {
+    const reply = await prepare('About that:', { reply_to: 'https://t.me/other_group/80', quote: 'words over' }, '@fixture_group');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain(`reply to message 80 of @other_group (supergroup, ID ${key(OTHER)}) with a quote of it`);
+    expect((await confirm(reply)).structured).toMatchObject({ state: 'verified', differences: [] });
+    expect(sent().replyTo).toMatchObject({ replyToMsgId: 80, quoteText: 'words over', quoteOffset: 4 });
+    expect(chatOf(sent().replyTo.replyToPeerId)).toBe(OTHER);
+    // The same reply spelled as an object with the quote inside it is the same request.
+    expect((await prepare('About that:', { reply_to: { chat: '@other_group', message_id: 80, quote: 'words over' } }, '@fixture_group')).text).toContain('Nothing new was prepared');
+    expect(await refusal({ reply_to: { chat: '@other_group', id: 80, quote: 'words' }, quote: 'over' }, '@fixture_group')).toContain('"quote"');
   });
 });
 
