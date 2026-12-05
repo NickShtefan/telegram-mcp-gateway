@@ -107,6 +107,16 @@ describe('normalizeMessages', () => {
     expect(normalizeMessages(null)).toEqual([]);
   });
 
+  it('titles a rich message by its first words, not by its author line or related articles', () => {
+    const index = indexEntities(response);
+    const text = (words: string) => ({ className: 'TextPlain', text: words });
+    const titled = (...blocks: unknown[]) => normalizeMessage({ className: 'Message', id: 4, peerId: { channelId: 500n }, post: true, date: 5, message: '',
+      richMessage: { className: 'RichMessage', blocks, photos: [], documents: [] } }, index)?.rich?.title;
+    expect(titled({ className: 'PageBlockAuthorDate', author: text('Ann'), publishedDate: 0 }, { className: 'PageBlockRelatedArticles', title: text('More'), articles: [] },
+      { className: 'PageBlockParagraph', text: text('Hello') })).toBe('Hello');
+    expect(titled({ className: 'PageBlockKicker', text: text('News') }, { className: 'PageBlockParagraph', text: text('Hello') })).toBe('News');
+  });
+
   it('shows an edit Telegram hid as no edit', () => {
     const index = indexEntities(response);
     const read = (extra: Record<string, unknown>) => normalizeMessage({ className: 'Message', id: 3, peerId: { channelId: 500n }, post: true, date: 5, message: 'hi', ...extra }, index)?.editDate;

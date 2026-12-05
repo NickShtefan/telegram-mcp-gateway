@@ -191,6 +191,8 @@ const messageId = z.number().int().positive().max(2_147_483_647);
 const DIRECT_SHAPES = 'true to write to the direct messages of the channel as a reader, or the reader whose thread the channel answers: "@reader" or a user ID';
 /** Longest `quote` a request may write. The limit of the account, far below it, is read from Telegram's configuration. */
 const MAX_QUOTE_CONTENT = 8192;
+/** The last of several places of a quote a request may pick. */
+export const QUOTE_OCCURRENCE_MAX = 10_000;
 const dateFlag = z.enum(['relative', 'shortTime', 'longTime', 'shortDate', 'longDate', 'dayOfWeek']);
 /** Manual entity types only: Telegram detects plain URLs, @mentions and hashtags itself. */
 export const manualEntityTypes = ['bold', 'italic', 'underline', 'strike', 'spoiler', 'code', 'pre', 'blockquote', 'text_url',
@@ -322,7 +324,7 @@ const prepareSchema = z.strictObject({
   reply_to: z.union([messageId, z.strictObject({ chat: z.union([z.string().min(1).max(256), z.number().int()]), id: messageId }), z.strictObject({ story: messageId })],
     { error: 'a message ID of this chat, {"chat":"@other","id":N} for a message of another chat, or {"story":N} for a story' }).optional(),
   quote: z.string().min(1).max(MAX_QUOTE_CONTENT).optional(),
-  quote_occurrence: z.number().int().min(1).max(10_000).optional(),
+  quote_occurrence: z.number().int().min(1).max(QUOTE_OCCURRENCE_MAX).optional(),
   // One answer of the poll, or one item of the checklist, that the reply is about: its place in the message, counted from 1.
   poll_option: z.number().int().min(1).max(255).optional(),
   checklist_item: z.number().int().min(1).max(255).optional(),
