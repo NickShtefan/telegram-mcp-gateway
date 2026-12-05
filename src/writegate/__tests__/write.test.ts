@@ -227,6 +227,34 @@ describe('two-step writes: preview and tg_confirm', () => {
     expect(gw.tg.last('messages.SendMessage').request.replyTo).toBeUndefined();
   });
 
+  it('tg_send takes the title of a chat of the account, names the chat it found, and only one', async () => {
+    const dialog = (id: number, top: number) => ({
+      dialog: { className: 'Dialog', peer: { className: 'PeerChannel', channelId: BigInt(id) }, topMessage: top, unreadCount: 0 },
+      message: rawMessage(id, top, { date: 1_790_000_000 }),
+    });
+    const both = [dialog(CHANNEL, 10), dialog(GROUP, 20)];
+    gw.tg.on('messages.GetDialogs', (req: { folderId: number }) => req.folderId === 1
+      ? { className: 'messages.Dialogs', dialogs: [], messages: [], chats: [], users: [] }
+      : { className: 'messages.Dialogs', dialogs: both.map(d => d.dialog), messages: both.map(d => d.message), chats: [channel(), group()], users: [] });
+    const drafted = await user_a.call('tg_send', { chat: 'Fixture Channel chat', text: 'hello by title' });
+    expect(drafted.isError, drafted.text).toBe(false);
+    expect(drafted.text.split('\n')[0]).toBe('Note: Chat found by its title: "Fixture Channel chat", id -1000000000600.');
+    expect(drafted.text).toContain('This is what will be done:\nMessage to "Fixture Channel chat" (id -1000000000600)\n');
+    await confirm(approvalIdOf(drafted.text));
+    expect(String(gw.tg.last('messages.SendMessage').request.peer.channelId)).toBe(String(GROUP));
+
+    // "Fixture Channel" is the very title of the channel and words of the title of its group: neither is taken.
+    const two = await user_a.call('tg_send', { chat: 'Fixture Channel', text: 'which one?' });
+    expect(two.isError).toBe(true);
+    expect(two.text).toContain('"Fixture Channel" matches 2 chats of this account: "Fixture Channel" (@fixture_channel), "Fixture Channel chat" (id -1000000000600).');
+    // A chat the owner closed is not found by its title, nor named.
+    gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: '-1000000000600', effect: 'deny' });
+    const closed = await user_a.call('tg_send', { chat: 'Fixture Channel chat', text: 'hello' });
+    expect(closed.isError).toBe(true);
+    expect(closed.text).toContain('No chat of this account is titled "Fixture Channel chat".');
+    expect(gw.tg.callsOf('messages.SendMessage')).toHaveLength(1);
+  });
+
   it('enforces daily reply limits even under the same post', async () => {
     for (let i = 1; i <= 20; i++) store().recordWrite({ ts: clock, userId: 'user_a', accountId: 'agent', kind: 'reply', chatKey: '-1000000000500', postId: 10, sentMessageId: i });
     const over = await user_a.call('tg_reply', { link: 'https://t.me/fixture_channel/10', text: 'twenty-first' });

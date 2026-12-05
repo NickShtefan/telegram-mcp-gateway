@@ -165,7 +165,7 @@ describe('case 1: marketplace listings', () => {
     gw.tg.on('messages.GetReplies', () => ({ count: 2, messages: listings.slice(0, 2).map(raw), chats: [forum()], users: listings.map(l => rawUser(l.id + 1000, { username: `user${l.id}` })) }));
     const read = await user_a.call('tg_read_history', { chat: '@fixture_market', topic: 5, unread: true });
     expect(read.isError, read.text).toBe(false);
-    expect(read.text).toContain('@fixture_market [forum], topic 5: 2 of 2 unread messages, newer than #29');
+    expect(read.text).toContain('@fixture_market [forum], topic 5: 2 unread messages, newer than #29');
     expect(gw.tg.last('messages.GetForumTopicsByID').request.topics).toEqual([5]);
     expect(gw.tg.last('messages.GetReplies').request).toMatchObject({ msgId: 5, minId: 29 });
   });
@@ -195,8 +195,13 @@ describe('case 1: marketplace listings', () => {
     const other = await user_a.call('tg_search_chat', { chat: '@fixture_market', filter: 'photos', limit: 3, cursor });
     expect(other.isError).toBe(true);
     expect(other.text).toContain('This cursor belongs to another chat, query, topic, author or filter.');
-    // tg_export takes no kind of message, so a search by kind is not pointed to it.
+    // tg_export takes no kind of message and no author, so neither search is pointed to it.
     expect((await user_a.call('tg_search_chat', { chat: '@fixture_market', filter: 'links', limit: 3, cursor })).text).not.toContain('tg_export');
+    const byAuthor = (await user_a.call('tg_search_chat', { chat: '@fixture_market', from: '@seller', limit: 3 })).text.match(/next_cursor: (\S+)/)![1]!;
+    expect((await user_a.call('tg_search_chat', { chat: '@fixture_market', from: '@seller', limit: 3, cursor: byAuthor })).text).not.toContain('tg_export');
+    // Spaces around the words are not searched for.
+    await user_a.call('tg_search_chat', { chat: '@fixture_market', query: '  iphone ', limit: 3 });
+    expect(gw.tg.last('messages.Search').request.q).toBe('iphone');
   });
 
   it('pages a search in one topic, pointing to tg_export once, on the second page', async () => {
@@ -375,6 +380,50 @@ describe('case 2: channel summary', () => {
     expect(direct.text).toContain('the list of threads of "direct" shows the unread count of each');
   });
 
+  it('leaves out of the unread what the account sent itself, and reads nothing when nothing is unread', async () => {
+    const mark = (unreadCount: number) => () => ({ dialogs: [{ className: 'Dialog', peer: { className: 'PeerChannel', channelId: BigInt(CHANNEL) }, readInboxMaxId: 27, unreadCount }], messages: [], chats: [channel()], users: [] });
+    gw.tg.on('messages.GetPeerDialogs', mark(0));
+    const none = await user_a.call('tg_read_history', { chat: '@fixture_channel', unread: true });
+    expect(none.isError, none.text).toBe(false);
+    expect(none.text).toBe('@fixture_channel [channel]: no unread messages, read up to #27.');
+    expect(gw.tg.callsOf('messages.GetHistory')).toHaveLength(0);
+
+    gw.tg.on('messages.GetPeerDialogs', mark(2));
+    const newer = [
+      rawMessage(CHANNEL, 31, { out: true, message: 'sent by the account' }),
+      rawMessage(CHANNEL, 30, { out: true, message: 'sent by the account too' }),
+      rawMessage(CHANNEL, 29, { message: 'from someone else' }),
+      rawMessage(CHANNEL, 28, { message: 'from another one' }),
+    ];
+    gw.tg.on('messages.GetHistory', (req: { offsetId: number; limit: number }) => ({ count: 4, messages: newer.filter(m => !req.offsetId || (m.id as number) < req.offsetId).slice(0, req.limit), chats: [channel()], users: [] }));
+    // A page of the account's own messages is filled from the older ones, two calls at most.
+    const one = await user_a.call('tg_read_history', { chat: '@fixture_channel', unread: true, limit: 1 });
+    expect(one.text).toContain('@fixture_channel [channel]: 1 of 2 unread messages, newer than #27');
+    expect(one.text).toContain('from someone else');
+    expect(one.text).not.toContain('sent by the account');
+    expect(gw.tg.callsOf('messages.GetHistory').map(c => c.request.offsetId)).toEqual([0, 31, 30]);
+    const cursor = one.text.match(/next_cursor: (\S+)/)![1]!;
+    const rest = await user_a.call('tg_read_history', { chat: '@fixture_channel', unread: true, limit: 1, cursor });
+    expect(gw.tg.last('messages.GetHistory').request.offsetId).toBe(29);
+    expect(rest.text).toContain('from another one');
+    // The whole of what is left: Telegram's count is not said on the last page.
+    const all = await user_a.call('tg_read_history', { chat: '@fixture_channel', unread: true });
+    expect(all.text).toContain('@fixture_channel [channel]: 2 unread messages, newer than #27');
+  });
+
+  it('refuses unread in a chat the account is not in, and in a thread that is not a forum topic', async () => {
+    gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: 611n }, chats: [rawChannel(611, { username: 'strangers', title: 'Strangers', left: true })], users: [] }));
+    const stranger = await user_a.call('tg_read_history', { chat: '@strangers', unread: true });
+    expect(stranger.isError).toBe(true);
+    expect(stranger.text).toContain('@strangers is not a chat of this account, so it has no read mark. Read it without "unread".');
+    gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: BigInt(CHANNEL) }, chats: [channel()], users: [] }));
+    const thread = await user_a.call('tg_read_history', { chat: 'https://t.me/fixture_channel/30?thread=30', unread: true });
+    expect(thread.isError).toBe(true);
+    expect(thread.text).toContain('Thread 30 of @fixture_channel is not a forum topic and has no read mark of its own.');
+    expect(gw.tg.callsOf('messages.GetPeerDialogs')).toHaveLength(0);
+    expect(gw.tg.callsOf('messages.GetForumTopicsByID')).toHaveLength(0);
+  });
+
   it('names the chat of a message replied to in another chat, as Telegram gives it', async () => {
     const news = rawChannel(501, { username: 'news', title: 'News' });
     gw.tg.on('messages.GetHistory', () => ({ messages: [
@@ -404,6 +453,32 @@ describe('case 2: channel summary', () => {
     const wide = await user_a.call('tg_get_message', { link: 'https://t.me/fixture_channel/29', before: 30, after: -2 });
     expect(wide.text.split('\n').slice(0, 2)).toEqual(['Note: before 30 is over the maximum of 20; used 20.', 'Note: after -2 is under the minimum; used 0.']);
     expect(wide.text).toContain('The requested message is #29');
+  });
+
+  it('keeps the comments when the post is gone or cannot be read, but not past a wait', async () => {
+    const group = rawChannel(GROUP, { broadcast: false, megagroup: true, title: 'Fixture Channel chat' });
+    gw.tg.on('messages.GetReplies', () => ({ count: 1, messages: [rawMessage(GROUP, 90, { message: 'a comment', fromId: { className: 'PeerUser', userId: 42n } })], chats: [group], users: [rawUser(42, { username: 'reader' })] }));
+    gw.tg.on('channels.GetMessages', () => ({ messages: [{ className: 'MessageEmpty', id: 30 }], chats: [channel()], users: [] }));
+    const gone = await user_a.call('tg_get_comments', { link: 'https://t.me/fixture_channel/30' });
+    expect(gone.isError, gone.text).toBe(false);
+    expect(gone.text).not.toContain('The post:');
+    expect(gone.text).toContain('a comment');
+
+    gw.tg.on('channels.GetMessages', () => { throw new GatewayError('TELEGRAM_ERROR', 'Telegram error: MSG_ID_INVALID'); });
+    const failed = await user_a.call('tg_get_comments', { link: 'https://t.me/fixture_channel/30' });
+    expect(failed.isError, failed.text).toBe(false);
+    expect(failed.text.split('\n')[0]).toBe('Note: The post itself was not read (TELEGRAM_ERROR); its comments are below.');
+    expect(failed.text).toContain('a comment');
+
+    gw.tg.on('channels.GetMessages', () => { throw new GatewayError('FLOOD_WAIT', 'Wait', { retryAfter: 30 }); });
+    const waited = await user_a.call('tg_get_comments', { link: 'https://t.me/fixture_channel/30' });
+    expect(waited.isError).toBe(true);
+    expect(waited.text).toContain('FLOOD_WAIT');
+
+    gw.tg.on('messages.GetReplies', () => ({ count: 0, messages: [], chats: [group], users: [] }));
+    gw.tg.on('channels.GetMessages', () => ({ messages: [rawMessage(CHANNEL, 30, { post: true, message: 'Post 30 alone' })], chats: [channel()], users: [] }));
+    const alone = await user_a.call('tg_get_comments', { link: 'https://t.me/fixture_channel/30' });
+    expect(alone.text).toMatch(/\nThe post:\n#30 [^\n]*\n<<<TG:\w+\nPost 30 alone\nTG:\w+>>>\n\nComments:\nNo messages\./);
   });
 
   it('ranks comments by reactions and searches comments', async () => {
@@ -551,20 +626,24 @@ describe('security', () => {
   });
 
   it('searches every kind of chat at once, and by kind of message without words', async () => {
-    gw.tg.on('messages.SearchGlobal', () => ({
+    gw.tg.on('messages.SearchGlobal', (req: { offsetRate: number }) => req.offsetRate === 0 ? {
+      className: 'messages.MessagesSlice',
       messages: [rawMessage(CHANNEL, 9, { message: 'public post' }), { className: 'Message', id: 3, peerId: { className: 'PeerUser', userId: 42n }, date: 1_790_000_000, message: 'private conversation secret' }],
       chats: [channel()],
       users: [rawUser(42, { username: 'seller' })],
       nextRate: 5,
-    }));
+    } : { className: 'messages.Messages', messages: [], chats: [], users: [] });
     const all = await user_a.call('tg_search_messages', { query: 'bicycle', where: 'all' });
     expect(all.text).toContain('Search "bicycle" in all chats of the account: 1 shown');
-    expect(gw.tg.last('messages.SearchGlobal').request).toMatchObject({ broadcastsOnly: undefined, groupsOnly: undefined, usersOnly: undefined });
-    // A closed private chat stays out of a search of all chats.
+    expect(gw.tg.callsOf('messages.SearchGlobal')[0]!.request).toMatchObject({ broadcastsOnly: undefined, groupsOnly: undefined, usersOnly: undefined });
+    // A closed private chat stays out of a search of all chats, and the page it thinned is filled from the next results: none here.
     expect(all.text).not.toContain('private conversation secret');
     expect(all.text).not.toContain('Searched channels only');
-    const cursor = all.text.match(/next_cursor: (\S+)/)![1]!;
-    expect((await user_a.call('tg_search_messages', { query: 'bicycle', where: 'all', cursor })).isError).toBe(false);
+    expect(all.text).not.toContain('next_cursor');
+    expect(gw.tg.callsOf('messages.SearchGlobal')).toHaveLength(2);
+    const one = await user_a.call('tg_search_messages', { query: 'bicycle', where: 'all', limit: 1 });
+    const cursor = one.text.match(/next_cursor: (\S+)/)![1]!;
+    expect((await user_a.call('tg_search_messages', { query: 'bicycle', where: 'all', limit: 1, cursor })).isError).toBe(false);
     const elsewhere = await user_a.call('tg_search_messages', { query: 'bicycle', cursor });
     expect(elsewhere.isError).toBe(true);
     expect(elsewhere.text).toContain('This cursor belongs to another query, "where" or filter.');
@@ -582,6 +661,51 @@ describe('security', () => {
     const tagged = await user_a.call('tg_search_messages', { query: '#crypto', filter: 'links' });
     expect(tagged.isError).toBe(true);
     expect(tagged.text).toContain('A #hashtag searches public channel posts and takes no "filter".');
+  });
+
+  it('fills a page thinned by chats it may not read, and keeps its cursor sealed', async () => {
+    const hidden = (id: number) => ({ className: 'Message', id, peerId: { className: 'PeerUser', userId: 42n }, date: 1_790_000_000 + id, message: 'private bicycle' });
+    const post = (id: number) => rawMessage(CHANNEL, id, { message: `bicycle post ${id}` });
+    const date9 = post(9).date as number;
+    gw.tg.on('messages.SearchGlobal', (req: { offsetRate: number }) => {
+      const page = (messages: unknown[], nextRate?: number) => ({ className: nextRate ? 'messages.MessagesSlice' : 'messages.Messages', messages, chats: [channel()], users: [rawUser(42, { username: 'seller' })], ...(nextRate ? { nextRate } : {}) });
+      if (req.offsetRate === 0) return page([hidden(3)], 100);
+      if (req.offsetRate === 100) return page([post(9), post(8), hidden(2)], 50);
+      if (req.offsetRate === date9) return page([post(8), hidden(2)]);
+      return page([]);
+    });
+    const first = await user_a.call('tg_search_messages', { query: 'bicycle', where: 'all', limit: 1 });
+    expect(first.text).toContain('Search "bicycle" in all chats of the account: 1 shown');
+    expect(first.text).toContain('bicycle post 9');
+    expect(first.text).not.toContain('private bicycle');
+    expect(gw.tg.callsOf('messages.SearchGlobal').map(c => c.request.limit)).toEqual([1, 100]);
+    const cursor = first.text.match(/next_cursor: (\S+)/)![1]!;
+    // Sealed: neither the hidden chat nor any position in it can be read from the cursor.
+    expect(cursor.startsWith('c2.')).toBe(true);
+    expect(Buffer.from(cursor.slice(3), 'base64url').toString('latin1')).not.toMatch(/search|"p"|500|bicycle/);
+    // The next page starts after the last message shown, not after the last one read.
+    const second = await user_a.call('tg_search_messages', { query: 'bicycle', where: 'all', limit: 1, cursor });
+    expect(gw.tg.last('messages.SearchGlobal').request).toMatchObject({ offsetRate: date9, offsetId: 9 });
+    expect(second.text).toContain('bicycle post 8');
+    expect(second.text).not.toContain('next_cursor');
+
+    // A changed, a plain and a forged cursor are refused.
+    const flipped = cursor.slice(0, -2) + (cursor.endsWith('A') ? 'B' : 'A') + cursor.slice(-1);
+    for (const bad of [flipped, encodeCursor('search', { r: 0, p: '4242', o: 3, q: 'bicycle', w: 'all', l: '' })]) {
+      const refused = await user_a.call('tg_search_messages', { query: 'bicycle', where: 'all', cursor: bad });
+      expect(refused.isError).toBe(true);
+      expect(refused.text).toContain('Invalid cursor, or one from before a restart of the gateway.');
+    }
+  });
+
+  it('answers a search whose only matches are in chats it may not read as one with none', async () => {
+    gw.tg.on('messages.SearchGlobal', (req: { offsetRate: number }) => req.offsetRate === 0
+      ? { className: 'messages.MessagesSlice', messages: [{ className: 'Message', id: 3, peerId: { className: 'PeerUser', userId: 42n }, date: 1_790_000_003, message: 'secret word' }], chats: [], users: [rawUser(42, { username: 'seller' })], nextRate: 7 }
+      : { className: 'messages.Messages', messages: [{ className: 'Message', id: 2, peerId: { className: 'PeerUser', userId: 42n }, date: 1_790_000_002, message: 'secret word' }], chats: [], users: [rawUser(42, { username: 'seller' })] });
+    const reply = await user_a.call('tg_search_messages', { query: 'secret', where: 'all', limit: 1 });
+    expect(reply.text).toContain(': 0 shown');
+    expect(reply.text).not.toContain('next_cursor');
+    expect(reply.text).not.toContain('secret word');
   });
 
   it('gives a message of a chat without links no link of another chat in a search across chats', async () => {

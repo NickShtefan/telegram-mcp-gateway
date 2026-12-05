@@ -274,6 +274,19 @@ describe('cursor', () => {
     expect(() => decodeCursor('history', 'c1.!!!!')).toThrow(/Invalid cursor/);
     expect(() => decodeCursor('history', 'c1.' + Buffer.from('[1,2,3]').toString('base64url'))).toThrow(/Invalid cursor/);
   });
+
+  it('seals a cursor so that only this process reads it, and takes neither form for the other', () => {
+    const sealed = encodeCursor('search', { p: '4242', o: 3 }, { sealed: true });
+    expect(sealed.startsWith('c2.')).toBe(true);
+    expect(Buffer.from(sealed.slice(3), 'base64url').toString('latin1')).not.toContain('4242');
+    // A fresh nonce each time: the same position does not give the same cursor.
+    expect(encodeCursor('search', { p: '4242', o: 3 }, { sealed: true })).not.toBe(sealed);
+    expect(decodeCursor('search', sealed, { sealed: true })).toEqual({ p: '4242', o: 3 });
+    expect(() => decodeCursor('history', sealed, { sealed: true })).toThrow(/Invalid cursor/);
+    expect(() => decodeCursor('search', sealed)).toThrow(/Invalid cursor/);
+    expect(() => decodeCursor('search', encodeCursor('search', { p: '4242', o: 3 }), { sealed: true })).toThrow(/Invalid cursor, or one from before a restart/);
+    expect(() => decodeCursor('search', 'c2.' + Buffer.from('short').toString('base64url'), { sealed: true })).toThrow(/Invalid cursor/);
+  });
 });
 
 describe('date arguments', () => {

@@ -15,6 +15,10 @@ import type { EntitiesRepo, EntityRecord } from '../storage/port.js';
 import { chatTypeOf, type ChatType } from './resolve.js';
 
 const DIALOGS_PAGE_MAX = 100;
+/** How long the titles of an account's chats are taken from the last reading of its list; a title not found reads it again. */
+const TITLE_INDEX_TTL_MS = 10 * 60_000;
+/** A part of a title shorter than this matches only the whole title. */
+const TITLE_PART_MIN = 3;
 
 /** Dialog folder: 0 for the main list, 1 for archive. */
 export type DialogFolder = 0 | 1;
@@ -51,6 +55,26 @@ export function titleKey(title: string): string {
   return title.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim();
 }
 
+const WORD_CHAR = /[\p{L}\p{N}_]/u;
+
+/** Whether `wanted` (a title key) stands in `key` as whole words: "family" in "family chat", not "me" in "memes". */
+export function titleHasWords(key: string, wanted: string): boolean {
+  if (wanted.length < TITLE_PART_MIN) return false;
+  for (let at = key.indexOf(wanted); at !== -1; at = key.indexOf(wanted, at + 1)) {
+    const before = at > 0 ? key[at - 1]! : '';
+    const after = key[at + wanted.length] ?? '';
+    const edge = (inner: string, outer: string): boolean => outer === '' || !WORD_CHAR.test(inner) || !WORD_CHAR.test(outer);
+    if (edge(wanted[0]!, before) && edge(wanted[wanted.length - 1]!, after)) return true;
+  }
+  return false;
+}
+
+/** The chats of an account found by a title: those titled so, then those whose title holds it as whole words. */
+export interface TitleMatches {
+  exact: DialogDto[];
+  partial: DialogDto[];
+}
+
 export interface DialogsPage {
   dialogs: DialogDto[];
   /** Next-page position, or null when the folder is exhausted. */
@@ -80,9 +104,13 @@ interface RawDialogs {
 }
 
 export class DialogsService {
+  /** The chats of each account as last read, for lookups by title. */
+  private readonly titles = new Map<string, { at: number; dialogs: DialogDto[] }>();
+
   constructor(
     private readonly tg: Tg,
     private readonly entities: EntitiesRepo,
+    private readonly now: () => number = () => Date.now(),
   ) {}
 
   async page(
@@ -118,7 +146,8 @@ export class DialogsService {
       if (key !== null && typeof m.id === 'number' && typeof m.date === 'number') dates.set(`${key}:${m.id}`, m.date);
     }
 
-    const raw = (result.dialogs ?? []).filter(d => d.className === 'Dialog');
+    const all = result.dialogs ?? [];
+    const raw = all.filter(d => d.className === 'Dialog');
     const dialogs: DialogDto[] = [];
     let lastPosition: DialogsPosition | null = null;
     let lastPinned = false;
@@ -146,20 +175,27 @@ export class DialogsService {
       });
     }
 
-    // messages.Dialogs means fewer than a page of results, with no more to read.
-    const complete = result.className === 'messages.Dialogs' || raw.length < limit || lastPosition === null;
+    // messages.Dialogs means fewer than a page of results, with no more to read. The archive entry of the main list counts within
+    // the limit, so a page is short by what Telegram returned, not by the chats kept.
+    const complete = result.className === 'messages.Dialogs' || all.length < limit || lastPosition === null;
     return { dialogs, next: complete ? null : lastPosition };
   }
 
   /** Every dialog of the account, the main list and then the archive, that `keep` keeps. */
   async all(accountId: string, keep: (dialog: DialogDto) => boolean, options?: TgCallOptions): Promise<DialogDto[]> {
     const kept: DialogDto[] = [];
+    // A chat Telegram gives on two pages (pinned ones may come again) is one chat.
+    const seen = new Set<string>();
     for (const folder of [0, 1] as const) {
       let position: DialogsPosition | null = null;
       // A position Telegram gives again would read the same page forever; no account has a hundred pages of chats.
       for (let pages = 0; pages < 100; pages++) {
         const page: DialogsPage = await this.page(accountId, { folder, limit: DIALOGS_PAGE_MAX, position }, options);
-        kept.push(...page.dialogs.filter(keep));
+        for (const d of page.dialogs) {
+          if (seen.has(d.chat.peerKey)) continue;
+          seen.add(d.chat.peerKey);
+          if (keep(d)) kept.push(d);
+        }
         if (page.next === null || (position !== null && page.next.offsetId === position.offsetId && page.next.offsetPeerKey === position.offsetPeerKey)) break;
         position = page.next;
       }
@@ -168,15 +204,31 @@ export class DialogsService {
   }
 
   /**
-   * The dialogs of the account titled `title`: those with that very title when there are any, otherwise those whose title contains it.
-   * The caller takes a chat only when one is left.
+   * The dialogs of the account found by `title` that `keep` keeps: titled so, or holding it as whole words. The list is read again
+   * when it is older than a few minutes, or when nothing is found in it, so a chat joined since is found; the caller takes a chat
+   * only when exactly one is found in all.
    */
-  async byTitle(accountId: string, title: string, keep: (dialog: DialogDto) => boolean, options?: TgCallOptions): Promise<DialogDto[]> {
+  async byTitle(accountId: string, title: string, keep: (dialog: DialogDto) => boolean, options?: TgCallOptions): Promise<TitleMatches> {
     const wanted = titleKey(title);
-    if (wanted === '') return [];
-    const containing = await this.all(accountId, d => keep(d) && titleKey(d.chat.title ?? '').includes(wanted), options);
-    const exact = containing.filter(d => titleKey(d.chat.title ?? '') === wanted);
-    return exact.length > 0 ? exact : containing;
+    if (wanted === '') return { exact: [], partial: [] };
+    const match = (dialogs: DialogDto[]): TitleMatches => {
+      const exact: DialogDto[] = [];
+      const partial: DialogDto[] = [];
+      // The title first: `keep` checks scopes in storage, which is costly over thousands of chats.
+      for (const d of dialogs) {
+        const key = titleKey(d.chat.title ?? '');
+        if (key === wanted) { if (keep(d)) exact.push(d); } else if (titleHasWords(key, wanted) && keep(d)) partial.push(d);
+      }
+      return { exact, partial };
+    };
+    const cached = this.titles.get(accountId);
+    if (cached && this.now() - cached.at < TITLE_INDEX_TTL_MS) {
+      const found = match(cached.dialogs);
+      if (found.exact.length + found.partial.length > 0) return found;
+    }
+    const dialogs = await this.all(accountId, () => true, options);
+    this.titles.set(accountId, { at: this.now(), dialogs });
+    return match(dialogs);
   }
 
   /** The read mark of a chat in the account's list, or of one topic of a forum; null when the account has none there. */

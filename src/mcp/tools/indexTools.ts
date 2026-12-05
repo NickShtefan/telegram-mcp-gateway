@@ -79,7 +79,7 @@ const tgIndex = defineTool({
     'Stores the messages of a chat in the gateway so that tg_local_search can search them instantly, without Telegram rate limits. action=add (default) indexes the chat or adds what is new since the last run; list shows indexed chats; remove deletes an index. A long first run returns job_id: call again with only job_id.',
   input: {
     action: z.enum(['add', 'list', 'remove']).optional().describe('add (default), list or remove.'),
-    chat: z.string().optional().describe('Chat for add and remove: @username, t.me link or id.'),
+    chat: z.string().optional().describe('Chat for add and remove: @username, t.me link, id, or title of a chat of the account.'),
     since: z.string().optional().describe(`How far back to index: 90d (default), 1y, 2026-01-01. Max ${Math.round(INDEX_MAX_DAYS / 365)} years.`),
     job_id: z.string().optional().describe('Check a running indexing job instead of starting one.'),
     account: accountArg,

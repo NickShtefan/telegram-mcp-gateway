@@ -4,8 +4,9 @@
  * so keep the toolset small and descriptions short.
  */
 import { z } from 'zod';
-import { SEARCH_FILTERS } from '../../services/search.js';
-import { GatewayError } from '../../core/errors.js';
+import { SEARCH_FILTERS, type GlobalPosition } from '../../services/search.js';
+import { PAGE_MAX } from '../../services/history.js';
+import { GatewayError, isGatewayError } from '../../core/errors.js';
 import type { ConnectionState } from '../../core/clientPool.js';
 import { createEnvelope, quotedLabel, safeLabel } from '../../policy/envelope.js';
 import type { PrivateMode } from '../../policy/scopes.js';
@@ -37,6 +38,10 @@ import {
 
 /** Time to wait for an export before returning job_id. */
 const EXPORT_WAIT_MS = 20_000;
+/** Calls a global search may add to fill a page thinned by chats the profile may not read. */
+const SEARCH_FILL_CALLS = 2;
+/** Calls a read of unread messages may add to fill a page thinned by messages the account sent itself. */
+const UNREAD_FILL_CALLS = 2;
 /** Inline images: a small number of small previews only. */
 const INLINE_MAX_BYTES = 300 * 1024;
 const INLINE_MAX_IMAGES = 4;
@@ -198,7 +203,7 @@ const tgListDialogs = defineTool({
   toolset: 'core',
   title: 'List the chats of the account',
   description:
-    'Channels and groups the account is a member of, most recently active first, including archived ones. Use it to find a chat when the owner names it loosely ("the flea market chat"): filter with "query", then pass the @username or id to other tools. Private chats with people are listed only with type=private, and only the ones the owner has opened for reading.',
+    'Channels and groups the account is a member of, most recently active first, including archived ones. Other tools take a chat by its title as well, when one chat has it: list here to browse, or when a title fits several chats. Private chats with people are listed only with type=private, and only the ones the owner has opened for reading.',
   input: {
     type: z
       .enum(['all', 'channels', 'groups', 'private'])
@@ -431,15 +436,50 @@ const tgReadHistory = defineTool({
       hinted = cursor.h === 1;
       minId = cursor.m;
     } else if (args.unread) {
+      // Telegram keeps a read mark for a chat the account is in and for each topic of a forum, not for a thread of replies.
+      if (chat.meta.member === false) {
+        throw new GatewayError('INVALID_ARGUMENT', `${chatLabel(chat)} is not a chat of this account, so it has no read mark. Read it without "unread".`);
+      }
+      if (topicId && chat.meta.forum !== true) {
+        throw new GatewayError('INVALID_ARGUMENT', `Thread ${topicId} of ${chatLabel(chat)} is not a forum topic and has no read mark of its own. Read it without "unread".`);
+      }
       const mark = await ctx.services.dialogs.readMark(accountId, chat, topicId);
       if (mark === null) {
         throw new GatewayError('INVALID_ARGUMENT', `${chatLabel(chat)}${topicId ? `, topic ${topicId},` : ''} has no read mark of this account: it is not in the account's chats. Read it without "unread".`);
+      }
+      if (mark.unread === 0) {
+        return {
+          accountId,
+          peerKey: chat.peerKey,
+          count: 0,
+          text: `${chatHeader(chat)}${topicId ? `, topic ${topicId}` : ''}: no unread messages${mark.readInboxMaxId > 0 ? `, read up to #${mark.readInboxMaxId}` : ''}.`,
+        };
       }
       minId = mark.readInboxMaxId;
       unreadCount = mark.unread;
     }
 
-    const page = await ctx.services.history.page(accountId, chat, { limit, offsetId, topicId, ...window, ...(minId !== undefined ? { minId } : {}) });
+    const params = { limit, topicId, ...window, ...(minId !== undefined ? { minId } : {}) };
+    let page = await ctx.services.history.page(accountId, chat, { ...params, offsetId });
+    if (minId !== undefined) {
+      // The mark is of incoming messages: what the account sent itself after it is not unread. A page thinned by those is filled
+      // from the older ones, a few calls at most; one past the page is left for the next, which starts after the last shown.
+      const shown = page.messages.filter(m => !m.out);
+      let next = page.nextOffsetId;
+      for (let calls = 0; shown.length < limit && next !== null && calls < UNREAD_FILL_CALLS; calls++) {
+        const more = await ctx.services.history.page(accountId, chat, { ...params, offsetId: next });
+        const found = more.messages.filter(m => !m.out);
+        const room = limit - shown.length;
+        if (found.length > room) {
+          shown.push(...found.slice(0, room));
+          next = shown[shown.length - 1]!.id;
+          break;
+        }
+        shown.push(...found);
+        next = more.nextOffsetId;
+      }
+      page = { ...page, messages: shown, nextOffsetId: next };
+    }
     const hints: string[] = [];
     // Paging on through a large chat: one export reads it at a fraction of the context. Said on the second page, not on every one.
     if (page.total !== null && page.total > 300 && args.cursor && !hinted) {
@@ -451,7 +491,8 @@ const tgReadHistory = defineTool({
       peerKey: chat.peerKey,
       count: page.messages.length,
       text: formatMessageList(page.messages, {
-        title: `${chatHeader(chat)}${topicId ? `, topic ${topicId}` : ''}: ${page.messages.length}${unreadCount !== null ? ` of ${unreadCount} unread` : minId !== undefined ? ' unread' : ''} messages${describeWindow(window)}${minId !== undefined ? `, newer than #${minId}` : ''}`,
+        // Telegram's count of unread messages is said while there are more pages to read; the last page is the whole answer.
+        title: `${chatHeader(chat)}${topicId ? `, topic ${topicId}` : ''}: ${page.messages.length}${unreadCount !== null && page.nextOffsetId !== null ? ` of ${unreadCount} unread` : minId !== undefined ? ' unread' : ''} messages${describeWindow(window)}${minId !== undefined ? `, newer than #${minId}` : ''}`,
         mode,
         envelope: createEnvelope(),
         linkFor: linkBuilder(chat, topicId),
@@ -490,8 +531,8 @@ const tgSearchChat = defineTool({
     const limit = clampLimit(args.limit, 20, 50, ctx.note);
     const window = parseWindow(args.since, args.until, ctx.now());
     const topicId = args.topic ?? parsed.topicId;
-    const query = args.query ?? '';
-    if (query.trim() === '' && !args.from && !args.filter) {
+    const query = (args.query ?? '').trim();
+    if (query === '' && !args.from && !args.filter) {
       throw new GatewayError('INVALID_ARGUMENT', 'Pass "query", "from" or "filter": a search keeps some of the messages. tg_read_history reads a chat whole.');
     }
     const from = args.from ? (await ctx.services.resolver.resolve(accountId, args.from)).chat : undefined;
@@ -511,8 +552,8 @@ const tgSearchChat = defineTool({
 
     const page = await ctx.services.search.inChat(accountId, chat, { query, filter: args.filter, limit, offsetId, topicId, from, ...window });
     const hints: string[] = [];
-    // tg_export takes words, an author and a topic, not a kind of message.
-    if (page.total !== null && page.total > limit * 3 && args.cursor && !hinted && !args.filter) {
+    // tg_export takes the words, topic and window of a search, neither an author nor a kind of message.
+    if (page.total !== null && page.total > limit * 3 && args.cursor && !hinted && query !== '' && !args.from && !args.filter) {
       hints.push(`To analyze all ${page.total} matches (prices, counts) use tg_export with the same filters.`);
       hinted = true;
     }
@@ -556,25 +597,21 @@ const tgSearchMessages = defineTool({
     const { services, principal } = ctx;
     const limit = clampLimit(args.limit, 20, 50, ctx.note);
     const window = parseWindow(args.since, args.until, ctx.now());
-    const query = args.query ?? '';
-    const hashtag = /^#[\p{L}\p{N}_]+$/u.test(query.trim());
-    if (query.trim() === '' && !args.filter) throw new GatewayError('INVALID_ARGUMENT', 'Pass "query" or "filter": a search keeps some of the messages.');
+    const query = (args.query ?? '').trim();
+    const hashtag = /^#[\p{L}\p{N}_]+$/u.test(query);
+    if (query === '' && !args.filter) throw new GatewayError('INVALID_ARGUMENT', 'Pass "query" or "filter": a search keeps some of the messages.');
     if (hashtag && args.filter) throw new GatewayError('INVALID_ARGUMENT', 'A #hashtag searches public channel posts and takes no "filter".');
     const where = args.where ?? 'channels';
 
-    let position;
+    let position: GlobalPosition | undefined;
     if (args.cursor) {
-      // A cursor holds where and what kind it searched (none in a cursor made before they were held: channels, any kind).
-      const cursor = decodeCursor<{ r: number; p: string; o: number; q?: string; w?: string; l?: string }>('search', args.cursor);
-      if ((cursor.q ?? '') !== query || (cursor.w ?? 'channels') !== where || (cursor.l ?? '') !== (args.filter ?? '')) {
+      // Sealed: a position may lie in a chat the profile may not read. It holds what it searched, so another search is not resumed from it.
+      const cursor = decodeCursor<{ r: number; p: string; o: number; q: string; w: string; l: string }>('search', args.cursor, { sealed: true });
+      if (cursor.q !== query || cursor.w !== where || cursor.l !== (args.filter ?? '')) {
         throw new GatewayError('INVALID_ARGUMENT', 'This cursor belongs to another query, "where" or filter. Omit it to start over.');
       }
       position = { offsetRate: cursor.r, offsetPeerKey: cursor.p, offsetId: cursor.o };
     }
-
-    const page = hashtag
-      ? await services.search.hashtag(accountId, query.trim(), limit, position)
-      : await services.search.global(accountId, { query, filter: args.filter, limit, where, position, ...window });
 
     const entities = services.runtime.storage.entities;
     const chats = new Map<string, ReturnType<typeof entities.get>>();
@@ -582,13 +619,34 @@ const tgSearchMessages = defineTool({
       if (!chats.has(m.chatKey)) chats.set(m.chatKey, entities.get(accountId, m.chatKey));
       return chats.get(m.chatKey) ?? null;
     };
-
     // Silently discard chats blocked for reading, including unopened private
     // conversations and Telegram service chats; expose neither texts nor match counts.
-    const visible = page.messages.filter(m => {
+    const readable = (m: MessageDto): boolean => {
       const chat = chatOf(m);
       return chat !== null && !isDirectChat(chat) && services.scopes.isAllowed(principal.userId, accountId, chat);
-    });
+    };
+
+    let page = hashtag
+      ? await services.search.hashtag(accountId, query, limit, position)
+      : await services.search.global(accountId, { query, filter: args.filter, limit, where, position, ...window });
+    const visible = page.messages.filter(readable);
+    let next = page.next;
+    // A page thinned by chats the profile may not read is filled from the following results, a few calls at most, so that neither
+    // the count shown nor the cursor tells whether such chats hold the words. A result past the page is left for the next one, which
+    // starts after the last shown: Telegram's rate of a global search is the date of its message.
+    for (let calls = 0; !hashtag && visible.length < limit && next !== null && calls < SEARCH_FILL_CALLS; calls++) {
+      page = await services.search.global(accountId, { query, filter: args.filter, limit: PAGE_MAX, where, position: next, ...window });
+      const found = page.messages.filter(readable);
+      const room = limit - visible.length;
+      if (found.length > room) {
+        visible.push(...found.slice(0, room));
+        const last = visible[visible.length - 1]!;
+        next = { offsetRate: last.date, offsetPeerKey: last.chatKey, offsetId: last.id };
+        break;
+      }
+      visible.push(...found);
+      next = page.next;
+    }
 
     const hints: string[] = [];
     if (!hashtag && !args.where && !args.cursor) hints.push('Searched channels only. where=all searches groups and the private chats opened for reading as well.');
@@ -617,8 +675,8 @@ const tgSearchMessages = defineTool({
           const chat = chatOf(m);
           return chat ? messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: m.id, topicId: m.topicId ?? undefined }) : null;
         },
-        nextCursor: page.next
-          ? encodeCursor('search', { r: page.next.offsetRate, p: page.next.offsetPeerKey, o: page.next.offsetId, q: query, ...(where !== 'channels' ? { w: where } : {}), ...(args.filter ? { l: args.filter } : {}) })
+        nextCursor: next
+          ? encodeCursor('search', { r: next.offsetRate, p: next.offsetPeerKey, o: next.offsetId, q: query, w: where, l: args.filter ?? '' }, { sealed: true })
           : null,
         hints,
       }),
@@ -793,8 +851,17 @@ const tgGetComments = defineTool({
     const discussionKey = messages[0]?.chatKey;
     const discussion = discussionKey ? services.runtime.storage.entities.get(where.accountId, discussionKey) : null;
     if (discussion) services.scopes.assertAllowed(ctx.principal.userId, where.accountId, discussion);
-    // The first page brings the post as well, so that its comments read in one call. A post Telegram no longer gives is left out.
-    const postMessage = args.cursor ? undefined : (await services.history.byIds(where.accountId, post.chat, [post.postId])).messages[0];
+    // The first page brings the post as well, so that its comments read in one call. A post Telegram no longer gives, or fails to
+    // give, is left out and the comments read are kept; a wait or an account that cannot work is the account's, and the call's.
+    let postMessage: MessageDto | undefined;
+    if (!args.cursor) {
+      try {
+        postMessage = (await services.history.byIds(where.accountId, post.chat, [post.postId])).messages[0];
+      } catch (err) {
+        if (!isGatewayError(err) || err.code === 'FLOOD_WAIT' || err.code === 'UNAVAILABLE' || err.code.startsWith('ACCOUNT_')) throw err;
+        ctx.note(`The post itself was not read (${err.code}); its comments are below.`);
+      }
+    }
 
     return {
       accountId: where.accountId,

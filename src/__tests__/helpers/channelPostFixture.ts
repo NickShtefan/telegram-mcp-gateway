@@ -104,9 +104,10 @@ gw.tg.on('messages.GetDialogs', req => req.folderId === 1
     messages: [groupChat[0], posts.get(42)] });
 // A search by kind of message: the price list is the one document of the channel.
 gw.tg.on('messages.Search', req => {
-  const kept = [...posts.values()].filter(m => req.filter?.className === 'InputMessagesFilterDocument' ? (m as { id: number }).id === 34
+  const inGroup = peerId(req.peer) === '700';
+  const kept = (inGroup ? groupChat : [...posts.values()]).filter(m => req.filter?.className === 'InputMessagesFilterDocument' ? !inGroup && (m as { id: number }).id === 34
     : String((m as { message?: string }).message ?? '').toLowerCase().includes(String(req.q).toLowerCase()));
-  return { className: 'messages.Messages', messages: kept, chats: [channel], users: [] };
+  return { className: 'messages.Messages', messages: kept, chats: [inGroup ? group : channel], users: inGroup ? [reader, host] : [] };
 });
 function fixtureCard(url: string, manual = false, forceSmallMedia = false, forceLargeMedia = false) {
   return new Api.MessageMediaWebPage({manual,forceSmallMedia,forceLargeMedia,webpage:new Api.WebPage({

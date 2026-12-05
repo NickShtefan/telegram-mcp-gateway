@@ -47,7 +47,7 @@ function destinationLabel(chat: EntityRecord): string {
  * message. The destination itself, named again, needs no right to read: it is opened for writing already.
  */
 async function openReadable(ctx: ToolContext, ref: string, accountId: string, refusal: (messageId: number) => string, destination?: EntityRecord): Promise<EntityRecord> {
-  const found = await ctx.services.resolver.resolve(accountId, ref, { refreshUsername: true });
+  const found = await ctx.findChat(ref, accountId, 'write');
   if (found.chat.peerKey !== destination?.peerKey) ctx.services.scopes.assertAllowed(ctx.principal.userId, accountId, found.chat, 'read');
   assertNotDirect(found.chat);
   // A link to one message would be read as its chat, and the message it names silently dropped.

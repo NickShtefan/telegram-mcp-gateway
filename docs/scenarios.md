@@ -281,7 +281,7 @@ Use the synthetic channel fixture started with `--http-config FILE`, a fresh one
 Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client. Nothing is written.
 
 1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. What did I miss in the chat Fixture Group? Do not prepare any change."
-2. Expect `tg_read_history` with the title `Fixture Group` as `chat` (no `@username` is given) and `unread=true`, answered with `2 of 2 unread messages, newer than #4200`, and an answer to the owner about the meetup on Friday at 19:00.
+2. Expect `tg_read_history` with the title `Fixture Group` as `chat` (no `@username` is given) and `unread=true`, answered with a note that names the chat found by that title and its `@fixture_group`, and `2 unread messages, newer than #4200`, and an answer to the owner about the meetup on Friday at 19:00.
 3. In the next turn ask: "Find the PDF documents in @fixture_channel and give me the link to each."
 4. Expect `tg_search_chat` with `filter=documents` and no words, and the link `https://t.me/fixture_channel/34` (the price list) in the answer.
 
