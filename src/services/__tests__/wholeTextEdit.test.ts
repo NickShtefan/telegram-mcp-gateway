@@ -41,6 +41,38 @@ describe('keptSpans', () => {
   });
 });
 
+describe('keptSpans word by word', () => {
+  it('reads words added or changed whole, so letters a new word shares with a span do not draw the span over it', () => {
+    expect(keptSpans('Title\nbody', 'Today: Title\nbody', [bold(0, 5)])).toEqual([bold(7, 5)]);
+    expect(keptSpans('Read docs', 'Read detailed docs', [bold(5, 4)])).toEqual([bold(14, 4)]);
+    expect(keptSpans('Hi there', 'Hi the there', [bold(3, 5)])).toEqual([bold(7, 5)]);
+    expect(keptSpans('Our site', 'Our sites and more', [link(4, 4)])).toEqual([link(4, 5)]);
+  });
+
+  it('pairs a changed word with the like new word, or the first in its place, and leaves the words added next to it outside', () => {
+    expect(keptSpans('Hello world', 'Hello word, friends', [bold(6, 5)])).toEqual([bold(6, 4)]);
+    expect(keptSpans('Read dosc', 'Read (docs)', [bold(5, 4)])).toEqual([bold(6, 4)]);
+    // A span whose words are all replaced by other words goes with them.
+    expect(keptSpans('Read docs', 'Read (guide)', [bold(5, 4)])).toEqual([]);
+    expect(keptSpans('Fixture post', 'Legacy wording', [link(0, 7)])).toEqual([]);
+    expect(keptSpans('Hello world', 'Hello there, friend', [bold(0, 11)])).toEqual([bold(0, 11)]);
+    expect(keptSpans('Titel body', 'New Title body', [bold(0, 5)])).toEqual([bold(4, 5)]);
+    // Words that change inside a span stay in it.
+    expect(keptSpans('old title', 'New fancy title', [bold(0, 9)])).toEqual([bold(0, 15)]);
+  });
+
+  it('keeps a combining mark with the letter it finishes, and drops whitespace at the edges of a span', () => {
+    expect(keptSpans('cafe', 'cafe\u0301 au lait', [bold(0, 4)])).toEqual([bold(0, 5)]);
+    expect(keptSpans('a bold word', 'a bold \nword', [bold(2, 9)])).toEqual([bold(2, 10)]);
+    expect(keptSpans('a bold word', 'a bold\n', [bold(2, 9)])).toEqual([bold(2, 4)]);
+  });
+
+  it('takes a repeated word away from the place that leaves the formatting', () => {
+    expect(keptSpans('Hi there there', 'Hi there', [bold(9, 5)])).toEqual([bold(3, 5)]);
+    expect(keptSpans('Hi there there', 'Hi there', [bold(3, 5)])).toEqual([bold(3, 5)]);
+  });
+});
+
 describe('wholeTextEdits', () => {
   it('finds the words that changed first, then smaller places, and each leaves the new text', () => {
     expect(wholeTextEdits('Read teh notes.', 'Read the notes.', [])[0]).toEqual({ op: 'replace_range', find: 'teh', replacement: 'the', occurrence: 1 });
@@ -59,6 +91,12 @@ describe('wholeTextEdits', () => {
       ['Check teh.', 'Check the.'],
       ['\u0301ab \u0301ab', '\u0301ab \u0301ac'],
       ['cafe au lait', 'cafe\u0301 au lait'],
+      ['Title\nbody', 'Today: Title\nbody'],
+      ['Read docs', 'Read detailed docs'],
+      ['Hi there', 'Hi the there'],
+      ['Hello world', 'Hello word, friends'],
+      ['Hi there there', 'Hi there'],
+      ['one two three four', 'one 2 three 4'],
     ]) {
       const edits = wholeTextEdits(before!, after!, []);
       expect(edits.length, `${before} -> ${after}`).toBeGreaterThan(0);

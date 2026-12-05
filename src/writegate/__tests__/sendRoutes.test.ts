@@ -205,6 +205,10 @@ describe('request keys of the routes', () => {
     const forward = await agent.call('tg_send', { chat: '@fixture_group', text: 'x', forward: { from: '@other_group', ids: [80] } });
     expect(forward.isError).toBe(true);
     expect(forward.text).not.toContain('format');
+    // So does "text" beside a message in parts, each of which takes its own format.
+    const parts = await agent.call('tg_send', { chat: '@fixture_group', text: 'x', parts: [{ text: 'a' }, { text: 'b' }] });
+    expect(parts.isError).toBe(true);
+    expect(parts.text).not.toContain('format');
   });
 });
 
@@ -618,6 +622,10 @@ describe('a reply by the link of the message', () => {
     const before = gw.tg.callsOf('contacts.ResolveUsername').length;
     expect((await prepare('Once.', { reply_to: 'https://t.me/fixture_group/92' }, '@fixture_group')).isError).toBe(false);
     expect(gw.tg.callsOf('contacts.ResolveUsername').length - before).toBe(1);
+    // A bare word may be the title of a chat of the account: it is looked up as any "chat" is, not taken as the handle of the link.
+    const bare = gw.tg.callsOf('contacts.ResolveUsername').length;
+    await prepare('Bare.', { reply_to: 'https://t.me/fixture_group/92' }, 'fixture_group');
+    expect(gw.tg.callsOf('contacts.ResolveUsername').length - bare).toBeGreaterThan(1);
   });
 
   it('answers a message of another chat named by the link, with words of it quoted', async () => {

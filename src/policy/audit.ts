@@ -17,15 +17,20 @@ export interface AuditCall {
   error?: unknown;
 }
 
+const NESTED = '{…}';
+
 /** Truncate long argument values; audit does not need complete message text. */
 function compactArgs(args: Record<string, unknown>): Record<string, unknown> {
   if (typeof args.op === 'string') return { op: args.op };
+  // A request prepared without op, as tg_send takes one, is journaled as the op it defaults to, without its content and settings.
+  if (args.content !== undefined || args.request_json !== undefined) return { op: 'prepare' };
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(redactFields(args))) {
     if (value === undefined) continue;
     if (typeof value === 'string') out[key] = value.length > 200 ? value.slice(0, 200) + '…' : value;
-    else if (Array.isArray(value)) out[key] = value.slice(0, 20).map(v => (typeof v === 'string' && v.length > 60 ? v.slice(0, 60) + '…' : v));
-    else out[key] = value;
+    else if (Array.isArray(value)) {
+      out[key] = value.slice(0, 20).map(v => (typeof v === 'string' && v.length > 60 ? v.slice(0, 60) + '…' : v !== null && typeof v === 'object' ? NESTED : v));
+    } else out[key] = value !== null && typeof value === 'object' ? NESTED : value;
   }
   return out;
 }

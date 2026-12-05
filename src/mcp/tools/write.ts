@@ -150,8 +150,8 @@ const tgReply = defineTool({
   },
 });
 
-/** Kinds of message that take no "format": "text" beside them is no plain content of a text. */
-const NO_FORMAT = ['forward', 'poll', 'contact', 'location', 'dice', 'checklist', 'rich'];
+/** Kinds and keys that take no "format": "text" beside them is no plain content of a text, and a message in parts formats each part. */
+const NO_FORMAT = ['forward', 'poll', 'contact', 'location', 'dice', 'checklist', 'rich', 'parts'];
 /** Arguments of tg_send that are no settings of a request. */
 const SEND_ARGUMENTS = new Set(['chat', 'text', 'op', 'content', 'request_json', 'reply_to', 'link_preview', 'account', 'response_format']);
 /** The settings of a request, taken as arguments of their own too and read as keys of request_json. Not advertised. */
@@ -342,13 +342,15 @@ const tgEditPost = defineTool({
     if (args.link_preview === undefined) {
       const state = await write.readPostEditState(ctx.principal.userId, target);
       const before = state.post.message ?? '';
-      if (before === text) throw new GatewayError('INVALID_ARGUMENT', 'The text is the text of the post as it is: nothing changes. op=capabilities lists the edits of its formatting.');
-      // A formatted post keeps its formatting where the new text leaves its words: the edit is the one place that changed.
-      const kept = formattedTextEdit(state, text);
+      // Telegram drops whitespace at the edges of a message: a text that differs only there is the text of the post.
+      const wanted = text.trim();
+      if (before === wanted) throw new GatewayError('INVALID_ARGUMENT', 'The text is the text of the post as it is: nothing changes. op=capabilities lists the edits of its formatting.');
+      // A formatted post keeps its formatting where the new text leaves its words.
+      const kept = formattedTextEdit(state, wanted);
       if (kept !== null) {
         try {
           return await contentEdit(ctx, { link: args.link, chat: args.chat, id: args.id, account: args.account, response_format: args.response_format }, kept.args,
-            plan => editLeaves(plan, text, kept.spans));
+            plan => editLeaves(plan, wanted, kept.spans));
         } catch (err) {
           if (!isGatewayError(err, 'INVALID_ARGUMENT')) throw err;
         }

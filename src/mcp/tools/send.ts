@@ -238,12 +238,17 @@ function messageOf(ref: string): (ParsedRef & { messageId: number }) | null {
   return parsed.messageId === undefined ? null : parsed as ParsedRef & { messageId: number };
 }
 
-/** Whether "chat" names the chat of a link as the link does: the same handle or the same ID. */
+/**
+ * Whether "chat" names the chat of a link as the link does: the same handle, written as one, or the same ID. A bare word may also be
+ * the title of a chat of the account, so it is looked up as any "chat" is.
+ */
 function sameChat(chat: string, link: ParsedRef): boolean {
   let named: ParsedRef;
   try { named = parseRef(chat); } catch { return false; }
   if (named.messageId !== undefined) return false;
-  if (named.chat.type === 'username' && link.chat.type === 'username') return named.chat.username.toLowerCase() === link.chat.username.toLowerCase();
+  if (named.chat.type === 'username' && link.chat.type === 'username') {
+    return /^(@|https?:\/\/|t\.me\/|tg:)/i.test(chat.trim()) && named.chat.username.toLowerCase() === link.chat.username.toLowerCase();
+  }
   return named.chat.type === 'peer' && link.chat.type === 'peer' && named.chat.peerKey === link.chat.peerKey;
 }
 

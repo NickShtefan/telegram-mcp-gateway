@@ -28,6 +28,11 @@ export type Style = typeof styles[number];
 const decorative = new Set<string>(styles.slice(0, 5));
 const automatic = new Set(['url', 'mention', 'hashtag', 'bot_command', 'email', 'phone', 'cashtag', 'bank_card']);
 export function isAutomatic(type: string): boolean { return automatic.has(type); }
+/** An entity Telegram adds on its own to a link, mention, hashtag or similar token of a text. */
+export function isAutomaticEntity(entity: Api.TypeMessageEntity): boolean {
+  const type = simpleTypes.get(entity.className);
+  return type !== undefined && automatic.has(type);
+}
 export function isStyle(type: string): boolean { return (styles as readonly string[]).includes(type); }
 
 /** Compare the covered UTF-16 intervals of splittable styles; every other constructor stays exact. */

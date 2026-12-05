@@ -224,7 +224,7 @@ export async function specialEdit(ctx: ToolContext, address: Address,
 export async function postApprovalResult(ctx: ToolContext, before: ApprovalRecord, args: { action?: string; text?: string }) {
   const { approvals, write, store } = ctx.services.writeGate;
   const { id, userId } = before;
-  if (args.text !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Prepare a new edit and show its preview to the owner.');
+  if (args.text !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Other words need a preview of their own: call tg_edit_post again with them and show its preview to the owner.');
   if (args.action === 'status' || before.state !== 'pending') {
     const chat = ctx.services.runtime.storage.entities.get(before.accountId!, String(before.payload.chatKey));
     if (!chat) throw new GatewayError('CHAT_NOT_FOUND', 'The approved channel is no longer available.');

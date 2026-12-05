@@ -182,4 +182,13 @@ describe('Audit', () => {
     expect(flood).toMatchObject({ errorCode: 'FLOOD_WAIT', floodWaitSeconds: 30 });
     expect(internal).toMatchObject({ errorCode: 'INTERNAL', userId: null });
   });
+
+  it('journals a request prepared without op as that op, and no settings nested in the arguments', () => {
+    const audit = new Audit(storage, () => 10);
+    audit.record({ userId: 'user_a', accountId: 'agent', tool: 'tg_send', args: { chat: '@news', content: 'private words', silent: true }, startedAt: 1 });
+    audit.record({ userId: 'user_a', accountId: 'agent', tool: 'tg_send', args: { chat: '@news', text: 'hi', poll: { answers: ['private', 'b'] }, parts: [{ text: 'private' }, 'a'] }, startedAt: 2 });
+    const [nested, prepared] = storage.audit.recent();
+    expect(prepared!.args).toEqual({ op: 'prepare' });
+    expect(nested!.args).toEqual({ chat: '@news', text: 'hi', poll: '{…}', parts: ['{…}', 'a'] });
+  });
 });

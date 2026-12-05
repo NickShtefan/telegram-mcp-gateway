@@ -29,7 +29,7 @@ import { changedEntities, differences, entityFingerprints, isCaption, matchesPos
 import { assertContentLength, type ContentPlan } from './contentEdit.js';
 import { CARD_EDIT, type CardPlan } from './cardEdit.js';
 import { cardMedia, checkSize, readCard, sameCardUrl, stableAutomaticInput } from './webPreview.js';
-import { checkEntityRules, coverageEntities, describeEntity, entityOf, type Span } from './postEntities.js';
+import { checkEntityRules, coverageEntities, describeEntity, entityOf, isAutomaticEntity, type Span } from './postEntities.js';
 import type { SpecialLimits } from './sendSpecial.js';
 
 type ApprovedPostPlan = LinkPlan | ContentPlan | CardPlan;
@@ -47,7 +47,11 @@ function requireBoundPlan(plan: ApprovedPostPlan, readingOutcome = false) {
 
 function observedFields(state: PostEditState, plan: ApprovedPostPlan) {
   if (!('op' in plan) || plan.version === 3) return state.fields;
-  return { ...state.fields, entities: entityFingerprints(coverageEntities(state.post.entities ?? [])) };
+  // Telegram links URLs, mentions and similar tokens of a new text on its own, as it does for a sent message: one the plan does not
+  // hold is Telegram's, not a difference.
+  const held = new Set(plan.expected.entities);
+  const entities = coverageEntities(state.post.entities ?? []).filter(e => !isAutomaticEntity(e) || held.has(entityFingerprints([e])[0]!));
+  return { ...state.fields, entities: entityFingerprints(entities) };
 }
 
 interface ContentLimits {

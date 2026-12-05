@@ -887,7 +887,7 @@ const DELAY_UNITS: Record<string, string> = { m: 'm', min: 'm', mins: 'm', minut
  * stays lowercase: "1M" may mean a month.
  */
 function delayOf(text: string): string | null {
-  const found = /^(\d{1,6})\s*([a-z]+)$/i.exec(text.trim());
+  const found = /^(\d+)\s*([a-z]+)$/i.exec(text.trim());
   if (!found) return null;
   const unit = found[2]!.length === 1 ? DELAY_UNITS[found[2]!] : DELAY_UNITS[found[2]!.toLowerCase()];
   return unit ? `${found[1]}${unit}` : null;
@@ -897,6 +897,7 @@ const DELAY_SECONDS: Record<string, number> = { m: 60, min: 60, h: 3600, d: 86_4
 /** Seconds of a delay such as "2h". `what` names the key in a refusal. */
 export function delaySeconds(value: string, what = 'schedule.in'): number {
   const delay = DELAY.exec(value.trim());
+  if (!delay && /^\d{7,}\s*(m|min|h|d|w)$/.test(value.trim())) invalid(`${what} "${value.trim().slice(0, 20)}" is longer than a delay may be: at most 6 digits, such as "48h" or "2w".`);
   if (!delay) invalid(`${what} is a delay in lowercase units: "30m", "2h", "3d" or "1w".`);
   return Number(delay[1]) * DELAY_SECONDS[delay[2]!]!;
 }

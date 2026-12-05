@@ -144,90 +144,312 @@ function formatRange(value: string, spans: Span[], r: Range, style: Style, add: 
   });
 }
 
-/** The smallest change from one text to another, grown to grapheme boundaries of the old one: [start, end) of it and what replaces it. */
-function smallestChange(before: string, after: string): { start: number; end: number; inserted: string } {
-  const shorter = Math.min(before.length, after.length);
-  let start = 0;
-  while (start < shorter && before[start] === after[start]) start++;
-  let tail = 0;
-  while (tail < shorter - start && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail++;
-  let end = before.length - tail;
-  // Text outside the change is the same in both, so the change only grows into it.
-  const points = boundaries(before);
-  while (start > 0 && !points.has(start)) start--;
-  while (end < before.length && !points.has(end)) end++;
-  return { start, end, inserted: after.slice(start, after.length - (before.length - end)) };
+const graphemeSplitter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+/** Characters of a word: letters, digits, the underscore and the marks that combine with them. */
+const wordChar = /[\p{L}\p{N}_\p{M}]/u;
+const KEEPS_INDENT = new Set(['code', 'pre', 'blockquote', 'custom_emoji']);
+/** Pairs compared at most: of tokens between the equal start and end of two texts, of tokens in one changed run, of letters of a word. */
+const TOKEN_CELLS = 4_000_000;
+const RUN_CELLS = 40_000;
+const WORD_CELLS = 10_000;
+
+interface Token { start: number; end: number; text: string; kind: 'word' | 'space' | 'other' }
+/** A part [start, end) of the old text and the text that takes its place in the new one. */
+interface Hunk { start: number; end: number; inserted: string }
+
+/** A text as words, runs of whitespace and single other characters, each of whole graphemes. */
+function tokens(value: string): Token[] {
+  const out: Token[] = [];
+  for (const { segment, index } of graphemeSplitter.segment(value)) {
+    const kind = wordChar.test(String.fromCodePoint(segment.codePointAt(0)!)) ? 'word' : /^\s/u.test(segment) ? 'space' : 'other';
+    const last = out[out.length - 1];
+    if (last && last.kind === kind && kind !== 'other') {
+      last.end += segment.length;
+      last.text += segment;
+    } else out.push({ start: index, end: index + segment.length, text: segment, kind });
+  }
+  return out;
 }
 
-const wordLike = /[\p{L}\p{N}_]/u;
+type Step = { a?: number; b?: number };
+/**
+ * The order-keeping pairing of two lists with the highest total score: a pair where both a and b are given, a part of the old list
+ * taken away where only a is, and a part of the new one added where only b is. Null when the lists are too long to compare.
+ */
+function pairUp(n: number, m: number, score: (i: number, j: number) => number, cells: number): Step[] | null {
+  if (n * m > cells) return null;
+  const w = m + 1;
+  const best = new Float64Array((n + 1) * w);
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      const s = score(i, j);
+      best[i * w + j] = Math.max(best[(i + 1) * w + j]!, best[i * w + j + 1]!, s > 0 ? s + best[(i + 1) * w + j + 1]! : 0);
+    }
+  }
+  const steps: Step[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m) {
+      const s = score(i, j);
+      if (s > 0 && s + best[(i + 1) * w + j + 1]! === best[i * w + j]) {
+        steps.push({ a: i++, b: j++ });
+        continue;
+      }
+    }
+    if (i < n && best[(i + 1) * w + j] === best[i * w + j]) steps.push({ a: i++ });
+    else steps.push({ b: j++ });
+  }
+  return steps;
+}
+
+/** The hunks along the steps, from position `from` of the old text: each pair through `paired`, and each run between pairs as one. */
+function runs(steps: Step[], from: number, a: { end: number }[], b: { text: string }[], paired: (i: number, j: number) => Hunk[]): Hunk[] {
+  const out: Hunk[] = [];
+  let at = from;
+  let run: Hunk | null = null;
+  for (const step of steps) {
+    if (step.a !== undefined && step.b !== undefined) {
+      if (run) out.push(run);
+      run = null;
+      out.push(...paired(step.a, step.b));
+      at = a[step.a]!.end;
+    } else if (step.a !== undefined) {
+      run ??= { start: at, end: at, inserted: '' };
+      run.end = at = a[step.a]!.end;
+    } else {
+      run ??= { start: at, end: at, inserted: '' };
+      run.inserted += b[step.b!]!.text;
+    }
+  }
+  if (run) out.push(run);
+  return out;
+}
+
+const clusters = (value: string) => [...graphemeSplitter.segment(value)].map(s => s.segment);
+
+/** How many letters two words share in order, when they share at least half of the longer one: a typo fixed, not another word. */
+function likeness(left: string[], right: string[]): { steps: Step[]; shared: number } | null {
+  const steps = pairUp(left.length, right.length, (i, j) => (left[i] === right[j] ? 1 : 0), WORD_CELLS);
+  const shared = steps?.filter(s => s.a !== undefined && s.b !== undefined).length ?? 0;
+  return steps && shared * 2 >= Math.max(left.length, right.length) ? { steps, shared } : null;
+}
+
+/** The letters that changed in a word that became a like one; a word unlike the old one replaces it whole. */
+function letters(x: Token, y: Token): Hunk[] {
+  const left = clusters(x.text);
+  const like = likeness(left, clusters(y.text));
+  if (!like) return [{ start: x.start, end: x.end, inserted: y.text }];
+  let at = x.start;
+  return runs(like.steps, x.start, left.map(g => ({ end: (at += g.length) })), clusters(y.text).map(text => ({ text })), () => []);
+}
 
 /**
- * The formatting of the new text when each span keeps what it covered: a span before or after the change stays on its words, one
- * that holds the change grows or shrinks with it, and words added right at its edge join it only when they continue a word of it
- * ("site" becoming "sites", not "site. P.S."), and one inside the words that change goes with them. Null when a span covers part of
- * the change and part of what stays, or holds a change that only a replacement of the whole span can make, such as a mention.
+ * A changed run of tokens: a word of it is paired with the new word most like it, or else with the first one in its place, and the
+ * letters that changed inside a like word are a hunk of their own.
  */
-export function keptSpans(before: string, after: string, spans: Span[]): Span[] | null {
-  const { start, end, inserted } = smallestChange(before, after);
-  const delta = inserted.length - (end - start);
-  const joins = (left: string | undefined, right: string | undefined) => left !== undefined && right !== undefined && wordLike.test(left) && wordLike.test(right);
-  const resizable = (s: Span) => isStyle(s.type) || s.type === 'text_url';
-  const kept: Span[] = [];
-  for (const s of spans) {
-    const last = s.offset + s.length;
-    const grows = (s.offset < start && last > end) || (start !== end && s.offset <= start && last >= end)
-      || (start === end && inserted !== '' && ((last === start && joins(before[last - 1], inserted[0])) || (s.offset === end && joins(inserted[inserted.length - 1], before[end]))));
-    if (grows) {
-      if (!resizable(s)) return null;
-      // A span whose words are all taken away goes with them.
-      if (s.length + delta > 0) kept.push({ ...s, offset: Math.min(s.offset, start), length: s.length + delta });
-    } else if (last <= start) kept.push(s);
-    else if (s.offset >= end) kept.push({ ...s, offset: s.offset + delta });
-    // So does a span inside the words that change: the words it covered are gone.
-    else if (s.offset >= start && last <= end) continue;
+function changedRun(ta: Token[], tb: Token[], from: number): Hunk[] {
+  const known = new Map<number, number>();
+  const score = (i: number, j: number) => {
+    const x = ta[i]!;
+    const y = tb[j]!;
+    if (x.kind !== y.kind) return 0;
+    if (x.kind !== 'word') return 1;
+    const key = i * tb.length + j;
+    if (!known.has(key)) known.set(key, 1 + (likeness(clusters(x.text), clusters(y.text))?.shared ?? 0));
+    return known.get(key)!;
+  };
+  const steps = pairUp(ta.length, tb.length, score, RUN_CELLS);
+  if (!steps) return [{ start: from, end: ta.length ? ta[ta.length - 1]!.end : from, inserted: tb.map(t => t.text).join('') }];
+  return runs(steps, from, ta, tb, (i, j) => (ta[i]!.kind === 'word' ? letters(ta[i]!, tb[j]!) : [{ start: ta[i]!.start, end: ta[i]!.end, inserted: tb[j]!.text }]));
+}
+
+/**
+ * How one text becomes another, as the hunks of the old text that change: whole words where words changed, letters inside a word
+ * that became another. Words only added or only taken away may stand at several places that give the same text: each is an option.
+ */
+function changeOptions(before: string, after: string): Hunk[][] {
+  if (before === after) return [[]];
+  const a = tokens(before);
+  const b = tokens(after);
+  let head = 0;
+  while (head < a.length && head < b.length && a[head]!.text === b[head]!.text) head++;
+  let tail = 0;
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail]!.text === b[b.length - 1 - tail]!.text) tail++;
+  const ta = a.slice(head, a.length - tail);
+  const tb = b.slice(head, b.length - tail);
+  const position = (i: number) => (i < a.length ? a[i]!.start : before.length);
+  if (!ta.length || !tb.length) {
+    const count = ta.length || tb.length;
+    const options: Hunk[][] = [];
+    for (let p = head; ; p--) {
+      options.push([ta.length
+        ? { start: a[p]!.start, end: a[p + count - 1]!.end, inserted: '' }
+        : { start: position(p), end: position(p), inserted: b.slice(p, p + count).map(t => t.text).join('') }]);
+      if (p === 0 || a[p - 1]!.text !== (ta.length ? a : b)[p + count - 1]!.text) break;
+    }
+    return options;
+  }
+  const exact = pairUp(ta.length, tb.length, (i, j) => (ta[i]!.text === tb[j]!.text ? 1 : 0), TOKEN_CELLS);
+  if (!exact) return [changedRun(ta, tb, position(head))];
+  const out: Hunk[] = [];
+  let ga: Token[] = [];
+  let gb: Token[] = [];
+  let from = position(head);
+  const flush = () => {
+    if (ga.length || gb.length) out.push(...changedRun(ga, gb, from));
+    ga = [];
+    gb = [];
+  };
+  for (const step of exact) {
+    if (step.a !== undefined && step.b !== undefined) {
+      flush();
+      from = ta[step.a]!.end;
+    } else if (step.a !== undefined) ga.push(ta[step.a]!);
+    else gb.push(tb[step.b!]!);
+  }
+  flush();
+  return [out];
+}
+
+const codePointAt = (text: string, i: number) => String.fromCodePoint(text.codePointAt(i)!);
+const codePointBefore = (text: string, i: number) => {
+  const low = text.charCodeAt(i - 1);
+  return low >= 0xdc00 && low <= 0xdfff && i >= 2 ? text.slice(i - 2, i) : text[i - 1]!;
+};
+
+/**
+ * Where a span of the old text stands in the new one: on its own words, with what changed inside it, and with the letters added
+ * right at its edge that continue a word of it ("site" becoming "sites", not "site. P.S."). No span when its words are gone, taken
+ * away or replaced by other words, null
+ * when a change covers part of it and part of the text outside, or changes a span that only a replacement of the whole can change.
+ */
+function carry(before: string, hunks: Hunk[], s: Span): { span?: Span; changed: boolean } | null {
+  const first = s.offset;
+  const last = s.offset + s.length;
+  let shiftStart = 0;
+  let shiftEnd = 0;
+  let kept = s.length;
+  let added = 0;
+  let left: Hunk | undefined;
+  let right: Hunk | undefined;
+  for (const h of hunks) {
+    const delta = h.inserted.length - (h.end - h.start);
+    if (h.end <= first) {
+      shiftStart += delta;
+      shiftEnd += delta;
+      if (h.end === first) left = h;
+    } else if (h.start >= last) {
+      if (h.start === last) right ??= h;
+    } else if (first <= h.start && h.end <= last) {
+      shiftEnd += delta;
+      kept -= h.end - h.start;
+      added += h.inserted.length;
+    } else if (h.start <= first && last <= h.end) return { changed: true };
     else return null;
   }
-  return kept;
+  const joinLeft = left && wordChar.test(codePointAt(before, first)) ? /[\p{L}\p{N}_\p{M}]*$/u.exec(left.inserted)![0].length : 0;
+  const joinRight = right ? (wordChar.test(codePointBefore(before, last)) ? /^[\p{L}\p{N}_\p{M}]*/u : /^\p{M}*/u).exec(right.inserted)![0].length : 0;
+  // A span none of whose own characters are left, taken away or replaced by other words, goes with them.
+  if (kept === 0) return { changed: true };
+  const changed = kept !== s.length || added > 0 || joinLeft > 0 || joinRight > 0;
+  if (changed && !isStyle(s.type) && s.type !== 'text_url') return null;
+  const start = first + shiftStart - joinLeft;
+  return { span: { ...s, offset: start, length: last + shiftEnd + joinRight - start }, changed };
+}
+
+/** The change chosen from its options, the one that keeps the most spans as they are, and the spans of the new text it gives. */
+function fit(before: string, after: string, spans: Span[]): { hunks: Hunk[]; spans: Span[] | null } {
+  const points = boundaries(after);
+  let best: { hunks: Hunk[]; spans: Span[] | null; changed: number } | undefined;
+  for (const hunks of changeOptions(before, after)) {
+    let result: Span[] | null = [];
+    let changed = 0;
+    for (const s of spans) {
+      const carried = carry(before, hunks, s);
+      if (carried === null) {
+        result = null;
+        break;
+      }
+      if (carried.changed) changed++;
+      if (!carried.span) continue;
+      // Telegram drops whitespace at the edges of a styled range.
+      let start = carried.span.offset;
+      let end = start + carried.span.length;
+      if (!KEEPS_INDENT.has(s.type)) {
+        while (start < end && /\s/u.test(after[start]!)) start++;
+        while (end > start && /\s/u.test(after[end - 1]!)) end--;
+      }
+      if (start === end) continue;
+      if (!points.has(start) || !points.has(end)) {
+        result = null;
+        break;
+      }
+      result.push({ ...carried.span, offset: start, length: end - start });
+    }
+    const score = result === null ? Infinity : changed;
+    if (!best || score < best.changed) best = { hunks, spans: result, changed: score };
+  }
+  return { hunks: best!.hunks, spans: best!.spans };
 }
 
 /**
- * Edits that turn a whole old text into a new one, as op=replace_range of one place or, where no place can, op=replace_content with
- * the formatting kept: the most readable first. A place is the words that changed, the letters that changed, or for words added
- * alone, the character next to them; each with the one of its equal places it is.
+ * The formatting of the new text when each span keeps its words: a span stays on them, grows or shrinks with what changes inside it,
+ * takes the letters added at its edge that continue a word of it, and goes with its words when they are taken away or replaced by
+ * other words. Words added
+ * next to a span stay outside it. Null when a change covers part of a span and part of the text outside it, or changes a span that
+ * only a replacement of the whole span can change, such as a mention.
  */
-export function wholeTextEdits(before: string, after: string, spans: Span[]): ContentArgs[] {
-  if (before === after || before === '') return [];
-  const { start, end } = smallestChange(before, after);
+export function keptSpans(before: string, after: string, spans: Span[]): Span[] | null {
+  return fit(before, after, spans).spans;
+}
+
+/** The edits of one place, and the whole text with its kept formatting, that turn the old text into the new one: the most readable first. */
+function edits(before: string, after: string, fitted: { hunks: Hunk[]; spans: Span[] | null }): ContentArgs[] {
+  if (before === after || before === '' || !fitted.hunks.length) return [];
   const points = boundaries(before);
-  const tail = before.length - end;
+  const later = boundaries(after);
+  const shift = after.length - before.length;
+  let start = Math.min(...fitted.hunks.map(h => h.start));
+  let end = Math.max(...fitted.hunks.map(h => h.end));
+  while (start > 0 && !(points.has(start) && later.has(start))) start--;
+  while (end < before.length && !(points.has(end) && later.has(end + shift))) end++;
   const place = (from: number, to: number): ContentArgs | null => {
     if (from >= to || !points.has(from) || !points.has(to)) return null;
     const find = before.slice(from, to);
     let occurrence = 0;
     for (let at = before.indexOf(find); at >= 0 && at <= from; at = before.indexOf(find, at + 1)) {
       if (points.has(at) && points.has(at + find.length)) occurrence++;
-      if (at === from) return { op: 'replace_range', find, replacement: after.slice(from, after.length - (before.length - to)), occurrence };
+      if (at === from) return { op: 'replace_range', find, replacement: after.slice(from, to + shift), occurrence };
     }
     return null;
   };
   const grow = (test: (c: string) => boolean) => {
-    let from = start; let to = end;
+    let from = start;
+    let to = end;
     while (from > 0 && test(before[from - 1]!)) from--;
     while (to < before.length && test(before[to]!)) to++;
     return place(from, to);
   };
-  const previous = [...points.keys()].filter(at => at < start).reduce((a, b) => Math.max(a, b), -1);
-  const kept = keptSpans(before, after, spans);
-  const edits = [
+  const previous = [...points.keys()].filter(at => at < start).reduce((x, y) => Math.max(x, y), -1);
+  const list = [
     grow(c => !/\s/u.test(c)),
-    grow(c => wordLike.test(c)),
+    grow(c => wordChar.test(c)),
     place(start, end),
     ...(start === end && previous >= 0 ? [place(previous, start)] : []),
-    ...(start === end && tail > 0 ? [place(end, points.get(end)!)] : []),
-    ...(kept ? [{ op: 'replace_content' as const, replacement: after, entities_json: JSON.stringify(kept) }] : []),
+    ...(start === end && end < before.length ? [place(end, points.get(end)!)] : []),
+    ...(fitted.spans ? [{ op: 'replace_content' as const, replacement: after, entities_json: JSON.stringify(fitted.spans) }] : []),
   ].filter((edit): edit is ContentArgs => edit !== null);
   // The same place may come from several of the ways above.
-  return edits.filter((edit, index) => edits.findIndex(other => JSON.stringify(other) === JSON.stringify(edit)) === index);
+  return list.filter((edit, index) => list.findIndex(other => JSON.stringify(other) === JSON.stringify(edit)) === index);
+}
+
+/**
+ * Edits that turn a whole old text into a new one, as op=replace_range of one place or, where no place can, op=replace_content with
+ * the formatting kept: the words that changed first, then the letters, then the character next to words only added.
+ */
+export function wholeTextEdits(before: string, after: string, spans: Span[]): ContentArgs[] {
+  return edits(before, after, fit(before, after, spans));
 }
 
 /** Whether a prepared edit leaves exactly the new text with the spans expected of it. */
@@ -237,21 +459,25 @@ export function editLeaves(plan: { value: string; spans: Span[] }, after: string
 }
 
 /**
- * The edit of a whole new text that keeps the formatting of a post: the first of wholeTextEdits that Telegram's rules for this post
- * take and that leaves the new text with each span on its words. Null when the post has no formatting to keep, none is left on the
- * words of the new text, or no edit keeps it.
+ * The edit of a whole new text that keeps the formatting of a post: the first of its edits that Telegram's rules for this post take
+ * and that leaves the new text with each span on its words. Null when the post has no formatting the gateway can keep, the new text
+ * is one Telegram changes on its own (whitespace at its edges, carriage returns), no formatted words are left, or no edit keeps them.
  */
 export function formattedTextEdit(state: PostEditState, after: string): { args: ContentArgs; spans: Span[] } | null {
+  if (state.contentUnsupported || !state.post.entities?.length || after !== after.trim() || after.includes('\r')) return null;
   const before = state.post.message ?? '';
-  const original = (state.post.entities ?? []).map(describeEntity);
-  if (!original.length || state.contentUnsupported) return null;
-  const spans = keptSpans(before, after, original);
-  // A text whose formatted words are all gone has no formatting left to keep: it is the older plain edit.
-  if (!spans?.length) return null;
-  for (const args of wholeTextEdits(before, after, original)) {
+  let original: Span[];
+  try {
+    original = state.post.entities.map(describeEntity);
+  } catch {
+    return null;
+  }
+  const fitted = fit(before, after, original);
+  if (!fitted.spans?.length) return null;
+  for (const args of edits(before, after, fitted)) {
     try {
       const prepared = prepareContent(state, args, Number.MAX_SAFE_INTEGER);
-      if (prepared.status === 'preview' && editLeaves(prepared.plan, after, spans)) return { args, spans };
+      if (prepared.status === 'preview' && editLeaves(prepared.plan, after, fitted.spans)) return { args, spans: fitted.spans };
     } catch (err) {
       if (!(err instanceof GatewayError && err.code === 'INVALID_ARGUMENT')) throw err;
     }
