@@ -106,14 +106,25 @@ describe('normalizeMessages', () => {
     expect(forward({ fromId: { className: 'PeerUser', userId: 42n } })).toEqual({ name: 'Ivan Petrov', peerKey: '42', username: 'seller', postId: null, link: null });
     expect(forward({ fromId: { className: 'PeerChannel', channelId: 500n } })!.link).toBeNull();
     expect(forward({ fromName: 'Hidden Sender' })).toEqual({ name: 'Hidden Sender', peerKey: null, username: null, postId: null, link: null });
+    // The signature of a post names its author, not the chat: a chat missing from the response is named by its ID alone.
+    expect(forward({ fromId: { className: 'PeerChannel', channelId: 555n }, channelPost: 9, postAuthor: 'John Smith' })).toEqual({
+      name: null, peerKey: '-1000000000555', username: null, postId: 9, link: 'https://t.me/c/555/9',
+    });
   });
 
   it('keeps the words a reply quotes, of a text or of a rich message', () => {
     const reply = (replyTo: Record<string, unknown>) => normalizeMessage({ className: 'Message', id: 2, peerId: { className: 'PeerChannel', channelId: 600n }, date: 1, message: 'ok',
       replyTo: { className: 'MessageReplyHeader', replyToMsgId: 1, ...replyTo } }, indexEntities(response))!;
-    expect(reply({ quote: true, quoteText: 'the price is final' }).quote).toBe('the price is final');
-    expect(reply({ quote: true, quoteRich: [{ className: 'TextBold', text: { className: 'TextPlain', text: 'first' } }, { className: 'TextPlain', text: 'second' }] }).quote).toBe('first\nsecond');
-    expect('quote' in reply({})).toBe(false);
+    expect(reply({ quote: true, quoteText: 'the price is final' }).quote).toEqual({ text: 'the price is final', manual: true });
+    expect(reply({ quote: true, quoteRich: [{ className: 'TextBold', text: { className: 'TextPlain', text: 'first' } }, { className: 'TextPlain', text: 'second' }] }).quote)
+      .toEqual({ text: 'first\nsecond', manual: true });
+    // Words Telegram attached by itself, as to a reply to a message of another chat, are no quote the author chose.
+    expect(reply({ quote: false, quoteText: 'Big news today', quoteRich: null }).quote).toEqual({ text: 'Big news today', manual: false });
+    expect('quote' in reply({ quoteText: null, quoteRich: null })).toBe(false);
+    // A reply about an answer of a poll or an item of a checklist.
+    expect(reply({ pollOption: Buffer.from([1]) }).replyToPart).toBe('an answer of its poll');
+    expect(reply({ todoItemId: 3 }).replyToPart).toBe('the item with ID 3 of its checklist');
+    expect('replyToPart' in reply({ pollOption: null, todoItemId: null })).toBe(false);
   });
 
   it('handles anonymous administrators and service messages', () => {
@@ -252,21 +263,31 @@ describe('normalizeMedia', () => {
       question: 'Which day?',
       answers: [{ text: 'Mon', voters: 5, chosen: false, correct: false }, { text: 'Tue', voters: 7, chosen: true, correct: true }, { text: 'Wed', voters: 0, chosen: false, correct: false }],
       quiz: true, multiple: false, publicVoters: false, closed: true, closeDate: null, openAnswers: false, hiddenUntilClose: false, revoteDisabled: false,
-      voters: 12, results: true, solution: 'Tuesday it is', files: [],
+      voters: 12, results: true, ownVoteKnown: true, solution: 'Tuesday it is', attachments: [],
     } });
   });
 
-  it('knows no votes per answer before Telegram returns them, and names where files are attached', () => {
+  it('knows no votes per answer before Telegram returns them, and names what is attached', () => {
     const read = normalizeMedia({ ...poll({ multipleChoice: true, publicVoters: true, openAnswers: true, revotingDisabled: true, hideResultsUntilClose: true, closeDate: 1_790_086_400,
-      answers: [{ text: { text: 'Mon' }, option: Buffer.from([0]) }, { text: { text: 'Tue' }, option: Buffer.from([1]), media: { className: 'MessageMediaPhoto' } }] },
-    { totalVoters: 3, solutionMedia: { className: 'MessageMediaPhoto' } }), attachedMedia: { className: 'MessageMediaPhoto' } })!.poll!;
+      answers: [{ text: { text: 'Mon' }, option: Buffer.from([0]) }, { text: { text: 'Tue' }, option: Buffer.from([1]), media: { className: 'MessageMediaGeo' } }] },
+    { totalVoters: 3, solutionMedia: { className: 'MessageMediaDocument' } }), attachedMedia: { className: 'MessageMediaPhoto' } })!.poll!;
     expect(read.answers).toEqual([{ text: 'Mon', voters: null, chosen: false, correct: false }, { text: 'Tue', voters: null, chosen: false, correct: false }]);
     expect(read).toMatchObject({ multiple: true, publicVoters: true, openAnswers: true, revoteDisabled: true, hiddenUntilClose: true, closeDate: 1_790_086_400, voters: 3, results: false, solution: null });
-    expect(read.files).toEqual(['the poll', 'its explanation', 'answer 2']);
+    expect(read.attachments).toEqual(['a photo on the poll', 'a file on its explanation', 'a location on answer 2']);
     // A closed poll closes no more.
     expect(normalizeMedia(poll({ closed: true, closeDate: 1_790_086_400 }))!.poll!.closeDate).toBeNull();
     // A poll Telegram sent without its parts reads as an empty one, not as an error.
     expect(normalizeMedia({ className: 'MessageMediaPoll' })).toMatchObject({ kind: 'poll', poll: { question: '', answers: [], voters: null, results: false } });
+  });
+
+  it('keeps an entry without a number apart from a count of zero, and says when the own vote is not known', () => {
+    // A poll that hides its results: Telegram names this account's choice and the number of voters, not the votes of each answer.
+    // Absent fields arrive as null from the wire.
+    const hidden = normalizeMedia(poll({ hideResultsUntilClose: true }, { totalVoters: 4, results: [{ option: Buffer.from([1]), voters: null, chosen: true }] }))!.poll!;
+    expect(hidden.results).toBe(false);
+    expect(hidden.answers.map(answer => [answer.voters, answer.chosen])).toEqual([[null, false], [null, true], [null, false]]);
+    const min = normalizeMedia(poll({}, { min: true, totalVoters: 2, results: [{ option: Buffer.from([0]), voters: 2 }] }))!.poll!;
+    expect(min).toMatchObject({ results: true, ownVoteKnown: false });
   });
 
   it('reads locations, venues and live locations, and a point Telegram did not send', () => {

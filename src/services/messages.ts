@@ -60,7 +60,10 @@ export interface MediaDto {
   dice?: DiceDto;
 }
 
-/** One answer of a poll. `voters`, `chosen` and `correct` are known only when Telegram returned the results. */
+/**
+ * One answer of a poll. `voters` is known only when Telegram returned the votes of each answer; `chosen` (this account voted for it)
+ * and `correct` (the key of a quiz) may be known without them.
+ */
 export interface PollAnswerDto { text: string; voters: number | null; chosen: boolean; correct: boolean }
 export interface PollDto {
   question: string;
@@ -80,10 +83,12 @@ export interface PollDto {
   voters: number | null;
   /** Whether Telegram returned the votes of each answer: after this account voted, or once the poll is closed. */
   results: boolean;
+  /** False when Telegram returned the results without saying which answers this account voted for. */
+  ownVoteKnown: boolean;
   /** The explanation of a quiz, once Telegram shows it. */
   solution: string | null;
-  /** Where files are attached that reads do not show: "the poll", "its explanation", "answer 2". */
-  files: string[];
+  /** What is attached that reads do not show, and where: "a photo on the poll", "a location on answer 2". */
+  attachments: string[];
 }
 
 export interface ContactDto { firstName: string; lastName: string; phone: string; vcard: string; /** Peer key of the Telegram user, when the contact is one. */ userKey: string | null }
@@ -168,8 +173,13 @@ export interface MessageDto {
   replyToId: number | null;
   /** The chat of the message replied to, when it is another chat than this one. */
   replyToChat?: AuthorDto | null;
-  /** The words of the message replied to that the reply quotes. */
-  quote?: string;
+  /**
+   * Words of the message replied to that come with the reply: a quote its author chose (`manual`), or words Telegram attached by
+   * itself, as it does for a reply to a message of another chat.
+   */
+  quote?: { text: string; manual: boolean };
+  /** The part of the message replied to that the reply is about: an answer of its poll or an item of its checklist. */
+  replyToPart?: string;
   /** Forum topic. */
   topicId: number | null;
   forwardedFrom: ForwardDto | null;
@@ -284,7 +294,7 @@ interface RawAttribute {
 
 interface RawText { text?: string }
 interface RawGeo { className?: string; lat?: number; long?: number; accuracyRadius?: number }
-interface RawPollAnswer { text?: RawText | null; option?: unknown; media?: unknown }
+interface RawPollAnswer { text?: RawText | null; option?: unknown; media?: { className?: string } | null }
 interface RawPoll {
   question?: RawText | null;
   answers?: RawPollAnswer[] | null;
@@ -298,17 +308,18 @@ interface RawPoll {
   closeDate?: number;
 }
 interface RawPollResults {
-  results?: Array<{ option?: unknown; voters?: number; chosen?: boolean; correct?: boolean }> | null;
+  min?: boolean;
+  results?: Array<{ option?: unknown; voters?: number | null; chosen?: boolean; correct?: boolean }> | null;
   totalVoters?: number;
   solution?: string;
-  solutionMedia?: unknown;
+  solutionMedia?: { className?: string } | null;
 }
 
 interface RawMedia {
   className?: string;
   poll?: RawPoll | null;
   results?: RawPollResults | null;
-  attachedMedia?: unknown;
+  attachedMedia?: { className?: string } | null;
   geo?: RawGeo | null;
   title?: string;
   address?: string;
@@ -349,14 +360,28 @@ function optionKey(option: unknown): string {
   return typeof option === 'string' ? `s:${option}` : '';
 }
 
+/** What a poll may have attached, in words. */
+function attachmentWord(media: { className?: string }): string {
+  switch (media.className) {
+    case 'MessageMediaPhoto': return 'a photo';
+    case 'MessageMediaDocument': return 'a file';
+    case 'MessageMediaGeo': case 'MessageMediaGeoLive': return 'a location';
+    case 'MessageMediaVenue': return 'a venue';
+    case 'MessageMediaWebPage': return 'a link';
+    default: return 'an attachment';
+  }
+}
+
 /** A poll with its results as far as Telegram returned them to this account. */
 function normalizePoll(m: RawMedia): PollDto {
   const poll = m.poll ?? {};
   const results = m.results ?? {};
-  const counted = Array.isArray(results.results) ? results.results : null;
-  const byOption = new Map((counted ?? []).map(result => [optionKey(result?.option), result] as const));
+  const entries = Array.isArray(results.results) ? results.results : [];
+  // An entry may carry no number: the votes of each answer are hidden, and only this account's choice or the key of a quiz is known.
+  const counted = entries.some(result => typeof result?.voters === 'number');
+  const byOption = new Map(entries.map(result => [optionKey(result?.option), result] as const));
   const answers = (poll.answers ?? []).map(answer => {
-    const result = counted ? byOption.get(optionKey(answer?.option)) : undefined;
+    const result = byOption.get(optionKey(answer?.option));
     return {
       text: answer?.text?.text ?? '',
       voters: counted ? (typeof result?.voters === 'number' ? result.voters : 0) : null,
@@ -364,8 +389,9 @@ function normalizePoll(m: RawMedia): PollDto {
       correct: result?.correct === true,
     };
   });
-  const files = [...(m.attachedMedia ? ['the poll'] : []), ...(results.solutionMedia ? ['its explanation'] : []),
-    ...(poll.answers ?? []).flatMap((answer, place) => (answer?.media ? [`answer ${place + 1}`] : []))];
+  const attachments = [...(m.attachedMedia ? [`${attachmentWord(m.attachedMedia)} on the poll`] : []),
+    ...(results.solutionMedia ? [`${attachmentWord(results.solutionMedia)} on its explanation`] : []),
+    ...(poll.answers ?? []).flatMap((answer, place) => (answer?.media ? [`${attachmentWord(answer.media)} on answer ${place + 1}`] : []))];
   return {
     question: poll.question?.text ?? '',
     answers,
@@ -378,9 +404,10 @@ function normalizePoll(m: RawMedia): PollDto {
     hiddenUntilClose: poll.hideResultsUntilClose === true,
     revoteDisabled: poll.revotingDisabled === true,
     voters: typeof results.totalVoters === 'number' ? results.totalVoters : null,
-    results: counted !== null,
+    results: counted,
+    ownVoteKnown: results.min !== true,
     solution: typeof results.solution === 'string' && results.solution !== '' ? results.solution : null,
-    files,
+    attachments,
   };
 }
 
@@ -497,7 +524,10 @@ interface RawMessage {
   replies?: { replies?: number; comments?: boolean } | null;
   reactions?: unknown;
   groupedId?: unknown;
-  replyTo?: { replyToMsgId?: number; replyToTopId?: number; forumTopic?: boolean; replyToPeerId?: unknown; quoteText?: string; quoteRich?: unknown[] } | null;
+  replyTo?: {
+    replyToMsgId?: number; replyToTopId?: number; forumTopic?: boolean; replyToPeerId?: unknown;
+    quote?: boolean; quoteText?: string | null; quoteRich?: unknown[] | null; pollOption?: unknown; todoItemId?: number | null;
+  } | null;
   fwdFrom?: { fromId?: unknown; fromName?: string; channelPost?: number; postAuthor?: string } | null;
   postAuthor?: string;
   post?: boolean;
@@ -540,15 +570,20 @@ export function normalizeMessage(raw: unknown, index: EntityIndex, chatKeyFallba
   const replyToChat = replyPeer?.peerKey && replyPeer.peerKey !== chatKey ? replyPeer : null;
 
   // A quote of a rich message is its pieces, one per block it spans.
-  const quote = m.replyTo?.quoteText || (Array.isArray(m.replyTo?.quoteRich)
+  const quoted = m.replyTo?.quoteText || (Array.isArray(m.replyTo?.quoteRich)
     ? m.replyTo.quoteRich.map(piece => plainText(canonicalText(readText(piece)))).filter(Boolean).join('\n') : '');
+  const quote = quoted ? { text: quoted, manual: m.replyTo?.quote === true } : null;
+  // The answer of a poll is named by bytes only its poll can turn into a place; the item of a checklist by its ID.
+  const replyToPart = m.replyTo?.pollOption ? 'an answer of its poll'
+    : typeof m.replyTo?.todoItemId === 'number' ? `the item with ID ${m.replyTo.todoItemId} of its checklist` : null;
 
   let forwardedFrom: ForwardDto | null = null;
   if (m.fwdFrom) {
     const from = m.fwdFrom.fromId ? authorFromPeer(m.fwdFrom.fromId, index) : null;
     const postId = m.fwdFrom.channelPost ?? null;
     forwardedFrom = {
-      name: from?.name ?? m.fwdFrom.fromName ?? m.fwdFrom.postAuthor ?? null,
+      // The signature of a post names its author, not the chat: it stands for a name only where Telegram names no chat.
+      name: from ? from.name : m.fwdFrom.fromName ?? m.fwdFrom.postAuthor ?? null,
       peerKey: from?.peerKey ?? null,
       username: from?.username ?? null,
       postId,
@@ -573,6 +608,7 @@ export function normalizeMessage(raw: unknown, index: EntityIndex, chatKeyFallba
     replyToId: m.replyTo?.replyToMsgId ?? null,
     ...(replyToChat ? { replyToChat } : {}),
     ...(quote ? { quote } : {}),
+    ...(replyToPart ? { replyToPart } : {}),
     topicId,
     forwardedFrom,
     hiddenLinks: extractHiddenLinks(text, m.entities),

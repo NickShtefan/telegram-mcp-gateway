@@ -468,11 +468,11 @@ describe('case 2: channel summary', () => {
     expect(brief.text).toMatch(/\n#36 [^\n]*\| \[poll, 3 voters\]\n> Which day\?\n/);
     expect(brief.text).toMatch(/\n#35 [^\n]*\| \[venue "Office", "1 Main Street", 52\.52,13\.405\]\n/);
     expect(brief.text).toMatch(/\n#34 [^\n]*\| \[contact "Ann Lee", phone "15550100"\]\n/);
-    expect(brief.text).toMatch(/\n#33 [^\n]*\| \[dice "🎲" showing 4\]\n/);
+    expect(brief.text).toMatch(/\n#33 [^\n]*\| \[dice "🎲" value 4\]\n/);
     expect(brief.text).toMatch(/\n#31 [^\n]*\| fwd from @news https:\/\/t\.me\/news\/80\b/);
 
     const full = await user_a.call('tg_read_history', { chat: '@fixture_channel', limit: 6, mode: 'full' });
-    expect(full.text).toMatch(/<<<TG:[0-9a-f]+\nWhich day\?\n1\. Mon\n2\. Tue\nTG:[0-9a-f]+>>>\npoll: one answer per voter, anonymous; votes: 1 = 1 \| 2 = 2 \(voted by this account\)\n/);
+    expect(full.text).toMatch(/<<<TG:[0-9a-f]+\nWhich day\?\n1\. Mon\n2\. Tue\nTG:[0-9a-f]+>>>\npoll: anonymous; votes: 1 = 1 \| 2 = 2 \(voted by this account\)\n/);
     expect(full.text).toMatch(/\n#32 [^\n]*\| re #30\nquote of #30:\n> the price is final\n<<<TG:[0-9a-f]+\nAgreed\n/);
   });
 
