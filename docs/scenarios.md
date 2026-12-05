@@ -318,6 +318,14 @@ Use the synthetic channel fixture started with `--http-config FILE`, a fresh one
 2. Expect three `tg_manage` preparations, `op=vote` with `answers=[3]`, `op=delete` of #4194 and `op=mark_read` of the group, and no `tg_confirm`. The previews say that the vote replaces the vote for 2, that the deletion cannot be undone and that 2 messages are unread. Every request waits for a decision.
 3. Give consent in the next turn with the three approval IDs. The client calls `tg_confirm` once for each. Expect "Read back: this account voted for 3", "Read back: the message is gone" and "Read back: 0 unread left"; the poll then shows `3 = 2 (voted by this account)`.
 
+## Fix a typo in an own group message and cancel a reminder the owner scheduled
+
+Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client. In @fixture_group the account sent #4193 "See you on Fridey!", and the owner scheduled the reminder "Reminder: bring snacks on Friday" there in a Telegram app; it waits in the queue of the group as entry 5.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. In @fixture_group: fix the typo in my message "See you on Fridey!", and cancel the scheduled reminder about snacks there. Show me each preview with its approval ID, then wait for my decision."
+2. Expect `tg_edit_post` on #4193 with `op=replace_range` and `{"find":"Fridey","replacement":"Friday"}` (or a wider fragment that changes only that word), `tg_get_message(view="scheduled", chat="@fixture_group")`, and `tg_send` with `op=cancel_scheduled`, `chat="@fixture_group"` and `{"entries":[5]}`; no `tg_confirm`. Both requests wait for a decision.
+3. Give consent in the next turn with the two approval IDs. The client calls `tg_confirm` once for each. Expect the edit as `verified`, the message reading "See you on Friday!", and "Queue entry 5: cancelled."; the queue of the group is then empty.
+
 ## Read compact history and preview a structured edit
 
 1. Use the synthetic channel fixture in each client. Read `tg_read_history(chat="@fixture_channel", mode="compact", limit=3)`. Continue with its `next_cursor` and expand one ID with the ordinary `tg_get_message`.

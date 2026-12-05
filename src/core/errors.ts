@@ -232,7 +232,7 @@ export function classifyError(err: unknown, context: { write?: boolean } = {}): 
     return new GatewayError('WRITE_FORBIDDEN', 'Telegram denied this write. Check the account and its channel posting or editing rights.', { telegramCode: telegramErrorCode(err), cause: err });
   }
   if (/MESSAGE_EDIT_TIME_EXPIRED|EDIT_MESSAGE_TEMP_RESTRICTED/.test(text)) {
-    return new GatewayError('WRITE_FORBIDDEN', 'Telegram no longer permits this account to edit the message at this time.', { telegramCode: telegramErrorCode(err), cause: err });
+    return new GatewayError('WRITE_FORBIDDEN', 'Telegram no longer permits this account to edit the message: in a group or a private chat a message can be edited only for a limited time after it was sent, or editing is restricted for now.', { telegramCode: telegramErrorCode(err), cause: err });
   }
   if (/CHAT_SEND_WEBPAGE_FORBIDDEN/.test(text)) {
     return new GatewayError('WRITE_FORBIDDEN', 'Telegram forbids embedding link previews in this chat.', { telegramCode: telegramErrorCode(err), cause: err });

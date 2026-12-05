@@ -8,7 +8,7 @@ import type { HistoryService } from './history.js';
 import { differences, postEditState, sameRevision, type PostEditState, type PostTarget, type PublishedPost } from './linkEdit.js';
 import { assetOf, conflict, eligible, inputMedia, invalid, MEDIA_EDIT, settings, type Asset, type MediaOptions } from './mediaPayload.js';
 import { openUpload, uploadAsset, type UploadHandle } from './mediaUpload.js';
-import type { WriteService } from './write.js';
+import { editRefusal, lockScope, type WriteService } from './write.js';
 
 type Fields = PostEditState['fields'];
 type Source = { target: PostTarget; id: string; attachment: string };
@@ -49,7 +49,7 @@ export class PostMediaService {
     this.deps.chat(user,target);
     const items = group.raw.map(entry => {
       const post = entry as PublishedPost;
-      if (post.className !== 'Message' || !post.post || peerKeyOfPeer(post.peerId) !== target.chatKey ||
+      if (editRefusal(chat, post) !== null || peerKeyOfPeer(post.peerId) !== target.chatKey ||
           String(post.groupedId) !== String(state.post.groupedId)) conflict('The album changed during inspection.');
       return postEditState({...target,postId:post.id},post,actor);
     });
@@ -134,7 +134,7 @@ export class PostMediaService {
 
   async execute(user: string, plan: MediaPlan, approvalId: string) {
     if (plan.version !== 1 || plan.op !== MEDIA_EDIT || !plan.actor) conflict('Prepare a fresh media approval.');
-    return this.deps.write.withPostLocks(plan.chatKey,plan.items.map(i=>i.id),async()=>{
+    return this.deps.write.withPostLocks(lockScope(plan.actor ?? plan.accountId,plan.chatKey),plan.items.map(i=>i.id),async()=>{
       const access = () => {
         for (const bound of [plan.source,plan.cover]) if (bound) this.sourceAccess(user,bound.target,plan);
         return this.deps.write.requirePostWriteAccess(user,plan);
@@ -194,7 +194,7 @@ export class PostMediaService {
       this.deps.chat(user,plan);
       const observed = new Map<number,PostEditState>();
       for (const raw of page.raw as PublishedPost[]) {
-        if (raw.className === 'Message' && raw.post && peerKeyOfPeer(raw.peerId) === plan.chatKey) {
+        if (editRefusal(chat, raw) === null && peerKeyOfPeer(raw.peerId) === plan.chatKey) {
           observed.set(raw.id,postEditState({...plan,postId:raw.id},raw,plan.actor));
         }
       }

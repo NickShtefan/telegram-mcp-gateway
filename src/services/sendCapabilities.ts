@@ -16,7 +16,7 @@ const INDEX = [
   `Kinds in this build: ${sendKinds.join(', ')} (parts: several messages under one approval; draft: into the input field, not sent). op=capabilities with request_json {"kind":"..."} returns one kind; a top-level "chat" adds the limits and rights there.`,
   'op=prepare: chat, content (the text) and optional request_json (a JSON object written as a string; unknown keys are refused). Returns the preview.',
   'A long preview continues with op=preview and request_json {"intent_id":"in_...","page":1}. The approval_id arrives with the last page; then tg_confirm.',
-  'op=status with request_json {"intent_id":"in_..."} (or the {"approval_id":"ap_..."} of its preview) reads the state and re-checks a delivered message. It never sends. op=cancel_scheduled with the same prepares, for an approval of its own, to take it out of the schedule queue.',
+  'op=status with request_json {"intent_id":"in_..."} (or the {"approval_id":"ap_..."} of its preview) reads the state and re-checks a delivered message. It never sends. op=cancel_scheduled with the same, or "chat" + {"entries":[12]} (queue IDs), prepares a removal from the schedule queue.',
   'Files: run "tg-mcp upload --client <codex|claude|cursor|hermes|opencode|openclaw> <file>..." in a shell, naming the client you run in; it prints one asset ID (as_...) per file for "kind":"media" or "album" and for the files of a poll. An https URL of a file stands in place of an ID. op=upload_status lists the staged files, or one with request_json {"asset_id":"as_..."}; op=upload_abort removes one.',
   'Keys of request_json are also taken as arguments of their own; "text" is plain content.',
 ].join('\n');
