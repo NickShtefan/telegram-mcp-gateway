@@ -496,6 +496,16 @@ describe('the settings of an edit in request_json', () => {
     expect((post.entities as Api.TypeMessageEntity[]).map(e => [e.className, e.offset, e.length])).toEqual([['MessageEntityBold', 15, 4]]);
   });
 
+  it('names a link of several words when all its words are replaced, though a space between them stays', async () => {
+    setPost('Read the release notes today', [new Api.MessageEntityBold({ offset: 0, length: 4 }), new Api.MessageEntityTextUrl({ offset: 9, length: 13, url: 'https://example.org/notes' })]);
+    const reply = await client.call('tg_edit_post', { link, text: 'Read the patch log today' });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('formatting_removed');
+    expect(reply.text).toContain('https://example.org/notes');
+    expect((await approve(/approval_id (ap_[0-9a-f]+)/.exec(reply.text)![1]!)).text).toContain('verified');
+    expect((post.entities as Api.TypeMessageEntity[]).map(e => [e.className, e.offset, e.length])).toEqual([['MessageEntityBold', 0, 4]]);
+  });
+
   it('still reports a link of the plan that Telegram changes, while ignoring one it adds', async () => {
     gw.tg.on('messages.EditMessage', req => {
       const decoded = new BinaryReader(req.getBytes()).tgReadObject();
@@ -510,8 +520,8 @@ describe('the settings of an edit in request_json', () => {
     expect((await approve(/approval_id (ap_[0-9a-f]+)/.exec(reply.text)![1]!)).text).toContain('conflict');
   });
 
-  it('keeps the older plain edit for a text with a control or direction-override character', async () => {
-    for (const text of ['Check the\u000b.', 'Check \u202ethe.']) {
+  it('keeps the older plain edit for a text with a control, separator, stripped mark or direction-override character', async () => {
+    for (const text of ['Check the\u000b.', 'Check \u202ethe.', 'Check the\u2028notes.', 'Check the\u030d.']) {
       setPost('Check teh.', [new Api.MessageEntityBold({ offset: 6, length: 3 })]);
       expect((await client.call('tg_edit_post', { link, text })).text).toContain('with plain text. Existing formatting and hidden links are removed.');
     }

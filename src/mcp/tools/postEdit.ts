@@ -91,11 +91,8 @@ export async function linkEdit(ctx: ToolContext, args: LinkArgs, inspect: boolea
 
 /**
  * `accept`: a check of the prepared edit against the post as this call read it. An edit it refuses is refused with INVALID_ARGUMENT
- * before an approval exists; the older whole-text edit checks so that the place it found still leaves the text it was given.
- */
-/**
- * `accept` checks the prepared plan on this read of the post; `removed` names formatting that goes with words the edit replaces or
- * takes away, for the preview to say so.
+ * before an approval exists; the older whole-text edit checks so that the edit it found still leaves the text it was given.
+ * `removed`: formatting that goes with words the edit replaces or takes away, which the preview names.
  */
 export async function contentEdit(ctx: ToolContext, address: Address, args?: ContentArgs, accept?: (plan: { value: string; spans: Span[] }) => boolean,
   removed: RemovedFormatting[] = []) {

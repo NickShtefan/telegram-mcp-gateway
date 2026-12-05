@@ -146,8 +146,11 @@ function formatRange(value: string, spans: Span[], r: Range, style: Style, add: 
 
 const graphemeSplitter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const KEEPS_INDENT = new Set(['code', 'pre', 'blockquote', 'custom_emoji']);
-/** Pairs compared at most: of tokens between the equal start and end of two texts, of tokens in one changed run, of letters of a word. */
-const TOKEN_CELLS = 4_000_000;
+/**
+ * Limits of the comparison: tokens added or taken away between two texts, pairs of tokens in one changed run, pairs of letters of a
+ * word. Past them a part is taken as changed whole, and a span it touches keeps the older plain edit.
+ */
+const TOKEN_EDITS = 1_500;
 const RUN_CELLS = 40_000;
 const WORD_CELLS = 10_000;
 
@@ -164,8 +167,8 @@ const unspaced = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Scrip
 const joinable = (grapheme: string | undefined) => grapheme !== undefined && wordy(grapheme) && !unspaced.test(grapheme);
 
 interface Token { start: number; end: number; text: string; kind: 'word' | 'space' | 'other' }
-/** A part [start, end) of the old text and the text that takes its place in the new one. */
-interface Hunk { start: number; end: number; inserted: string }
+/** A part [start, end) of the old text and the text that takes its place in the new one; `coarse` when it was too long to compare. */
+interface Hunk { start: number; end: number; inserted: string; coarse?: boolean }
 
 /** A text as words, runs of whitespace and single other characters, each of whole graphemes. A letter of a script without spaces is a word. */
 function tokens(value: string): Token[] {
@@ -213,6 +216,53 @@ function pairUp(n: number, m: number, score: (i: number, j: number) => number, c
   return steps;
 }
 
+/**
+ * The shortest way from one list to another that keeps equal items (Myers): pairs of equal items, and the items taken away or added
+ * between them. Null when more than `limit` items are taken away or added.
+ */
+function sameItems(n: number, m: number, same: (i: number, j: number) => boolean, limit: number): Step[] | null {
+  const max = Math.min(n + m, limit);
+  const off = max + 1;
+  const v = new Int32Array(2 * max + 3);
+  const trace: Int32Array[] = [];
+  let found = -1;
+  for (let d = 0; d <= max && found < 0; d++) {
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && v[off + k - 1]! < v[off + k + 1]!) ? v[off + k + 1]! : v[off + k - 1]! + 1;
+      let y = x - k;
+      while (x < n && y < m && same(x, y)) {
+        x++;
+        y++;
+      }
+      v[off + k] = x;
+      if (x >= n && y >= m) {
+        found = d;
+        break;
+      }
+    }
+    trace.push(v.slice(off - d, off + d + 1));
+  }
+  if (found < 0) return null;
+  const steps: Step[] = [];
+  let x = n;
+  let y = m;
+  for (let d = found; d > 0; d--) {
+    const prev = trace[d - 1]!;
+    const k = x - y;
+    const down = k === -d || (k !== d && prev[k - 1 + d - 1]! < prev[k + 1 + d - 1]!);
+    const prevK = down ? k + 1 : k - 1;
+    const prevX = prev[prevK + d - 1]!;
+    const prevY = prevX - prevK;
+    const fromX = down ? prevX : prevX + 1;
+    while (x > fromX) steps.push({ a: --x, b: --y });
+    steps.push(down ? { b: prevY } : { a: prevX });
+    x = prevX;
+    y = prevY;
+  }
+  while (x > 0) steps.push({ a: --x, b: --y });
+  return steps.reverse();
+}
+
 /** The hunks along the steps, from position `from` of the old text: each pair through `paired`, and each run between pairs as one. */
 function runs(steps: Step[], from: number, a: { end: number }[], b: { text: string }[], paired: (i: number, j: number) => Hunk[]): Hunk[] {
   const out: Hunk[] = [];
@@ -248,7 +298,9 @@ function likeness(left: string[], right: string[]): { steps: Step[]; shared: num
 /** The letters that changed in a word that became a like one; a word unlike the old one replaces it whole. */
 function letters(x: Token, y: Token): Hunk[] {
   const left = clusters(x.text);
-  const like = likeness(left, clusters(y.text));
+  const right = clusters(y.text);
+  if (left.length * right.length > WORD_CELLS) return [{ start: x.start, end: x.end, inserted: y.text, coarse: true }];
+  const like = likeness(left, right);
   if (!like) return [{ start: x.start, end: x.end, inserted: y.text }];
   let at = x.start;
   return runs(like.steps, x.start, left.map(g => ({ end: (at += g.length) })), clusters(y.text).map(text => ({ text })), () => []);
@@ -270,7 +322,7 @@ function changedRun(ta: Token[], tb: Token[], from: number): Hunk[] {
     return known.get(key)!;
   };
   const steps = pairUp(ta.length, tb.length, score, RUN_CELLS);
-  if (!steps) return [{ start: from, end: ta.length ? ta[ta.length - 1]!.end : from, inserted: tb.map(t => t.text).join('') }];
+  if (!steps) return [{ start: from, end: ta.length ? ta[ta.length - 1]!.end : from, inserted: tb.map(t => t.text).join(''), coarse: true }];
   return runs(steps, from, ta, tb, (i, j) => (ta[i]!.kind === 'word' ? letters(ta[i]!, tb[j]!) : [{ start: ta[i]!.start, end: ta[i]!.end, inserted: tb[j]!.text }]));
 }
 
@@ -300,7 +352,7 @@ function changeOptions(before: string, after: string): Hunk[][] {
     }
     return options;
   }
-  const exact = pairUp(ta.length, tb.length, (i, j) => (ta[i]!.text === tb[j]!.text ? 1 : 0), TOKEN_CELLS);
+  const exact = sameItems(ta.length, tb.length, (i, j) => ta[i]!.text === tb[j]!.text, TOKEN_EDITS);
   if (!exact) return [changedRun(ta, tb, position(head))];
   const out: Hunk[] = [];
   let ga: Token[] = [];
@@ -322,16 +374,22 @@ function changeOptions(before: string, after: string): Hunk[][] {
   return [out];
 }
 
-/** The graphemes of a text where letters added at an edge of a span stand next to it. */
-interface Edges { starting: Map<number, string>; ending: Map<number, string> }
+/**
+ * What a span needs to know of the old text: the grapheme starting and the one ending at each position, and how many of the code
+ * units before each position belong to letters of words.
+ */
+interface Edges { starting: Map<number, string>; ending: Map<number, string>; wordUnits: Int32Array }
 function edgesOf(text: string): Edges {
   const starting = new Map<number, string>();
   const ending = new Map<number, string>();
+  const wordUnits = new Int32Array(text.length + 1);
   for (const { segment, index } of graphemeSplitter.segment(text)) {
     starting.set(index, segment);
     ending.set(index + segment.length, segment);
+    const letter = wordy(segment);
+    for (let i = 0; i < segment.length; i++) wordUnits[index + i + 1] = wordUnits[index + i]! + (letter ? 1 : 0);
   }
-  return { starting, ending };
+  return { starting, ending, wordUnits };
 }
 
 /** The length of the letters at the end (or start) of added text that continue a word they touch. */
@@ -341,7 +399,10 @@ function continuing(inserted: string, atEnd: boolean): number {
   let length = 0;
   for (const [i, part] of parts.entries()) {
     // A mark alone at the start of added text combines with the letter before it, whatever that is.
-    if (!atEnd && i === 0 && /^\p{M}/u.test(part)) { length += part.length; continue; }
+    if (!atEnd && i === 0 && /^\p{M}/u.test(part)) {
+      length += part.length;
+      continue;
+    }
     if (!joinable(part)) break;
     length += part.length;
   }
@@ -351,16 +412,18 @@ function continuing(inserted: string, atEnd: boolean): number {
 /**
  * Where a span of the old text stands in the new one: on its own words, with what changed inside it, and with the letters added
  * right at its edge that continue a word of it ("site" becoming "sites", not "site. P.S."). Words taken away at an edge of it leave
- * it shorter. No span when its words are gone, taken away or replaced by other words; null when a change replaces part of it and
- * part of the text outside, or changes a span that only a replacement of the whole can change. `leftTaken`: letters added before
- * the span go to another span that ends there.
+ * it shorter. No span when none of its words is left, taken away or replaced by other words; null when a change replaces part of it
+ * and part of the text outside, was too long to compare, or changes a span that only a replacement of the whole can change.
+ * `takers`: positions where another span ends that takes letters added there, which then go to it.
  */
-function carry(edges: Edges, hunks: Hunk[], s: Span, leftTaken: boolean): { span?: Span; changed: boolean } | null {
+function carry(edges: Edges, hunks: Hunk[], s: Span, takers: Set<number>): { span?: Span; changed: boolean } | null {
   const first = s.offset;
   const last = s.offset + s.length;
+  const words = (from: number, to: number) => edges.wordUnits[to]! - edges.wordUnits[from]!;
   let shiftStart = 0;
   let shiftEnd = 0;
   let kept = s.length;
+  let lostWords = 0;
   let added = 0;
   let left: Hunk | undefined;
   let right: Hunk | undefined;
@@ -372,9 +435,11 @@ function carry(edges: Edges, hunks: Hunk[], s: Span, leftTaken: boolean): { span
       if (h.end === first) left = h;
     } else if (h.start >= last) {
       if (h.start === last) right ??= h;
-    } else if (first <= h.start && h.end <= last) {
+    } else if (h.coarse) return null;
+    else if (first <= h.start && h.end <= last) {
       shiftEnd += delta;
       kept -= h.end - h.start;
+      lostWords += words(h.start, h.end);
       added += h.inserted.length;
     } else if (h.start <= first && last <= h.end) return { changed: true };
     else if (h.inserted !== '') return null;
@@ -383,17 +448,23 @@ function carry(edges: Edges, hunks: Hunk[], s: Span, leftTaken: boolean): { span
       shiftStart += h.start - first;
       shiftEnd += delta;
       kept -= h.end - first;
+      lostWords += words(first, h.end);
     } else {
       // Words taken away from inside the span past its end: the span ends where they began.
       shiftEnd += h.start - last;
       kept -= last - h.start;
+      lostWords += words(h.start, last);
     }
   }
-  // Only letters added, not ones that take the place of others, continue a word; letters added between two spans go to the first.
-  const joinLeft = left && left.start === left.end && !leftTaken && joinable(edges.starting.get(first)) ? continuing(left.inserted, true) : 0;
-  const joinRight = right && right.start === right.end ? (joinable(edges.ending.get(last)) ? continuing(right.inserted, false) : /^\p{M}*/u.exec(right.inserted)![0].length) : 0;
-  // A span none of whose own characters are left, taken away or replaced by other words, goes with them.
-  if (kept === 0) return { changed: true };
+  // Only letters added, not ones that take the place of others, continue a word; letters added between two spans go to the first,
+  // when it takes them all.
+  const insertion = (h: Hunk | undefined): h is Hunk => h !== undefined && h.start === h.end;
+  const leftTaken = insertion(left) && takers.has(first) && continuing(left.inserted, false) === left.inserted.length;
+  const joinLeft = insertion(left) && !leftTaken && joinable(edges.starting.get(first)) ? continuing(left.inserted, true) : 0;
+  const joinRight = insertion(right) ? (joinable(edges.ending.get(last)) ? continuing(right.inserted, false) : /^\p{M}*/u.exec(right.inserted)![0].length) : 0;
+  // A span none of whose letters are left, taken away or replaced by other words, goes with them, whatever spaces or signs stay.
+  const ownWords = words(first, last);
+  if (kept === 0 || (ownWords > 0 && lostWords >= ownWords)) return { changed: true };
   const changed = kept !== s.length || added > 0 || joinLeft > 0 || joinRight > 0;
   if (changed && !isStyle(s.type) && s.type !== 'text_url') return null;
   const start = first + shiftStart - joinLeft;
@@ -401,31 +472,31 @@ function carry(edges: Edges, hunks: Hunk[], s: Span, leftTaken: boolean): { span
 }
 
 /**
- * The change chosen from its options, the one that keeps the most spans as they are; the spans of the new text it gives, and those
- * of the old text that go with their words.
+ * The change chosen from its options, the one that keeps the most spans as they are and leaves valid spans; the spans of the new
+ * text it gives, and those of the old text that go with their words.
  */
 function fit(before: string, after: string, spans: Span[]): { hunks: Hunk[]; spans: Span[] | null; dropped: Span[] } {
   const points = boundaries(after);
   const edges = edgesOf(before);
   const resizable = (s: Span) => isStyle(s.type) || s.type === 'text_url';
+  const takers = new Set(spans.filter(o => resizable(o) && joinable(edges.ending.get(o.offset + o.length))).map(o => o.offset + o.length));
   let best: { hunks: Hunk[]; spans: Span[] | null; dropped: Span[]; changed: number } | undefined;
   for (const hunks of changeOptions(before, after)) {
     let result: Span[] | null = [];
     const dropped: Span[] = [];
     let changed = 0;
     for (const s of spans) {
-      const leftTaken = spans.some(other => other !== s && resizable(other) && other.offset + other.length === s.offset);
-      const carried = carry(edges, hunks, s, leftTaken);
+      const carried = carry(edges, hunks, s, takers);
       if (carried === null) {
         result = null;
         break;
       }
       if (carried.changed) changed++;
-      // Telegram drops whitespace at the edges of a styled range.
+      // Telegram drops whitespace at the edges of a styled range; code and quotes keep their indentation.
       let start = carried.span?.offset ?? 0;
       let end = carried.span ? start + carried.span.length : 0;
-      if (carried.span && !KEEPS_INDENT.has(s.type)) {
-        while (start < end && /\s/u.test(after[start]!)) start++;
+      if (carried.span && s.type !== 'custom_emoji') {
+        while (!KEEPS_INDENT.has(s.type) && start < end && /\s/u.test(after[start]!)) start++;
         while (end > start && /\s/u.test(after[end - 1]!)) end--;
       }
       if (start === end) {
@@ -438,7 +509,16 @@ function fit(before: string, after: string, spans: Span[]): { hunks: Hunk[]; spa
       }
       result.push({ ...carried.span!, offset: start, length: end - start });
     }
-    const score = result === null ? Infinity : changed;
+    let score = result === null ? Infinity : changed;
+    // Spans Telegram would refuse, such as code cut to end in a space, make an option no better than none.
+    if (result !== null && score < (best?.changed ?? Infinity)) {
+      try {
+        checkSpans(after, result);
+      } catch {
+        result = null;
+        score = Infinity;
+      }
+    }
     if (!best || score < best.changed) best = { hunks, spans: result, dropped, changed: score };
   }
   return { hunks: best!.hunks, spans: best!.spans, dropped: best!.spans ? best!.dropped : [] };
@@ -509,18 +589,18 @@ export function editLeaves(plan: { value: string; spans: Span[] }, after: string
   return plan.value === after && JSON.stringify(key(plan.spans)) === JSON.stringify(key(spans));
 }
 
+/** Formatting of the old text that goes with its words: its kind, the words it was on and, for a hidden link, where it led. */
+export interface RemovedFormatting { type: string; text: string; url?: string }
+
 /**
  * The edit of a whole new text that keeps the formatting of a post: the first of its edits that Telegram's rules for this post take
  * and that leaves the new text with each span on its words. Null when the post has no formatting the gateway can keep, the new text
  * is one Telegram changes on its own (whitespace at its edges, carriage returns and other control characters), no formatted words
  * are left, or no edit keeps them.
  */
-/** Formatting of the old text that goes with its words: its kind, the words it was on and, for a hidden link, where it led. */
-export interface RemovedFormatting { type: string; text: string; url?: string }
-
 export function formattedTextEdit(state: PostEditState, after: string): { args: ContentArgs; spans: Span[]; removed: RemovedFormatting[] } | null {
   // Telegram may also drop control and direction-override characters: such a text keeps the older plain edit, which reads nothing back.
-  if (state.contentUnsupported || !state.post.entities?.length || after !== after.trim() || /[\0-\x08\x0B-\x1F\x7F\u202A-\u202E]/u.test(after)) return null;
+  if (state.contentUnsupported || !state.post.entities?.length || after !== after.trim() || /[\0-\x08\x0B-\x1F\x7F\u030D\u030E\u2028-\u202E]/u.test(after)) return null;
   const before = state.post.message ?? '';
   let original: Span[];
   try {

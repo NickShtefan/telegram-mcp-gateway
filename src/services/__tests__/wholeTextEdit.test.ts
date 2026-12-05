@@ -5,6 +5,7 @@ import type { Span } from '../postEntities.js';
 const bold = (offset: number, length: number): Span => ({ type: 'bold', offset, length });
 const link = (offset: number, length: number): Span => ({ type: 'text_url', offset, length, url: 'https://example.org/' });
 const italic = (offset: number, length: number): Span => ({ type: 'italic', offset, length });
+const code = (offset: number, length: number): Span => ({ type: 'code', offset, length });
 
 /** Applies an edit to the text the way op=replace_range does: the occurrence-th equal place of "find" at grapheme boundaries. */
 function apply(before: string, edit: ContentArgs): string {
@@ -103,12 +104,40 @@ describe('keptSpans with several changes and other scripts', () => {
     expect(keptSpans(clause, clause.slice(0, -1) + '\u7528', [bold(17, 3)])).toEqual([bold(17, 3)]);
   });
 
+  it('drops a span none of whose letters is left, whatever spaces or signs stay', () => {
+    expect(keptSpans('Read the release notes today', 'Read the patch log today', [link(9, 13)])).toEqual([]);
+    expect(keptSpans('Big Sale! today', 'Big Offer! today', [bold(4, 5)])).toEqual([]);
+    expect(keptSpans('Big Sale! today', 'Big Sales! today', [bold(4, 5)])).toEqual([bold(4, 6)]);
+  });
+
+  it('cuts code at its end without the space after it, and keeps the other spans', () => {
+    expect(keptSpans('Run ls -la now. Done', 'Run ls now. Done', [code(4, 6), bold(16, 4)])).toEqual([code(4, 2), bold(12, 4)]);
+    expect(keptSpans('a b c', 'a c', [code(0, 3)])).toEqual([code(0, 1)]);
+  });
+
+  it('lets a span after one that cannot take the added letters take them', () => {
+    expect(keptSpans('abc!def', 'abc!xdef', [italic(0, 4), bold(4, 3)])).toEqual([italic(0, 4), bold(4, 4)]);
+  });
+
+  it('compares long texts with changes far apart word by word, and gives up on a span a change too long to compare touches', () => {
+    const chars = Array.from({ length: 2100 }, (_, i) => String.fromCodePoint(0x4e00 + ((i * 37) % 2000)) + (i % 40 === 39 ? '\u3002' : '')).join('');
+    const changed = chars.slice(0, 50) + '\u597d' + chars.slice(51, chars.length - 50) + '\u597d' + chars.slice(chars.length - 49);
+    const half = Math.floor(chars.length / 2);
+    expect(keptSpans(chars, changed, [bold(10, 5), italic(half, 6), link(chars.length - 20, 4)])).toEqual([bold(10, 5), italic(half, 6), link(chars.length - 20, 4)]);
+    const words = Array.from({ length: 1600 }, (_, i) => `w${i}`).join(' ');
+    const rewritten = Array.from({ length: 1600 }, (_, i) => `v${i}`).join(' ');
+    expect(keptSpans(words + ' end', rewritten + ' end', [bold(words.length + 1, 3), italic(0, 2)])).toBeNull();
+  });
+
   it('stays fast on long repetitive texts with many spans', () => {
     const words = Array.from({ length: 1000 }, (_, i) => (i % 2 ? 'a' : 'b')).join(' ');
     const spans = Array.from({ length: 100 }, (_, i) => bold(i * 40, 1));
     const started = Date.now();
     keptSpans(words, words.replace('a b a', 'a b c a') + ' end', spans);
     wholeTextEdits(words, 'x ' + words + words.slice(0, 2000), spans);
+    const many = Array.from({ length: 400 }, (_, i) => bold(i * 4, 1));
+    keptSpans('a '.repeat(2000), 'a '.repeat(1999), many);
+    keptSpans('\u6211'.repeat(4000), '\u6211'.repeat(3999), many);
     expect(Date.now() - started).toBeLessThan(5000);
   });
 });
