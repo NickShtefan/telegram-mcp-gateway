@@ -58,6 +58,11 @@ export function shownUrl(href: string): string {
   return `${url.protocol}//${shownHost(href)}${rest.length > PATH_SHOWN ? `${rest.slice(0, PATH_SHOWN - 3)}...` : rest}`;
 }
 
+/** Where a redirect leads, as a refusal names it: the scheme and the host, never the rest of what the server wrote. */
+function shownTarget(url: URL): string {
+  return url.host ? `${serverText(url.protocol)}//${shownHost(url.href)}` : serverText(url.protocol);
+}
+
 /** Text a server chose, as a refusal repeats it: printable characters, and short. */
 function serverText(text: string): string {
   const plain = text.replace(/[^\x20-\x7e]/g, '?');
@@ -181,7 +186,7 @@ export interface DownloadedFile {
   /** Where the bytes came from after redirects. */
   finalUrl: string;
   filename: string;
-  /** The bytes as they came, in pieces: they are not copied into one buffer. */
+  /** The bytes in blocks of at most 1 MiB: they are not copied into one buffer. */
   parts: Buffer[];
   size: number;
   sha256: string;
@@ -205,6 +210,43 @@ export function fileNameOf(url: URL, disposition: string | undefined, type = '')
   const name = candidates.find(candidate => fileNameProblem(candidate) === null) ?? 'file';
   const extension = EXTENSIONS[type];
   return extension && !/\.[A-Za-z0-9]{1,8}$/.test(name) && fileNameProblem(name + extension) === null ? name + extension : name;
+}
+
+/** The size of a block the bytes of a download are gathered in. */
+const BLOCK_BYTES = 1024 * 1024;
+
+/**
+ * The bytes of a download gathered into blocks as they come: a server that sends them a few at a time costs no more memory than
+ * the bytes. With a declared size the last block is as long as the rest; without one the unfilled end is dropped at the close.
+ */
+class Gathered {
+  readonly parts: Buffer[] = [];
+  size = 0;
+  private block: Buffer | null = null;
+  private filled = 0;
+
+  constructor(private readonly declared: number | null) {}
+
+  add(piece: Buffer): void {
+    for (let rest = piece; rest.length > 0;) {
+      if (this.block === null) {
+        this.block = Buffer.allocUnsafe(Math.max(1, this.declared === null ? BLOCK_BYTES : Math.min(BLOCK_BYTES, this.declared - this.size)));
+        this.filled = 0;
+      }
+      const take = Math.min(rest.length, this.block.length - this.filled);
+      rest.copy(this.block, this.filled, 0, take);
+      this.filled += take;
+      this.size += take;
+      rest = rest.subarray(take);
+      if (this.filled === this.block.length) { this.parts.push(this.block); this.block = null; }
+    }
+  }
+
+  close(): Buffer[] {
+    if (this.block !== null && this.filled > 0) this.parts.push(Buffer.from(this.block.subarray(0, this.filled)));
+    this.block = null;
+    return this.parts;
+  }
 }
 
 function failed(what: string, url: string, why: string): never {
@@ -240,7 +282,7 @@ export async function downloadFile(raw: string, what: string, options: DownloadO
       let res: UrlResponse;
       try { res = await open(url, lookup, controller.signal); } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
-        if (code === 'ENOTPUBLIC') refuse(`${what}: ${url.host} is not on the public internet${hop ? ` (after ${hop} redirect${hop > 1 ? 's' : ''})` : ''}.`);
+        if (code === 'ENOTPUBLIC') refuse(`${what}: ${shownHost(url.href)} is not on the public internet${hop ? ` (after ${hop} redirect${hop > 1 ? 's' : ''})` : ''}.`);
         failed(what, raw, controller.signal.aborted ? late() : code === 'ETIMEDOUT' ? `the server did not answer for ${URL_FILE_IDLE_MS / 1000} seconds`
           : `the connection failed (${serverText(code ?? (err as Error).message)})`);
       }
@@ -251,8 +293,8 @@ export async function downloadFile(raw: string, what: string, options: DownloadO
         if (hop >= URL_FILE_REDIRECTS) failed(what, raw, `more than ${URL_FILE_REDIRECTS} redirects`);
         let next: URL;
         try { next = new URL(location, url); } catch { failed(what, raw, 'a redirect to an address that is not a URL'); }
-        // The address is the server's: a refusal repeats its start only.
-        url = checkFileUrl(next.href, `${what} (redirected to ${clipUrl(next.href)})`);
+        // The address is the server's: a refusal names its scheme and host only.
+        url = checkFileUrl(next.href, `${what} (redirected to ${shownTarget(next)})`);
         continue;
       }
       if (res.status !== 200) { res.body.destroy(); failed(what, raw, `the server answered ${res.status}`); }
@@ -269,18 +311,16 @@ export async function downloadFile(raw: string, what: string, options: DownloadO
         ? `${what}: the file at ${raw} is larger than ${maxBytes} bytes, the most this gateway stages (owner setting).`
         : `${what}: the file at ${raw} is larger than ${maxBytes} bytes, the most the gateway downloads. Stage a larger file with tg-mcp upload.`;
       if (declared !== null && declared > maxBytes) { res.body.destroy(); refuse(tooLarge); }
-      // The pieces are kept as they come and hashed on the way: the file is never copied into a second buffer.
-      const parts: Buffer[] = [];
+      // The pieces are gathered into blocks and hashed on the way: the file is never copied into a second buffer.
+      const gathered = new Gathered(declared);
       const hash = createHash('sha256');
-      let size = 0;
       try {
         for await (const chunk of res.body) {
           const piece = chunk as Buffer;
-          if (size + piece.length > maxBytes) { res.body.destroy(); refuse(tooLarge); }
-          if (declared !== null && size + piece.length > declared) { res.body.destroy(); failed(what, raw, `the server sent more than the ${declared} bytes it declared`); }
-          parts.push(piece);
+          if (gathered.size + piece.length > maxBytes) { res.body.destroy(); refuse(tooLarge); }
+          if (declared !== null && gathered.size + piece.length > declared) { res.body.destroy(); failed(what, raw, `the server sent more than the ${declared} bytes it declared`); }
+          gathered.add(piece);
           hash.update(piece);
-          size += piece.length;
         }
       } catch (err) {
         if (err instanceof GatewayError) throw err;
@@ -288,9 +328,10 @@ export async function downloadFile(raw: string, what: string, options: DownloadO
           ? `the server sent nothing for ${URL_FILE_IDLE_MS / 1000} seconds` : 'the transfer broke off');
       }
       if (controller.signal.aborted) failed(what, raw, late());
+      const size = gathered.size;
       if (size === 0) failed(what, raw, 'the server sent no bytes');
       if (declared !== null && declared !== size) failed(what, raw, `the server sent ${size} of ${declared} bytes`);
-      return { url: start, finalUrl: url.href, filename: fileNameOf(url, res.headers['content-disposition'], type), parts, size, sha256: hash.digest('hex') };
+      return { url: start, finalUrl: url.href, filename: fileNameOf(url, res.headers['content-disposition'], type), parts: gathered.close(), size, sha256: hash.digest('hex') };
     }
   } finally {
     clearTimeout(timer);

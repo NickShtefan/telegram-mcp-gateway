@@ -73,6 +73,36 @@ export interface MediaContext {
  * The approved description of one attachment. Refuses a presentation the file's content cannot
  * have and options that do not apply to it, so nothing is dropped or degraded later.
  */
+/**
+ * Whether every option of a file applies to its presentation, which needs nothing of the file itself. `as` is null while the
+ * presentation is not known yet (the request names none, so it follows the file): then only what holds for every presentation is
+ * checked. Preparation checks this before it downloads the files of a request, and `mediaSpec` again with the file.
+ */
+export function checkMediaOptions(request: MediaOptions, as: MediaPresentation | null, context: MediaContext): void {
+  if (request.ttl_seconds !== undefined && !((as === null || as === 'photo' || as === 'video') && context.privateChat)) {
+    invalid('ttl_seconds applies to a photo or video in a private chat with another person.');
+  }
+  if (as !== null) {
+    const visual = as === 'photo' || as === 'video' || as === 'animation';
+    const timed = as === 'video' || as === 'animation' || as === 'video_note' || as === 'audio' || as === 'voice';
+    const sized = as === 'video' || as === 'animation' || as === 'video_note';
+    const takesName = as === 'document' || as === 'audio' || as === 'video' || as === 'animation';
+    if (request.spoiler === true && !visual) invalid('spoiler applies to a photo, video or animation.');
+    if (request.caption_above === true && !(visual && context.caption)) invalid('caption_above applies to a photo, video or animation that has a caption.');
+    if (request.filename !== undefined && !takesName) invalid(`A ${as.replace('_', ' ')} keeps no file name. Use "as":"document" to keep one.`);
+    if (request.mime !== undefined && as !== 'document' && as !== 'audio') invalid('mime applies to "as":"document" or "audio"; other presentations take their type from the file.');
+    if ((request.title !== undefined || request.performer !== undefined) && as !== 'audio') invalid('title and performer apply to "as":"audio".');
+    if ((request.width !== undefined || request.height !== undefined) && !sized) invalid('width and height apply to a video, animation or video note.');
+    if (request.duration !== undefined && !timed) invalid('duration applies to video and audio presentations.');
+    // A cover and a starting moment belong to a video; a moving part makes a Live Photo of a photo.
+    const sentAs = named(as);
+    if (request.cover !== undefined && as !== 'video') invalid(`cover is the picture shown for "as":"video" before it plays; this file is sent as ${sentAs}. Omit "cover".`);
+    if (request.start_at !== undefined && as !== 'video') invalid(`start_at is a moment of "as":"video"; this file is sent as ${sentAs}. Omit "start_at".`);
+    if (request.motion !== undefined && as !== 'photo') invalid(`motion is the moving part of a Live Photo, which is "as":"photo"; this file is sent as ${sentAs}. Omit "motion".`);
+  }
+  if (request.motion !== undefined && request.ttl_seconds !== undefined) invalid('A Live Photo takes no ttl_seconds. Omit one of "motion" and "ttl_seconds".');
+}
+
 /** Said of a sound file that does not state its length. */
 export const NO_LENGTH = 'The file does not state its length, so players show 0:00. Add "duration" in seconds to set it.';
 
@@ -97,30 +127,13 @@ export function mediaSpec(record: AssetRecord, request: MediaOptions, context: M
       sticker: `a static WebP, a .tgs file of up to ${TGS_MAX_BYTES} bytes or a WebM file`, document: 'any file' };
     invalid(`"as":"${as}" needs ${needs[as]}; asset ${record.id} is ${type === 'unknown' ? 'of an unrecognized type' : type.toUpperCase()}. Use "as":"document" to send the file as it is.`);
   }
-  const visual = as === 'photo' || as === 'video' || as === 'animation';
+  checkMediaOptions(request, as, context);
   const timed = as === 'video' || as === 'animation' || as === 'video_note' || as === 'audio' || as === 'voice';
   const sized = as === 'video' || as === 'animation' || as === 'video_note';
-  const takesName = as === 'document' || as === 'audio' || as === 'video' || as === 'animation';
-  if (request.spoiler === true && !visual) invalid('spoiler applies to a photo, video or animation.');
-  if (request.caption_above === true && !(visual && context.caption)) invalid('caption_above applies to a photo, video or animation that has a caption.');
-  if (request.ttl_seconds !== undefined && !((as === 'photo' || as === 'video') && context.privateChat)) {
-    invalid('ttl_seconds applies to a photo or video in a private chat with another person.');
-  }
-  if (request.filename !== undefined && !takesName) invalid(`A ${as.replace('_', ' ')} keeps no file name. Use "as":"document" to keep one.`);
-  if (request.mime !== undefined && as !== 'document' && as !== 'audio') invalid('mime applies to "as":"document" or "audio"; other presentations take their type from the file.');
-  if ((request.title !== undefined || request.performer !== undefined) && as !== 'audio') invalid('title and performer apply to "as":"audio".');
-  if ((request.width !== undefined || request.height !== undefined) && !sized) invalid('width and height apply to a video, animation or video note.');
-  if (request.duration !== undefined && !timed) invalid('duration applies to video and audio presentations.');
   if (type === 'gif' && (request.width !== undefined || request.height !== undefined || request.duration !== undefined)) {
     invalid('A GIF takes its size and length from the file. Omit width, height and duration.');
   }
   if (as === 'animation' && type !== 'gif' && sniffed.hasAudio === true) invalid('An animation has no sound, and this file has an audio track. Use "as":"video".');
-  // A cover and a starting moment belong to a video; a moving part makes a Live Photo of a photo.
-  const sentAs = named(as);
-  if (request.cover !== undefined && as !== 'video') invalid(`cover is the picture shown for "as":"video" before it plays; this file is sent as ${sentAs}. Omit "cover".`);
-  if (request.start_at !== undefined && as !== 'video') invalid(`start_at is a moment of "as":"video"; this file is sent as ${sentAs}. Omit "start_at".`);
-  if (request.motion !== undefined && as !== 'photo') invalid(`motion is the moving part of a Live Photo, which is "as":"photo"; this file is sent as ${sentAs}. Omit "motion".`);
-  if (request.motion !== undefined && request.ttl_seconds !== undefined) invalid('A Live Photo takes no ttl_seconds. Omit one of "motion" and "ttl_seconds".');
 
   // What the file states wins: a value in the request only fills what the container leaves out.
   const stated = { width: sniffed.width || null, height: sniffed.height || null, duration: sniffed.duration ?? null };

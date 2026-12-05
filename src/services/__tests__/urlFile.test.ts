@@ -79,11 +79,22 @@ describe('downloadFile', () => {
     await expect(downloadFile('https://cdn.example/a', 'media', { open: to('https://169.254.169.254/latest') })).rejects.toThrow(/not on the public internet/);
     await expect(downloadFile('https://cdn.example/a', 'media', { open: to('https://t.me/x/1') })).rejects.toThrow(/forward/);
     await expect(downloadFile('https://cdn.example/a', 'media', { open: to('/a') })).rejects.toThrow(/more than 5 redirects/);
-    // The address of a redirect is the server's: a refusal repeats its first 200 characters.
+    // The address of a redirect is the server's: a refusal names its scheme and host, never its path.
     const long = `http://cdn.example/${'b'.repeat(3000)}`;
     const refused = await downloadFile('https://cdn.example/a', 'media', { open: to(long) }).then(() => '', (err: Error) => err.message);
-    expect(refused).toContain(`media (redirected to ${long.slice(0, 200)}...): a file URL is at most 2048 characters.`);
-    expect(refused.length).toBeLessThan(400);
+    expect(refused).toBe('media (redirected to http://cdn.example): a file URL is at most 2048 characters.');
+    const scheme = await downloadFile('https://cdn.example/a', 'media', { open: to(`${'x'.repeat(300)}:words-of-the-server`) }).then(() => '', (err: Error) => err.message);
+    expect(scheme).toMatch(/^media \(redirected to x{40}\.\.\.\): /);
+    expect(scheme).not.toContain('words-of-the-server');
+    // A host a server named reaches a refusal by its end, which names its domain.
+    const host = `${'h'.repeat(60)}.${'i'.repeat(60)}.${'j'.repeat(60)}.${'k'.repeat(60)}.example`;
+    let hop = 0;
+    const open: OpenUrl = async () => {
+      if (hop++ === 0) return response(302, { location: `https://${host}/${'q'.repeat(500)}` });
+      throw Object.assign(new Error('not public'), { code: 'ENOTPUBLIC' });
+    };
+    const named = await downloadFile('https://cdn.example/a', 'media', { open }).then(() => '', (err: Error) => err.message);
+    expect(named).toBe(`media: ...${host.slice(-61)} is not on the public internet (after 1 redirect).`);
   });
   it('refuses a file over the limit by its declared size or by the bytes sent, an encoded body and an error status', async () => {
     const limits = { maxBytes: 10, totalMs: 5_000 };
@@ -141,6 +152,33 @@ describe('downloadFile', () => {
     expect(fileNameOf(new URL('https://x.example/'), undefined, 'application/pdf')).toBe('file.pdf');
     expect(fileNameOf(new URL('https://x.example/a.png'), undefined, 'image/jpeg')).toBe('a.png');
     expect(fileNameOf(new URL('https://x.example/a'), undefined, 'application/x-unknown')).toBe('a');
+  });
+});
+
+describe('downloadFile memory', () => {
+  // A server may send a file a few bytes at a time: each piece is a Buffer of its own, many times larger than its bytes.
+  const trickle = (bytes: Buffer, step: number) => Readable.from((function* () { for (let at = 0; at < bytes.length; at += step) yield bytes.subarray(at, at + step); })());
+  const bytes = Buffer.alloc(1536 * 1024 + 7, 0);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31) % 251;
+  const kept = (parts: Buffer[]) => new Set(parts.map(part => part.buffer)).size === parts.length && parts.reduce((sum, part) => sum + part.buffer.byteLength, 0);
+  it('gathers tiny pieces into blocks of 1 MiB, with or without a declared size', async () => {
+    for (const headers of [{ 'content-length': String(bytes.length) }, {}] as Record<string, string>[]) {
+      const open: OpenUrl = async () => response(200, headers, trickle(bytes, 100));
+      const file = await downloadFile('https://cdn.example/a.bin', 'media', { open });
+      expect(file.parts.map(part => part.length), JSON.stringify(headers)).toEqual([1024 * 1024, 512 * 1024 + 7]);
+      expect(Buffer.concat(file.parts).equals(bytes)).toBe(true);
+      expect(file.size).toBe(bytes.length);
+      // The blocks hold the bytes and nothing more: the unfilled end of the last block is not kept.
+      expect(kept(file.parts)).toBe(bytes.length);
+    }
+  });
+  it('keeps a small file in one block of its own size', async () => {
+    const small = bytes.subarray(0, 5000);
+    for (const headers of [{ 'content-length': '5000' }, {}] as Record<string, string>[]) {
+      const file = await downloadFile('https://cdn.example/a.bin', 'media', { open: async () => response(200, headers, trickle(small, 1)) });
+      expect(file.parts.map(part => part.length)).toEqual([5000]);
+      expect(Buffer.concat(file.parts).equals(small)).toBe(true);
+    }
   });
 });
 
@@ -215,6 +253,27 @@ describe('DownloadSlots', () => {
     expect(order).toEqual(['b', 'a']);
     firstOfB();
     busy[1]!();
+  });
+  it('holds the owners together to the places of the gateway, and hands a freed place to the first that waits', async () => {
+    const slots = new DownloadSlots(3, 2);
+    const forever = new AbortController().signal;
+    const ofA = [await slots.take(forever, 'a'), await slots.take(forever, 'a')];
+    const ofB = await slots.take(forever, 'b');
+    const order: string[] = [];
+    // All three places are taken: a second download of b waits though b has room in its share, and so does one of c.
+    const secondOfB = slots.take(forever, 'b').then(free => { order.push('b'); return free; });
+    const firstOfC = slots.take(forever, 'c').then(free => { order.push('c'); return free; });
+    await new Promise(done => setTimeout(done, 5));
+    expect(order).toEqual([]);
+    ofA[0]!();
+    const freeB = await secondOfB;
+    await new Promise(done => setTimeout(done, 5));
+    expect(order).toEqual(['b']);
+    ofA[1]!();
+    (await firstOfC)();
+    expect(order).toEqual(['b', 'c']);
+    freeB();
+    ofB();
   });
 });
 

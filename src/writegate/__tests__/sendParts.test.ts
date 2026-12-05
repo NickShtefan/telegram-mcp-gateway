@@ -1246,7 +1246,7 @@ describe('resuming a request of several parts', () => {
     await assets().sweep();
     const lapsed = await resume(reply.structured!.intent_id);
     expect(lapsed.isError).toBe(true);
-    expect(lapsed.text).toMatch(/This approved file is no longer staged: "weekly\.png" \(\d+ bytes, SHA-256 [0-9a-f]{64}\)\. Run tg-mcp upload for exactly the same bytes, then call op=resume again\./);
+    expect(lapsed.text).toMatch(/This approved file is no longer staged: "weekly\.png" \(\d+ bytes, SHA-256 [0-9a-f]{64}\)\. Stage exactly the same bytes again, with tg-mcp upload or by preparing a request that names the file by its https URL, then call op=resume again\./);
     // The same bytes lapsed are no copy any more, and other bytes of the same size are not the approved file.
     const lapsing = await stage(data, 'lapsing.png');
     clock += 25 * 3_600_000;

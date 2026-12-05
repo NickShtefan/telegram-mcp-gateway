@@ -637,6 +637,15 @@ describe('files of a poll named by URL', () => {
     expect(await refusal({ answers: A, media, close_at: 'Friday noon' })).toContain('request_json.poll.close_at is a date-time');
     expect((await prepare({ answers: A, media }, 'Which\rcover?')).text).toContain('The question contains a carriage return');
     expect(await refusal({ answers: A, media, correct: [1], solution: '   ' })).toContain('request_json.poll.solution');
+    // So does one refused for its texts or for the chat it goes to, which needs no limit of Telegram and no time.
+    expect((await prepare({ answers: A, media }, 'Q'.repeat(301))).text).toContain('The question of a poll is 1 to 255 characters; this one has 301.');
+    expect((await prepare({ answers: A, media }, `Which ${String.fromCharCode(0x202e)}cover?`)).text).toContain('The question of a poll takes no control characters or directional marks.');
+    expect(await refusal({ answers: ['Yes', String.fromCharCode(0x200b)], media })).toContain('request_json.poll.answers.1 has no visible character.');
+    expect(await refusal({ answers: A, media, correct: [1], solution: 'w'.repeat(251) })).toContain('The explanation of a quiz is up to');
+    expect(await refusal({ answers: A, media, countries: ['ZZ'] })).toContain('"ZZ" is not a country code');
+    expect(await refusal({ answers: A, media, public_voters: true })).toContain('A poll in a channel is anonymous');
+    expect(await refusal({ answers: A, media, open_answers: true, public_voters: true })).toContain('Voters cannot add answers to a poll in a channel');
+    expect(await refusal({ answers: A, media, subscribers_only: true }, {}, '@fixture_group')).toContain('subscribers_only applies to a poll in a channel');
     expect(web.opened).toEqual([]);
   });
 

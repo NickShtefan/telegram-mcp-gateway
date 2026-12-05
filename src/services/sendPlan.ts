@@ -19,14 +19,14 @@ import type { HistoryService } from './history.js';
 import { entityOf, parseSpans, type Span } from './postEntities.js';
 import { journaledParts, journaledStop, partSettled, unsentRest, UNWATCHED, type AccountFacts, type PartReport, type SendAsOption, type PartStop, type SendOutcome, type SendService } from './send.js';
 import { compileMarkup, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
-import { allowsCaption, companionSpec, defaultPresentation, describeMedia, mediaSpec, named, NO_LENGTH, uploadMinutes } from './sendMedia.js';
+import { allowsCaption, checkMediaOptions, companionSpec, defaultPresentation, describeMedia, mediaSpec, named, NO_LENGTH, uploadMinutes } from './sendMedia.js';
 import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, labelProblem, MAX_TEXT_CONTENT, partError, partsFingerprint, planAttachments, canonicalJson, planDigest, planMessages, requestFingerprint, resolveMoment, senderSpelling,
   pollContent, resolveSchedule, richContent, retainedSince, SEND_CONTRACT, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ChecklistSpec, type ContactSpec, type ForwardPlan, type PollAttachmentRequest, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
   type DraftPlan, type PartPlan, type PartsPlan, type PrepareRequest, type QuoteSpec, type RichPlan, type SendPlan, type SpecialPlan, type StagedFile, type TextPlan } from './sendPayload.js';
 import { describeCancellation, type Cancellation } from './sendCancel.js';
 import { bytes, paginate } from './previewPages.js';
 import { breakingCharacters, describeForward, type SourceMessage, type SourceView } from './sendForward.js';
-import { blank, describeSpecial, pollFileAdvice, span, specialTexts, timedFrom } from './sendSpecial.js';
+import { blank, checkPollWriting, describeSpecial, pollFileAdvice, span, specialTexts, timedFrom } from './sendSpecial.js';
 import { locateQuote, quotePlace, quoteShown, quoteTooLong, type QuoteSource } from './sendQuote.js';
 import { answeredDigest, checklistItemOf, pollOptionOf, protectedAnswer, savedPeerOf, shownWords, threadOf, type RouteSource } from './sendRoute.js';
 import { httpUrl, readCard, sameCardUrl, type Size } from './webPreview.js';
@@ -39,6 +39,8 @@ function invalid(message: string): never { throw new GatewayError('INVALID_ARGUM
 
 /** Text bytes of one preview page. A classic message of 4096 Cyrillic characters fits one page. */
 const PAGE_BYTES = 12 * 1024;
+/** What a page of the header leaves free: the start of the text and the lines that open and close the page. */
+const HEADER_SPARE = 2 * 1024;
 /** Most preview pages of one forward: its source messages are shown in full, and the owner has to see all of them. */
 const FORWARD_PAGES = 8;
 /** Private plan and preview text of a settled intent are dropped after this long. */
@@ -188,6 +190,19 @@ function sameFileTwice(asked: PrepareRequest, staged: PrepareRequest): void {
     const named = (at: number) => (isAssetId(before[at]!.value) ? `asset ${before[at]!.value}` : `the file at ${clipUrl(before[at]!.value)}`);
     invalid(`request_json.${place.where}: ${named(index)} is the same file as ${after[earlier]!.where}, ${named(earlier)}: the same bytes under the same name, `
       + `staged once as asset ${place.value}. A staged file is attached once; for the same picture in two places, stage a copy of it under another name.`);
+  }
+}
+
+/** A private chat with another person: the only place a self-destruct timer applies, and the only one a reply to a story goes to. */
+function privateWith(chat: EntityRecord, telegramUserId: string): boolean {
+  return chat.kind === 'user' && chat.meta.bot !== true && chat.peerKey !== telegramUserId;
+}
+
+/** A refusal about an item of an album names the item. */
+function itemRefusal<T>(index: number, read: () => T): T {
+  try { return read(); } catch (err) {
+    if (err instanceof GatewayError && err.code === 'INVALID_ARGUMENT') throw new GatewayError('INVALID_ARGUMENT', `Item ${index + 1}: ${err.message}`);
+    throw err;
   }
 }
 
@@ -735,15 +750,29 @@ export class SendPlans {
       : `To: ${destination}. From: ${this.deps.send.senderLabel(plan.account, plan.send_as, plan.chat)}, written by ${account}: the chat shows this sender, not the account.`;
   }
 
-  /** A header and what stands between the markers, cut into pages. `continued` says on every later page what stands between them. */
+  /**
+   * A header and what stands between the markers, cut into pages. `continued` says on every later page what stands between them.
+   * A header too long to share a page with the start of the text, as with many files, has pages of its own, cut between its lines;
+   * the text starts on the page of its last lines.
+   */
   private paged(intentId: string, mark: string, header: string, body: string, continued = `The text continues between <<<${mark} and ${mark}>>>:`): string[] {
-    const pieces = paginate(body, Math.max(1024, PAGE_BYTES - bytes(header)), PAGE_BYTES);
-    return pieces.map((piece, index) => {
-      const head = index === 0 ? header : `Preview of intent ${intentId}, page ${index + 1} of ${pieces.length}. ${continued}`;
-      const more = index === pieces.length - 1 ? ''
-        : `\nThe text continues on the next page, ${piece.breakAfter ? 'starting on a new line' : 'in the same line, without a break'}.`;
-      return `${head}\n<<<${mark}\n${piece.text}\n${mark}>>>${more}`;
-    });
+    const heads = bytes(header) > PAGE_BYTES - 1024 ? paginate(header, PAGE_BYTES - HEADER_SPARE, PAGE_BYTES - HEADER_SPARE) : [{ text: header, breakAfter: false }];
+    const last = heads.pop()!;
+    const lead = heads.length ? 120 : 0;
+    const pieces = paginate(body, Math.max(1024, PAGE_BYTES - bytes(last.text) - lead), PAGE_BYTES);
+    const total = heads.length + pieces.length;
+    const opens = (page: number): string => `Preview of intent ${intentId}, page ${page} of ${total}.`;
+    const said = (piece: { breakAfter: boolean }): string => (piece.breakAfter ? 'starting on a new line' : 'in the same line, without a break');
+    return [
+      ...heads.map((head, index) => `${index === 0 ? '' : `${opens(index + 1)} What the gateway states continues:\n`}${head.text}\n`
+        + `What the gateway states continues on the next page, ${said(head)}; the text follows it.`),
+      ...pieces.map((piece, index) => {
+        const page = heads.length + index + 1;
+        const head = index > 0 ? `${opens(page)} ${continued}` : heads.length ? `${opens(page)} What the gateway states continues:\n${last.text}` : last.text;
+        const more = index === pieces.length - 1 ? '' : `\nThe text continues on the next page, ${said(piece)}.`;
+        return `${head}\n<<<${mark}\n${piece.text}\n${mark}>>>${more}`;
+      }),
+    ];
   }
 
   // ---------- preparation ----------
@@ -1148,15 +1177,9 @@ export class SendPlans {
     /** What the text of the request is called where it was written: "content", or "text" in a part. */
     const named = input.part === undefined ? 'content' : 'text';
     // Checked before anything is asked of Telegram: each file fits its presentation and every option applies to it.
-    const privateChat = chat.kind === 'user' && chat.meta.bot !== true && chat.peerKey !== telegramUserId;
+    const privateChat = privateWith(chat, telegramUserId);
     const attachments = request.kind === 'album'
-      ? request.album!.map((item, index) => {
-        try { return mediaSpec(staged[index]!, item, { privateChat: false, caption: drafts[index]!.text !== '' }); } catch (err) {
-          // The refusal names the item it is about.
-          if (err instanceof GatewayError && err.code === 'INVALID_ARGUMENT') throw new GatewayError('INVALID_ARGUMENT', `Item ${index + 1}: ${err.message}`);
-          throw err;
-        }
-      })
+      ? request.album!.map((item, index) => itemRefusal(index, () => mediaSpec(staged[index]!, item, { privateChat: false, caption: drafts[index]!.text !== '' })))
       : request.kind === 'media' ? [mediaSpec(staged[0]!, request, { privateChat, caption: drafts[0]!.text !== '' })] : [];
     const specs = attachments.map((attachment, index) => {
       const where = request.kind === 'album' ? `Item ${index + 1}: ` : '';
@@ -1384,13 +1407,15 @@ export class SendPlans {
     const riches = inputs.map((piece, index) => (piece.request.kind === 'rich' ? within(index, () => this.richSpec(piece)) : null));
     // Files named by URL are downloaded and staged now; from here on the request names each by its staged file.
     const refs = urlRefs(inputs, riches);
-    // How the request is written is checked before anything is downloaded: a date that is not one, and the texts and times of a poll.
-    // Whether a date lies far enough ahead is judged with the plan: a repetition of a request prepared before is answered from its
-    // record, and only the bytes of its files tell it.
+    // How the request is written is checked before anything is downloaded: a date that is not one, how a poll is written for its
+    // chat, and the options of a file against the presentation the request names. Whether a date lies far enough ahead is judged
+    // with the plan: a repetition of a request prepared before is answered from its record, and only the bytes of its files tell it.
     if (refs.length) {
       inputs.forEach((piece, index) => within(index, () => {
         if (piece.request.schedule) resolveSchedule(piece.request.schedule, this.deps.now());
-        if (piece.request.kind === 'poll') this.specialSpec(piece, false);
+        if (piece.request.kind === 'poll') checkPollWriting(this.specialSpec(piece, false).spec as PollSpec, chat);
+        if (piece.request.kind === 'media') checkMediaOptions(piece.request, piece.request.as ?? null, { privateChat: privateWith(chat, telegramUserId), caption: drafts[index]![0]!.text !== '' });
+        piece.request.album?.forEach((item, at) => itemRefusal(at, () => checkMediaOptions(item, item.as ?? null, { privateChat: false, caption: drafts[index]![at]!.text !== '' })));
       }));
     }
     const fetched = await this.fetchFiles(input, refs);
@@ -1461,7 +1486,7 @@ export class SendPlans {
       const gone = this.deps.holdAssets(id, files.map(file => file.asset));
       if (gone !== null) {
         // Thrown inside the transaction: the plan that was just written is rolled back with it.
-        throw new GatewayError('NOT_FOUND', `Asset ${gone} was removed while this request was prepared. ${origins.has(gone) ? 'Prepare the request again: the file is downloaded again.' : 'Run tg-mcp upload for the file again.'}`);
+        throw new GatewayError('NOT_FOUND', `Asset ${gone} was removed while this request was prepared. ${origins.has(gone) ? 'Prepare the request again: the file is downloaded again.' : 'Stage the file again with tg-mcp upload.'}`);
       }
       return { fresh: true, intent: created };
     });
@@ -1623,7 +1648,7 @@ export class SendPlans {
       // The claim is written with the plan that makes it: no second plan can take the same parts.
       if (!store.transition(intentId, ['partial'], 'partial', { ...current.result, resumed_by: id })) throw new GatewayError('EDIT_CONFLICT', `Intent ${intentId} changed while its rest was prepared. Call op=resume again.`);
       const gone = this.deps.holdAssets(id, planAttachments(next).map(file => file.asset));
-      if (gone !== null) throw new GatewayError('NOT_FOUND', `Asset ${gone} was removed while the rest was prepared. Run tg-mcp upload for the file again, then call op=resume again.`);
+      if (gone !== null) throw new GatewayError('NOT_FOUND', `Asset ${gone} was removed while the rest was prepared. Stage exactly the same bytes again, with tg-mcp upload or by preparing a request that names the file by its https URL, then call op=resume again.`);
       return { intent: created };
     });
     return 'fresh' in result ? result : { fresh: true, page: this.issue(result.intent, 0) };
@@ -1663,7 +1688,7 @@ export class SendPlans {
       : part.kind === 'album' ? { ...part, items: part.items.map(item => ({ ...item, media: bind(item.media) })) } : part));
     if (missing.length) {
       throw new GatewayError('NOT_FOUND', `${missing.length > 1 ? 'These approved files are' : 'This approved file is'} no longer staged: ${missing.join(', ')}. `
-        + 'Run tg-mcp upload for exactly the same bytes, then call op=resume again. Other content needs a new request.');
+        + 'Stage exactly the same bytes again, with tg-mcp upload or by preparing a request that names the file by its https URL, then call op=resume again. Other content needs a new request.');
     }
     return bound;
   }

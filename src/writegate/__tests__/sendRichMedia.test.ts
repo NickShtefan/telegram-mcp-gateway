@@ -546,6 +546,29 @@ describe('files of a rich message named by URL', () => {
     expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(12 * 1024);
   });
 
+  it('gives a header too long for one page pages of its own, each within the size, when the servers name the files at length', async () => {
+    const host = (index: number) => `${'a'.repeat(60)}.${'b'.repeat(60)}.${'c'.repeat(60)}.cdn${index}.${'d'.repeat(40)}.example`;
+    const urls = Array.from({ length: 20 }, (_, index) => `https://${host(index)}/${index}/${'p'.repeat(1_700)}.png`);
+    const name = (index: number) => `${'n'.repeat(240)}${String(index).padStart(2, '0')}.png`;
+    urls.forEach((url, index) => web.file(url, Buffer.concat([png(400, 300), randomBytes(100 + index)]),
+      { 'content-type': 'image/png', 'content-disposition': `attachment; filename="${name(index)}"` }));
+    const first = await prepare({ rich: { blocks: urls.map(media => ({ type: 'media', media })) } });
+    expect(first.isError, first.text).toBe(false);
+    const intent = /intent (in_[0-9a-f]{12})/.exec(first.text)![1]!;
+    const total = Number(/Page 1 of (\d+)\./.exec(first.text)![1]);
+    expect(total).toBeGreaterThan(1);
+    const pages = [first.text];
+    for (let page = 1; page < total; page++) pages.push((await agent.call('tg_send', { op: 'preview', request_json: json({ intent_id: intent, page }) })).text);
+    for (const page of pages) expect(Buffer.byteLength(page)).toBeLessThanOrEqual(12 * 1024);
+    // Every statement of the gateway is on one of the pages: each file by its name and each download by its URL.
+    const all = pages.join('\n');
+    for (let index = 0; index < 20; index++) {
+      expect(all).toContain(`${index + 1}. photo, "${name(index)}"`);
+      expect(all).toContain(`Note: The gateway downloaded file ${index + 1} of the rich message from https://...`);
+    }
+    expect(pages[1]).toContain(`Preview of intent ${intent}, page 2 of ${total}. What the gateway states continues:`);
+  });
+
   it('refuses a URL the gateway does not download, and more files by URL than one request may name', async () => {
     expect(await refused(prepare({ kind: 'rich' }, '![x](http://cdn.example/a.png)'))).toContain('The file http://cdn.example/a.png: the gateway downloads a file only over https');
     expect(await refused(prepare({ kind: 'rich', format: 'html' }, '<img src="https://localhost/a.png">'))).toContain('src: the URL names a host that is not on the public internet.');

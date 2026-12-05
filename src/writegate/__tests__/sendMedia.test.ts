@@ -179,7 +179,7 @@ describe('a photo post with a formatted caption', () => {
     expect((await agent.call('tg_send', { op: 'upload_abort', request_json: json({ asset_id: asset }) })).text).toContain('was removed from the gateway staging');
     // The removed handle is gone, and the answer says how to go on.
     const gone = await prepare({ media: asset, silent: true }, '**Chart of the week**\nSource: [report](https://example.org/report)');
-    expect(gone.text).toContain(`Error: NOT_FOUND\nAsset "${asset}" not found: it was removed, or lapsed 24 hours after staging. Run tg-mcp upload for the file again;`);
+    expect(gone.text).toContain(`Error: NOT_FOUND\nAsset "${asset}" not found: it was removed, or lapsed 24 hours after staging. Stage the file again, with tg-mcp upload or by its https URL in the request;`);
     // Staging the same bytes again gives a new handle, and the same request is still the same plan, not a second post.
     const again = await stage(image, 'chart.png');
     expect(again).not.toBe(asset);
@@ -457,7 +457,7 @@ describe('ownership, scheduling and private chats', () => {
     // A lapsed asset that no plan holds is gone for new plans.
     const stale = await stage(png(10, 10), 'old.png');
     clock += 25 * 3_600_000;
-    expect((await prepare({ media: stale })).text).toContain(`Asset ${stale} has expired. Upload the file again.`);
+    expect((await prepare({ media: stale })).text).toContain(`Asset ${stale} has expired. Stage the file again, with tg-mcp upload or by its https URL in the request.`);
   });
 
   it('keeps a held asset through housekeeping and releases it with the plan', async () => {
@@ -909,7 +909,7 @@ describe('files and records that go missing', () => {
     const reply = await prepare({ media: asset });
     unlinkSync(join(gw.home, 'staging', `${asset}.bin`));
     const failed = await confirm(reply);
-    expect(failed.text).toContain(`Error: NOT_FOUND\nNothing was sent: The staged file of asset ${asset} is gone. Nothing was sent. Run tg-mcp upload for the file again.`);
+    expect(failed.text).toContain(`Error: NOT_FOUND\nNothing was sent: The staged file of asset ${asset} is gone. Nothing was sent. Stage the file again, with tg-mcp upload or by its https URL in the request, and prepare the request again.`);
     const after = await status(reply);
     for (const text of [failed.text, after.text, json(after.structured)]) {
       expect(text).not.toContain(gw.home);
@@ -935,7 +935,7 @@ describe('files and records that go missing', () => {
       return chat;
     });
     const reply = await prepare({ media: asset });
-    expect(reply.text).toContain(`Error: NOT_FOUND\nAsset ${asset} was removed while this request was prepared. Run tg-mcp upload for the file again.`);
+    expect(reply.text).toContain(`Error: NOT_FOUND\nAsset ${asset} was removed while this request was prepared. Stage the file again with tg-mcp upload.`);
     expect(reply.text).not.toContain('FOREIGN KEY');
     expect(sendStore().count('user_a')).toBe(0);
   });
@@ -1013,7 +1013,7 @@ describe('a file named by an https URL', () => {
     expect((await prepare({ media: URL_, format: 'html' }, '<b>open')).isError).toBe(true);
     // A redirect to an address that is not public is refused with the place it is about.
     web.answer('https://cdn.example/moved', 301, { location: 'https://169.254.169.254/latest/meta-data' });
-    expect(await refusal('https://cdn.example/moved')).toContain('request_json.media (redirected to https://169.254.169.254/latest/meta-data): the URL names a host that is not on the public internet.');
+    expect(await refusal('https://cdn.example/moved')).toContain('request_json.media (redirected to https://169.254.169.254): the URL names a host that is not on the public internet.');
     expect(web.opened).toEqual(['https://cdn.example/moved']);
   });
 
@@ -1049,6 +1049,22 @@ describe('a file named by an https URL', () => {
     web.file(URL_, png(400, 300), { 'content-type': 'image/png' });
     expect((await prepare({ media: URL_, schedule: { at: 'next Friday' } })).text).toContain('schedule.at is a date-time such as "2030-01-15T09:00:00Z"');
     expect(web.opened).toEqual([]);
+  });
+
+  it('refuses options that do not apply to the presentation the request names before it downloads anything', async () => {
+    web.file(URL_, png(400, 300), { 'content-type': 'image/png' });
+    const motion = 'https://cdn.example/motion.mp4';
+    expect((await prepare({ media: URL_, ttl_seconds: 10 })).text).toContain('ttl_seconds applies to a photo or video in a private chat with another person.');
+    expect((await prepare({ media: URL_, as: 'photo', motion, ttl_seconds: 10 })).text).toContain('ttl_seconds applies to a photo or video');
+    expect((await prepare({ media: URL_, as: 'photo', start_at: 2 })).text).toContain('start_at is a moment of "as":"video"; this file is sent as a photo.');
+    expect((await prepare({ media: URL_, as: 'document', spoiler: true })).text).toContain('spoiler applies to a photo, video or animation.');
+    expect((await prepare({ media: URL_, as: 'video', motion })).text).toContain('motion is the moving part of a Live Photo');
+    expect((await prepare({ album: [{ media: URL_, as: 'photo', start_at: 2 }, { media: 'https://cdn.example/two.png' }] })).text)
+      .toContain('Item 1: start_at is a moment of "as":"video"');
+    expect(web.opened).toEqual([]);
+    // Without "as" the presentation follows the file: the option is judged after the download.
+    expect((await prepare({ media: URL_, start_at: 2 })).text).toContain('start_at is a moment of "as":"video"; this file is sent as a photo.');
+    expect(web.opened).toEqual([URL_]);
   });
 
   it('stages the same bytes once when two requests download them at the same time', async () => {

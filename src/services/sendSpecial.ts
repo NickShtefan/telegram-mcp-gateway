@@ -121,6 +121,35 @@ export function checklistItemsProblem(items: string[], limits: SpecialLimits, wh
 }
 
 /**
+ * How a poll is written, for the chat it goes to: what needs neither Telegram's limits nor the time. Preparation checks it before
+ * it downloads the files of a request, and `checkSpecial` again with the plan.
+ */
+export function checkPollWriting(poll: Pick<PollSpec, 'question' | 'answers' | 'countries' | 'open_answers' | 'public_voters' | 'subscribers_only' | 'solution'>,
+  chat: EntityRecord): void {
+  const length = [...poll.question].length;
+  if (length === 0 || length > POLL_QUESTION_MAX) invalid(`The question of a poll is 1 to ${POLL_QUESTION_MAX} characters; this one has ${length}.`);
+  if (DISGUISING_TEXT.test(poll.question)) invalid('The question of a poll takes no control characters or directional marks.');
+  if (blank(poll.question)) invalid('The question of a poll has no visible character.');
+  const empty = poll.answers.findIndex(blank);
+  if (empty >= 0) invalid(`request_json.poll.answers.${empty} has no visible character.`);
+  const unknown = poll.countries.find(code => country(code) === null);
+  if (unknown) invalid(`request_json.poll.countries: "${unknown}" is not a country code of ISO 3166-1, such as "DE"${unknown === 'UK' ? ' (the United Kingdom is "GB")' : ''}.`);
+  // A poll in a channel is anonymous, and only there can voting be limited to subscribers or to countries (Bot API: members_only, country_codes).
+  const broadcast = chat.kind === 'channel' && chat.meta.broadcast === true;
+  // Telegram lets voters add answers only where their names show (ANONYMOUS_OPEN_INVALID), which a channel never does.
+  // One refusal says all of it, so following it does not lead to the next one.
+  if (poll.open_answers && broadcast) invalid(`Voters cannot add answers to a poll in a channel: it is anonymous. Omit open_answers${poll.public_voters ? ' and public_voters' : ''}.`);
+  if (poll.open_answers && !poll.public_voters) invalid('request_json.poll.open_answers needs "public_voters":true: voters cannot add answers to an anonymous poll.');
+  if (poll.public_voters && broadcast) invalid('A poll in a channel is anonymous: Telegram shows no voters there. Omit public_voters.');
+  if (poll.subscribers_only && !broadcast) invalid('subscribers_only applies to a poll in a channel: there only those who have been subscribers for more than 24 hours vote.');
+  if (poll.countries.length && !broadcast) invalid('countries applies to a poll in a channel.');
+  if (poll.solution !== null) {
+    if ([...poll.solution].length > POLL_SOLUTION_MAX || poll.solution.split('\n').length > 3) invalid(`The explanation of a quiz is up to ${POLL_SOLUTION_MAX} characters with at most 2 line breaks.`);
+    if (DISGUISING_TEXT.test(poll.solution)) invalid('The explanation of a quiz takes no control characters or directional marks.');
+  }
+}
+
+/**
  * Everything about a special message that can be refused before it is sent. `now` is Unix seconds.
  * `limits` are needed for a poll, a checklist and a dice only.
  */
@@ -135,12 +164,8 @@ export function checkSpecial(plan: SpecialPlan, limits: SpecialLimits | null, ch
   }
   if (plan.kind === 'poll') {
     const poll = plan.poll;
-    const length = [...poll.question].length;
-    if (length === 0 || length > POLL_QUESTION_MAX) invalid(`The question of a poll is 1 to ${POLL_QUESTION_MAX} characters; this one has ${length}.`);
-    if (DISGUISING_TEXT.test(poll.question)) invalid('The question of a poll takes no control characters or directional marks.');
-    if (blank(poll.question)) invalid('The question of a poll has no visible character.');
-    const empty = poll.answers.findIndex(blank);
-    if (empty >= 0) invalid(`request_json.poll.answers.${empty} has no visible character.`);
+    // The limits come after how the poll is written: a refusal for the writing is the same before and after the download of its files.
+    checkPollWriting(poll, chat);
     if (limits) {
       const most = known(limits.pollAnswers, 'poll_answers_max');
       if (poll.answers.length > most) invalid(`This account may give a poll up to ${most} answers; the request has ${poll.answers.length}.`);
@@ -148,21 +173,6 @@ export function checkSpecial(plan: SpecialPlan, limits: SpecialLimits | null, ch
     if (limits && poll.countries.length) {
       const most = known(limits.pollCountries, 'poll_countries_max');
       if (poll.countries.length > most) invalid(`A poll may be limited to at most ${most} ${most === 1 ? 'country' : 'countries'}; the request names ${poll.countries.length}.`);
-    }
-    const unknown = poll.countries.find(code => country(code) === null);
-    if (unknown) invalid(`request_json.poll.countries: "${unknown}" is not a country code of ISO 3166-1, such as "DE"${unknown === 'UK' ? ' (the United Kingdom is "GB")' : ''}.`);
-    // A poll in a channel is anonymous, and only there can voting be limited to subscribers or to countries (Bot API: members_only, country_codes).
-    const broadcast = chat.kind === 'channel' && chat.meta.broadcast === true;
-    // Telegram lets voters add answers only where their names show (ANONYMOUS_OPEN_INVALID), which a channel never does.
-    // One refusal says all of it, so following it does not lead to the next one.
-    if (poll.open_answers && broadcast) invalid(`Voters cannot add answers to a poll in a channel: it is anonymous. Omit open_answers${poll.public_voters ? ' and public_voters' : ''}.`);
-    if (poll.open_answers && !poll.public_voters) invalid('request_json.poll.open_answers needs "public_voters":true: voters cannot add answers to an anonymous poll.');
-    if (poll.public_voters && broadcast) invalid('A poll in a channel is anonymous: Telegram shows no voters there. Omit public_voters.');
-    if (poll.subscribers_only && !broadcast) invalid('subscribers_only applies to a poll in a channel: there only those who have been subscribers for more than 24 hours vote.');
-    if (poll.countries.length && !broadcast) invalid('countries applies to a poll in a channel.');
-    if (poll.solution !== null) {
-      if ([...poll.solution].length > POLL_SOLUTION_MAX || poll.solution.split('\n').length > 3) invalid(`The explanation of a quiz is up to ${POLL_SOLUTION_MAX} characters with at most 2 line breaks.`);
-      if (DISGUISING_TEXT.test(poll.solution)) invalid('The explanation of a quiz takes no control characters or directional marks.');
     }
     // A poll has to be open for a moment after it is published: for a scheduled poll that is its schedule date.
     const start = plan.schedule_at ?? now;
