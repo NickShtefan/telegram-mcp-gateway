@@ -7,7 +7,7 @@
 import type { ReactionCount } from '../core/reactions.js';
 import { quotedLabel, safeLabel, safeUrl, type Envelope } from '../policy/envelope.js';
 import type { ButtonDto } from '../services/buttons.js';
-import type { AuthorDto, ChecklistDto, MediaDto, MessageDto, RichDto } from '../services/messages.js';
+import { LIVE_FOREVER, type AuthorDto, type ChecklistDto, type ContactDto, type ForwardDto, type MediaDto, type MessageDto, type PlaceDto, type PollDto, type RichDto } from '../services/messages.js';
 
 export type FormatMode = 'brief' | 'full' | 'compact';
 
@@ -37,10 +37,13 @@ export interface FormatOptions {
 
 const DEFAULT_MAX_TEXT_CHARS = 1500;
 /**
- * A checklist is shown whole in full mode: its items are what op=checklist names. Telegram bounds it (30 items of 200 characters and a
- * title of 255 today, about 6,500 characters); this bound only keeps an unexpected one sane.
+ * A checklist or poll is shown whole in full mode: its items and answers are what writes name by their places. Telegram bounds both
+ * (a checklist of 30 items of 200 characters and a title of 255 today, about 6,500 characters; a poll less); this bound only keeps an
+ * unexpected one sane.
  */
-const CHECKLIST_MAX_CHARS = 16_384;
+const LIST_MAX_CHARS = 16_384;
+/** Telegram bounds a quote (quote_length_max, 1,024 today); this bound only keeps an unexpected one sane. */
+const QUOTE_MAX_CHARS = 4_096;
 /**
  * A rich message is shown whole as its Markdown where the reader asked for whole messages (tg_get_message, tg_read_history mode=full).
  * Telegram bounds its texts (32,768 characters today); this bound leaves room for the markup and keeps an unexpected one sane.
@@ -146,16 +149,49 @@ function formatMediaTag(media: MediaDto | null, grouped: boolean): string {
     case 'webpage':
       return media.url ? `[link ${safeUrl(media.url, 80)}]` : '[link]';
     case 'poll':
-      return '[poll]';
+      return media.poll ? pollTag(media.poll) : '[poll]';
     case 'checklist':
       return media.checklist ? `[checklist, ${media.checklist.items.filter(item => item.done).length} of ${media.checklist.items.length} done]` : '[checklist]';
     case 'geo':
-      return '[location]';
+      return media.place ? placeTag(media.place) : '[location]';
     case 'contact':
-      return '[contact]';
+      return media.contact ? contactTag(media.contact) : '[contact]';
+    case 'dice':
+      return media.dice ? `[dice${safeLabel(media.dice.emoticon, 8) ? ` ${quotedLabel(media.dice.emoticon, 8)}` : ''} showing ${media.dice.value}]` : '[dice]';
     default:
       return '[media]';
   }
+}
+
+function pollTag(poll: PollDto): string {
+  const facts = [poll.quiz ? 'quiz' : 'poll', ...(poll.closed ? ['closed'] : []), ...(poll.voters !== null ? [`${compactNumber(poll.voters)} voter${poll.voters === 1 ? '' : 's'}`] : [])];
+  return `[${facts.join(', ')}]`;
+}
+
+/** A point as tools and maps take it: latitude, then longitude, in degrees. */
+function point(place: PlaceDto): string {
+  if (place.lat === null || place.long === null) return 'without a point';
+  const degrees = (value: number): string => String(Number(value.toFixed(6)));
+  return `${degrees(place.lat)},${degrees(place.long)}${place.accuracy !== null ? ` ±${Math.round(place.accuracy)} m` : ''}`;
+}
+
+function placeTag(place: PlaceDto): string {
+  if (place.title !== undefined) {
+    const named = [place.title, place.address].filter(words => safeLabel(words, 120)).map(words => `${quotedLabel(words, 120)}, `).join('');
+    return `[venue ${named}${point(place)}]`;
+  }
+  if (place.live) {
+    const { period, until } = place.live;
+    return `[live location ${point(place)}, ${period >= LIVE_FOREVER ? 'until it is stopped' : until !== null ? `until ${formatDate(until)}` : `for ${formatDuration(period)}`}]`;
+  }
+  return `[location ${point(place)}]`;
+}
+
+function contactTag(contact: ContactDto): string {
+  const name = [contact.firstName, contact.lastName].filter(Boolean).join(' ');
+  const facts = [...(safeLabel(name, 64) ? [quotedLabel(name, 64)] : []), ...(safeLabel(contact.phone, 32) ? [`phone ${quotedLabel(contact.phone, 32)}`] : []),
+    ...(contact.userKey ? [`id ${contact.userKey}`] : [])];
+  return `[contact${facts.length ? ` ${facts.join(', ')}` : ''}]`;
 }
 
 /** Button kind labels for agents. Only callback buttons can be pressed (tg_press_button). */
@@ -231,6 +267,39 @@ function formatChecklist(checklist: ChecklistDto): string {
     + (marked.length ? `; done: ${marked.join(' | ')}` : '');
 }
 
+/** A poll as text written in Telegram: its question, then its answers, one line each, numbered. */
+function pollText(poll: PollDto): string {
+  // A question written over several lines must not pass for answers.
+  const line = (text: string): string => text.replace(/\s*[\r\n\u2028\u2029]+\s*/g, ' ');
+  return [line(poll.question), ...poll.answers.map((answer, index) => `${index + 1}. ${line(answer.text)}`)].join('\n');
+}
+
+/** How a poll is voted in, and its votes as far as Telegram shows them to this account. */
+function formatPoll(poll: PollDto): string {
+  const how = [
+    poll.multiple ? 'several answers per voter' : 'one answer per voter', poll.publicVoters ? 'votes are public' : 'anonymous',
+    ...(poll.openAnswers ? ['voters may add answers'] : []), ...(poll.revoteDisabled ? ['a vote cannot be changed'] : []),
+    ...(poll.closed ? ['closed'] : poll.closeDate !== null ? [`closes ${formatDate(poll.closeDate)}`] : []),
+    ...(poll.hiddenUntilClose && !poll.closed ? ['results are hidden until it closes'] : []),
+  ];
+  const votes = poll.results
+    ? `votes: ${poll.answers.map((answer, index) => {
+      const marks = [...(answer.correct ? ['correct'] : []), ...(answer.chosen ? ['voted by this account'] : [])];
+      return `${index + 1} = ${answer.voters ?? 0}${marks.length ? ` (${marks.join(', ')})` : ''}`;
+    }).join(' | ')}`
+    : poll.hiddenUntilClose && !poll.closed ? 'votes per answer show once the poll closes' : 'votes per answer show once this account votes or the poll closes';
+  const files = poll.files.length ? [`files on ${poll.files.join(', ')} are not shown`] : [];
+  return [`${poll.quiz ? 'quiz' : 'poll'}: ${how.join(', ')}`, votes, ...files].join('; ');
+}
+
+/** Where a forward comes from: the chat or user first sent it, as tools take it, and the original post when it has a link. */
+function forwardSource(from: ForwardDto): string {
+  const who = from.username ? `@${safeLabel(from.username, 40)}`
+    : safeLabel(from.name, 40) ? `${quotedLabel(from.name, 40)}${from.peerKey ? ` (id ${from.peerKey})` : ''}`
+      : from.peerKey ? `id ${from.peerKey}` : 'unknown';
+  return from.link ? `${who} ${from.link}` : who;
+}
+
 /** Message header line containing everything except the text. */
 function formatHeader(m: MessageDto, options: FormatOptions): string {
   const parts: string[] = [`#${m.id} ${headerDate(m.date, options.timeOnly)}`];
@@ -241,7 +310,7 @@ function formatHeader(m: MessageDto, options: FormatOptions): string {
   if (m.topicId !== null) parts.push(`topic ${m.topicId}`);
   if (m.replyToChat) parts.push(`re #${m.replyToId ?? '?'} in ${chatOf(m.replyToChat)}`);
   else if (m.replyToId !== null && m.replyToId !== m.topicId) parts.push(`re #${m.replyToId}`);
-  if (m.forwardedFrom) parts.push(`fwd from ${safeLabel(m.forwardedFrom.name, 40) ? quotedLabel(m.forwardedFrom.name, 40) : 'unknown'}`);
+  if (m.forwardedFrom) parts.push(`fwd from ${forwardSource(m.forwardedFrom)}`);
   if (m.views !== null) parts.push(`views ${compactNumber(m.views)}`);
   if (m.forwards !== null && m.forwards > 0) parts.push(`shares ${compactNumber(m.forwards)}`);
   if (m.replies !== null && m.replies > 0) parts.push(`${m.hasComments ? 'comments' : 'replies'} ${compactNumber(m.replies)}`);
@@ -263,32 +332,41 @@ function formatHeader(m: MessageDto, options: FormatOptions): string {
 export function formatMessage(m: MessageDto, options: FormatOptions): string {
   if (options.mode === 'compact') {
     const media = m.media ? ` [${m.media.kind}]` : m.rich ? ' [rich]' : '';
-    // A rich message is its document: its first words stand for it.
-    const words = m.rich ? m.rich.title : m.text;
+    // A rich message is its document: its first words stand for it. So do the title of a checklist and the question of a poll.
+    const words = (m.rich ? m.rich.title : m.text) || m.media?.checklist?.title || m.media?.poll?.question || '';
     const snippet = words ? ' ' + options.envelope.inline(words, COMPACT_SNIPPET_CHARS).slice(2) : '';
     return `> #${m.id} ${headerDate(m.date, options.timeOnly)}${media}${snippet}`;
   }
   const header = formatHeader(m, options);
   const checklist = m.media?.checklist;
+  const poll = m.media?.poll;
   if (options.mode === 'brief') {
     // A checklist has no text of its own: its title stands in its place, and the header counts what is done.
-    // So does the first heading or paragraph of a rich message.
-    const brief = (m.rich ? m.rich.title : m.text) || checklist?.title || '';
+    // So does the question of a poll, and the first heading or paragraph of a rich message.
+    const brief = (m.rich ? m.rich.title : m.text) || checklist?.title || poll?.question || '';
     return brief ? `${header}\n${options.envelope.inline(brief, options.briefChars ?? DEFAULT_BRIEF_CHARS)}` : header;
   }
   // Hidden links and buttons appear only in full mode; brief mode keeps two lines.
-  const tail = [checklist ? formatChecklist(checklist) : '', m.rich ? formatRich(m.rich, options.richElsewhere?.(m) ?? true) : '', formatHiddenLinks(m), formatButtons(m)].filter(Boolean).map(line => `\n${line}`).join('');
-  const list = checklist ? checklistText(checklist) : '';
+  const contact = m.media?.contact;
+  const tail = [
+    checklist ? formatChecklist(checklist) : '', poll ? formatPoll(poll) : '',
+    poll?.solution ? `explanation:\n${options.envelope.inline(poll.solution, LIST_MAX_CHARS)}` : '',
+    contact?.vcard ? `vCard:\n${options.envelope.block(contact.vcard, options.maxTextChars ?? DEFAULT_MAX_TEXT_CHARS)}` : '',
+    m.rich ? formatRich(m.rich, options.richElsewhere?.(m) ?? true) : '', formatHiddenLinks(m), formatButtons(m),
+  ].filter(Boolean).map(line => `\n${line}`).join('');
+  // The words a reply quotes come before it, as Telegram shows them.
+  const head = m.quote ? `${header}\nquote of #${m.replyToId ?? '?'}:\n${options.envelope.inline(m.quote, QUOTE_MAX_CHARS)}` : header;
+  const list = checklist ? checklistText(checklist) : poll ? pollText(poll) : '';
   // A rich message is shown as its Markdown: the text Telegram keeps beside it is not what readers see.
   const text = m.rich ? m.rich.markdown : [m.text, list].filter(Boolean).join('\n\n');
-  if (!text) return header + tail;
+  if (!text) return head + tail;
   const base = options.maxTextChars ?? DEFAULT_MAX_TEXT_CHARS;
   const whole = m.rich !== undefined && options.richWhole?.(m) === true;
-  const max = whole ? Math.max(base, Math.min(text.length, RICH_MAX_CHARS)) : base + (list ? Math.min(list.length + 2, CHECKLIST_MAX_CHARS) : 0);
+  const max = whole ? Math.max(base, Math.min(text.length, RICH_MAX_CHARS)) : base + (list ? Math.min(list.length + 2, LIST_MAX_CHARS) : 0);
   const cut = text.length <= max ? ''
     : whole ? `\n(rich message cut at ${max} of ${text.length} chars of Markdown: the gateway shows no more of one message)`
       : `\n(text cut at ${max} of ${text.length} chars; read it in full with tg_get_message)`;
-  return `${header}\n${options.envelope.block(text, max)}${cut}${tail}`;
+  return `${head}\n${options.envelope.block(text, max)}${cut}${tail}`;
 }
 
 export interface ListOptions extends FormatOptions {
