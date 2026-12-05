@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { keptSpans, wholeTextEdits, type ContentArgs } from '../contentEdit.js';
+import { changeOptions, keptSpans, wholeTextEdits, type ContentArgs } from '../contentEdit.js';
 import type { Span } from '../postEntities.js';
 
 const bold = (offset: number, length: number): Span => ({ type: 'bold', offset, length });
@@ -136,14 +136,25 @@ describe('keptSpans with several changes and other scripts', () => {
     expect(keptSpans('A wellknown fact', 'A well-known fact', [bold(2, 9)])).toEqual([bold(2, 10)]);
     expect(keptSpans('foobar', 'foo bar', [italic(0, 3), bold(3, 3)])).toEqual([italic(0, 3), bold(4, 3)]);
     expect(keptSpans('foo bar', 'foobar', [italic(0, 3), bold(4, 3)])).toEqual([italic(0, 3), bold(3, 3)]);
-    // Letters next to signs added between two spans go to the span they touch.
-    expect(keptSpans('foobar', 'fooX-Ybar', [italic(0, 3), bold(3, 3)])).toEqual([italic(0, 4), bold(5, 4)]);
+    // Two words joined where the comparison of words matched the other space, and next to another change.
+    expect(keptSpans('Click here to join', 'Clickhere to join!', [link(6, 4)])).toEqual([link(5, 4)]);
+    expect(keptSpans('We are here now', 'Weare here now!', [bold(3, 3)])).toEqual([bold(2, 3)]);
+    // Only letters that stayed the same make a run one change of spaces and signs: shared spaces and signs do not.
+    expect(keptSpans('Buy apple juice', 'Buy a pear juice', [bold(4, 5)])).toEqual([]);
+    expect(keptSpans('Visit the site', 'Visit thesis', [link(10, 4)])).toEqual([]);
+    // A word that grew or shrank keeps its span when the sign after it changes too.
+    expect(keptSpans('Read the docs.\nBye', 'Read the doc: Bye', [bold(9, 4)])).toEqual([bold(9, 3)]);
+    expect(keptSpans('Sale ends Friday.\nHurry', 'Sale ends Fridays! Hurry', [bold(10, 6)])).toEqual([bold(10, 7)]);
   });
 
   it('grows a span with a word that begins with its own, and keeps a number changed into another', () => {
     expect(keptSpans('We run daily', 'We running daily', [bold(3, 3)])).toEqual([bold(3, 7)]);
     expect(keptSpans('Our web page', 'Our website page', [link(4, 3)])).toEqual([link(4, 7)]);
-    expect(keptSpans('We go up now', 'We going upward now', [bold(3, 5)])).toEqual([bold(3, 12)]);
+    expect(keptSpans('We run fast now', 'We running faster now', [bold(3, 8)])).toEqual([bold(3, 14)]);
+    // A word of one or two letters begins too many others: a new word that begins with it is another word.
+    expect(keptSpans('x a y', 'x and y', [bold(2, 1)])).toEqual([]);
+    expect(keptSpans('See it', 'See items', [link(4, 2)])).toEqual([]);
+    expect(keptSpans('Read the docs', "Read don't docs", [italic(5, 3)])).toEqual([]);
     expect(keptSpans('Price: $100 today', 'Price: $90 today', [bold(7, 4)])).toEqual([bold(7, 3)]);
     expect(keptSpans('Due March 3 ok', 'Due April 5 ok', [bold(4, 7)])).toEqual([bold(4, 7)]);
     // A sign replaced by others is no number: the span goes.
@@ -152,6 +163,9 @@ describe('keptSpans with several changes and other scripts', () => {
 
   it('takes a repeated word away from the place that keeps the formatting, also beside another change', () => {
     expect(keptSpans('Hi all. Read docs docs', 'Hello all. Read docs', [bold(13, 4)])).toEqual([bold(16, 4)]);
+    // A repeated word never moves past another change: the span goes with its word rather than onto other letters.
+    expect(keptSpans('Big news news here', 'Big news! here.', [bold(9, 4)])).toEqual([]);
+    expect(keptSpans('Read docs docs now', 'Read docs: now.', [link(10, 4)])).toEqual([]);
     expect(keptSpans('the the cat sat', 'the cat slept', [bold(4, 3)])).toEqual([bold(0, 3)]);
     expect(keptSpans('see docs here', 'see docs docs there', [link(4, 4)])).toEqual([link(4, 4)]);
   });
@@ -177,6 +191,41 @@ describe('keptSpans with several changes and other scripts', () => {
     const moved = text('c', 375).length + 1;
     expect(keptSpans(`${text('a', 375)} MID ${text('b', 375)}`, `${text('c', 375)} MID ${text('d', 375)}`, [bold(mid, 3)])).toEqual([bold(moved, 3)]);
     expect(keptSpans(`${text('a', 375)} MID ${text('b', 376)}`, `${text('c', 375)} MID ${text('d', 376)}`, [bold(mid, 3)])).toBeNull();
+  });
+
+  it('offers only changes that give the new text, without parts that overlap', () => {
+    const pieces = ['a', 'b', 'ab', ' ', '  ', '.', '!', 'x', 'news', "'", '-'];
+    let seed = 7;
+    const next = (k: number) => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+      return seed % k;
+    };
+    let checked = 0;
+    for (let round = 0; round < 4000; round++) {
+      const parts = Array.from({ length: 2 + next(10) }, () => pieces[next(pieces.length)]!);
+      const before = parts.join('');
+      for (let edit = 1 + next(3); edit > 0; edit--) {
+        const at = next(parts.length + 1);
+        const kind = next(3);
+        if (kind === 0) parts.splice(at, 0, pieces[next(pieces.length)]!);
+        else if (kind === 1) parts.splice(at, 1 + next(3));
+        else parts.splice(at, 1, pieces[next(pieces.length)]!);
+      }
+      const after = parts.join('');
+      for (const option of changeOptions(before, after)) {
+        const sorted = [...option].sort((x, y) => x.start - y.start || x.end - y.end);
+        let text = '';
+        let at = 0;
+        for (const hunk of sorted) {
+          expect(hunk.start, JSON.stringify({ before, after, option })).toBeGreaterThanOrEqual(at);
+          text += before.slice(at, hunk.start) + hunk.inserted;
+          at = hunk.end;
+        }
+        expect(text + before.slice(at), JSON.stringify({ before, after, option })).toBe(after);
+        checked++;
+      }
+    }
+    expect(checked).toBeGreaterThan(4000);
   });
 
   it('stays fast on long repetitive texts with many spans', () => {

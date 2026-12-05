@@ -171,7 +171,7 @@ interface Token { start: number; end: number; text: string; kind: 'word' | 'spac
  * A part [start, end) of the old text and the text that takes its place in the new one; `coarse` when it was too long to compare,
  * `number` when it changes digits of a number that became another one (a price or a date changed).
  */
-interface Hunk { start: number; end: number; inserted: string; coarse?: boolean; number?: boolean }
+export interface Hunk { start: number; end: number; inserted: string; coarse?: boolean; number?: boolean }
 
 /** A text as words, runs of whitespace and single other characters, each of whole graphemes. A letter of a script without spaces is a word. */
 function tokens(value: string): Token[] {
@@ -291,12 +291,13 @@ function runs(steps: Step[], from: number, a: { end: number }[], b: { text: stri
 
 const clusters = (value: string) => [...graphemeSplitter.segment(value)].map(s => s.segment);
 
-const prefix = (x: string[], y: string[]) => x.length > 0 && x.length <= y.length && x.every((g, i) => g === y[i]);
+/** A word of three letters or more that begins another: a word grown or cut, not a short word such as "a" before "and". */
+const prefix = (x: string[], y: string[]) => x.length >= 3 && x.length <= y.length && x.every((g, i) => g === y[i]);
 const number = (x: string[]) => x.length > 0 && x.every(g => /^\p{N}+$/u.test(g));
 
 /**
  * How many letters two words share in order, when one is like the other: they share at least half of the longer one (a typo fixed),
- * one begins with the other (a word grown or cut) or both are numbers (a price or a date changed). Null for another word.
+ * one of three letters or more begins the other (a word grown or cut) or both are numbers (a price or a date changed). Null for another word.
  */
 function likeness(left: string[], right: string[]): { steps: Step[]; shared: number } | null {
   const steps = pairUp(left.length, right.length, (i, j) => (left[i] === right[j] ? 1 : 0), WORD_CELLS);
@@ -323,17 +324,29 @@ function letters(x: Token, y: Token): Hunk[] {
 }
 
 /**
+ * The changes of a run whose letters stayed the same while spaces or signs between them changed (a word split by an apostrophe, a
+ * space or a hyphen, two words joined), character by character; null for any other run.
+ */
+function respaced(ta: Token[], tb: Token[]): Hunk[] | null {
+  if (!ta.length || !tb.length) return null;
+  const left = clusters(ta.map(t => t.text).join(''));
+  const right = clusters(tb.map(t => t.text).join(''));
+  if (left.length * right.length > WORD_CELLS) return null;
+  const own = (graphemes: string[]) => graphemes.filter(wordy).join('');
+  const kept = own(left);
+  if (kept === '' || kept !== own(right)) return null;
+  const steps = pairUp(left.length, right.length, (i, j) => (left[i] === right[j] ? 1 : 0), WORD_CELLS);
+  return steps && likeHunks(steps, ta[0]!.start, left, right);
+}
+
+/**
  * A changed run of tokens: a word of it is paired with the new word most like it, or else with the first one in its place, and the
- * letters that changed inside a like word are a hunk of their own. A run that stays like itself as a whole, such as a word split by an
- * apostrophe or a space, or two words joined, is compared letter by letter, its signs and spaces included.
+ * letters that changed inside a like word are a hunk of their own. A run whose letters stayed the same is compared character by
+ * character, its signs and spaces included.
  */
 function changedRun(ta: Token[], tb: Token[], from: number): Hunk[] {
-  if (ta.length && tb.length && ta.length + tb.length > 2) {
-    const left = clusters(ta.map(t => t.text).join(''));
-    const right = clusters(tb.map(t => t.text).join(''));
-    const like = left.length * right.length <= WORD_CELLS ? likeness(left, right) : null;
-    if (like) return likeHunks(like.steps, ta[0]!.start, left, right);
-  }
+  const respace = ta.length + tb.length > 2 ? respaced(ta, tb) : null;
+  if (respace) return respace;
   const known = new Map<number, number>();
   const score = (i: number, j: number) => {
     const x = ta[i]!;
@@ -353,7 +366,7 @@ function changedRun(ta: Token[], tb: Token[], from: number): Hunk[] {
  * How one text becomes another, as the hunks of the old text that change: whole words where words changed, letters inside a word
  * that became another. Words only added or only taken away may stand at several places that give the same text: each is an option.
  */
-function changeOptions(before: string, after: string): Hunk[][] {
+export function changeOptions(before: string, after: string): Hunk[][] {
   if (before === after) return [[]];
   const a = tokens(before);
   const b = tokens(after);
@@ -400,25 +413,41 @@ function changeOptions(before: string, after: string): Hunk[][] {
     open = { as: i + 1, bs: j + 1, from: a[i]!.end };
   }
   flush(a.length - tail, b.length - tail);
-  // Words only added or only taken away in one run may stand at other places that give the same text, next to equal words.
   const options: Hunk[][] = [gaps.flatMap(g => g.hunks)];
+  // Two runs whose letters, with the equal words between them, stayed the same are one change of spaces or signs: two words joined
+  // or one split, where the comparison of words matched a space of the other place.
+  for (let k = 0; k + 1 < gaps.length && options.length < MORE_OPTIONS; k++) {
+    const g = gaps[k]!;
+    const h = gaps[k + 1]!;
+    if (h.ae - g.as > MERGED_TOKENS || h.be - g.bs > MERGED_TOKENS) continue;
+    const joined = respaced(a.slice(g.as, h.ae), b.slice(g.bs, h.be));
+    if (joined) options.push([...gaps.slice(0, k).flatMap(o => o.hunks), ...joined, ...gaps.slice(k + 2).flatMap(o => o.hunks)]);
+  }
+  // Words only added or only taken away in one run may stand at other places that give the same text, next to equal words.
   for (const [index, g] of gaps.entries()) {
-    for (const moved of slides(a, b, matchA, matchB, g)) {
-      if (options.length >= SLID_OPTIONS) return options;
+    const bounds = {
+      aLo: index > 0 ? gaps[index - 1]!.ae : 0, aHi: index + 1 < gaps.length ? gaps[index + 1]!.as : a.length,
+      bLo: index > 0 ? gaps[index - 1]!.be : 0, bHi: index + 1 < gaps.length ? gaps[index + 1]!.bs : b.length,
+    };
+    for (const moved of slides(a, b, matchA, matchB, g, bounds)) {
+      if (options.length >= MORE_OPTIONS) return options;
       options.push(gaps.flatMap((other, k) => (k === index ? [moved] : other.hunks)));
     }
   }
   return options;
 }
 
-/** Options of a changed text past the first, where words only added or only taken away may also stand elsewhere. */
-const SLID_OPTIONS = 64;
+/** Options of a changed text, where words only added or only taken away may also stand elsewhere, or two runs are one. */
+const MORE_OPTIONS = 64;
+/** The most tokens two runs and the equal words between them may hold to be compared as one. */
+const MERGED_TOKENS = 64;
 
 /**
  * The other places of a run of words only added or only taken away, as hunks of the old text: the run moves over equal words left
- * as they are, which then pair with the words it held.
+ * as they are, which then pair with the words it held, up to the runs next to it (`bounds`, by index of either text).
  */
-function slides(a: Token[], b: Token[], matchA: Int32Array, matchB: Int32Array, g: { as: number; ae: number; bs: number; be: number; from: number }): Hunk[] {
+function slides(a: Token[], b: Token[], matchA: Int32Array, matchB: Int32Array, g: { as: number; ae: number; bs: number; be: number },
+  bounds: { aLo: number; aHi: number; bLo: number; bHi: number }): Hunk[] {
   const out: Hunk[] = [];
   if (g.ae > g.as && g.be === g.bs) {
     for (const step of [-1, 1]) {
@@ -426,7 +455,7 @@ function slides(a: Token[], b: Token[], matchA: Int32Array, matchB: Int32Array, 
       let e = g.ae;
       for (;;) {
         const next = step < 0 ? s - 1 : e;
-        if (next < 0 || next >= a.length || matchA[next]! < 0 || a[next]!.text !== a[step < 0 ? e - 1 : s]!.text) break;
+        if (next < bounds.aLo || next >= bounds.aHi || matchA[next]! < 0 || a[next]!.text !== a[step < 0 ? e - 1 : s]!.text) break;
         s += step;
         e += step;
         out.push({ start: a[s]!.start, end: a[e - 1]!.end, inserted: '' });
@@ -438,7 +467,7 @@ function slides(a: Token[], b: Token[], matchA: Int32Array, matchB: Int32Array, 
       let e = g.be;
       for (;;) {
         const next = step < 0 ? s - 1 : e;
-        if (next < 0 || next >= b.length || matchB[next]! < 0 || b[next]!.text !== b[step < 0 ? e - 1 : s]!.text) break;
+        if (next < bounds.bLo || next >= bounds.bHi || matchB[next]! < 0 || b[next]!.text !== b[step < 0 ? e - 1 : s]!.text) break;
         const at = step < 0 ? a[matchB[next]!]!.start : a[matchB[next]!]!.end;
         s += step;
         e += step;
@@ -696,7 +725,7 @@ export function formattedTextEdit(state: PostEditState, after: string): { args: 
   // Telegram may also drop control and direction-override characters, and invisible ones at the edges: such a text keeps the older
   // plain edit, which reads nothing back.
   if (state.contentUnsupported || !state.post.entities?.length || after !== after.trim() || /[\0-\x08\x0B-\x1F\x7F-\x9F\u030D\u030E\u2028-\u202E]/u.test(after)
-    || /^[\u00AD\u200B-\u200F\u2060-\u206F]|[\u00AD\u200B-\u200F\u2060-\u206F]$/u.test(after)) return null;
+    || /^[\u00AD\u115F\u1160\u180E\u200B-\u200F\u2060-\u206F\u3164\uFFA0]|[\u00AD\u115F\u1160\u180E\u200B-\u200F\u2060-\u206F\u3164\uFFA0]$/u.test(after)) return null;
   const before = state.post.message ?? '';
   let original: Span[];
   try {
