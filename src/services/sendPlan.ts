@@ -33,7 +33,7 @@ import { httpUrl, readCard, sameCardUrl, type Size } from './webPreview.js';
 import { parseRichHtml, type FileTag } from './richHtml.js';
 import { renderRich, richDocument } from './richMarkdown.js';
 import { GALLERY_KINDS, galleryFiles, keptMapSize, MAP_KEPT_SIDE, richFiles, richMaps, richStats, richTexts, type FileBlock, type RichDoc, type RichFileKind } from './richMessage.js';
-import { downloadFile, stageDownloaded, URL_FILES_AT_ONCE, URL_FILES_PER_REQUEST, URL_FILES_TOTAL_MS, type OpenUrl } from './urlFile.js';
+import { clipUrl, DownloadSlots, downloadFile, stageDownloaded, URL_FILE_MAX_BYTES, URL_FILES_AT_ONCE, URL_FILES_PER_REQUEST, URL_FILES_TOTAL_MS, type OpenUrl } from './urlFile.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
@@ -141,25 +141,67 @@ export interface SendPlansDeps {
 /** A file a request names by URL, with the place of the request that holds it. */
 interface UrlRef { url: string; where: string }
 
+/**
+ * Each place of one message that names a file, by its key under request_json, with the asset ID or URL it holds, in the order of
+ * the request. The files of a rich message are not here: one of them may stand in several places.
+ */
+function filePlaces(request: PrepareRequest): Array<{ where: string; value: string }> {
+  const places: Array<{ where: string; value: string }> = [];
+  const add = (value: string | undefined, where: string) => { if (value !== undefined) places.push({ where, value }); };
+  add(request.media, 'media');
+  add(request.cover, 'cover');
+  add(request.motion, 'motion');
+  request.album?.forEach((item, n) => { add(item.media, `album.${n}.media`); add(item.cover, `album.${n}.cover`); });
+  if (request.poll) {
+    add(request.poll.media?.media, 'poll.media');
+    add(request.poll.solution_media?.media, 'poll.solution_media');
+    request.poll.answer_media?.forEach((file, n) => add(file?.media, `poll.answer_media.${n}`));
+  }
+  return places;
+}
+
 /** The files a request names by URL, in the order of the request, each with the place it stands in. */
 function urlRefs(inputs: PrepareInput[], riches: Array<RichSource | null>): UrlRef[] {
   const refs: UrlRef[] = [];
   inputs.forEach((piece, index) => {
     const at = piece.part === undefined ? 'request_json' : `request_json.parts.${piece.part}`;
-    const add = (value: string | undefined, where: string) => { if (value !== undefined && !isAssetId(value)) refs.push({ url: value, where: `${at}.${where}` }); };
-    const { request } = piece;
-    add(request.media, 'media');
-    add(request.cover, 'cover');
-    add(request.motion, 'motion');
-    request.album?.forEach((item, n) => { add(item.media, `album.${n}.media`); add(item.cover, `album.${n}.cover`); });
-    if (request.poll) {
-      add(request.poll.media?.media, 'poll.media');
-      add(request.poll.solution_media?.media, 'poll.solution_media');
-      request.poll.answer_media?.forEach((file, n) => add(file?.media, `poll.answer_media.${n}`));
-    }
+    for (const { where, value } of filePlaces(piece.request)) if (!isAssetId(value)) refs.push({ url: value, where: `${at}.${where}` });
     richFiles(riches[index]?.doc.blocks ?? []).forEach((block, n) => { if (!isAssetId(block.media)) refs.push({ url: block.media, where: `file ${n + 1} of the rich message` }); });
   });
   return refs;
+}
+
+/**
+ * A message attaches a staged file once. Two URLs, or a URL and an asset ID, may still name the same file: the same bytes under
+ * the same name are staged once. Two places that came to name one file this way are refused here, as the request refuses an
+ * asset ID it names twice.
+ */
+function sameFileTwice(asked: PrepareRequest, staged: PrepareRequest): void {
+  const before = filePlaces(asked);
+  const after = filePlaces(staged);
+  const first = new Map<string, number>();
+  for (const [index, place] of after.entries()) {
+    const earlier = first.get(place.value);
+    if (earlier === undefined) { first.set(place.value, index); continue; }
+    const named = (at: number) => (isAssetId(before[at]!.value) ? `asset ${before[at]!.value}` : `the file at ${clipUrl(before[at]!.value)}`);
+    invalid(`request_json.${place.where}: ${named(index)} is the same file as ${after[earlier]!.where}, ${named(earlier)}: the same bytes under the same name, `
+      + `staged once as asset ${place.value}. A staged file is attached once; for the same picture in two places, stage a copy of it under another name.`);
+  }
+}
+
+/** A refusal that names an asset the gateway staged from a URL says which URL that was, where it names the asset first. */
+function namedByUrl(err: unknown, origins: ReadonlyMap<string, string>): unknown {
+  if (!(err instanceof GatewayError) || origins.size === 0) return err;
+  const told = new Set<string>();
+  const message = err.message.replace(/as_[0-9a-f]{12}/g, id => {
+    const url = origins.get(id);
+    // A refusal that names the URL already needs no second mention of it.
+    if (url === undefined || told.has(id) || err.message.includes(clipUrl(url))) return id;
+    told.add(id);
+    return `${id} (downloaded from ${clipUrl(url)})`;
+  });
+  if (message === err.message) return err;
+  return new GatewayError(err.code, message, { telegramCode: err.telegramCode, retryAfter: err.retryAfter, outcomeUnknown: err.outcomeUnknown });
 }
 
 /** The host of a URL for the audit journal, which keeps no path or query. */
@@ -321,6 +363,10 @@ export class SendPlans {
   private readonly outcomes = new Map<string, SendOutcome>();
   /** How long a confirming call waits for its plan before it reports progress instead of the outcome. */
   confirmWaitMs = 25_000;
+  /** Downloads of files named by URL, for all requests together: they hold at most this many files in memory. */
+  private readonly downloads = new DownloadSlots(URL_FILES_AT_ONCE);
+  /** Downloaded files are staged one after another, so the same bytes downloaded twice at once are staged once. */
+  private staging: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly deps: SendPlansDeps) {}
 
@@ -843,6 +889,8 @@ export class SendPlans {
    * Download each file the request names by URL and stage it for the profile and account, as tg-mcp upload would. A URL named in
    * several places is downloaded once. The first refusal stops the downloads still running; what was staged by then stays staged,
    * so a corrected request finds it again by its bytes. Returns the staged file of each URL and a line of the preview about each.
+   * The size the owner allows for a staged file bounds the download. The quota and the uploads in progress are judged when the
+   * file is staged: a file staged before with the same bytes and name is reused and needs neither, and only its bytes tell.
    */
   private async fetchFiles(input: PrepareInput, refs: UrlRef[]): Promise<{ staged: Map<string, string>; notes: string[] }> {
     const first = new Map<string, UrlRef>();
@@ -854,7 +902,9 @@ export class SendPlans {
     }
     const queue = [...first.values()];
     const stop = new AbortController();
-    const signal = AbortSignal.any([AbortSignal.timeout(URL_FILES_TOTAL_MS), stop.signal]);
+    const timeout = AbortSignal.timeout(URL_FILES_TOTAL_MS);
+    const signal = AbortSignal.any([timeout, stop.signal]);
+    const maxBytes = Math.min(URL_FILE_MAX_BYTES, this.deps.assets.policy.fileMaxBytes);
     const lines = new Map<string, string>();
     let failure: { error: unknown } | null = null;
     const worker = async (): Promise<void> => {
@@ -862,24 +912,45 @@ export class SendPlans {
         const startedAt = this.deps.now();
         const journal = (args: Record<string, unknown>, error?: unknown) => this.deps.audit?.({ userId: input.userId, accountId: input.accountId,
           args: { action: 'download', host: hostOf(ref.url), ...args }, startedAt, ...(error === undefined ? {} : { error }) });
+        let free: (() => void) | undefined;
         try {
-          const file = await downloadFile(ref.url, ref.where, { signal, ...(this.deps.openUrl ? { open: this.deps.openUrl } : {}) });
-          const { id, reused } = await stageDownloaded(this.deps.assets, input.userId, input.accountId, file);
+          // The place is held until the file is staged: the bytes stay in memory until then.
+          free = await this.downloads.take(signal).catch(() => {
+            if (stop.signal.aborted) throw new GatewayError('UNAVAILABLE', 'stopped');
+            throw new GatewayError('UNAVAILABLE', `${ref.where}: the file at ${clipUrl(ref.url)} could not be downloaded: the gateway was busy with the downloads of other `
+              + `requests for the ${URL_FILES_TOTAL_MS / 1000} seconds this request has. It was not staged. Prepare the request again.`);
+          });
+          const file = await downloadFile(ref.url, ref.where, { signal, maxBytes, ...(this.deps.openUrl ? { open: this.deps.openUrl } : {}) });
+          const { id, reused } = await this.stage(input, file).catch((err: unknown) => {
+            if (!(err instanceof GatewayError)) throw err;
+            throw new GatewayError(err.code, `${ref.where}: the file downloaded from ${clipUrl(ref.url)} was not staged. ${err.message}`, { retryAfter: err.retryAfter });
+          });
           journal({ asset_id: id, bytes: file.bytes.length, reused });
           staged.set(ref.url, id);
-          lines.set(ref.url, `The file at ${file.url}${file.finalUrl === file.url ? '' : ` (redirected to ${file.finalUrl})`} was downloaded by the gateway for ${ref.where}: `
+          // The URL is the request's own and the owner has it; the preview repeats its start, and where a redirect led only the host.
+          const moved = file.finalUrl === file.url ? '' : ` (redirected to ${hostOf(file.finalUrl)})`;
+          lines.set(ref.url, `The file at ${clipUrl(file.url)}${moved} was downloaded by the gateway for ${ref.where}: `
             + `${file.bytes.length} bytes, SHA-256 ${file.sha256}, ${reused ? 'the same bytes as' : 'staged as'} asset ${id}.`);
         } catch (error) {
           // A download stopped because another one failed is no refusal of its own.
           if (failure === null) journal({}, error);
           failure ??= { error };
           stop.abort();
+        } finally {
+          free?.();
         }
       }
     };
     await Promise.all(Array.from({ length: Math.min(URL_FILES_AT_ONCE, queue.length) }, worker));
     if (failure) throw (failure as { error: unknown }).error;
     return { staged, notes: [...first.keys()].map(url => lines.get(url)!) };
+  }
+
+  /** Stage one downloaded file, after the files staged before it: the same bytes downloaded twice at once are staged once. */
+  private stage(input: PrepareInput, file: Parameters<typeof stageDownloaded>[3]): Promise<{ id: string; reused: boolean }> {
+    const run = this.staging.then(() => stageDownloaded(this.deps.assets, input.userId, input.accountId, file));
+    this.staging = run.catch(() => undefined);
+    return run;
   }
 
   /** The document of a rich message: its Markdown or HTML in content, or its blocks as JSON in request_json rich.blocks. */
@@ -1285,6 +1356,12 @@ export class SendPlans {
   }
 
   async prepare(input: PrepareInput): Promise<PrepareResult> {
+    /** The URL each file downloaded for this request came from, by the asset it was staged as. */
+    const origins = new Map<string, string>();
+    try { return await this.prepareRequest(input, origins); } catch (err) { throw namedByUrl(err, origins); }
+  }
+
+  private async prepareRequest(input: PrepareInput, origins: Map<string, string>): Promise<PrepareResult> {
     const { store, send } = this.deps;
     const { request, chat } = input;
     // A draft reads the dialog and opens no dialog with anyone: it needs the right to read the chat, and no new-dialog allowance.
@@ -1301,9 +1378,18 @@ export class SendPlans {
     // The document of a rich message is read before its files are downloaded: a request that is refused fetches nothing.
     const riches = inputs.map((piece, index) => (piece.request.kind === 'rich' ? within(index, () => this.richSpec(piece)) : null));
     // Files named by URL are downloaded and staged now; from here on the request names each by its staged file.
-    const fetched = await this.fetchFiles(input, urlRefs(inputs, riches));
+    const refs = urlRefs(inputs, riches);
+    // A date that is not one refuses the request before anything is downloaded. Whether it lies far enough ahead is judged with
+    // the plan: a repetition of a request prepared before is answered from its record, and only the bytes of its files tell it.
+    if (refs.length) inputs.forEach((piece, index) => within(index, () => (piece.request.schedule ? resolveSchedule(piece.request.schedule, this.deps.now()) : null)));
+    const fetched = await this.fetchFiles(input, refs);
     if (fetched.staged.size) {
+      // An asset the request names itself needs no explanation.
+      const written = `${input.content ?? ''}${JSON.stringify(request)}`;
+      for (const [url, id] of fetched.staged) if (!origins.has(id) && !written.includes(id)) origins.set(id, url);
+      const asked = inputs;
       inputs = inputs.map(piece => ({ ...piece, request: withStaged(piece.request, fetched.staged) }));
+      inputs.forEach((piece, index) => within(index, () => sameFileTwice(asked[index]!.request, piece.request)));
       for (const rich of riches) for (const block of rich ? richFiles(rich.doc.blocks) : []) block.media = fetched.staged.get(block.media) ?? block.media;
     }
     /** The request as it is planned: its files named by URL are named by their staged files. */

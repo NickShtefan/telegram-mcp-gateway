@@ -6,7 +6,7 @@
  */
 import { createHash } from 'node:crypto';
 import { lookup as dnsLookup, type LookupAddress } from 'node:dns';
-import type { IncomingHttpHeaders } from 'node:http';
+import type { ClientRequest, IncomingHttpHeaders, IncomingMessage, RequestOptions } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import type { LookupFunction } from 'node:net';
 import type { Readable } from 'node:stream';
@@ -22,13 +22,23 @@ export const URL_FILE_REDIRECTS = 5;
 /** No answer, or no new bytes, for this long stops a download. */
 export const URL_FILE_IDLE_MS = 15_000;
 /** One download takes no longer than this in all. */
-export const URL_FILE_TOTAL_MS = 60_000;
+export const URL_FILE_TOTAL_MS = 45_000;
 /** Files one request may name by URL. */
 export const URL_FILES_PER_REQUEST = 20;
-/** All downloads of one request take no longer than this together. */
-export const URL_FILES_TOTAL_MS = 120_000;
-/** Downloads of one request that run at the same time. */
+/**
+ * All downloads of one request take no longer than this together, waiting for a free place included: a client that gives a tool
+ * call about a minute still hears the answer.
+ */
+export const URL_FILES_TOTAL_MS = 50_000;
+/** Downloads that run at the same time in the gateway, for all requests together: at most this many files are held in memory. */
 export const URL_FILES_AT_ONCE = 3;
+/** Longest URL a message of the gateway repeats in full; a longer one is cut. */
+const URL_SHOWN = 200;
+
+/** A URL as a message of the gateway repeats it: cut after 200 characters. */
+export function clipUrl(url: string): string {
+  return url.length > URL_SHOWN ? `${url.slice(0, URL_SHOWN)}...` : url;
+}
 
 function refuse(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
@@ -63,15 +73,67 @@ export interface UrlResponse {
 /** Opens one GET request to a URL that was checked, with the lookup that checks its addresses. Tests replace it. */
 export type OpenUrl = (url: URL, lookup: LookupFunction, signal: AbortSignal) => Promise<UrlResponse>;
 
-export const openUrl: OpenUrl = (url, lookup, signal) => new Promise((resolve, reject) => {
-  const req = httpsRequest(url, {
-    method: 'GET', lookup, agent: false, signal, timeout: URL_FILE_IDLE_MS,
-    headers: { 'user-agent': 'tg-mcp-gateway', accept: '*/*', 'accept-encoding': 'identity' },
-  }, res => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: res }));
-  req.on('timeout', () => req.destroy(Object.assign(new Error('idle'), { code: 'ETIMEDOUT' })));
-  req.on('error', reject);
-  req.end();
-});
+/** The request function of node:https, or of node:http in a test against a server of this machine. */
+export type Requester = (url: URL, options: RequestOptions, callback: (res: IncomingMessage) => void) => ClientRequest;
+
+/**
+ * An opener of downloads. A connection that is silent for `idleMs`, before the answer or while its bytes come, ends with an
+ * error of code ETIMEDOUT, which the body reports as well: the download names the silence rather than a broken connection.
+ */
+export function opener(request: Requester = httpsRequest, idleMs = URL_FILE_IDLE_MS): OpenUrl {
+  return (url, lookup, signal) => new Promise((resolve, reject) => {
+    let answer: IncomingMessage | undefined;
+    const req = request(url, {
+      method: 'GET', lookup, agent: false, signal, timeout: idleMs,
+      headers: { 'user-agent': 'tg-mcp-gateway', accept: '*/*', 'accept-encoding': 'identity' },
+    }, res => { answer = res; resolve({ status: res.statusCode ?? 0, headers: res.headers, body: res }); });
+    req.on('timeout', () => {
+      const idle = Object.assign(new Error('idle'), { code: 'ETIMEDOUT' });
+      answer?.destroy(idle);
+      req.destroy(idle);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+export const openUrl: OpenUrl = opener();
+
+/**
+ * Places for downloads that run at the same time. A download waits for a free one; one that waits gives up when its signal stops
+ * it. A place is handed from the download that ends to the next that waits.
+ */
+export class DownloadSlots {
+  private free: number;
+  private readonly waiting: Array<() => void> = [];
+
+  constructor(size: number) { this.free = size; }
+
+  /** Take a place; the function it gives back returns it. */
+  async take(signal: AbortSignal): Promise<() => void> {
+    signal.throwIfAborted();
+    if (this.free > 0) this.free--;
+    else {
+      await new Promise<void>((resolve, reject) => {
+        const go = (): void => { signal.removeEventListener('abort', quit); resolve(); };
+        const quit = (): void => {
+          const at = this.waiting.indexOf(go);
+          if (at >= 0) this.waiting.splice(at, 1);
+          reject(signal.reason);
+        };
+        this.waiting.push(go);
+        signal.addEventListener('abort', quit, { once: true });
+      });
+    }
+    let returned = false;
+    return () => {
+      if (returned) return;
+      returned = true;
+      const next = this.waiting.shift();
+      if (next) next(); else this.free++;
+    };
+  }
+}
 
 export interface DownloadedFile {
   /** The URL as it was asked for, without a fragment. */
@@ -145,7 +207,8 @@ export async function downloadFile(raw: string, what: string, options: DownloadO
         if (hop >= URL_FILE_REDIRECTS) failed(what, raw, `more than ${URL_FILE_REDIRECTS} redirects`);
         let next: URL;
         try { next = new URL(location, url); } catch { failed(what, raw, 'a redirect to an address that is not a URL'); }
-        url = checkFileUrl(next.href, `${what} (redirected to ${next.href})`);
+        // The address is the server's: a refusal repeats its start only.
+        url = checkFileUrl(next.href, `${what} (redirected to ${clipUrl(next.href)})`);
         continue;
       }
       if (res.status !== 200) { res.body.destroy(); failed(what, raw, `the server answered ${res.status}`); }
@@ -156,16 +219,25 @@ export async function downloadFile(raw: string, what: string, options: DownloadO
       }
       const encoding = String(res.headers['content-encoding'] ?? 'identity').toLowerCase();
       if (encoding !== 'identity') { res.body.destroy(); failed(what, raw, `the server sent it encoded (${encoding})`); }
-      const declared = Number(res.headers['content-length']);
-      const tooLarge = `${what}: the file at ${raw} is larger than ${maxBytes} bytes, the most the gateway downloads. Stage a larger file with tg-mcp upload.`;
-      if (Number.isFinite(declared) && declared > maxBytes) { res.body.destroy(); refuse(tooLarge); }
+      const header = res.headers['content-length'];
+      const declared = header === undefined || !/^\d+$/.test(header) ? null : Number(header);
+      const tooLarge = maxBytes < URL_FILE_MAX_BYTES
+        ? `${what}: the file at ${raw} is larger than ${maxBytes} bytes, the most this gateway stages (owner setting).`
+        : `${what}: the file at ${raw} is larger than ${maxBytes} bytes, the most the gateway downloads. Stage a larger file with tg-mcp upload.`;
+      if (declared !== null && declared > maxBytes) { res.body.destroy(); refuse(tooLarge); }
+      // A size the server declares is taken at its word for the memory, and held to it: the bytes are not copied a second time.
+      const whole = declared !== null ? Buffer.allocUnsafe(declared) : null;
       const chunks: Buffer[] = [];
       let size = 0;
       try {
         for await (const chunk of res.body) {
-          size += (chunk as Buffer).length;
-          if (size > maxBytes) { res.body.destroy(); refuse(tooLarge); }
-          chunks.push(chunk as Buffer);
+          const piece = chunk as Buffer;
+          if (size + piece.length > maxBytes) { res.body.destroy(); refuse(tooLarge); }
+          if (whole) {
+            if (size + piece.length > whole.length) { res.body.destroy(); failed(what, raw, `the server sent more than the ${whole.length} bytes it declared`); }
+            piece.copy(whole, size);
+          } else chunks.push(piece);
+          size += piece.length;
         }
       } catch (err) {
         if (err instanceof GatewayError) throw err;
@@ -174,8 +246,8 @@ export async function downloadFile(raw: string, what: string, options: DownloadO
       }
       if (controller.signal.aborted) failed(what, raw, late());
       if (size === 0) failed(what, raw, 'the server sent no bytes');
-      if (Number.isFinite(declared) && declared !== size) failed(what, raw, `the server sent ${size} of ${declared} bytes`);
-      const bytes = Buffer.concat(chunks, size);
+      if (declared !== null && declared !== size) failed(what, raw, `the server sent ${size} of ${declared} bytes`);
+      const bytes = whole ?? Buffer.concat(chunks, size);
       return { url: start, finalUrl: url.href, filename: fileNameOf(url, res.headers['content-disposition'], type), bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
     }
   } finally {

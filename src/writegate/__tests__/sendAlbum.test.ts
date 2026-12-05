@@ -6,6 +6,7 @@ import { Api } from 'teleproto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { rawChannel } from '../../__tests__/helpers/fakeTg.js';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
+import { FakeWeb } from '../../__tests__/helpers/fakeWeb.js';
 import { gif, jpeg, mp3, mp4, opus, png } from '../../__tests__/helpers/mediaFiles.js';
 import { GatewayError } from '../../core/errors.js';
 import { sniffMedia } from '../../services/mediaSniff.js';
@@ -25,6 +26,7 @@ let uploaded: Map<string, Buffer[]>;
 let stored: Map<string, Api.TypeMessageMedia>;
 let nextId: number;
 let nextMedia: number;
+let web: FakeWeb;
 
 const channel = () => rawChannel(CHANNEL, { username: 'fixture_channel', title: 'Fixture Channel' });
 const channelPeer = () => new Api.PeerChannel({ channelId: bigInt(CHANNEL) });
@@ -103,7 +105,8 @@ beforeEach(async () => {
   stored = new Map();
   nextId = 100;
   nextMedia = 9000;
-  gw = makeTestGateway({ now: () => clock });
+  web = new FakeWeb();
+  gw = makeTestGateway({ now: () => clock, openUrl: web.open });
   gw.config.toolsets = ALL;
   agent = await gw.client('user_a', ALL, { structuredSends: true });
   gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: BigInt(CHANNEL) }, chats: [channel()], users: [] }));
@@ -216,6 +219,35 @@ describe('an album of photos and a video', () => {
     const order = callsOf('messages.UploadMedia').map(call => call.request.media.file.name);
     expect(order).toEqual(['c.png', 'b.png', 'a.png']);
     expect(await refusal({ album: [a, b, a] })).toContain(`request_json.album.2: asset ${a} is already item 1. Each item is a file of its own.`);
+  });
+});
+
+describe('items of an album named by URL', () => {
+  const ONE = 'https://a.example/x/one.png';
+  it('downloads each item, sends the downloaded bytes, and refuses two items that came to name one file', async () => {
+    const first = Buffer.concat([png(800, 600), randomBytes(600)]);
+    const second = Buffer.concat([jpeg(1280, 720), randomBytes(600)]);
+    web.file(ONE, first, { 'content-type': 'image/png' });
+    web.file('https://b.example/y/two.jpg', second, { 'content-type': 'image/jpeg' });
+    const kept = await photo('three.png');
+    const reply = await prepare({ album: [ONE, { media: 'https://b.example/y/two.jpg', caption: 'Two' }, kept] });
+    expect(reply.isError, reply.text).toBe(false);
+    const asset = /for request_json\.album\.0\.media: \d+ bytes, SHA-256 [0-9a-f]{64}, staged as asset (as_[0-9a-f]{12})\./.exec(reply.text)![1]!;
+    expect(reply.text).toContain(`for request_json.album.1.media: ${second.length} bytes, SHA-256 ${sha(second)}, staged as asset`);
+    expect(reply.text).toMatch(/\n1\. photo, "one\.png", .*\n2\. photo, "two\.jpg", .*\n3\. photo, "three\.png", /);
+    expect((await confirm(reply)).structured).toMatchObject({ state: 'verified' });
+    expect([...uploaded.values()].map(parts => sha(Buffer.concat(parts)))).toEqual(expect.arrayContaining([sha(first), sha(second)]));
+
+    // The same address twice is refused as it is written, before any download.
+    const opened = web.opened.length;
+    expect(await refusal({ album: [ONE, ONE] })).toContain(`request_json.album.1: the file at ${ONE} is already item 1. Each item is a file of its own.`);
+    expect(web.opened).toHaveLength(opened);
+    // The same bytes under the same name from another address, or named by their asset ID, are the file the first item is.
+    web.file('https://mirror.example/z/one.png', first, { 'content-type': 'image/png' });
+    expect(await refusal({ album: [ONE, 'https://mirror.example/z/one.png'] })).toContain(`request_json.album.1.media: the file at https://mirror.example/z/one.png is the same file as `
+      + `album.0.media, the file at ${ONE}: the same bytes under the same name, staged once as asset ${asset}. A staged file is attached once; for the same picture in two places, stage a copy of it under another name.`);
+    expect(await refusal({ album: [asset, 'https://mirror.example/z/one.png'] })).toContain(`request_json.album.1.media: the file at https://mirror.example/z/one.png is the same file as album.0.media, asset ${asset}:`);
+    expect(callsOf('messages.SendMultiMedia')).toHaveLength(1);
   });
 });
 

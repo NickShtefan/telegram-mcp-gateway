@@ -79,7 +79,8 @@ export function fileRefProblem(value: string): string | null {
   try { url = new URL(value); } catch { return 'this is not a valid URL'; }
   if (url.protocol !== 'https:') return 'the gateway downloads a file only over https; a file of this machine is staged with tg-mcp upload';
   if (url.username || url.password) return 'a file URL carries no user name or password: the gateway sends no credentials with a download';
-  const host = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  // A name may end in any number of dots and still name the same host.
+  const host = url.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (/(?:^|\.)(?:t\.me|telegram\.me|telegram\.dog)$/i.test(host)) {
     return 'a link to Telegram is not a file. To send a message of Telegram again, forward it: "kind":"forward" with "as":"copy" sends it as if new';
   }

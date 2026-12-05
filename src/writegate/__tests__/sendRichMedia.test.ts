@@ -527,6 +527,21 @@ describe('files of a rich message named by URL', () => {
     expect(web.opened).toEqual(['https://cdn.example/market.png', 'https://cdn.example/a%20song', 'https://cdn.example/market.png']);
   });
 
+  it('keeps the first page of the preview within its size when 20 long URLs are named, each redirected', async () => {
+    const urls = Array.from({ length: 20 }, (_, index) => `https://cdn.example/${index}/${'p'.repeat(1_900)}.png`);
+    urls.forEach((url, index) => {
+      const target = `https://files.example/${index}/${'q'.repeat(1_900)}.png`;
+      web.answer(url, 302, { location: target });
+      web.file(target, Buffer.concat([png(400, 300), randomBytes(100 + index)]), { 'content-type': 'image/png' });
+    });
+    const reply = await prepare({ rich: { blocks: urls.map(media => ({ type: 'media', media })) } });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text.match(/was downloaded by the gateway/g)).toHaveLength(20);
+    // Each note repeats the start of its URL and the host a redirect led to; the owner wrote the whole address.
+    expect(reply.text).toContain(`Note: The file at ${urls[0]!.slice(0, 200)}... (redirected to files.example) was downloaded by the gateway for file 1 of the rich message:`);
+    expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(12 * 1024 + 800);
+  });
+
   it('refuses a URL the gateway does not download, and more files by URL than one request may name', async () => {
     expect(await refused(prepare({ kind: 'rich' }, '![x](http://cdn.example/a.png)'))).toContain('The file http://cdn.example/a.png: the gateway downloads a file only over https');
     expect(await refused(prepare({ kind: 'rich', format: 'html' }, '<img src="https://localhost/a.png">'))).toContain('src: the URL names a host that is not on the public internet.');

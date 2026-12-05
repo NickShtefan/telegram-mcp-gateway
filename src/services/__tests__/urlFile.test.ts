@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createServer, request as httpRequest, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { PassThrough, Readable } from 'node:stream';
 import { checkFileUrl, fileRefProblem, publicAddress } from '../fileUrl.js';
-import { downloadFile, fileNameOf, openUrl, publicLookup, stageDownloaded, type OpenUrl } from '../urlFile.js';
+import { DownloadSlots, downloadFile, fileNameOf, opener, openUrl, publicLookup, stageDownloaded, URL_FILE_MAX_BYTES, type OpenUrl } from '../urlFile.js';
 
 describe('publicAddress', () => {
   it('takes public addresses and refuses every other', () => {
@@ -24,10 +26,10 @@ describe('fileRefProblem', () => {
     expect(fileRefProblem('https://u:p@example.org/a.png')).toMatch(/password/);
     expect(fileRefProblem('https://example.org/a b.png')).toMatch(/%20/);
     expect(fileRefProblem(`https://example.org/${'a'.repeat(2048)}`)).toMatch(/2048/);
-    for (const link of ['https://t.me/devwip/5', 'https://T.ME/devwip/5', 'https://devwip.t.me/5', 'https://telegram.me/x', 'https://telegram.dog/x']) {
+    for (const link of ['https://t.me/devwip/5', 'https://T.ME/devwip/5', 'https://T.ME../devwip/5', 'https://devwip.t.me/5', 'https://telegram.me/x', 'https://telegram.dog/x']) {
       expect(fileRefProblem(link), link).toMatch(/forward/);
     }
-    for (const host of ['127.0.0.1', '2130706433', '0x7f.1', '[::1]', '[::ffff:10.0.0.1]', '169.254.169.254', 'localhost', 'a.localhost', 'printer.local', 'intranet', 'db.internal', 'nas.home.arpa']) {
+    for (const host of ['127.0.0.1', '2130706433', '0x7f.1', '[::1]', '[::ffff:10.0.0.1]', '169.254.169.254', 'localhost', 'a.localhost', 'printer.local', 'intranet', 'db.internal', 'nas.home.arpa', 'localhost..', 'db.internal...']) {
       expect(fileRefProblem(`https://${host}/x`), host).toMatch(/not on the public internet/);
     }
   });
@@ -77,6 +79,11 @@ describe('downloadFile', () => {
     await expect(downloadFile('https://cdn.example/a', 'media', { open: to('https://169.254.169.254/latest') })).rejects.toThrow(/not on the public internet/);
     await expect(downloadFile('https://cdn.example/a', 'media', { open: to('https://t.me/x/1') })).rejects.toThrow(/forward/);
     await expect(downloadFile('https://cdn.example/a', 'media', { open: to('/a') })).rejects.toThrow(/more than 5 redirects/);
+    // The address of a redirect is the server's: a refusal repeats its first 200 characters.
+    const long = `http://cdn.example/${'b'.repeat(3000)}`;
+    const refused = await downloadFile('https://cdn.example/a', 'media', { open: to(long) }).then(() => '', (err: Error) => err.message);
+    expect(refused).toContain(`media (redirected to ${long.slice(0, 200)}...): a file URL is at most 2048 characters.`);
+    expect(refused.length).toBeLessThan(400);
   });
   it('refuses a file over the limit by its declared size or by the bytes sent, an encoded body and an error status', async () => {
     const limits = { maxBytes: 10, totalMs: 5_000 };
@@ -85,6 +92,14 @@ describe('downloadFile', () => {
     await expect(downloadFile('https://cdn.example/a', 'media', { open: async () => response(200, { 'content-encoding': 'gzip' }, Buffer.alloc(3)), ...limits })).rejects.toThrow(/encoded/);
     await expect(downloadFile('https://cdn.example/a', 'media', { open: async () => response(404, {}), ...limits })).rejects.toThrow(/answered 404/);
     await expect(downloadFile('https://cdn.example/a', 'media', { open: async () => response(200, { 'content-length': '5' }, Buffer.alloc(3)), ...limits })).rejects.toThrow(/3 of 5 bytes/);
+    // The declared size holds the bytes: more than that is refused, not copied.
+    await expect(downloadFile('https://cdn.example/a', 'media', { open: async () => response(200, { 'content-length': '3' }, Readable.from([Buffer.alloc(2), Buffer.alloc(2)])), ...limits }))
+      .rejects.toThrow(/the server sent more than the 3 bytes it declared/);
+    // A bound below the gateway's own is the owner's limit for a staged file, and says so.
+    await expect(downloadFile('https://cdn.example/a', 'media', { open: async () => response(200, { 'content-length': '11' }, Buffer.alloc(11)), ...limits }))
+      .rejects.toThrow(/^media: the file at https:\/\/cdn\.example\/a is larger than 10 bytes, the most this gateway stages \(owner setting\)\.$/);
+    await expect(downloadFile('https://cdn.example/a', 'media', { open: async () => response(200, { 'content-length': String(URL_FILE_MAX_BYTES + 1) }) }))
+      .rejects.toThrow(/the most the gateway downloads\. Stage a larger file with tg-mcp upload\.$/);
   });
   it('stops a download that takes too long', async () => {
     const open: OpenUrl = async (_u, _l, signal) => {
@@ -113,7 +128,7 @@ describe('downloadFile', () => {
       setTimeout(() => outside.abort(), 10);
       return response(200, {}, body);
     };
-    await expect(downloadFile('https://cdn.example/a', 'media', { open, signal: outside.signal })).rejects.toThrow(/downloads of this request took longer than 120 seconds together/);
+    await expect(downloadFile('https://cdn.example/a', 'media', { open, signal: outside.signal })).rejects.toThrow(/downloads of this request took longer than 50 seconds together/);
     await expect(downloadFile('https://cdn.example/a', 'media', { open: async () => response(200, {}, Buffer.from('x')), signal: AbortSignal.abort() })).rejects.toThrow(/took longer/);
   });
   it('gives a name without an extension the one of the type the server declares', async () => {
@@ -121,6 +136,61 @@ describe('downloadFile', () => {
     expect(fileNameOf(new URL('https://x.example/'), undefined, 'application/pdf')).toBe('file.pdf');
     expect(fileNameOf(new URL('https://x.example/a.png'), undefined, 'image/jpeg')).toBe('a.png');
     expect(fileNameOf(new URL('https://x.example/a'), undefined, 'application/x-unknown')).toBe('a');
+  });
+});
+
+describe('opener', () => {
+  let server: Server | undefined;
+  afterEach(async () => { await new Promise(done => (server ? server.close(() => done(undefined)) : done(undefined))); server = undefined; });
+  /** A server of this machine that answers as `answer` says; the opener reaches it over plain http, as a test only can. */
+  async function local(answer: Parameters<typeof createServer>[1]): Promise<OpenUrl> {
+    server = createServer(answer);
+    await new Promise<void>(done => server!.listen(0, '127.0.0.1', done));
+    const { port } = server.address() as AddressInfo;
+    const open = opener(httpRequest as never, 100);
+    return (url, lookup, signal) => open(new URL(`http://127.0.0.1:${port}${url.pathname}`), lookup, signal);
+  }
+
+  it('names a server that goes silent while it sends the file, on a real socket', async () => {
+    const open = await local((_req, res) => { res.writeHead(200, { 'content-type': 'image/png', 'content-length': '10' }); res.write(Buffer.alloc(4)); });
+    const answer = await open(new URL('https://files.example/a.png'), publicLookup(), new AbortController().signal);
+    const silent = await (async () => { for await (const _ of answer.body) { /* reading */ } })().catch((err: NodeJS.ErrnoException) => err.code);
+    expect(silent).toBe('ETIMEDOUT');
+    await expect(downloadFile('https://files.example/a.png', 'media', { open })).rejects.toThrow(/^media: the file at https:\/\/files\.example\/a\.png could not be downloaded: the server sent nothing for 15 seconds\./);
+  });
+
+  it('names a server that never answers, and downloads from one that does', async () => {
+    const open = await local((req, res) => { if (req.url === '/ok.png') res.end('abc'); });
+    await expect(downloadFile('https://files.example/never.png', 'media', { open })).rejects.toThrow(/the server did not answer for 15 seconds/);
+    expect((await downloadFile('https://files.example/ok.png', 'media', { open })).bytes.toString()).toBe('abc');
+  });
+});
+
+describe('DownloadSlots', () => {
+  it('hands a place to the next download that waits, and lets one that waits give up', async () => {
+    const slots = new DownloadSlots(2);
+    const forever = new AbortController().signal;
+    const [one, two] = [await slots.take(forever), await slots.take(forever)];
+    const order: string[] = [];
+    const third = slots.take(forever).then(free => { order.push('third'); return free; });
+    const quitting = new AbortController();
+    const fourth = slots.take(quitting.signal).catch(() => order.push('fourth gave up'));
+    quitting.abort();
+    await fourth;
+    one();
+    one();
+    const free3 = await third;
+    expect(order).toEqual(['fourth gave up', 'third']);
+    // Returning a place twice frees it once: two are in use, so the next one waits.
+    let fifth = false;
+    const waiting = slots.take(forever).then(free => { fifth = true; return free; });
+    await new Promise(done => setTimeout(done, 5));
+    expect(fifth).toBe(false);
+    two();
+    (await waiting)();
+    free3();
+    expect(fifth).toBe(true);
+    await expect(slots.take(AbortSignal.abort())).rejects.toThrow();
   });
 });
 

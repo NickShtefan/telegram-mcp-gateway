@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { peerKey } from '../core/chatId.js';
 import { sha256Hex } from '../core/crypto.js';
 import { GatewayError } from '../core/errors.js';
-import { fileRefProblem } from './fileUrl.js';
+import { fileRefProblem, isAssetId } from './fileUrl.js';
 import { cardPositions, type Position, type Size } from './webPreview.js';
 import { parseRef } from './links.js';
 import type { Span } from './postEntities.js';
@@ -405,6 +405,11 @@ function sameAssetTwice(file: { media?: string; cover?: string; motion?: string 
   return null;
 }
 
+/** A file as a refusal names it: the asset, or the file at a URL. */
+function fileNamed(value: string): string {
+  return isAssetId(value) ? `asset ${value}` : `the file at ${value}`;
+}
+
 /** Every staged file one attachment names: itself, its cover and its moving part. A file is attached once. */
 function assetsOf(file: { media?: string; cover?: string; motion?: string }): string[] {
   return [file.media, file.cover, file.motion].filter((asset): asset is string => asset !== undefined);
@@ -465,7 +470,7 @@ function checkSpecial(request: PrepareRequest, kind: SpecialKind): PrepareReques
     for (const [where, file] of files) if (file) checkNames(`request_json.poll.${where}`, file);
     const assets = files.flatMap(([, file]) => (file ? [file.media] : []));
     const twice = assets.find((asset, index) => assets.indexOf(asset) !== index);
-    if (twice) invalid(`request_json.poll names asset ${twice} twice. A staged file is attached once; for the same picture in two places, stage a copy of it under another name.`);
+    if (twice) invalid(`request_json.poll names ${fileNamed(twice)} twice. A staged file is attached once; for the same picture in two places, stage a copy of it under another name.`);
 
     if (poll.countries && new Set(poll.countries).size !== poll.countries.length) invalid('request_json.poll.countries names a country twice.');
   }
@@ -791,7 +796,7 @@ function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequ
     if (request.media === undefined) invalid('"kind":"media" needs "media": the asset ID printed by tg-mcp upload.');
     checkNames('request_json', request);
     const twice = sameAssetTwice(request);
-    if (twice) invalid(`request_json names asset ${twice.asset} twice: ${twice.roles} are two staged files.`);
+    if (twice) invalid(`request_json names ${fileNamed(twice.asset)} twice: ${twice.roles} are two ${isAssetId(twice.asset) ? 'staged ' : ''}files.`);
     if (request.ttl_seconds !== undefined && request.schedule) invalid('Self-destructing media cannot be scheduled.');
     return { ...request, kind };
   }
@@ -806,13 +811,13 @@ function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequ
   /** Every staged file the album has named so far, with the item that named it. */
   const used = new Map<string, number>();
   for (const [index, item] of request.album.entries()) {
-    if (seen.has(item.media)) invalid(`request_json.album.${index}: asset ${item.media} is already item ${[...seen].indexOf(item.media) + 1}. Each item is a file of its own.`);
+    if (seen.has(item.media)) invalid(`request_json.album.${index}: ${fileNamed(item.media)} is already item ${[...seen].indexOf(item.media) + 1}. Each item is a file of its own.`);
     seen.add(item.media);
     const own = sameAssetTwice(item);
-    if (own) invalid(`request_json.album.${index} names asset ${own.asset} twice: ${own.roles} are two staged files.`);
+    if (own) invalid(`request_json.album.${index} names ${fileNamed(own.asset)} twice: ${own.roles} are two ${isAssetId(own.asset) ? 'staged ' : ''}files.`);
     for (const asset of assetsOf(item)) {
       // The upload helper returns the same asset for the same bytes under the same name: a second use needs a copy under another name.
-      if (used.has(asset)) invalid(`request_json.album.${index}: asset ${asset} is already named by item ${used.get(asset)! + 1}. A staged file is attached once; for the same picture in two places, stage a copy of it under another name.`);
+      if (used.has(asset)) invalid(`request_json.album.${index}: ${fileNamed(asset)} is already named by item ${used.get(asset)! + 1}. A staged file is attached once; for the same picture in two places, stage a copy of it under another name.`);
       used.set(asset, index);
     }
 

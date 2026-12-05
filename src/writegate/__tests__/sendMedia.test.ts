@@ -978,7 +978,8 @@ describe('a file named by an https URL', () => {
     expect(reply.isError, reply.text).toBe(false);
     expect(web.opened).toEqual(['https://cdn.example/latest', URL_]);
     const asset = /staged as asset (as_[0-9a-f]{12})\./.exec(reply.text)![1]!;
-    expect(reply.text).toContain(`Note: The file at https://cdn.example/latest (redirected to ${URL_}) was downloaded by the gateway for request_json.media: `
+    // Where a redirect led is said by its host: the address is the server's choice and may be long.
+    expect(reply.text).toContain(`Note: The file at https://cdn.example/latest (redirected to cdn.example) was downloaded by the gateway for request_json.media: `
       + `${image.length} bytes, SHA-256 ${sha(image)}, staged as asset ${asset}.`);
     expect(reply.text).toContain(`Attachment: photo, "week.png", ${(image.length / 1024).toFixed(1)} KB, image/png, 1200x800, Telegram recompresses photos, SHA-256 ${sha(image).slice(0, 16)}, asset ${asset}.`);
     // Nothing reached Telegram before confirmation, and the plan holds the downloaded file like an uploaded one.
@@ -1026,6 +1027,39 @@ describe('a file named by an https URL', () => {
       .toContain('request_json.media: https://news.example/story is a web page, not a file. A link to a page goes into the text, where Telegram shows its card.');
     expect((await agent.call('tg_send', { op: 'upload_status' })).text).not.toMatch(/as_[0-9a-f]{12}/);
     expect(gw.storage.audit.recent({ tool: 'upload' }).map(entry => [entry.args.host, entry.errorCode])).toEqual([['news.example', 'INVALID_ARGUMENT'], ['cdn.example', 'UNAVAILABLE']]);
+  });
+
+  it('holds a download to the size the owner allows a staged file, and names the place when staging refuses it', async () => {
+    const image = Buffer.concat([png(400, 300), randomBytes(6_000)]);
+    assets().policy.fileMaxBytes = 4_000;
+    web.file('https://cdn.example/big.png', image, { 'content-type': 'image/png' });
+    expect((await prepare({ media: 'https://cdn.example/big.png' })).text)
+      .toContain('Error: INVALID_ARGUMENT\nrequest_json.media: the file at https://cdn.example/big.png is larger than 4000 bytes, the most this gateway stages (owner setting).');
+    // A server that declares no size is stopped at the same bound.
+    web.answer('https://cdn.example/stream.png', 200, { 'content-type': 'image/png' }, image);
+    expect((await prepare({ media: 'https://cdn.example/stream.png' })).text).toContain('the most this gateway stages (owner setting).');
+    assets().policy.fileMaxBytes = 1_000_000;
+    // The quota is judged when the file is staged: a file staged before with the same bytes needs none.
+    assets().policy.quotaBytes = 3_000;
+    expect((await prepare({ media: 'https://cdn.example/big.png' })).text)
+      .toContain(`Error: LIMIT_REACHED\nrequest_json.media: the file downloaded from https://cdn.example/big.png was not staged. Staging this file would exceed the profile quota of 3000 bytes (0 in use).`);
+    expect((await agent.call('tg_send', { op: 'upload_status' })).text).not.toMatch(/as_[0-9a-f]{12}/);
+  });
+
+  it('refuses a date that is not one before it downloads anything', async () => {
+    web.file(URL_, png(400, 300), { 'content-type': 'image/png' });
+    expect((await prepare({ media: URL_, schedule: { at: 'next Friday' } })).text).toContain('schedule.at is a date-time such as "2030-01-15T09:00:00Z"');
+    expect(web.opened).toEqual([]);
+  });
+
+  it('stages the same bytes once when two requests download them at the same time', async () => {
+    web.file(URL_, Buffer.concat([png(400, 300), randomBytes(500)]), { 'content-type': 'image/png' });
+    const replies = await Promise.all([prepare({ media: URL_ }, 'One.'), prepare({ media: URL_ }, 'Two.'), prepare({ media: URL_, spoiler: true }, 'Three.')]);
+    for (const reply of replies) expect(reply.isError, reply.text).toBe(false);
+    expect(web.opened).toEqual([URL_, URL_, URL_]);
+    const listed = (await agent.call('tg_send', { op: 'upload_status' })).text;
+    expect(new Set(listed.match(/as_[0-9a-f]{12}/g))).toHaveLength(1);
+    expect(replies.map(reply => /(staged as|the same bytes as) asset/.exec(reply.text)![1]).sort()).toEqual(['staged as', 'the same bytes as', 'the same bytes as']);
   });
 
   it('takes a cover by URL beside a staged video', async () => {

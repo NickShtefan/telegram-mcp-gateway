@@ -16,6 +16,7 @@ import type { Runtime } from '../../runtime.js';
 import { buildServices, type GatewayServices } from '../../services/index.js';
 import { SqliteStorage } from '../../storage/sqlite.js';
 import { FakeTg } from './fakeTg.js';
+import { FakeWeb } from './fakeWeb.js';
 import type { OpenUrl } from '../../services/urlFile.js';
 
 export interface TestGateway {
@@ -72,7 +73,8 @@ export function makeTestGateway(options: { now?: () => number; writeLimits?: Gat
 
   const runtime = { config, storage, tg, log, pool: { connectionState: () => 'not_connected' }, close: async () => undefined } as unknown as Runtime;
   // Windows ACL attestation of the files directory is a fake here; core/__tests__/sharedFiles.test.ts runs the real one.
-  const services = buildServices(runtime, { now: options.now, ownerToolsets: options.ownerToolsets, attestDirectories: async () => null, ...(options.openUrl ? { openUrl: options.openUrl } : {}) });
+  // Downloads of files named by URL never reach the network in a test: without answers of its own a test gets a web that has none.
+  const services = buildServices(runtime, { now: options.now, ownerToolsets: options.ownerToolsets, attestDirectories: async () => null, openUrl: options.openUrl ?? new FakeWeb().open });
 
   return {
     home,
