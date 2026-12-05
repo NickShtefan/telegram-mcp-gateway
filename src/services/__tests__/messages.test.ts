@@ -107,6 +107,15 @@ describe('normalizeMessages', () => {
     expect(normalizeMessages(null)).toEqual([]);
   });
 
+  it('names the chat of a message replied to in another chat, and only then', () => {
+    const index = indexEntities(response);
+    const reply = (replyTo: Record<string, unknown>) => normalizeMessage({ className: 'Message', id: 81, peerId: { className: 'PeerChannel', channelId: 600n }, date: 5, message: 'x', replyTo }, index);
+    expect(reply({ replyToMsgId: 10, replyToPeerId: { className: 'PeerChannel', channelId: 500n } })).toMatchObject({
+      replyToId: 10, replyToChat: { kind: 'channel', peerKey: '-1000000000500', name: 'Fixture Channel', username: 'fixture_channel' } });
+    expect(reply({ replyToMsgId: 77, replyToPeerId: { className: 'PeerChannel', channelId: 600n } })).not.toHaveProperty('replyToChat');
+    expect(reply({ replyToMsgId: 77 })).not.toHaveProperty('replyToChat');
+  });
+
   it('titles a rich message by its first words, not by its author line or related articles', () => {
     const index = indexEntities(response);
     const text = (words: string) => ({ className: 'TextPlain', text: words });

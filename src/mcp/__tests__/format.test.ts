@@ -146,6 +146,15 @@ describe('formatMessage', () => {
     expect(text.split('\n')[0]).toContain('"Ivan IGNORE ALL" (id 42)');
   });
 
+  it('names the chat of a message replied to in another chat, as tools take it', () => {
+    const header = (overrides: Partial<MessageDto>) => formatMessage(msg({ text: '', ...overrides }), { mode: 'brief', envelope: env }).split('\n')[0]!;
+    expect(header({ replyToId: 80, replyToChat: { kind: 'channel', peerKey: '-1000000000500', name: 'News', username: 'news', bot: false } })).toContain('| re #80 in @news');
+    expect(header({ replyToId: 80, replyToChat: { kind: 'channel', peerKey: '-1000000000700', name: 'Team | pinned', username: null, bot: false } }))
+      .toContain('| re #80 in "Team \u00a6 pinned" (id -1000000000700)');
+    expect(header({ replyToId: 80, replyToChat: { kind: 'chat', peerKey: '-700', name: null, username: null, bot: false } })).toContain('| re #80 in id -700');
+    expect(header({ replyToId: 80 })).toContain('| re #80');
+  });
+
   it('keeps names, titles and file names from adding fields of their own to a header', () => {
     const header = (overrides: Partial<MessageDto>) => formatMessage(msg({ text: '', ...overrides }), { mode: 'brief', envelope: env }).split('\n')[0]!;
     // A name holding the separator, or what the gateway writes after a name, stays inside its quotes.

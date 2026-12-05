@@ -90,6 +90,12 @@ function authorLabel(author: AuthorDto): string {
   return author.peerKey ? `id ${author.peerKey}` : 'unknown';
 }
 
+/** Another chat as tools take it: its @username, or its title and ID. */
+function chatOf(chat: AuthorDto): string {
+  if (chat.username) return `@${safeLabel(chat.username, 40)}`;
+  return safeLabel(chat.name, 40) ? `${quotedLabel(chat.name, 40)} (id ${chat.peerKey})` : `id ${chat.peerKey}`;
+}
+
 /**
  * Author label. `own` means the account sent the message (out flag).
  * Use 'this account' rather than 'you': the owner also writes manually.
@@ -219,7 +225,8 @@ function formatHeader(m: MessageDto, options: FormatOptions): string {
   if (chat) parts.push(`in ${chat}`);
   if (options.showAuthor !== false) parts.push(formatAuthor(m.author, m.out));
   if (m.topicId !== null) parts.push(`topic ${m.topicId}`);
-  if (m.replyToId !== null && m.replyToId !== m.topicId) parts.push(`re #${m.replyToId}`);
+  if (m.replyToChat) parts.push(`re #${m.replyToId ?? '?'} in ${chatOf(m.replyToChat)}`);
+  else if (m.replyToId !== null && m.replyToId !== m.topicId) parts.push(`re #${m.replyToId}`);
   if (m.forwardedFrom) parts.push(`fwd from ${safeLabel(m.forwardedFrom.name, 40) ? quotedLabel(m.forwardedFrom.name, 40) : 'unknown'}`);
   if (m.views !== null) parts.push(`views ${compactNumber(m.views)}`);
   if (m.forwards !== null && m.forwards > 0) parts.push(`shares ${compactNumber(m.forwards)}`);

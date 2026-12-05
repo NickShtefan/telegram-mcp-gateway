@@ -5,6 +5,7 @@ Agent-facing contract: 24 tools in five toolsets. The gateway is pure MCP: every
 ## Common contract
 
 - Responses use compact text, with `brief` and `full` modes. Full message output includes hidden links (`hidden links: "here" https://...`) and buttons (`buttons: 1.1 "Label" (callback) | 1.2 "Website" (link https://...)`). Button row/position, label, type, and link URL are exposed; brief headers show only button count. Callback bytes are never exposed.
+- A reply to a message of another chat names that chat as tools take it: `re #80 in @news`, or `re #80 in "Team" (id -100...)`; a plain `re #80` is a message of the same chat.
 - Messages from the account are labeled `@username (this account)`, distinguishing them from the private-chat peer. The label identifies the account, not the agent: the owner also sends messages manually.
 - Errors return `isError` with `Error: CODE`, an explanation, and FLOOD_WAIT `retry_after`.
 - An argument a tool does not take is never dropped unseen. A write tool refuses it with `INVALID_ARGUMENT`, naming the arguments it takes (and, for `tg_send`, that settings such as `schedule` or `silent` are keys of `request_json`), so a setting written in the wrong place never changes what is done. A read tool answers and starts with a note naming the ignored argument and the ones it takes.
