@@ -614,8 +614,10 @@ describe('files of a poll named by URL', () => {
     const staged = await photo('fourth.png');
     const reply = await prepare({ answers: ['1', '2', '3', '4'], media: 'https://cdn.example/cover.png', answer_media: [null, 'https://cdn.example/answers/2', null, { media: staged, as: 'photo' }] });
     expect(reply.isError, reply.text).toBe(false);
-    expect(reply.text).toContain(`was downloaded by the gateway for request_json.poll.media: ${cover.length} bytes, SHA-256 ${sha(cover)}`);
-    expect(reply.text).toContain(`was downloaded by the gateway for request_json.poll.answer_media.1: ${answer.length} bytes, SHA-256 ${sha(answer)}`);
+    expect(reply.text).toMatch(/Note: The gateway downloaded request_json\.poll\.media from https:\/\/\S+: staged as asset as_[0-9a-f]{12}\./);
+    expect(reply.text).toMatch(/Note: The gateway downloaded request_json\.poll\.answer_media\.1 from https:\/\/\S+: staged as asset as_[0-9a-f]{12}\./);
+    expect(reply.text).toContain(`SHA-256 ${sha(cover).slice(0, 16)}`);
+    expect(reply.text).toContain(`SHA-256 ${sha(answer).slice(0, 16)}`);
     expect(reply.text).toMatch(/File shown with the poll: photo, "cover\.png", /);
     // A name without an extension takes the one of the type the server declares.
     expect(reply.text).toMatch(/File of answer 2: photo, "2\.png", /);
@@ -628,6 +630,21 @@ describe('files of a poll named by URL', () => {
   it('names the place of a URL it refuses', async () => {
     expect(await refusal({ answers: A, solution_media: 'http://cdn.example/a.png' })).toContain('request_json.poll.solution_media.media: the gateway downloads a file only over https');
     expect(await refusal({ answers: A, answer_media: [{ media: 'https://10.0.0.5/a.png' }, null] })).toContain('request_json.poll.answer_media.0.media: the URL names a host that is not on the public internet.');
+    // A poll refused for how it is written downloads nothing.
+    web.file('https://cdn.example/p/cover.png', Buffer.concat([png(400, 300), randomBytes(100)]), { 'content-type': 'image/png' });
+    const media = 'https://cdn.example/p/cover.png';
+    expect(await refusal({ answers: A, media, close_in: 'next week' })).toContain('request_json.poll.close_in');
+    expect(await refusal({ answers: A, media, close_at: 'Friday noon' })).toContain('request_json.poll.close_at is a date-time');
+    expect((await prepare({ answers: A, media }, 'Which\rcover?')).text).toContain('The question contains a carriage return');
+    expect(await refusal({ answers: A, media, correct: [1], solution: '   ' })).toContain('request_json.poll.solution');
     expect(web.opened).toEqual([]);
+  });
+
+  it('refuses two places that came to name one file through a URL', async () => {
+    const picture = Buffer.concat([png(400, 300), randomBytes(200)]);
+    web.file('https://a.example/x/pic.png', picture, { 'content-type': 'image/png' });
+    web.file('https://b.example/y/pic.png', picture, { 'content-type': 'image/png' });
+    expect(await refusal({ answers: A, media: 'https://a.example/x/pic.png', answer_media: [null, 'https://b.example/y/pic.png'] }))
+      .toMatch(/request_json\.poll\.answer_media\.1: the file at https:\/\/b\.example\/y\/pic\.png is the same file as poll\.media, the file at https:\/\/a\.example\/x\/pic\.png: the same bytes under the same name, staged once as asset as_[0-9a-f]{12}\./);
   });
 });

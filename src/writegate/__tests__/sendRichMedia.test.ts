@@ -506,8 +506,9 @@ describe('files of a rich message named by URL', () => {
     // A URL that stands in two places is downloaded once.
     expect(web.opened).toEqual(['https://cdn.example/market.png', 'https://cdn.example/a%20song']);
     const [market, track] = [...reply.text.matchAll(/staged as asset (as_[0-9a-f]{12})\./g)].map(found => found[1]!);
-    expect(reply.text).toContain(`Note: The file at https://cdn.example/market.png was downloaded by the gateway for file 1 of the rich message: ${photo.length} bytes, SHA-256 ${sha(photo)}, staged as asset ${market}.`);
-    expect(reply.text).toContain(`Note: The file at https://cdn.example/a%20song was downloaded by the gateway for file 3 of the rich message: ${song.length} bytes, SHA-256 ${sha(song)}, staged as asset ${track}.`);
+    expect(reply.text).toContain(`Note: The gateway downloaded file 1 of the rich message from https://cdn.example/market.png: staged as asset ${market}.`);
+    expect(reply.text).toContain(`Note: The gateway downloaded file 3 of the rich message from https://cdn.example/a%20song: staged as asset ${track}.`);
+    expect(reply.text).toContain(`SHA-256 ${sha(photo).slice(0, 16)}, asset ${market}`);
     expect(reply.text).toMatch(new RegExp(`\\n1\\. photo, "market\\.png".*asset ${market}\\n2\\. the same file as 1\\n3\\. audio, "track\\.mp3".*asset ${track}`));
     // The message is shown with its files named by their staged IDs, as it is approved.
     expect(reply.text).toContain(`![Market](${market} "Data: exchange")`);
@@ -527,19 +528,22 @@ describe('files of a rich message named by URL', () => {
     expect(web.opened).toEqual(['https://cdn.example/market.png', 'https://cdn.example/a%20song', 'https://cdn.example/market.png']);
   });
 
-  it('keeps the first page of the preview within its size when 20 long URLs are named, each redirected', async () => {
-    const urls = Array.from({ length: 20 }, (_, index) => `https://cdn.example/${index}/${'p'.repeat(1_900)}.png`);
+  it('keeps the first page of the preview within its size when 20 long URLs on long hosts are named, each redirected', async () => {
+    // Hosts of 240 characters: the end of each names its domain, and the preview shows that end.
+    const host = (index: number, label: string) => `${'a'.repeat(60)}.${'b'.repeat(60)}.${'c'.repeat(60)}.${label}${index}.${'d'.repeat(40)}.example`;
+    const urls = Array.from({ length: 20 }, (_, index) => `https://${host(index, 'cdn')}/${index}/${'p'.repeat(1_700)}.png`);
     urls.forEach((url, index) => {
-      const target = `https://files.example/${index}/${'q'.repeat(1_900)}.png`;
+      const target = `https://${host(index, 'files')}/${index}/${'q'.repeat(1_700)}.png`;
       web.answer(url, 302, { location: target });
       web.file(target, Buffer.concat([png(400, 300), randomBytes(100 + index)]), { 'content-type': 'image/png' });
     });
     const reply = await prepare({ rich: { blocks: urls.map(media => ({ type: 'media', media })) } });
     expect(reply.isError, reply.text).toBe(false);
-    expect(reply.text.match(/was downloaded by the gateway/g)).toHaveLength(20);
-    // Each note repeats the start of its URL and the host a redirect led to; the owner wrote the whole address.
-    expect(reply.text).toContain(`Note: The file at ${urls[0]!.slice(0, 200)}... (redirected to files.example) was downloaded by the gateway for file 1 of the rich message:`);
-    expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(12 * 1024 + 800);
+    expect(reply.text.match(/Note: The gateway downloaded file \d+ of the rich message from /g)).toHaveLength(20);
+    const end = (label: string) => host(0, label).slice(-61);
+    expect(end('cdn')).toMatch(/\.cdn0\.d+\.example$/);
+    expect(reply.text).toContain(`Note: The gateway downloaded file 1 of the rich message from https://...${end('cdn')}/0/${'p'.repeat(34)}... (redirected to ...${end('files')}): staged as asset as_`);
+    expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(12 * 1024);
   });
 
   it('refuses a URL the gateway does not download, and more files by URL than one request may name', async () => {

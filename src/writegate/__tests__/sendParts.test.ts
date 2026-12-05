@@ -1637,8 +1637,15 @@ describe('a part with a file named by URL', () => {
     web.file('https://cdn.example/chart.png', image, { 'content-type': 'image/png' });
     const reply = await prepare({ parts: [{ text: 'Numbers first' }, { media: 'https://cdn.example/chart.png', text: 'The chart' }] });
     expect(reply.isError, reply.text).toBe(false);
-    expect(reply.text).toContain(`Note: The file at https://cdn.example/chart.png was downloaded by the gateway for request_json.parts.1.media: ${image.length} bytes, SHA-256 ${sha(image)}, staged as asset as_`);
+    expect(reply.text).toContain('Note: The gateway downloaded request_json.parts.1.media from https://cdn.example/chart.png: staged as asset as_');
+    expect(reply.text).toContain(`SHA-256 ${sha(image).slice(0, 16)}`);
     const missing = await prepare({ parts: [{ text: 'Numbers first' }, { media: 'https://cdn.example/missing.png', text: 'The chart' }] });
     expect(missing.text).toContain('request_json.parts.1.media: the file at https://cdn.example/missing.png could not be downloaded: the connection failed (ECONNREFUSED).');
+    // Two addresses of the same bytes under the same name are one staged file: a part names it once, and another part may name it again.
+    web.file('https://mirror.example/chart.png', image, { 'content-type': 'image/png' });
+    const twice = await prepare({ parts: [{ text: 'Numbers first' }, { album: ['https://cdn.example/chart.png', 'https://mirror.example/chart.png'] }] });
+    expect(twice.text).toMatch(/request_json\.parts\.1\.album\.1\.media: the file at https:\/\/mirror\.example\/chart\.png is the same file as album\.0\.media, the file at https:\/\/cdn\.example\/chart\.png: the same bytes under the same name, staged once as asset as_[0-9a-f]{12}\./);
+    const apart = await prepare({ parts: [{ media: 'https://cdn.example/chart.png', text: 'One' }, { media: 'https://mirror.example/chart.png', text: 'Two' }] });
+    expect(apart.isError, apart.text).toBe(false);
   });
 });

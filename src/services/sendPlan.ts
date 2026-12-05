@@ -33,7 +33,7 @@ import { httpUrl, readCard, sameCardUrl, type Size } from './webPreview.js';
 import { parseRichHtml, type FileTag } from './richHtml.js';
 import { renderRich, richDocument } from './richMarkdown.js';
 import { GALLERY_KINDS, galleryFiles, keptMapSize, MAP_KEPT_SIDE, richFiles, richMaps, richStats, richTexts, type FileBlock, type RichDoc, type RichFileKind } from './richMessage.js';
-import { clipUrl, DownloadSlots, downloadFile, stageDownloaded, URL_FILE_MAX_BYTES, URL_FILES_AT_ONCE, URL_FILES_PER_REQUEST, URL_FILES_TOTAL_MS, type OpenUrl } from './urlFile.js';
+import { clipUrl, DownloadSlots, downloadFile, shownHost, shownUrl, stageDownloaded, URL_FILE_MAX_BYTES, URL_FILES_AT_ONCE, URL_FILES_PER_PROFILE, URL_FILES_PER_REQUEST, URL_FILES_TOTAL_MS, type OpenUrl } from './urlFile.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
@@ -74,6 +74,8 @@ export interface PrepareInput {
    * thread an account that manages them answers, as the channel; without it the account writes there as a reader.
    */
   direct?: { channel: EntityRecord; reader?: EntityRecord };
+  /** Stops when the client gives up the call: the downloads of files named by URL end then, and free their places. */
+  signal?: AbortSignal;
 }
 
 /** A finalized staged file as the plan reads it. */
@@ -363,8 +365,8 @@ export class SendPlans {
   private readonly outcomes = new Map<string, SendOutcome>();
   /** How long a confirming call waits for its plan before it reports progress instead of the outcome. */
   confirmWaitMs = 25_000;
-  /** Downloads of files named by URL, for all requests together: they hold at most this many files in memory. */
-  private readonly downloads = new DownloadSlots(URL_FILES_AT_ONCE);
+  /** Downloads of files named by URL, for all requests together: they hold at most this many files in memory. A profile takes part of them. */
+  private readonly downloads = new DownloadSlots(URL_FILES_AT_ONCE, URL_FILES_PER_PROFILE);
   /** Downloaded files are staged one after another, so the same bytes downloaded twice at once are staged once. */
   private staging: Promise<unknown> = Promise.resolve();
 
@@ -810,7 +812,8 @@ export class SendPlans {
     } };
   }
 
-  private specialSpec(input: PrepareInput): { spec: PollSpec | ChecklistSpec | ContactSpec | LocationSpec | string; notes: string[] } {
+  /** `files` false reads the request without its staged files: how it is written is checked before the files of a poll are downloaded. */
+  private specialSpec(input: PrepareInput, files = true): { spec: PollSpec | ChecklistSpec | ContactSpec | LocationSpec | string; notes: string[] } {
     const { request } = input;
     const notes: string[] = [];
     const trimmed = (value: string, what: string): string => {
@@ -846,7 +849,7 @@ export class SendPlans {
       }
       if (solution && solution.text === '') invalid('request_json.poll.solution is empty.');
       for (const note of solution?.notes ?? []) notes.push(`Explanation: ${note}`);
-      const attached = this.pollFiles(input);
+      const attached = files ? this.pollFiles(input) : { files: {}, notes: [] };
       notes.push(...attached.notes);
       return { notes, spec: {
         ...attached.files,
@@ -887,8 +890,9 @@ export class SendPlans {
 
   /**
    * Download each file the request names by URL and stage it for the profile and account, as tg-mcp upload would. A URL named in
-   * several places is downloaded once. The first refusal stops the downloads still running; what was staged by then stays staged,
-   * so a corrected request finds it again by its bytes. Returns the staged file of each URL and a line of the preview about each.
+   * several places is downloaded once. The first refusal stops the downloads still running, and so does a client that gives up the
+   * call; what was staged by then stays staged, so a corrected request finds it again by its bytes. Returns the staged file of each
+   * URL and a line of the preview about where each came from; its size and SHA-256 stand in the line of the file, as for any.
    * The size the owner allows for a staged file bounds the download. The quota and the uploads in progress are judged when the
    * file is staged: a file staged before with the same bytes and name is reused and needs neither, and only its bytes tell.
    */
@@ -903,7 +907,7 @@ export class SendPlans {
     const queue = [...first.values()];
     const stop = new AbortController();
     const timeout = AbortSignal.timeout(URL_FILES_TOTAL_MS);
-    const signal = AbortSignal.any([timeout, stop.signal]);
+    const signal = AbortSignal.any([timeout, stop.signal, ...(input.signal ? [input.signal] : [])]);
     const maxBytes = Math.min(URL_FILE_MAX_BYTES, this.deps.assets.policy.fileMaxBytes);
     const lines = new Map<string, string>();
     let failure: { error: unknown } | null = null;
@@ -915,22 +919,23 @@ export class SendPlans {
         let free: (() => void) | undefined;
         try {
           // The place is held until the file is staged: the bytes stay in memory until then.
-          free = await this.downloads.take(signal).catch(() => {
+          free = await this.downloads.take(signal, input.userId).catch(() => {
             if (stop.signal.aborted) throw new GatewayError('UNAVAILABLE', 'stopped');
-            throw new GatewayError('UNAVAILABLE', `${ref.where}: the file at ${clipUrl(ref.url)} could not be downloaded: the gateway was busy with the downloads of other `
-              + `requests for the ${URL_FILES_TOTAL_MS / 1000} seconds this request has. It was not staged. Prepare the request again.`);
+            if (!timeout.aborted) throw new GatewayError('UNAVAILABLE', `${ref.where}: the call was given up before the file at ${clipUrl(ref.url)} was downloaded. It was not staged.`);
+            throw new GatewayError('UNAVAILABLE', `${ref.where}: the file at ${clipUrl(ref.url)} could not be downloaded: the gateway was busy with other downloads `
+              + `for the ${URL_FILES_TOTAL_MS / 1000} seconds this request has. It was not staged. Prepare the request again.`);
           });
           const file = await downloadFile(ref.url, ref.where, { signal, maxBytes, ...(this.deps.openUrl ? { open: this.deps.openUrl } : {}) });
           const { id, reused } = await this.stage(input, file).catch((err: unknown) => {
             if (!(err instanceof GatewayError)) throw err;
             throw new GatewayError(err.code, `${ref.where}: the file downloaded from ${clipUrl(ref.url)} was not staged. ${err.message}`, { retryAfter: err.retryAfter });
           });
-          journal({ asset_id: id, bytes: file.bytes.length, reused });
+          journal({ asset_id: id, bytes: file.size, reused });
           staged.set(ref.url, id);
-          // The URL is the request's own and the owner has it; the preview repeats its start, and where a redirect led only the host.
-          const moved = file.finalUrl === file.url ? '' : ` (redirected to ${hostOf(file.finalUrl)})`;
-          lines.set(ref.url, `The file at ${clipUrl(file.url)}${moved} was downloaded by the gateway for ${ref.where}: `
-            + `${file.bytes.length} bytes, SHA-256 ${file.sha256}, ${reused ? 'the same bytes as' : 'staged as'} asset ${id}.`);
+          // Where the file came from, in a line of bounded length: the host of the URL and of a redirect, a long one by its end, which
+          // names its domain, and the start of the path. The size and SHA-256 stand in the line of the file.
+          const moved = file.finalUrl === file.url ? '' : ` (redirected to ${shownHost(file.finalUrl)})`;
+          lines.set(ref.url, `The gateway downloaded ${ref.where} from ${shownUrl(file.url)}${moved}: ${reused ? 'the same bytes under the same name as' : 'staged as'} asset ${id}.`);
         } catch (error) {
           // A download stopped because another one failed is no refusal of its own.
           if (failure === null) journal({}, error);
@@ -1379,9 +1384,15 @@ export class SendPlans {
     const riches = inputs.map((piece, index) => (piece.request.kind === 'rich' ? within(index, () => this.richSpec(piece)) : null));
     // Files named by URL are downloaded and staged now; from here on the request names each by its staged file.
     const refs = urlRefs(inputs, riches);
-    // A date that is not one refuses the request before anything is downloaded. Whether it lies far enough ahead is judged with
-    // the plan: a repetition of a request prepared before is answered from its record, and only the bytes of its files tell it.
-    if (refs.length) inputs.forEach((piece, index) => within(index, () => (piece.request.schedule ? resolveSchedule(piece.request.schedule, this.deps.now()) : null)));
+    // How the request is written is checked before anything is downloaded: a date that is not one, and the texts and times of a poll.
+    // Whether a date lies far enough ahead is judged with the plan: a repetition of a request prepared before is answered from its
+    // record, and only the bytes of its files tell it.
+    if (refs.length) {
+      inputs.forEach((piece, index) => within(index, () => {
+        if (piece.request.schedule) resolveSchedule(piece.request.schedule, this.deps.now());
+        if (piece.request.kind === 'poll') this.specialSpec(piece, false);
+      }));
+    }
     const fetched = await this.fetchFiles(input, refs);
     if (fetched.staged.size) {
       // An asset the request names itself needs no explanation.
@@ -1450,7 +1461,7 @@ export class SendPlans {
       const gone = this.deps.holdAssets(id, files.map(file => file.asset));
       if (gone !== null) {
         // Thrown inside the transaction: the plan that was just written is rolled back with it.
-        throw new GatewayError('NOT_FOUND', `Asset ${gone} was removed while this request was prepared. Run tg-mcp upload for the file again.`);
+        throw new GatewayError('NOT_FOUND', `Asset ${gone} was removed while this request was prepared. ${origins.has(gone) ? 'Prepare the request again: the file is downloaded again.' : 'Run tg-mcp upload for the file again.'}`);
       }
       return { fresh: true, intent: created };
     });

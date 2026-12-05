@@ -40,7 +40,8 @@ export interface ToolReply {
 }
 
 export interface TestClient {
-  call(name: string, args?: Record<string, unknown>): Promise<ToolReply>;
+  /** `signal` cancels the call as a client does: the server is told, and the call rejects. */
+  call(name: string, args?: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<ToolReply>;
   tools(): Promise<Array<{ name: string; description?: string; annotations?: Record<string, unknown>; inputSchema: Record<string, unknown> }>>;
   instructions(): string | undefined;
   close(): Promise<void>;
@@ -90,9 +91,9 @@ export function makeTestGateway(options: { now?: () => number; writeLimits?: Gat
       await server.connect(serverSide);
       await client.connect(clientSide);
       return {
-        call: async (name, args = {}) => {
+        call: async (name, args = {}, callOptions = {}) => {
           const asked = clientOptions.structuredSends && name === 'tg_send' && args.op !== undefined && args.response_format === undefined ? { ...args, response_format: 'structured' } : args;
-          const result = (await client.callTool({ name, arguments: asked })) as {
+          const result = (await client.callTool({ name, arguments: asked }, undefined, callOptions.signal ? { signal: callOptions.signal } : undefined)) as {
             content?: Array<{ type: string; text?: string }>;
             isError?: boolean;
             structuredContent?: Record<string, unknown>;

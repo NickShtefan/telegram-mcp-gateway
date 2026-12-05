@@ -32,12 +32,36 @@ export const URL_FILES_PER_REQUEST = 20;
 export const URL_FILES_TOTAL_MS = 50_000;
 /** Downloads that run at the same time in the gateway, for all requests together: at most this many files are held in memory. */
 export const URL_FILES_AT_ONCE = 3;
+/** Of these, the downloads of one profile: a profile that keeps its places busy leaves one to the others. */
+export const URL_FILES_PER_PROFILE = 2;
 /** Longest URL a message of the gateway repeats in full; a longer one is cut. */
 const URL_SHOWN = 200;
+/** Longest host and path the preview shows of a URL. */
+const HOST_SHOWN = 64;
+const PATH_SHOWN = 40;
 
-/** A URL as a message of the gateway repeats it: cut after 200 characters. */
+/** A URL as a refusal repeats it: cut after 200 characters. */
 export function clipUrl(url: string): string {
   return url.length > URL_SHOWN ? `${url.slice(0, URL_SHOWN)}...` : url;
+}
+
+/** A host as the preview names it: whole, or its end, which names its domain. */
+export function shownHost(href: string): string {
+  const { host } = new URL(href);
+  return host.length > HOST_SHOWN ? `...${host.slice(-(HOST_SHOWN - 3))}` : host;
+}
+
+/** A URL as the preview names the origin of a file: its host as shownHost gives it, then the start of its path and query. */
+export function shownUrl(href: string): string {
+  const url = new URL(href);
+  const rest = `${url.pathname}${url.search}`;
+  return `${url.protocol}//${shownHost(href)}${rest.length > PATH_SHOWN ? `${rest.slice(0, PATH_SHOWN - 3)}...` : rest}`;
+}
+
+/** Text a server chose, as a refusal repeats it: printable characters, and short. */
+function serverText(text: string): string {
+  const plain = text.replace(/[^\x20-\x7e]/g, '?');
+  return plain.length > 40 ? `${plain.slice(0, 40)}...` : plain;
 }
 
 function refuse(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
@@ -100,37 +124,53 @@ export function opener(request: Requester = httpsRequest, idleMs = URL_FILE_IDLE
 export const openUrl: OpenUrl = opener();
 
 /**
- * Places for downloads that run at the same time. A download waits for a free one; one that waits gives up when its signal stops
- * it. A place is handed from the download that ends to the next that waits.
+ * Places for downloads that run at the same time, with a share for each owner. A download waits for a place its owner may take;
+ * one that waits gives up when its signal stops it. A place that is returned goes to the first download that waits and may take
+ * it, so an owner at its share does not hold up the others.
  */
 export class DownloadSlots {
   private free: number;
-  private readonly waiting: Array<() => void> = [];
+  private readonly held = new Map<string, number>();
+  private readonly waiting: Array<{ owner: string; go(release: () => void): void }> = [];
 
-  constructor(size: number) { this.free = size; }
+  constructor(size: number, private readonly share = size) { this.free = size; }
 
-  /** Take a place; the function it gives back returns it. */
-  async take(signal: AbortSignal): Promise<() => void> {
-    signal.throwIfAborted();
-    if (this.free > 0) this.free--;
-    else {
-      await new Promise<void>((resolve, reject) => {
-        const go = (): void => { signal.removeEventListener('abort', quit); resolve(); };
-        const quit = (): void => {
-          const at = this.waiting.indexOf(go);
-          if (at >= 0) this.waiting.splice(at, 1);
-          reject(signal.reason);
-        };
-        this.waiting.push(go);
-        signal.addEventListener('abort', quit, { once: true });
-      });
-    }
+  /** Take a place for an owner; the function it gives back returns it. */
+  take(signal: AbortSignal, owner: string): Promise<() => void> {
+    if (signal.aborted) return Promise.reject(signal.reason);
+    if (this.room(owner)) return Promise.resolve(this.hold(owner));
+    return new Promise((resolve, reject) => {
+      const entry = { owner, go: (release: () => void) => { signal.removeEventListener('abort', quit); resolve(release); } };
+      const quit = (): void => {
+        const at = this.waiting.indexOf(entry);
+        if (at >= 0) this.waiting.splice(at, 1);
+        reject(signal.reason);
+      };
+      this.waiting.push(entry);
+      signal.addEventListener('abort', quit, { once: true });
+    });
+  }
+
+  private room(owner: string): boolean {
+    return this.free > 0 && (this.held.get(owner) ?? 0) < this.share;
+  }
+
+  private hold(owner: string): () => void {
+    this.free--;
+    this.held.set(owner, (this.held.get(owner) ?? 0) + 1);
     let returned = false;
     return () => {
       if (returned) return;
       returned = true;
-      const next = this.waiting.shift();
-      if (next) next(); else this.free++;
+      this.free++;
+      const left = this.held.get(owner)! - 1;
+      if (left > 0) this.held.set(owner, left); else this.held.delete(owner);
+      for (let at = 0; at < this.waiting.length && this.free > 0;) {
+        const next = this.waiting[at]!;
+        if (!this.room(next.owner)) { at++; continue; }
+        this.waiting.splice(at, 1);
+        next.go(this.hold(next.owner));
+      }
     };
   }
 }
@@ -141,7 +181,9 @@ export interface DownloadedFile {
   /** Where the bytes came from after redirects. */
   finalUrl: string;
   filename: string;
-  bytes: Buffer;
+  /** The bytes as they came, in pieces: they are not copied into one buffer. */
+  parts: Buffer[];
+  size: number;
   sha256: string;
 }
 
@@ -189,8 +231,10 @@ export async function downloadFile(raw: string, what: string, options: DownloadO
   const stop = () => controller.abort();
   outside?.addEventListener('abort', stop);
   if (outside?.aborted) controller.abort();
-  const late = () => (outside?.aborted ? `the downloads of this request took longer than ${URL_FILES_TOTAL_MS / 1000} seconds together`
-    : `it took longer than ${totalMs / 1000} seconds`);
+  // The downloads of the request ran out of time, or the call was given up: a signal of AbortSignal.timeout stops with a TimeoutError.
+  const late = () => (!outside?.aborted ? `it took longer than ${totalMs / 1000} seconds`
+    : (outside.reason as Error | undefined)?.name === 'TimeoutError' ? `the downloads of this request took longer than ${URL_FILES_TOTAL_MS / 1000} seconds together`
+      : 'the request was stopped');
   try {
     for (let hop = 0; ; hop++) {
       let res: UrlResponse;
@@ -198,7 +242,7 @@ export async function downloadFile(raw: string, what: string, options: DownloadO
         const code = (err as NodeJS.ErrnoException).code;
         if (code === 'ENOTPUBLIC') refuse(`${what}: ${url.host} is not on the public internet${hop ? ` (after ${hop} redirect${hop > 1 ? 's' : ''})` : ''}.`);
         failed(what, raw, controller.signal.aborted ? late() : code === 'ETIMEDOUT' ? `the server did not answer for ${URL_FILE_IDLE_MS / 1000} seconds`
-          : `the connection failed (${code ?? (err as Error).message})`);
+          : `the connection failed (${serverText(code ?? (err as Error).message)})`);
       }
       if ([301, 302, 303, 307, 308].includes(res.status)) {
         res.body.destroy();
@@ -218,25 +262,24 @@ export async function downloadFile(raw: string, what: string, options: DownloadO
         refuse(`${what}: ${raw} is a web page, not a file. A link to a page goes into the text, where Telegram shows its card.`);
       }
       const encoding = String(res.headers['content-encoding'] ?? 'identity').toLowerCase();
-      if (encoding !== 'identity') { res.body.destroy(); failed(what, raw, `the server sent it encoded (${encoding})`); }
+      if (encoding !== 'identity') { res.body.destroy(); failed(what, raw, `the server sent it encoded (${serverText(encoding)})`); }
       const header = res.headers['content-length'];
       const declared = header === undefined || !/^\d+$/.test(header) ? null : Number(header);
       const tooLarge = maxBytes < URL_FILE_MAX_BYTES
         ? `${what}: the file at ${raw} is larger than ${maxBytes} bytes, the most this gateway stages (owner setting).`
         : `${what}: the file at ${raw} is larger than ${maxBytes} bytes, the most the gateway downloads. Stage a larger file with tg-mcp upload.`;
       if (declared !== null && declared > maxBytes) { res.body.destroy(); refuse(tooLarge); }
-      // A size the server declares is taken at its word for the memory, and held to it: the bytes are not copied a second time.
-      const whole = declared !== null ? Buffer.allocUnsafe(declared) : null;
-      const chunks: Buffer[] = [];
+      // The pieces are kept as they come and hashed on the way: the file is never copied into a second buffer.
+      const parts: Buffer[] = [];
+      const hash = createHash('sha256');
       let size = 0;
       try {
         for await (const chunk of res.body) {
           const piece = chunk as Buffer;
           if (size + piece.length > maxBytes) { res.body.destroy(); refuse(tooLarge); }
-          if (whole) {
-            if (size + piece.length > whole.length) { res.body.destroy(); failed(what, raw, `the server sent more than the ${whole.length} bytes it declared`); }
-            piece.copy(whole, size);
-          } else chunks.push(piece);
+          if (declared !== null && size + piece.length > declared) { res.body.destroy(); failed(what, raw, `the server sent more than the ${declared} bytes it declared`); }
+          parts.push(piece);
+          hash.update(piece);
           size += piece.length;
         }
       } catch (err) {
@@ -247,8 +290,7 @@ export async function downloadFile(raw: string, what: string, options: DownloadO
       if (controller.signal.aborted) failed(what, raw, late());
       if (size === 0) failed(what, raw, 'the server sent no bytes');
       if (declared !== null && declared !== size) failed(what, raw, `the server sent ${size} of ${declared} bytes`);
-      const bytes = whole ?? Buffer.concat(chunks, size);
-      return { url: start, finalUrl: url.href, filename: fileNameOf(url, res.headers['content-disposition'], type), bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
+      return { url: start, finalUrl: url.href, filename: fileNameOf(url, res.headers['content-disposition'], type), parts, size, sha256: hash.digest('hex') };
     }
   } finally {
     clearTimeout(timer);
@@ -256,18 +298,37 @@ export async function downloadFile(raw: string, what: string, options: DownloadO
   }
 }
 
+/** The pieces of a file as chunks of at most `size` bytes: a piece that holds a whole chunk is not copied, others are joined one chunk at a time. */
+function* chunked(parts: Buffer[], size: number): Generator<Buffer> {
+  let pending: Buffer[] = [];
+  let length = 0;
+  for (const part of parts) {
+    for (let rest = part; rest.length > 0;) {
+      if (length === 0 && rest.length >= size) { yield rest.subarray(0, size); rest = rest.subarray(size); continue; }
+      const take = Math.min(rest.length, size - length);
+      pending.push(rest.subarray(0, take));
+      length += take;
+      rest = rest.subarray(take);
+      if (length === size) { yield Buffer.concat(pending, length); pending = []; length = 0; }
+    }
+  }
+  if (length > 0) yield Buffer.concat(pending, length);
+}
+
 /**
  * Stage downloaded bytes for this profile and account as tg-mcp upload would: the same bytes under the same name already staged
  * are reused. An upload that fails on the way is removed again.
  */
 export async function stageDownloaded(assets: Pick<AssetService, 'begin' | 'append' | 'finalize' | 'abort' | 'policy'>, userId: string, accountId: string,
-  file: Pick<DownloadedFile, 'filename' | 'bytes' | 'sha256'>): Promise<{ id: string; reused: boolean }> {
-  const view = await assets.begin(userId, accountId, { filename: file.filename, bytes: file.bytes.length, sha256: file.sha256 });
+  file: Pick<DownloadedFile, 'filename' | 'parts' | 'size' | 'sha256'>): Promise<{ id: string; reused: boolean }> {
+  const view = await assets.begin(userId, accountId, { filename: file.filename, bytes: file.size, sha256: file.sha256 });
   const id = view.record.id;
   if (view.reused) return { id, reused: true };
   try {
-    for (let offset = 0; offset < file.bytes.length; offset += assets.policy.chunkBytes) {
-      await assets.append(userId, id, offset, file.bytes.subarray(offset, offset + assets.policy.chunkBytes));
+    let offset = 0;
+    for (const chunk of chunked(file.parts, assets.policy.chunkBytes)) {
+      await assets.append(userId, id, offset, chunk);
+      offset += chunk.length;
     }
     await assets.finalize(userId, id);
   } catch (err) {

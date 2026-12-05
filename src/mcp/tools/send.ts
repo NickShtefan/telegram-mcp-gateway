@@ -390,7 +390,8 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
       ...(source ? { source: { chat: source, describe: destinationLabel } } : {}),
       ...(replyChat ? { replyChat: { chat: replyChat, label: destinationLabel(replyChat) } } : {}),
       ...(thread ? { thread: { channel: thread.channel, post: request.comment_on!, root: thread.root, label: destinationLabel(thread.channel) } } : {}),
-      ...(direct ? { direct: { channel: direct.channel, ...(direct.reader ? { reader: direct.reader } : {}) } } : {}) });
+      ...(direct ? { direct: { channel: direct.channel, ...(direct.reader ? { reader: direct.reader } : {}) } } : {}),
+      ...(ctx.signal ? { signal: ctx.signal } : {}) });
     if (prepared.fresh) return pageOutput('prepare', prepared.page);
     const sent = DELIVERED.includes(prepared.intent.state) || prepared.intent.state === 'unknown';
     return intentOutput('prepare', prepared.intent, 'Nothing new was prepared. This request repeats', ctx.now(), sent

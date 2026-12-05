@@ -461,7 +461,7 @@ describe('a Live Photo', () => {
     web.file('https://cdn.example/live/moving.mp4', moving, { 'content-type': 'video/mp4' });
     const reply = await prepare({ media: still, motion: 'https://cdn.example/live/moving.mp4' }, 'It **moves**.');
     expect(reply.isError, reply.text).toBe(false);
-    expect(reply.text).toContain(`was downloaded by the gateway for request_json.motion: ${moving.length} bytes, SHA-256 ${sha(moving)}, staged as asset`);
+    expect(reply.text).toContain('Note: The gateway downloaded request_json.motion from https://cdn.example/live/moving.mp4: staged as asset as_');
     expect(reply.text).toMatch(/a Live Photo, moving by "moving\.mp4", [^\n]*video\/mp4, 1280x720, 3 s/);
     const done = await confirm(reply);
     expect(done.structured, done.text).toMatchObject({ state: 'verified', differences: [] });

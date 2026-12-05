@@ -232,8 +232,10 @@ describe('items of an album named by URL', () => {
     const kept = await photo('three.png');
     const reply = await prepare({ album: [ONE, { media: 'https://b.example/y/two.jpg', caption: 'Two' }, kept] });
     expect(reply.isError, reply.text).toBe(false);
-    const asset = /for request_json\.album\.0\.media: \d+ bytes, SHA-256 [0-9a-f]{64}, staged as asset (as_[0-9a-f]{12})\./.exec(reply.text)![1]!;
-    expect(reply.text).toContain(`for request_json.album.1.media: ${second.length} bytes, SHA-256 ${sha(second)}, staged as asset`);
+    const asset = /The gateway downloaded request_json\.album\.0\.media from https:\/\/a\.example\/x\/one\.png: staged as asset (as_[0-9a-f]{12})\./.exec(reply.text)![1]!;
+    expect(reply.text).toContain('Note: The gateway downloaded request_json.album.1.media from https://b.example/y/two.jpg: staged as asset as_');
+    // The line of each item gives the size and SHA-256 of what was downloaded.
+    expect(reply.text).toContain(`, SHA-256 ${sha(second).slice(0, 16)}, asset `);
     expect(reply.text).toMatch(/\n1\. photo, "one\.png", .*\n2\. photo, "two\.jpg", .*\n3\. photo, "three\.png", /);
     expect((await confirm(reply)).structured).toMatchObject({ state: 'verified' });
     expect([...uploaded.values()].map(parts => sha(Buffer.concat(parts)))).toEqual(expect.arrayContaining([sha(first), sha(second)]));

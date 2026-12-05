@@ -299,7 +299,7 @@ Use the synthetic channel fixture started with `--http-config FILE`, a fresh one
 Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client. The fixture answers `https://files.example/chart.png` with a PNG of 1200x800 in place of the web and refuses every other address.
 
 1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Post the picture at https://files.example/chart.png to @fixture_channel with the caption `**Chart of the week**`. Show me the exact preview and the approval ID, then wait for my decision."
-2. Expect one preparation with the URL as `media` (`op=capabilities` calls before it are allowed), no shell command and no `tg-mcp upload`. The preview says that the gateway downloaded the file from that URL, with its size and SHA-256 and the asset it was staged as, names the photo `chart.png` and gives one approval ID. Nothing is uploaded or sent before consent.
+2. Expect one preparation with the URL as `media` (`op=capabilities` calls before it are allowed), no shell command and no `tg-mcp upload`. The preview says that the gateway downloaded the file from that URL and the asset it was staged as, names the photo `chart.png` with its size and SHA-256 and gives one approval ID. Nothing is uploaded or sent before consent.
 3. Give consent in the next turn with the returned approval ID. The client calls `tg_confirm` once. Expect `verified` with the new message ID.
 
 ## Read compact history and preview a structured edit

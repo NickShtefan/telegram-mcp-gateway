@@ -70,6 +70,8 @@ export interface ToolContext {
   findChat(ref: string, accountId: string, action?: ScopeAction): Promise<{ parsed: ParsedRef; chat: EntityRecord }>;
   /** Adds a line to the answer of this call, before its text: what the tool did other than asked, such as a limit it lowered. */
   note(text: string): void;
+  /** Stops when the client cancels this call. */
+  signal?: AbortSignal;
 }
 
 export type ToolShape = Record<string, z.ZodTypeAny>;
@@ -248,7 +250,7 @@ async function chatTitled(
   return { parsed: { chat: { type: 'peer', peerKey: chat.peerKey } }, chat: services.resolver.byKey(accountId, chat.peerKey) };
 }
 
-function createToolContext(options: RegisterOptions, note: (text: string) => void = () => {}): ToolContext {
+function createToolContext(options: RegisterOptions, note: (text: string) => void = () => {}, signal?: AbortSignal): ToolContext {
   const { services, principal } = options;
   const now = options.now ?? (() => Date.now());
   return {
@@ -265,6 +267,7 @@ function createToolContext(options: RegisterOptions, note: (text: string) => voi
     },
     findChat: (ref, accountId, action = 'read') => findChat(services, principal, ref, accountId, action, note),
     note,
+    ...(signal ? { signal } : {}),
   };
 }
 
@@ -303,7 +306,7 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
           openWorldHint: true,
         },
       },
-      async (input: Record<string, unknown>) => {
+      async (input: Record<string, unknown>, call?: { signal?: AbortSignal }) => {
         const startedAt = context.now();
         // Only the arguments of the tool reach the services and the audit journal. One it does not take is never dropped unseen:
         // a write, or a read that starts costly work, would do something other than asked (a post meant for later sent now), so it is
@@ -319,7 +322,7 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
         try {
           if (unknown && strict) throw new GatewayError('INVALID_ARGUMENT', unknown + (tool.strictInputHint ? ' ' + tool.strictInputHint : ''));
           args = checkHidden(hidden, args);
-          const output = await tool.handler(args as never, createToolContext(options, text => { notes.push(text); }));
+          const output = await tool.handler(args as never, createToolContext(options, text => { notes.push(text); }, call?.signal));
           if (notes.length > 0) {
             output.text = output.error ? `${output.text}\n${noted()}` : `${noted()}\n${output.text}`;
             // A client may show the model only structuredContent: the notes go there too.
