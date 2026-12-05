@@ -105,9 +105,9 @@ export function linkNode(url: string, image: boolean, children: Node[], source: 
   if (special) return { ...special, children };
   if (image) {
     fail(!rich ? 'Images are not part of a text message. Remove the image or write a plain link.'
-      : /^as_[0-9a-f]{12}(?:\s+"[^]*")?$/.test(url) ? 'A file of a rich message stands on a line of its own: ![caption](as_...), not inside other words.'
-        : /^as_[0-9a-f]{12}\s/.test(url) ? 'After the ID of a file comes only its credit, in quotes: ![caption](as_... "credit").'
-        : 'An image of a rich message is a staged file on a line of its own: ![caption](as_...), with the ID tg-mcp upload printed. For a web page, write a link.', source, index);
+      : /^(?:as_[0-9a-f]{12}|https?:\/\/[^\s"]+)(?:\s+"[^]*")?$/i.test(url) ? 'A file of a rich message stands on a line of its own: ![caption](as_...) or ![caption](https://...), not inside other words.'
+        : /^(?:as_[0-9a-f]{12}|https?:\/\/[^\s"]+)\s/i.test(url) ? 'After the ID or URL of a file comes only its credit, in quotes: ![caption](as_... "credit").'
+        : 'An image of a rich message is a file on a line of its own: ![caption](as_...) with the ID tg-mcp upload printed, or ![caption](https://...) of a file the gateway downloads. For a web page, write a link.', source, index);
   }
   const own = rich ? richLink(url, source, index) : null;
   if (own) return { ...own, children };
@@ -289,12 +289,16 @@ function bracketLink(s: string, open: number, end: number, scan: Scan): { label:
   return { label: [open + 1, close], url, next: paren + 1 };
 }
 
-/** What a rich message writes in the parentheses of a file: its asset ID, then perhaps its credit in quotes. */
-const FILE_TARGET = /^[ \t]*(as_[0-9a-f]{12})(?:[ \t]+"(.*)")?[ \t]*$/;
+/**
+ * What a rich message writes in the parentheses of a file: its asset ID or its URL, then perhaps its credit in quotes. An http URL
+ * is taken here too, so that the reader can say a file is downloaded only over https.
+ */
+const FILE_TARGET = /^[ \t]*(as_[0-9a-f]{12}|[Hh][Tt][Tt][Pp][Ss]?:\/\/[^\s"]+)(?:[ \t]+"(.*)")?[ \t]*$/;
 
 /**
- * A line of a rich message that is one staged file and nothing else, ![caption](as_... "credit"): the asset, and where the caption
- * and the credit are written in the line. Null for any other line. The credit runs to the last quote, so quotes inside it need no escape.
+ * A line of a rich message that is one file and nothing else, ![caption](as_... "credit") or ![caption](https://... "credit"): the
+ * asset ID or URL, and where the caption and the credit are written in the line. Null for any other line. The credit runs to the
+ * last quote, so quotes inside it need no escape.
  */
 export function fileLine(s: string): { asset: string; caption: [number, number]; credit: [number, number] | null } | null {
   const start = s.length - s.trimStart().length;
@@ -307,7 +311,7 @@ export function fileLine(s: string): { asset: string; caption: [number, number];
   const target = s.slice(from, end - 1);
   const found = FILE_TARGET.exec(target);
   if (!found) return null;
-  return { asset: found[1]!, caption: link.label, credit: found[2] === undefined ? null : [from + target.indexOf('"') + 1, from + target.lastIndexOf('"')] };
+  return { asset: found[1]!.replace(/\\([!-/:-@[-`{-~])/g, '$1'), caption: link.label, credit: found[2] === undefined ? null : [from + target.indexOf('"') + 1, from + target.lastIndexOf('"')] };
 }
 
 /** `[label]{#name}` starting at the opening bracket (rich messages only). */

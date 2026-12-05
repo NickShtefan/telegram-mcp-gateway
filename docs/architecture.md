@@ -107,6 +107,7 @@ Link-card edits use the same approval executor, cross-account post lock, active 
 | `sendSpecial.ts` | Polls and quizzes, checklists, contacts, locations and dice: limits from the account configuration, the request media, preview lines, read-back comparison and the meaning of Telegram's refusals; for a poll also its description and the files attached to it, to its answers and to its explanation: where each may stand, what Telegram stored for each place, and the closing date against the time of their upload |
 | `checklist.ts` | Changes of a checklist that exists (`tg_send` `op=checklist`): marking items done or not done and adding items, each bound to the items by ID and title, read again at confirmation and read back after |
 | `assets.ts`, `mediaSniff.ts`, `sendMedia.ts` | Staging of client files: bounded chunks, digest verification, lifecycle and housekeeping; media type, dimensions and duration from bounded header parsing; presentation rules, part upload at execution, the stored media of album items and of the files of a poll, and attachment read-back |
+| `fileUrl.ts`, `urlFile.ts` | Files a request names by an https URL: which URLs are taken (public hosts only, without credentials, no link to Telegram), and their download at preparation with a lookup that checks every address, checked redirects and bounds on size and time, then staging through `assets.ts` |
 | `buttons.ts` | Keyboard button type/label/URL, row/position lookup, verification fingerprint |
 | `jobs.ts` | Long-running export/index jobs, database state, restart continuation |
 

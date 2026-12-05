@@ -24,13 +24,14 @@ import { SendService } from '../services/send.js';
 import { SendCancel, type CancelPlan } from '../services/sendCancel.js';
 import { SEND_CANCEL, SEND_CHECKLIST, SEND_INTENT } from '../services/sendPayload.js';
 import { ChecklistChanges, type ChecklistChange } from '../services/checklist.js';
-import { SendPlans } from '../services/sendPlan.js';
+import { SendPlans, type SendPlansDeps } from '../services/sendPlan.js';
 import { join } from 'node:path';
 import { AssetService } from '../services/assets.js';
 import { Approvals } from './approvals.js';
 import { AssetStore } from './assetStore.js';
 import { SendStore } from './sendStore.js';
 import { WriteStore } from './store.js';
+import type { OpenUrl } from '../services/urlFile.js';
 
 export interface WriteGate {
   store: WriteStore;
@@ -56,6 +57,10 @@ export interface WriteGateDeps {
   direct: DirectService;
   history: HistoryService;
   now?: () => number;
+  /** Opens the connection of a download of a file a request names by URL. Tests replace it. */
+  openUrl?: OpenUrl;
+  /** Records a download of a file a request names by URL in the audit journal. */
+  audit?: SendPlansDeps['audit'];
 }
 
 export function buildWriteGate(deps: WriteGateDeps): WriteGate {
@@ -189,7 +194,7 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
   const sendPlans = new SendPlans({ healCancellation: (userId, intentId) => sendCancel.heal(userId, intentId), partsMax: runtime.config.sendPartsMax ?? DEFAULT_PARTS_MAX, send, store: sendStore, approvals, tg: runtime.tg, history: deps.history, now, log: log.child('send'),
     transaction: fn => storage.transaction(fn),
     hasAccount: (userId, accountId) => storage.accounts.hasAccess(userId, accountId),
-    holdAssets: (intentId, assetIds) => assetStore.hold(intentId, assetIds),
+    holdAssets: (intentId, assetIds) => assetStore.hold(intentId, assetIds), assets, ...(deps.openUrl ? { openUrl: deps.openUrl } : {}), ...(deps.audit ? { audit: deps.audit } : {}),
     stagedAs: (userId, accountId, file) => assetStore.matching(userId, accountId, file),
     assetsDelivered: intentId => assets.delivered(assetStore.assetsOf(intentId)),
     accountLabel });

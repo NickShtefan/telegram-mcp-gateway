@@ -16,6 +16,7 @@ import type { Runtime } from '../../runtime.js';
 import { buildServices, type GatewayServices } from '../../services/index.js';
 import { SqliteStorage } from '../../storage/sqlite.js';
 import { FakeTg } from './fakeTg.js';
+import type { OpenUrl } from '../../services/urlFile.js';
 
 export interface TestGateway {
   home: string;
@@ -44,7 +45,7 @@ export interface TestClient {
   close(): Promise<void>;
 }
 
-export function makeTestGateway(options: { now?: () => number; writeLimits?: GatewayConfig['writeLimits']; ownerToolsets?: boolean } = {}): TestGateway {
+export function makeTestGateway(options: { now?: () => number; writeLimits?: GatewayConfig['writeLimits']; ownerToolsets?: boolean; openUrl?: OpenUrl } = {}): TestGateway {
   const home = mkdtempSync(join(tmpdir(), 'tgmcp-gw-'));
   const storage = new SqliteStorage({ path: ':memory:' });
   const tg = new FakeTg(storage.entities);
@@ -71,7 +72,7 @@ export function makeTestGateway(options: { now?: () => number; writeLimits?: Gat
 
   const runtime = { config, storage, tg, log, pool: { connectionState: () => 'not_connected' }, close: async () => undefined } as unknown as Runtime;
   // Windows ACL attestation of the files directory is a fake here; core/__tests__/sharedFiles.test.ts runs the real one.
-  const services = buildServices(runtime, { now: options.now, ownerToolsets: options.ownerToolsets, attestDirectories: async () => null });
+  const services = buildServices(runtime, { now: options.now, ownerToolsets: options.ownerToolsets, attestDirectories: async () => null, ...(options.openUrl ? { openUrl: options.openUrl } : {}) });
 
   return {
     home,

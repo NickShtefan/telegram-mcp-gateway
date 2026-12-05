@@ -11,6 +11,7 @@
  * paragraph; spaces and <br> between blocks are layout. Files are staged files, named by the asset ID tg-mcp upload printed.
  */
 import { GatewayError } from '../core/errors.js';
+import { fileRefProblem } from './fileUrl.js';
 import { BLOCKS_TOO_DEEP, listOf, mapOf, renderRich, shows } from './richMarkdown.js';
 import { ASSET_ID, inlineOf, MAX_BLOCK_NESTING, plainText, type Align, type Block, type Cell, type FileBlock, type Inline, type ListItem, type ListType, type RichFileKind, type VAlign } from './richMessage.js';
 import { ANCHOR_NAME, dateFlags, linkNode, MarkupError, MAX_INLINE_NESTING, WORD, type Node } from './sendMarkup.js';
@@ -655,12 +656,14 @@ class Builder {
   private file(element: Element, caption: Inline[], credit: Inline[]): FileBlock {
     const { tag, attrs, at } = element;
     const src = attrs.get('src');
-    if (src === undefined) this.fail(`<${tag}> needs src="as_...", the ID tg-mcp upload printed for the staged file.`, at);
+    if (src === undefined) this.fail(`<${tag}> needs src: "as_...", the ID tg-mcp upload printed for the staged file, or the https URL of the file.`, at);
     if (!ASSET_ID.test(src)) {
-      this.fail(/^tg:\/\/emoji/i.test(src) ? 'A custom emoji (<img src="tg://emoji?id=..." alt="🙂">) stands in a text, such as a <p>, not alone or in a <figure> or gallery.'
-        : /^https?:/i.test(src) ? 'A file of a rich message is staged first with tg-mcp upload and named by its ID (src="as_..."); the gateway fetches nothing from the web.'
-        : /^tg:/i.test(src) ? 'A file of a rich message is staged first with tg-mcp upload and named by its ID (src="as_..."); files already in Telegram are not reused by this build.'
-          : 'src is the ID tg-mcp upload printed for the staged file, such as as_1a2b3c4d5e6f.', at);
+      const problem = fileRefProblem(src);
+      if (problem) {
+        this.fail(/^tg:\/\/emoji/i.test(src) ? 'A custom emoji (<img src="tg://emoji?id=..." alt="🙂">) stands in a text, such as a <p>, not alone or in a <figure> or gallery.'
+          : /^tg:/i.test(src) ? 'A file of a rich message is named by the ID tg-mcp upload printed (src="as_...") or by its https URL; files already in Telegram are not reused by this build.'
+            : `src: ${problem}.`, at);
+      }
     }
     if (!element.children.every(blank)) this.fail(`<${tag}> holds nothing: its caption goes in <figcaption>, inside a <figure> with it.`, at);
     if (attrs.has('alt')) this.fail('alt names the glyph of a custom emoji (<img src="tg://emoji?id=..." alt="🙂">). The caption of a picture goes in <figcaption>, inside a <figure> with it.', at);

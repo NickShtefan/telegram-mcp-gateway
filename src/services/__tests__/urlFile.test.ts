@@ -1,0 +1,147 @@
+import { describe, expect, it } from 'vitest';
+import { PassThrough, Readable } from 'node:stream';
+import { checkFileUrl, fileRefProblem, publicAddress } from '../fileUrl.js';
+import { downloadFile, fileNameOf, openUrl, publicLookup, stageDownloaded, type OpenUrl } from '../urlFile.js';
+
+describe('publicAddress', () => {
+  it('takes public addresses and refuses every other', () => {
+    for (const a of ['93.184.215.14', '8.8.8.8', '2606:4700::6810:84e5', '2a00:1450:4001:80b::200e', '::ffff:8.8.8.8', '64:ff9b::808:808']) expect(publicAddress(a), a).toBe(true);
+    for (const a of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '172.31.255.255', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1', '255.255.255.255',
+      '198.18.0.1', '192.0.2.1', '::1', '::', 'fe80::1', 'fc00::1', 'fd12:3456::1', 'ff02::1', '::ffff:127.0.0.1', '::ffff:7f00:1', '64:ff9b::7f00:1', '2001:db8::1',
+      '2002:7f00:1::1', '2001:0:4136:e378:8000:63bf:3fff:fdd2', '::127.0.0.1', 'localhost', 'example.org', '1.2.3']) expect(publicAddress(a), a).toBe(false);
+  });
+});
+
+describe('fileRefProblem', () => {
+  it('takes an asset ID or https on a public host without credentials, and sends a Telegram link to a forward', () => {
+    expect(fileRefProblem('as_1a2b3c4d5e6f')).toBeNull();
+    expect(fileRefProblem('https://example.org/a.png')).toBeNull();
+    expect(fileRefProblem('HTTPS://Example.org./a.png#top')).toBeNull();
+    expect(fileRefProblem('as_zz')).toMatch(/asset ID such as/);
+    expect(fileRefProblem('chart.png')).toMatch(/asset ID such as/);
+    expect(fileRefProblem('http://example.org/a.png')).toMatch(/only over https/);
+    expect(fileRefProblem('file:///etc/passwd')).toMatch(/only over https/);
+    expect(fileRefProblem('https://u:p@example.org/a.png')).toMatch(/password/);
+    expect(fileRefProblem('https://example.org/a b.png')).toMatch(/%20/);
+    expect(fileRefProblem(`https://example.org/${'a'.repeat(2048)}`)).toMatch(/2048/);
+    for (const link of ['https://t.me/devwip/5', 'https://T.ME/devwip/5', 'https://devwip.t.me/5', 'https://telegram.me/x', 'https://telegram.dog/x']) {
+      expect(fileRefProblem(link), link).toMatch(/forward/);
+    }
+    for (const host of ['127.0.0.1', '2130706433', '0x7f.1', '[::1]', '[::ffff:10.0.0.1]', '169.254.169.254', 'localhost', 'a.localhost', 'printer.local', 'intranet', 'db.internal', 'nas.home.arpa']) {
+      expect(fileRefProblem(`https://${host}/x`), host).toMatch(/not on the public internet/);
+    }
+  });
+  it('names the place of a refused URL and drops its fragment', () => {
+    expect(checkFileUrl('https://example.org/a.png#x', 'request_json.media').href).toBe('https://example.org/a.png');
+    expect(() => checkFileUrl('http://example.org/a.png', 'request_json.media')).toThrow(/^request_json\.media: the gateway downloads a file only over https/);
+    expect(() => checkFileUrl('as_1a2b3c4d5e6f', 'request_json.media')).toThrow(/https URL/);
+  });
+});
+
+describe('publicLookup', () => {
+  const fake = (addresses: { address: string; family: number }[]) => (_h: string, _o: unknown, cb: (e: null, a: typeof addresses) => void) => cb(null, addresses);
+  it('answers with checked addresses and refuses a name with any address that is not public', async () => {
+    const one = (lookup: any, options: any) => new Promise((resolve) => lookup('x.example', options, (...args: unknown[]) => resolve(args)));
+    expect(await one(publicLookup(fake([{ address: '8.8.8.8', family: 4 }])), {})).toEqual([null, '8.8.8.8', 4]);
+    expect(await one(publicLookup(fake([{ address: '8.8.8.8', family: 4 }, { address: '2606:4700::1', family: 6 }])), { all: true })).toEqual([null, [{ address: '8.8.8.8', family: 4 }, { address: '2606:4700::1', family: 6 }]]);
+    const [err] = await one(publicLookup(fake([{ address: '8.8.8.8', family: 4 }, { address: '10.0.0.1', family: 4 }])), {}) as [any];
+    expect(err.code).toBe('ENOTPUBLIC');
+  });
+  it('is the lookup Node uses for the connection', async () => {
+    const lookup = publicLookup(fake([{ address: '127.0.0.1', family: 4 }]));
+    await expect(downloadFile('https://files.example/x.png', 'media', { open: openUrl, lookup })).rejects.toThrow(/not on the public internet/);
+  });
+});
+
+function response(status: number, headers: Record<string, string>, body: Buffer | Readable = Buffer.alloc(0)) {
+  return { status, headers, body: body instanceof Readable ? body : Readable.from([body]) };
+}
+
+describe('downloadFile', () => {
+  it('downloads a file with its digest and name, following checked redirects', async () => {
+    const seen: string[] = [];
+    const open: OpenUrl = async url => {
+      seen.push(url.href);
+      if (url.pathname === '/start') return response(302, { location: '/files/chart%20final.png' });
+      return response(200, { 'content-length': '3' }, Buffer.from('abc'));
+    };
+    const file = await downloadFile('https://cdn.example/start', 'media', { open });
+    expect(seen).toEqual(['https://cdn.example/start', 'https://cdn.example/files/chart%20final.png']);
+    expect(file.sha256).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+    expect(file.filename).toBe('chart final.png');
+    expect(file.finalUrl).toBe('https://cdn.example/files/chart%20final.png');
+  });
+  it('refuses a redirect to http, to a private address or to Telegram, and stops after 5', async () => {
+    const to = (location: string): OpenUrl => async () => response(301, { location });
+    await expect(downloadFile('https://cdn.example/a', 'media', { open: to('http://cdn.example/b') })).rejects.toThrow(/https/);
+    await expect(downloadFile('https://cdn.example/a', 'media', { open: to('https://169.254.169.254/latest') })).rejects.toThrow(/not on the public internet/);
+    await expect(downloadFile('https://cdn.example/a', 'media', { open: to('https://t.me/x/1') })).rejects.toThrow(/forward/);
+    await expect(downloadFile('https://cdn.example/a', 'media', { open: to('/a') })).rejects.toThrow(/more than 5 redirects/);
+  });
+  it('refuses a file over the limit by its declared size or by the bytes sent, an encoded body and an error status', async () => {
+    const limits = { maxBytes: 10, totalMs: 5_000 };
+    await expect(downloadFile('https://cdn.example/a', 'media', { open: async () => response(200, { 'content-length': '11' }, Buffer.alloc(11)), ...limits })).rejects.toThrow(/larger than 10 bytes/);
+    await expect(downloadFile('https://cdn.example/a', 'media', { open: async () => response(200, {}, Readable.from([Buffer.alloc(6), Buffer.alloc(6)])), ...limits })).rejects.toThrow(/larger than 10 bytes/);
+    await expect(downloadFile('https://cdn.example/a', 'media', { open: async () => response(200, { 'content-encoding': 'gzip' }, Buffer.alloc(3)), ...limits })).rejects.toThrow(/encoded/);
+    await expect(downloadFile('https://cdn.example/a', 'media', { open: async () => response(404, {}), ...limits })).rejects.toThrow(/answered 404/);
+    await expect(downloadFile('https://cdn.example/a', 'media', { open: async () => response(200, { 'content-length': '5' }, Buffer.alloc(3)), ...limits })).rejects.toThrow(/3 of 5 bytes/);
+  });
+  it('stops a download that takes too long', async () => {
+    const open: OpenUrl = async (_u, _l, signal) => {
+      const body = new PassThrough();
+      signal.addEventListener('abort', () => body.destroy(new Error('aborted')));
+      body.write(Buffer.alloc(1));
+      return response(200, {}, body);
+    };
+    await expect(downloadFile('https://cdn.example/a', 'media', { open, maxBytes: 10, totalMs: 100 })).rejects.toThrow(/longer than 0.1 seconds/);
+  });
+  it('names the file from the server, the path or a default', () => {
+    expect(fileNameOf(new URL('https://x.example/a/b.pdf'), undefined)).toBe('b.pdf');
+    expect(fileNameOf(new URL('https://x.example/a/b.pdf'), 'attachment; filename="report.pdf"')).toBe('report.pdf');
+    expect(fileNameOf(new URL('https://x.example/a/b.pdf'), "attachment; filename*=UTF-8''%D0%BE%D1%82%D1%87%D1%91%D1%82.pdf")).toBe('отчёт.pdf');
+    expect(fileNameOf(new URL('https://x.example/'), 'attachment; filename="../x"')).toBe('file');
+    expect(fileNameOf(new URL('https://x.example/a%2Fb'), undefined)).toBe('file');
+  });
+  it('refuses a web page, and stops when the downloads of the request run out of time', async () => {
+    await expect(downloadFile('https://news.example/story', 'request_json.media', { open: async () => response(200, { 'content-type': 'text/html; charset=utf-8' }, Buffer.from('<p>')) }))
+      .rejects.toThrow(/^request_json\.media: https:\/\/news\.example\/story is a web page, not a file/);
+    const outside = new AbortController();
+    const open: OpenUrl = async (_u, _l, signal) => {
+      const body = new PassThrough();
+      signal.addEventListener('abort', () => body.destroy(new Error('aborted')));
+      body.write(Buffer.alloc(1));
+      setTimeout(() => outside.abort(), 10);
+      return response(200, {}, body);
+    };
+    await expect(downloadFile('https://cdn.example/a', 'media', { open, signal: outside.signal })).rejects.toThrow(/downloads of this request took longer than 120 seconds together/);
+    await expect(downloadFile('https://cdn.example/a', 'media', { open: async () => response(200, {}, Buffer.from('x')), signal: AbortSignal.abort() })).rejects.toThrow(/took longer/);
+  });
+  it('gives a name without an extension the one of the type the server declares', async () => {
+    expect(fileNameOf(new URL('https://picsum.example/200'), undefined, 'image/jpeg')).toBe('200.jpg');
+    expect(fileNameOf(new URL('https://x.example/'), undefined, 'application/pdf')).toBe('file.pdf');
+    expect(fileNameOf(new URL('https://x.example/a.png'), undefined, 'image/jpeg')).toBe('a.png');
+    expect(fileNameOf(new URL('https://x.example/a'), undefined, 'application/x-unknown')).toBe('a');
+  });
+});
+
+describe('stageDownloaded', () => {
+  const view = (id: string, reused = false) => ({ record: { id }, reused }) as any;
+  it('stages the bytes in chunks, reuses a staged copy and removes a failed upload', async () => {
+    const calls: string[] = [];
+    const assets = {
+      policy: { chunkBytes: 4 } as any,
+      begin: async (_u: string, _a: string, d: any) => { calls.push(`begin ${d.filename} ${d.bytes}`); return view('as_000000000001'); },
+      append: async (_u: string, _id: string, offset: number, chunk: Buffer) => { calls.push(`append ${offset} ${chunk.length}`); return view('as_000000000001'); },
+      finalize: async () => { calls.push('finalize'); return view('as_000000000001'); },
+      abort: async () => { calls.push('abort'); return view('as_000000000001'); },
+    };
+    expect(await stageDownloaded(assets, 'u', 'a', { filename: 'a.bin', bytes: Buffer.alloc(10), sha256: 'x' })).toEqual({ id: 'as_000000000001', reused: false });
+    expect(calls).toEqual(['begin a.bin 10', 'append 0 4', 'append 4 4', 'append 8 2', 'finalize']);
+    calls.length = 0;
+    expect(await stageDownloaded({ ...assets, begin: async () => view('as_000000000002', true) }, 'u', 'a', { filename: 'a.bin', bytes: Buffer.alloc(10), sha256: 'x' }))
+      .toEqual({ id: 'as_000000000002', reused: true });
+    expect(calls).toEqual([]);
+    await expect(stageDownloaded({ ...assets, finalize: async () => { throw new Error('bad'); } }, 'u', 'a', { filename: 'a.bin', bytes: Buffer.alloc(3), sha256: 'x' })).rejects.toThrow('bad');
+    expect(calls).toEqual(['begin a.bin 3', 'append 0 3', 'abort']);
+  });
+});

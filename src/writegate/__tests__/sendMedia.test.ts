@@ -6,6 +6,7 @@ import { Api } from 'teleproto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
 import { rawChannel, rawUser } from '../../__tests__/helpers/fakeTg.js';
+import { FakeWeb } from '../../__tests__/helpers/fakeWeb.js';
 import { GatewayError } from '../../core/errors.js';
 import { writePrivateMode } from '../../policy/scopes.js';
 import { ebml, gif, isoImage, jpeg, mp3, mp4, opus, png, vorbis } from '../../__tests__/helpers/mediaFiles.js';
@@ -25,6 +26,7 @@ let uploaded: Map<string, Buffer[]>;
 let nextId: number;
 let appConfig: Array<{ key: string; value: number }>;
 let premium: boolean;
+let web: FakeWeb;
 
 const channel = () => rawChannel(CHANNEL, { username: 'fixture_channel', title: 'Fixture Channel' });
 const json = (value: unknown) => JSON.stringify(value);
@@ -97,7 +99,8 @@ beforeEach(async () => {
   nextId = 100;
   premium = false;
   appConfig = [];
-  gw = makeTestGateway({ now: () => clock });
+  web = new FakeWeb();
+  gw = makeTestGateway({ now: () => clock, openUrl: web.open });
   gw.config.toolsets = ALL;
   agent = await gw.client('user_a', ALL, { structuredSends: true });
   const people: Record<string, Record<string, unknown>> = { ann_user: rawUser(42, { username: 'ann_user', firstName: 'Ann' }),
@@ -961,5 +964,77 @@ describe('files and records that go missing', () => {
     const bare = await prepare({ media: await image(), reply_to: 7, quote: 'first line' });
     expect(bare.text).toContain('No caption.');
     expect(bare.text).toMatch(/<<<([0-9a-f]{6})\n--- \1 quote ---\nfirst line\n\1>>>/);
+  });
+});
+
+describe('a file named by an https URL', () => {
+  const URL_ = 'https://cdn.example/charts/week.png';
+
+  it('is downloaded at preparation, shown with where it came from, and sent as the downloaded bytes', async () => {
+    const image = Buffer.concat([png(1200, 800), randomBytes(5_000)]);
+    web.answer('https://cdn.example/latest', 302, { location: '/charts/week.png' });
+    web.file(URL_, image, { 'content-type': 'image/png' });
+    const reply = await prepare({ media: 'https://cdn.example/latest#top' }, '**Chart**');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(web.opened).toEqual(['https://cdn.example/latest', URL_]);
+    const asset = /staged as asset (as_[0-9a-f]{12})\./.exec(reply.text)![1]!;
+    expect(reply.text).toContain(`Note: The file at https://cdn.example/latest (redirected to ${URL_}) was downloaded by the gateway for request_json.media: `
+      + `${image.length} bytes, SHA-256 ${sha(image)}, staged as asset ${asset}.`);
+    expect(reply.text).toContain(`Attachment: photo, "week.png", ${(image.length / 1024).toFixed(1)} KB, image/png, 1200x800, Telegram recompresses photos, SHA-256 ${sha(image).slice(0, 16)}, asset ${asset}.`);
+    // Nothing reached Telegram before confirmation, and the plan holds the downloaded file like an uploaded one.
+    expect(callsOf('upload.')).toHaveLength(0);
+    expect((await agent.call('tg_send', { op: 'upload_status', request_json: json({ asset_id: asset }) })).text).toContain(`Asset ${asset}: referenced, held by ${intentOf(reply)}.`);
+    // The download is journaled as staging, by host: the audit keeps no path or query.
+    expect(gw.storage.audit.recent({ tool: 'upload' })[0]!.args).toEqual({ action: 'download', host: 'cdn.example', asset_id: asset, bytes: image.length, reused: false });
+
+    const done = await confirm(reply);
+    expect(done.text).toContain('verified');
+    expect(sha(Buffer.concat(uploaded.get(sent().media.file.id.toString())!))).toBe(sha(image));
+    expect(sent().media.file).toMatchObject({ name: 'week.png' });
+
+    // The same request again downloads the file again to know its bytes: they are the same, so it is the same plan, and the staged copy is reused.
+    const repeat = await prepare({ media: URL_ }, '**Chart**');
+    expect(repeat.text).toContain('Nothing new was prepared');
+    expect(repeat.structured).toMatchObject({ intent_id: intentOf(reply), state: 'verified' });
+    const listed = (await agent.call('tg_send', { op: 'upload_status' })).text;
+    expect(listed.match(/as_[0-9a-f]{12}/g)).toEqual([asset]);
+    // The same bytes named by their asset ID are the same request as well.
+    expect((await prepare({ media: asset }, '**Chart**')).text).toContain('Nothing new was prepared');
+    expect(callsOf('messages.SendMedia')).toHaveLength(1);
+  });
+
+  it('refuses before any download a URL that is not https, not public or a link to Telegram', async () => {
+    const refusal = async (media: string) => (await prepare({ media })).text;
+    expect(await refusal('http://cdn.example/a.png')).toContain('Error: INVALID_ARGUMENT\nrequest_json.media: the gateway downloads a file only over https; a file of this machine is staged with tg-mcp upload.');
+    expect(await refusal('https://192.168.1.10/a.png')).toContain('request_json.media: the URL names a host that is not on the public internet.');
+    expect(await refusal('https://fixture_channel.t.me/5')).toContain('request_json.media: a link to Telegram is not a file. To send a message of Telegram again, forward it: "kind":"forward" with "as":"copy" sends it as if new.');
+    expect(await refusal('chart.png')).toContain('request_json.media: expected an asset ID such as as_1a2b3c4d5e6f, printed by tg-mcp upload, or an https URL of the file.');
+    // A request refused for its text downloads nothing either.
+    expect((await prepare({ media: URL_, format: 'html' }, '<b>open')).isError).toBe(true);
+    // A redirect to an address that is not public is refused with the place it is about.
+    web.answer('https://cdn.example/moved', 301, { location: 'https://169.254.169.254/latest/meta-data' });
+    expect(await refusal('https://cdn.example/moved')).toContain('request_json.media (redirected to https://169.254.169.254/latest/meta-data): the URL names a host that is not on the public internet.');
+    expect(web.opened).toEqual(['https://cdn.example/moved']);
+  });
+
+  it('says why a download failed, and stages nothing of it', async () => {
+    web.answer('https://cdn.example/gone.png', 404);
+    expect((await prepare({ media: 'https://cdn.example/gone.png' })).text)
+      .toContain('Error: UNAVAILABLE\nrequest_json.media: the file at https://cdn.example/gone.png could not be downloaded: the server answered 404. It was not staged.');
+    web.file('https://news.example/story', Buffer.from('<p>news</p>'), { 'content-type': 'text/html; charset=utf-8' });
+    expect((await prepare({ media: 'https://news.example/story' })).text)
+      .toContain('request_json.media: https://news.example/story is a web page, not a file. A link to a page goes into the text, where Telegram shows its card.');
+    expect((await agent.call('tg_send', { op: 'upload_status' })).text).not.toMatch(/as_[0-9a-f]{12}/);
+    expect(gw.storage.audit.recent({ tool: 'upload' }).map(entry => [entry.args.host, entry.errorCode])).toEqual([['news.example', 'INVALID_ARGUMENT'], ['cdn.example', 'UNAVAILABLE']]);
+  });
+
+  it('takes a cover by URL beside a staged video', async () => {
+    const video = await stage(mp4({ video: [640, 360], audio: true, seconds: 4 }), 'clip.mp4');
+    const cover = jpeg(640, 360);
+    web.file('https://cdn.example/cover.jpg', cover, { 'content-type': 'image/jpeg' });
+    const reply = await prepare({ media: video, as: 'video', cover: 'https://cdn.example/cover.jpg' });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain(`was downloaded by the gateway for request_json.cover: ${cover.length} bytes, SHA-256 ${sha(cover)}`);
+    expect(reply.text).toContain(`cover shown before it plays: "cover.jpg"`);
   });
 });

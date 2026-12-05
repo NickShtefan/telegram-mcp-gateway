@@ -5,6 +5,7 @@ import bigInt from 'big-integer';
 import { Api } from 'teleproto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { rawChannel } from '../../__tests__/helpers/fakeTg.js';
+import { FakeWeb } from '../../__tests__/helpers/fakeWeb.js';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
 import { gif, mp3, mp4, png } from '../../__tests__/helpers/mediaFiles.js';
 import { storedSpecial } from '../../__tests__/helpers/specialMedia.js';
@@ -27,6 +28,7 @@ let stored: Map<string, Api.TypeMessageMedia>;
 let origin: Map<string, string>;
 let nextId: number;
 let nextMedia: number;
+let web: FakeWeb;
 /** Keys of Telegram's configuration for the account. A text stands for a value that is no number. */
 let config: Array<[string, number | string]>;
 /** What Telegram says about the group for this account: nothing means an ordinary member of a group that forbids nothing. */
@@ -107,7 +109,8 @@ beforeEach(async () => {
   nextMedia = 9000;
   config = [['poll_answers_max', 12], ['poll_close_period_max', 2_628_000], ['poll_countries_max', 12]];
   groupRights = {};
-  gw = makeTestGateway({ now: () => clock });
+  web = new FakeWeb();
+  gw = makeTestGateway({ now: () => clock, openUrl: web.open });
   gw.config.toolsets = ALL;
   agent = await gw.client('user_a', ALL, { structuredSends: true });
   gw.tg.on('contacts.ResolveUsername', (req: { username: string }) => (req.username === 'fixture_group'
@@ -599,5 +602,32 @@ describe('files of a poll', () => {
     expect(reference.isError, reference.text).toBe(false);
     expect(reference.text).toContain('Poll limits: up to 12 answers');
     expect(reference.text).not.toContain('Description limit');
+  });
+});
+
+describe('files of a poll named by URL', () => {
+  it('downloads each at preparation and attaches it to its place, beside staged files', async () => {
+    const cover = Buffer.concat([png(800, 600), randomBytes(600)]);
+    const answer = Buffer.concat([png(800, 600), randomBytes(600)]);
+    web.file('https://cdn.example/cover.png', cover, { 'content-type': 'image/png' });
+    web.file('https://cdn.example/answers/2', answer, { 'content-type': 'image/png' });
+    const staged = await photo('fourth.png');
+    const reply = await prepare({ answers: ['1', '2', '3', '4'], media: 'https://cdn.example/cover.png', answer_media: [null, 'https://cdn.example/answers/2', null, { media: staged, as: 'photo' }] });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain(`was downloaded by the gateway for request_json.poll.media: ${cover.length} bytes, SHA-256 ${sha(cover)}`);
+    expect(reply.text).toContain(`was downloaded by the gateway for request_json.poll.answer_media.1: ${answer.length} bytes, SHA-256 ${sha(answer)}`);
+    expect(reply.text).toMatch(/File shown with the poll: photo, "cover\.png", /);
+    // A name without an extension takes the one of the type the server declares.
+    expect(reply.text).toMatch(/File of answer 2: photo, "2\.png", /);
+    expect(reply.text).toMatch(/File of answer 4: photo, "fourth\.png", /);
+    const done = await confirm(reply);
+    expect(done.structured, done.text).toMatchObject({ state: 'verified', differences: [] });
+    expect(madeOf((sent().media as Api.InputMediaPoll).attachedMedia)).toBe(sha(cover));
+  });
+
+  it('names the place of a URL it refuses', async () => {
+    expect(await refusal({ answers: A, solution_media: 'http://cdn.example/a.png' })).toContain('request_json.poll.solution_media.media: the gateway downloads a file only over https');
+    expect(await refusal({ answers: A, answer_media: [{ media: 'https://10.0.0.5/a.png' }, null] })).toContain('request_json.poll.answer_media.0.media: the URL names a host that is not on the public internet.');
+    expect(web.opened).toEqual([]);
   });
 });

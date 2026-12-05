@@ -15,6 +15,7 @@
  * and checks that each rendered block reads back as the same block: a block Markdown cannot express is shown as ::: json.
  */
 import { GatewayError } from '../core/errors.js';
+import { fileRefProblem } from './fileUrl.js';
 import { addressAt, ANCHOR_NAME, charBefore, fileLine, markdownInline, MarkupError, PATH_CHAR, PUNCTUATION, WORD, type AddressMemo } from './sendMarkup.js';
 import { ASSET_ID, canonicalText, comparable, inlineOf, listLabel, MAP_RATIO_MAX, MAP_SIDES_MAX, MAP_ZOOM_MAX, MAX_BLOCK_NESTING, MAX_ROMAN, plainText, RICH_FILE_KINDS, RICH_VERSION, richFiles, stableJson, type Align, type Block, type Cell, type FileBlock, type GalleryLayout, type Inline, type ListItem, type ListType, type RichDoc, type RichFileKind, type VAlign } from './richMessage.js';
 
@@ -102,10 +103,12 @@ class Parser {
       || DIVIDER.test(text) || ANCHOR_LINE.test(text) || /^ {0,3}(?:[-*+]|1[.)])[ \t]+\S/.test(text) || this.tableAt(lines, n) || (FILE_START.test(text) && fileLine(text) !== null);
   }
 
-  /** A line that is one staged file: ![caption](as_...), with a credit in quotes after the ID if it has one. */
+  /** A line that is one file: ![caption](as_...) or ![caption](https://...), with a credit in quotes after the ID or URL if it has one. */
   private file(line: Line): FileBlock | null {
     const found = FILE_START.test(line.text) ? fileLine(line.text) : null;
     if (!found) return null;
+    const problem = fileRefProblem(found.asset);
+    if (problem) this.fail(`The file ${found.asset}: ${problem}.`, line.at);
     const words = ([from, to]: [number, number]): Inline[] => (to > from ? this.inline([{ text: line.text.slice(from, to), at: line.at + from }]) : []);
     return { t: 'file', media: found.asset, as: null, caption: words(found.caption), credit: found.credit ? words(found.credit) : [], spoiler: false };
   }
@@ -454,7 +457,7 @@ function words(value: unknown, path: string, optional = false): Inline[] {
     return inlineOf(markdownInline(text, 0, text.length, true));
   } catch (err) {
     // In JSON a file is a block of its own, not a line of a text.
-    if (err instanceof GatewayError) invalid(`${path}: ${err.message.replace(/A file of a rich message stands on a line of its own: !\[caption\]\(as_\.\.\.\), not inside other words\./, 'A file of a rich message is a block of its own: {"type":"media","media":"as_..."}.')}`);
+    if (err instanceof GatewayError) invalid(`${path}: ${err.message.replace(/A file of a rich message stands on a line of its own: !\[caption\]\(as_\.\.\.\) or !\[caption\]\(https:\/\/\.\.\.\), not inside other words\./, 'A file of a rich message is a block of its own: {"type":"media","media":"as_..."} or {"type":"media","media":"https://..."}.')}`);
     throw err;
   }
 }
@@ -534,7 +537,8 @@ function jsonBlock(value: unknown, path: string, depth: number): Block {
     case 'details': return { t: 'details', title: needWords(block.title, `${path}.title`), open: flag(block.open, `${path}.open`), blocks: blockList(block.blocks, `${path}.blocks`, depth) };
     case 'media': {
       const media = string(block.media, `${path}.media`);
-      if (!ASSET_ID.test(media)) invalid(`${path}.media is the ID of a staged file, such as as_1a2b3c4d5e6f, printed by tg-mcp upload.`);
+      const problem = fileRefProblem(media);
+      if (problem) invalid(`${path}.media: ${problem}.`);
       const as = block.as === undefined ? null : typeof block.as === 'string' && (RICH_FILE_KINDS as readonly string[]).includes(block.as) ? block.as as RichFileKind
         : invalid(`${path}.as is one of ${RICH_FILE_KINDS.join(', ')}; without it the file is shown as what it holds.`);
       return { t: 'file', media, as, caption: words(block.caption, `${path}.caption`, true), credit: words(block.credit, `${path}.credit`, true), spoiler: flag(block.spoiler, `${path}.spoiler`) };

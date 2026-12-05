@@ -24,6 +24,7 @@ import { SharedFiles } from '../core/safeFs.js';
 import type { DirectoryAttestor } from '../core/windowsAcl.js';
 import { SqliteStorage } from '../storage/sqlite.js';
 import { TopicsService } from './topics.js';
+import type { OpenUrl } from './urlFile.js';
 
 export interface GatewayServices {
   runtime: Runtime;
@@ -55,6 +56,8 @@ export interface BuildOptions {
   now?: () => number;
   /** Windows ACL check of the shared files directories; defaults to the fixed PowerShell helper. */
   attestDirectories?: DirectoryAttestor;
+  /** Opens the connection of a download of a file a request names by URL; defaults to https. Tests replace it. */
+  openUrl?: OpenUrl;
 }
 
 export function buildServices(runtime: Runtime, options: BuildOptions = {}): GatewayServices {
@@ -70,7 +73,10 @@ export function buildServices(runtime: Runtime, options: BuildOptions = {}): Gat
 
   const comments = new CommentsService(tg, storage.entities);
   const direct = new DirectService(tg, storage.entities);
-  const writeGate = buildWriteGate({ runtime, comments, direct, history, now, ownerToolsets: options.ownerToolsets });
+  const audit = new Audit(storage, now, log.child('audit'));
+  const writeGate = buildWriteGate({ runtime, comments, direct, history, now, ownerToolsets: options.ownerToolsets, ...(options.openUrl ? { openUrl: options.openUrl } : {}),
+    // A file downloaded for a request is journaled as staging, as the upload ingress journals it.
+    audit: entry => audit.record({ userId: entry.userId, accountId: entry.accountId, tool: 'upload', args: entry.args, startedAt: entry.startedAt, error: entry.error }) });
   if (!(storage instanceof SqliteStorage)) throw new GatewayError('UNAVAILABLE', 'The gateway needs the SQLite storage.');
   const resolver = new Resolver({ tg, entities: storage.entities, now });
   const snapshots = new SnapshotStore(storage, now);
@@ -82,7 +88,7 @@ export function buildServices(runtime: Runtime, options: BuildOptions = {}): Gat
     runtime,
     access: new AccessPolicy(storage),
     scopes: new ScopePolicy(storage),
-    audit: new Audit(storage, now, log.child('audit')),
+    audit,
     resolver,
     history,
     search,

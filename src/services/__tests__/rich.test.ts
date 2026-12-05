@@ -232,8 +232,9 @@ describe('rich Markdown', () => {
     expect(problem(() => parseRichMarkdown('::: nope\n:::'))).toBe('Markup error at line 1, column 1: Unknown directive ::: nope. Known: details, quote, pullquote, footer, table, collage, slideshow, json.');
     expect(problem(() => parseRichMarkdown('::: quote shut | X\ny\n:::'))).toContain('::: quote takes the flags collapsed before "|", not "shut".');
     expect(problem(() => parseRichMarkdown('| a |\n|---|\n| 1 | 2 |'))).toBe('Markup error at line 3, column 1: This row has 2 cells; the header of the table has 1.');
-    expect(problem(() => parseRichMarkdown('Look ![x](https://example.org/a.png)'))).toMatch(/^Markup error at line 1, column 6: An image of a rich message is a staged file on a line of its own: !\[caption\]\(as_\.\.\.\), with the ID tg-mcp upload printed\./);
-    expect(problem(() => parseRichMarkdown('Look ![x](as_0123456789ab) here'))).toBe('Markup error at line 1, column 6: A file of a rich message stands on a line of its own: ![caption](as_...), not inside other words.');
+    expect(problem(() => parseRichMarkdown('Look ![x](https://example.org/a.png)'))).toBe('Markup error at line 1, column 6: A file of a rich message stands on a line of its own: ![caption](as_...) or ![caption](https://...), not inside other words.');
+    expect(problem(() => parseRichMarkdown('Look ![x](as_0123456789ab) here'))).toBe('Markup error at line 1, column 6: A file of a rich message stands on a line of its own: ![caption](as_...) or ![caption](https://...), not inside other words.');
+    expect(problem(() => parseRichMarkdown('Look ![x](picture.png)'))).toMatch(/^Markup error at line 1, column 6: An image of a rich message is a file on a line of its own: !\[caption\]\(as_\.\.\.\) with the ID tg-mcp upload printed, or !\[caption\]\(https:\/\/\.\.\.\) of a file the gateway downloads\./);
     expect(problem(() => parseRichMarkdown('# ![x](as_0123456789ab)'))).toMatch(/^Markup error at line 1, column 3: A file of a rich message stands on a line of its own/);
     expect(problem(() => parseRichMarkdown('one\ntwo {#bad name}'))).toMatch(/^Markup error at line 2, column 5: An anchor is \{#name\}/);
     expect(problem(() => richDocument({ markdown: '\n\n' }))).toBe('A rich message needs at least one block: write its Markdown or HTML in content.');
@@ -674,17 +675,18 @@ describe('files of a rich message', () => {
     // A line that holds more than the file, or a file of no staged asset, is no file.
     expect(parseRichMarkdown(`\\![x\\](${A})`)).toEqual([{ t: 'paragraph', text: words(`![x](${A})`) }]);
     expect(problem(() => parseRichMarkdown(`![x](${A}) and more`))).toMatch(/stands on a line of its own/);
-    expect(problem(() => parseRichMarkdown(`![x](${A} credit)`))).toBe('Markup error at line 1, column 1: After the ID of a file comes only its credit, in quotes: ![caption](as_... "credit").');
+    expect(problem(() => parseRichMarkdown(`![x](${A} credit)`))).toBe('Markup error at line 1, column 1: After the ID or URL of a file comes only its credit, in quotes: ![caption](as_... "credit").');
     // A parenthesis that pairs with none in the credit closes the file early.
-    expect(problem(() => parseRichMarkdown(`![x](${A} "a ) b")`))).toBe('Markup error at line 1, column 1: After the ID of a file comes only its credit, in quotes: ![caption](as_... "credit").');
-    expect(problem(() => parseRichMarkdown(`![x](as_0123)`))).toMatch(/An image of a rich message is a staged file on a line of its own/);
+    expect(problem(() => parseRichMarkdown(`![x](${A} "a ) b")`))).toBe('Markup error at line 1, column 1: After the ID or URL of a file comes only its credit, in quotes: ![caption](as_... "credit").');
+    expect(problem(() => parseRichMarkdown(`![x](as_0123)`))).toMatch(/An image of a rich message is a file on a line of its own/);
     expect(parseRichMarkdown(`![x](${A} "a \\) b")`)).toEqual([file(A, words('x'), words('a ) b'))]);
   });
 
   it('takes a file as JSON with its presentation, credit and spoiler', () => {
     expect(richDocument({ blocks: [{ type: 'media', media: A, as: 'document', caption: 'The *report*', credit: 'Me', spoiler: true }] }).blocks).toEqual([
       file(A, [{ t: 'text', v: 'The ' }, { t: 'i', c: words('report') }], words('Me'), { as: 'document', spoiler: true })]);
-    expect(problem(() => richDocument({ blocks: [{ type: 'media', media: 'photo:1' }] }))).toBe('request_json.rich.blocks.0.media is the ID of a staged file, such as as_1a2b3c4d5e6f, printed by tg-mcp upload.');
+    expect(problem(() => richDocument({ blocks: [{ type: 'media', media: 'photo:1' }] }))).toBe('request_json.rich.blocks.0.media: expected an asset ID such as as_1a2b3c4d5e6f, printed by tg-mcp upload, or an https URL of the file.');
+    expect(problem(() => richDocument({ blocks: [{ type: 'media', media: 'http://example.org/a.png' }] }))).toMatch(/^request_json\.rich\.blocks\.0\.media: the gateway downloads a file only over https/);
     expect(problem(() => richDocument({ blocks: [{ type: 'media', media: A, as: 'sticker' }] }))).toBe('request_json.rich.blocks.0.as is one of photo, video, animation, audio, voice, document; without it the file is shown as what it holds.');
     expect(problem(() => richDocument({ blocks: [{ type: 'media', media: A, size: 1 }] }))).toBe('request_json.rich.blocks.0 has no key "size". Its keys: type, media, as, caption, credit, spoiler.');
   });

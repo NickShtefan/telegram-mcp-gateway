@@ -4,6 +4,7 @@ import { Api } from 'teleproto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PART_BYTES } from '../../services/sendMedia.js';
 import { rawChannel } from '../../__tests__/helpers/fakeTg.js';
+import { FakeWeb } from '../../__tests__/helpers/fakeWeb.js';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
 import { gif, mp3, mp4, opus, png } from '../../__tests__/helpers/mediaFiles.js';
 import { GatewayError } from '../../core/errors.js';
@@ -24,6 +25,7 @@ let uploaded: Map<string, Buffer[]>;
 let stored: Map<string, Api.TypeMessageMedia>;
 let nextId: number;
 let nextMedia: number;
+let web: FakeWeb;
 let config: Array<{ key: string; value: Api.TypeJSONValue }>;
 /** What the fake server does to a rich message it takes: by default nothing. */
 let server: (rich: Api.RichMessage) => Api.RichMessage;
@@ -90,7 +92,8 @@ beforeEach(async () => {
   nextMedia = 9000;
   server = rich => rich;
   config = [{ key: 'rich_message_posting', value: new Api.JsonString({ value: 'premium' }) }];
-  gw = makeTestGateway({ now: () => clock });
+  web = new FakeWeb();
+  gw = makeTestGateway({ now: () => clock, openUrl: web.open });
   gw.config.toolsets = ALL;
   agent = await gw.client('user_a', ALL, { structuredSends: true });
   gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: BigInt(CHANNEL) }, chats: [channel()], users: [] }));
@@ -188,11 +191,11 @@ describe('a rich message with files', () => {
   it('refuses before approval a file that is not one Telegram shows in a rich message', async () => {
     const file = await chart();
     const song = await stage(mp3(100, { id3: 130 }), 'song.mp3');
-    expect(await refused(prepare({ kind: 'rich' }, `See ![x](${file})`))).toContain('A file of a rich message stands on a line of its own: ![caption](as_...), not inside other words.');
+    expect(await refused(prepare({ kind: 'rich' }, `See ![x](${file})`))).toContain('A file of a rich message stands on a line of its own: ![caption](as_...) or ![caption](https://...), not inside other words.');
     expect(await refused(prepare({ kind: 'rich' }, '![x](as_00000000000f)'))).toMatch(/as_00000000000f/);
     // In JSON a file is a block of its own: the refusal says so, not where a line of Markdown puts it.
     expect(await refused(prepare({ rich: { blocks: [{ type: 'paragraph', text: `![x](${file})` }] } })))
-      .toContain('request_json.rich.blocks.0.text: Markup error at line 1, column 1: A file of a rich message is a block of its own: {"type":"media","media":"as_..."}.');
+      .toContain('request_json.rich.blocks.0.text: Markup error at line 1, column 1: A file of a rich message is a block of its own: {"type":"media","media":"as_..."} or {"type":"media","media":"https://..."}.');
     expect(await refused(prepare({ rich: { blocks: [{ type: 'media', media: song, spoiler: true }] } }))).toContain(`File 1 of the message (${song}): spoiler applies to a photo, video or animation.`);
     expect(await refused(prepare({ rich: { blocks: [{ type: 'media', media: song, as: 'photo' }] } })))
       .toContain(`File 1 of the message (${song}): "as":"photo" needs a JPEG or PNG image; asset ${song} is MP3. Use "as":"document" to send the file as it is.`);
@@ -487,5 +490,51 @@ describe('the files of a rich message a reader asks for', () => {
       .toContain(`Telegram returned only the start of message ${id}, which shows 0 files; reading it whole failed: Telegram did not answer. Try again later.`);
     const start = await agent.call('tg_get_media', { chat: '@fixture_channel', id });
     expect(start.text).toContain('Nothing was downloaded.\nTelegram returned only the start of this rich message; reading it whole failed: Telegram did not answer.');
+  });
+});
+
+describe('files of a rich message named by URL', () => {
+  const photo = Buffer.concat([png(1200, 800), randomBytes(600)]);
+  const song = mp3(100, { id3: 120 });
+
+  it('downloads each URL once, in Markdown, HTML and JSON blocks alike, and sends the staged files', async () => {
+    web.file('https://cdn.example/market.png', photo, { 'content-type': 'image/png' });
+    web.file('https://cdn.example/a%20song', song, { 'content-type': 'audio/mpeg', 'content-disposition': 'attachment; filename="track.mp3"' });
+    const markdown = '# One year\n\n![Market](https://cdn.example/market.png "Data: exchange")\n\nAgain:\n\n![](https://cdn.example/market.png)\n\n![Song](https://cdn.example/a%20song)';
+    const reply = await prepare({ kind: 'rich' }, markdown);
+    expect(reply.isError, reply.text).toBe(false);
+    // A URL that stands in two places is downloaded once.
+    expect(web.opened).toEqual(['https://cdn.example/market.png', 'https://cdn.example/a%20song']);
+    const [market, track] = [...reply.text.matchAll(/staged as asset (as_[0-9a-f]{12})\./g)].map(found => found[1]!);
+    expect(reply.text).toContain(`Note: The file at https://cdn.example/market.png was downloaded by the gateway for file 1 of the rich message: ${photo.length} bytes, SHA-256 ${sha(photo)}, staged as asset ${market}.`);
+    expect(reply.text).toContain(`Note: The file at https://cdn.example/a%20song was downloaded by the gateway for file 3 of the rich message: ${song.length} bytes, SHA-256 ${sha(song)}, staged as asset ${track}.`);
+    expect(reply.text).toMatch(new RegExp(`\\n1\\. photo, "market\\.png".*asset ${market}\\n2\\. the same file as 1\\n3\\. audio, "track\\.mp3".*asset ${track}`));
+    // The message is shown with its files named by their staged IDs, as it is approved.
+    expect(reply.text).toContain(`![Market](${market} "Data: exchange")`);
+    const done = await confirm(reply);
+    expect(done.structured).toMatchObject({ state: 'verified', differences: [] });
+    expect(sent().richMessage.blocks.map(block => block.className)).toEqual(['PageBlockHeading1', 'PageBlockPhoto', 'PageBlockParagraph', 'PageBlockPhoto', 'PageBlockAudio']);
+
+    // The same message written in HTML or as JSON blocks is the same request: its files are the same bytes.
+    web.opened.length = 0;
+    const html = '<h1>One year</h1><figure><img src="https://cdn.example/market.png"><figcaption>Market<cite>Data: exchange</cite></figcaption></figure>'
+      + '<p>Again:</p><img src="https://cdn.example/market.png"><figure><audio src="https://cdn.example/a%20song"></audio><figcaption>Song</figcaption></figure>';
+    const again = await prepare({ kind: 'rich', format: 'html' }, html);
+    expect(again.text, again.text).toContain('Nothing new was prepared');
+    const blocks = await prepare({ rich: { blocks: [{ type: 'heading', text: 'One year' }, { type: 'media', media: 'https://cdn.example/market.png', caption: 'Market', credit: 'Data: exchange' },
+      { type: 'paragraph', text: 'Again:' }, { type: 'media', media: 'https://cdn.example/market.png' }, { type: 'media', media: track, caption: 'Song' }] } });
+    expect(blocks.text, blocks.text).toContain('Nothing new was prepared');
+    expect(web.opened).toEqual(['https://cdn.example/market.png', 'https://cdn.example/a%20song', 'https://cdn.example/market.png']);
+  });
+
+  it('refuses a URL the gateway does not download, and more files by URL than one request may name', async () => {
+    expect(await refused(prepare({ kind: 'rich' }, '![x](http://cdn.example/a.png)'))).toContain('The file http://cdn.example/a.png: the gateway downloads a file only over https');
+    expect(await refused(prepare({ kind: 'rich', format: 'html' }, '<img src="https://localhost/a.png">'))).toContain('src: the URL names a host that is not on the public internet.');
+    expect(await refused(prepare({ rich: { blocks: [{ type: 'media', media: 'https://t.me/fixture_channel/5' }] } }))).toContain('request_json.rich.blocks.0.media: a link to Telegram is not a file.');
+    const many = Array.from({ length: 21 }, (_, index) => `![](https://cdn.example/${index}.png)`).join('\n\n');
+    expect(await refused(prepare({ kind: 'rich' }, many))).toContain('This request names 21 files by URL; the gateway downloads up to 20 for one request. Stage the others with tg-mcp upload and name them by their asset IDs.');
+    // A failed download names the file of the message it is about; nothing reached the web for the refused requests before it.
+    expect(await refused(prepare({ kind: 'rich' }, 'Intro\n\n![](https://cdn.example/missing.png)'))).toContain('file 1 of the rich message: the file at https://cdn.example/missing.png could not be downloaded: the connection failed (ECONNREFUSED). It was not staged.');
+    expect(web.opened).toEqual(['https://cdn.example/missing.png']);
   });
 });

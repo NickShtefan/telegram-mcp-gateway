@@ -3,6 +3,7 @@ import bigInt from 'big-integer';
 import { Api } from 'teleproto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { rawChannel } from '../../__tests__/helpers/fakeTg.js';
+import { FakeWeb } from '../../__tests__/helpers/fakeWeb.js';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
 import { mp4, png } from '../../__tests__/helpers/mediaFiles.js';
 import { GatewayError } from '../../core/errors.js';
@@ -20,6 +21,7 @@ let uploaded: Map<string, Buffer[]>;
 let stored: Map<string, Api.MessageMediaPhoto | Api.MessageMediaDocument>;
 let nextId: number;
 let nextMedia: number;
+let web: FakeWeb;
 /** Called for every send request before it is answered: a test refuses or loses one of them here. */
 let onSend: (className: string, req: any) => void;
 
@@ -93,7 +95,8 @@ beforeEach(async () => {
   nextId = 100;
   nextMedia = 9000;
   onSend = () => undefined;
-  gw = makeTestGateway({ now: () => clock });
+  web = new FakeWeb();
+  gw = makeTestGateway({ now: () => clock, openUrl: web.open });
   gw.config.toolsets = ALL;
   agent = await gw.client('user_a', ALL, { structuredSends: true });
   gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: BigInt(CHANNEL) }, chats: [channel()], users: [] }));
@@ -1625,5 +1628,17 @@ describe('what a request of several parts costs', () => {
     const index = await agent.call('tg_send', { op: 'capabilities' });
     expect(index.text).toContain('forward, parts, draft (parts: several messages under one approval; draft: into the input field, not sent).');
     expect(index.text).not.toContain('kind=parts:');
+  });
+});
+
+describe('a part with a file named by URL', () => {
+  it('downloads it at preparation and names the part in the preview and in a refusal', async () => {
+    const image = Buffer.concat([png(800, 600), randomBytes(300)]);
+    web.file('https://cdn.example/chart.png', image, { 'content-type': 'image/png' });
+    const reply = await prepare({ parts: [{ text: 'Numbers first' }, { media: 'https://cdn.example/chart.png', text: 'The chart' }] });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain(`Note: The file at https://cdn.example/chart.png was downloaded by the gateway for request_json.parts.1.media: ${image.length} bytes, SHA-256 ${sha(image)}, staged as asset as_`);
+    const missing = await prepare({ parts: [{ text: 'Numbers first' }, { media: 'https://cdn.example/missing.png', text: 'The chart' }] });
+    expect(missing.text).toContain('request_json.parts.1.media: the file at https://cdn.example/missing.png could not be downloaded: the connection failed (ECONNREFUSED).');
   });
 });

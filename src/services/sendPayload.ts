@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { peerKey } from '../core/chatId.js';
 import { sha256Hex } from '../core/crypto.js';
 import { GatewayError } from '../core/errors.js';
+import { fileRefProblem } from './fileUrl.js';
 import { cardPositions, type Position, type Size } from './webPreview.js';
 import { parseRef } from './links.js';
 import type { Span } from './postEntities.js';
@@ -205,7 +206,11 @@ const entitySchema = z.strictObject({
   date: z.number().int().min(-2147483648).max(2147483647).optional(), flags: z.array(dateFlag).optional(),
 });
 
-const assetId = z.string().regex(/^as_[0-9a-f]{12}$/, 'expected an asset ID such as as_1a2b3c4d5e6f, printed by tg-mcp upload');
+/** A file of a request: the asset ID of a staged file, or an https URL the gateway downloads at preparation. */
+const assetId = z.string().superRefine((value, ctx) => {
+  const problem = fileRefProblem(value);
+  if (problem) ctx.addIssue({ code: 'custom', message: problem });
+});
 const mediaOptions = {
   spoiler: z.boolean().optional(),
   filename: z.string().min(1).max(255).optional(),
