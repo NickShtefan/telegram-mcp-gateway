@@ -14,12 +14,11 @@ import { messageLink, parseRef } from '../../services/links.js';
 import { assertMessageText, normalizeReactionEmoji } from '../../services/write.js';
 import type { ApprovalRecord } from '../../writegate/store.js';
 import { CONTENT_EDIT, contentOps } from '../../services/contentEdit.js';
-import { styles } from '../../services/postEntities.js';
 import { MEDIA_EDIT } from '../../services/mediaPayload.js';
 import { CARD_EDIT } from '../../services/cardEdit.js';
-import { cardSizes, cardPositions } from '../../services/webPreview.js';
 import { LINK_EDIT } from '../../services/linkEdit.js';
 import { contentEdit, postApprovalResult, linkEdit, locatePost, mediaEdit, previewCard, specialEdit } from './postEdit.js';
+import { EDIT_CAPABILITIES, EDIT_SETTINGS, SCHEDULED_SCOPE, cardGoes, editSettings, newWordsGo } from './editRequest.js';
 import { formatAuthor, formatDate } from '../format.js';
 import { defineTool, type ToolContext, type ToolDef } from '../tool.js';
 import { accountArg, chatArg, chatLabel, locateMessage, type MessageLocation } from './shared.js';
@@ -162,10 +161,13 @@ const tgSend = defineTool({
     op: z.enum(sendOps).optional().describe('Structured operation. Omit "text" with op.'),
     content: z.string().optional().describe('op=prepare: the message text, Markdown by default.'),
     request_json: z.string().optional().describe('Settings for op: a JSON object written as a string. See op=capabilities.'),
-    response_format: z.enum(['structured']).optional().describe('Programs only: adds structuredContent.'),
     reply_to: z.number().int().positive().max(2_147_483_647).optional().describe('Without op: id of a message in this chat to reply to.'),
     link_preview: linkPreviewArg,
     account: accountArg,
+  },
+  hiddenInput: {
+    // For programs: adds structuredContent. Not advertised to models.
+    response_format: z.enum(['structured']).optional(),
   },
   readOnly: false,
   handler: async (args, ctx) => {
@@ -213,50 +215,55 @@ const tgEditPost = defineTool({
   name: 'tg_edit_post',
   toolset: 'write',
   title: 'Edit a published channel post',
-  description: 'Prepare an in-place channel edit. Choose op for links, ranges, media, cards, or special posts. Legacy text replaces all text and strips formatting. Omit text with op. Confirm only the exact preview after consent.',
+  strictInputHint: 'The settings of an op are keys of request_json; op=capabilities lists them.',
+  description:
+    'Prepares an edit of a published channel post in place and returns a preview; nothing changes until tg_confirm, called after the owner agrees. op names the edit (replace_range fixes words and keeps the formatting), request_json holds its settings; op=capabilities lists them.',
   input: {
     link: z.string().optional().describe('Link to the published post.'),
     chat: z.string().optional().describe('Broadcast channel when using "id".'),
     id: z.number().int().positive().max(2_147_483_647).optional().describe('Published post ID when using "chat".'),
-    response_format: z.enum(['structured']).optional().describe('With op, for clients that expose structuredContent.'),
-    op: z.enum([LINK_EDIT, CARD_EDIT, MEDIA_EDIT, ...contentOps, ...specialOps]).optional(),
-    special_options_json: z.string().optional().describe('edit_scheduled: UTC Unix schedule_date or repeat seconds. edit_keyboard: rows of URL buttons.'),
-    media_source: z.string().min(1).optional().describe('replace_media: source post link or upload:<filename> in your account inbox.'),
-    media_options_json: z.string().optional().describe('Media options: spoiler, cover (post link or clear), timestamp, or upload attributes.'),
-    preview_mode: z.enum(['preserve','enable','disable','automatic']).optional().describe('Preserve, enable, disable, or let Telegram select the card automatically.'),
-    preview_url: z.string().optional().describe('Select an HTTP(S) card URL. Telegram may resolve it during preparation.'),
-    preview_size: z.enum(cardSizes).optional(),
-    preview_position: z.enum(cardPositions).optional(),
-    find: z.string().optional().describe('Exact fragment for range or formatting edits.'),
-    occurrence: z.number().int().positive().max(2_147_483_647).optional().describe('One-based exact match, in reading order.'),
-    replacement: z.string().optional().describe('New literal text for replace_range or replace_content.'),
-    style: z.enum(styles).optional(),
-    entities_json: z.string().optional().describe('replace_content only: JSON array of type, UTF-16 offset, length and type attributes. [] explicitly removes all entities.'),
-    all: z.boolean().optional().describe('replace_visible_url only: preview every exact match.'),
-    old_url: z.string().optional().describe('Exact existing hidden-link destination.'),
-    new_url: z.string().optional().describe('New destination for the selected hidden link.'),
-    selector: z.string().optional().describe('Occurrence returned for this revision.'),
-    text: z.string().optional().describe('Complete new plain text or media caption. Existing formatting and hidden links are removed.'),
-    link_preview: z.boolean().optional().describe('Generate a link card from the new text. Defaults to whether the original text post has a card.'),
+    op: z.enum(['capabilities', LINK_EDIT, CARD_EDIT, MEDIA_EDIT, ...contentOps, ...specialOps]).optional().describe('The edit. capabilities lists the request_json of each.'),
+    request_json: z.string().optional().describe('Settings of op: a JSON object written as a string.'),
     account: accountArg,
   },
+  hiddenInput: {
+    // The older form: the settings as arguments of their own, and a plain text that replaces the whole text and its formatting.
+    ...EDIT_SETTINGS,
+    text: z.string().optional(),
+    link_preview: z.boolean().optional(),
+    // For programs: adds structuredContent.
+    response_format: z.enum(['structured']).optional(),
+  },
   readOnly: false,
-  handler: async (args, ctx) => {
+  handler: async (input, ctx) => {
+    if (input.op === 'capabilities') return { text: EDIT_CAPABILITIES };
+    const { request_json, op, ...given } = input;
+    if (request_json !== undefined && op === undefined) throw new GatewayError('INVALID_ARGUMENT', 'request_json holds the settings of op: pass op too. op=capabilities lists them.');
+    const args = { ...given, op, ...(request_json !== undefined ? editSettings(request_json, given, op) : {}) };
     const { response_format, special_options_json, media_source, media_options_json, preview_mode, preview_url, preview_size, preview_position, ...rest } = args;
-    const op = args.op;
     if (response_format !== undefined && op === undefined) throw new GatewayError('INVALID_ARGUMENT','Structured output requires op.');
 
     const special = op==='edit_scheduled'||op==='edit_keyboard'||op==='close_poll';
     if (!special && special_options_json !== undefined) throw new GatewayError('INVALID_ARGUMENT','Use special_options_json with a special post operation.');
+    const cardArgs = { preview_mode, preview_url, preview_size, preview_position };
+    if (op === 'edit_scheduled' && [media_source, media_options_json, ...Object.values(cardArgs)].some(v => v !== undefined)) {
+      // Not "require op=set_link_preview" or "op=replace_media": with the same chat and id they would change a published post.
+      throw new GatewayError('INVALID_ARGUMENT', `${SCHEDULED_SCOPE}; its link card and media are not changed here.`);
+    }
     if (op !== MEDIA_EDIT && (media_source !== undefined || media_options_json !== undefined)) {
       throw new GatewayError('INVALID_ARGUMENT','Media source and options require op=replace_media.');
     }
-    const cardArgs = { preview_mode, preview_url, preview_size, preview_position };
     if (op !== CARD_EDIT && Object.values(cardArgs).some(v => v !== undefined)) {
       throw new GatewayError('INVALID_ARGUMENT', 'Card settings require op=set_link_preview.');
     }
     if (op !== undefined) {
-      if (args.text !== undefined || args.link_preview !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Omit legacy text and link_preview when using op.');
+      if (args.text !== undefined || args.link_preview !== undefined) {
+        // Not "omit op": without it the plain text replaces the whole text of the post and removes its formatting.
+        throw new GatewayError('INVALID_ARGUMENT', [
+          ...(args.text !== undefined ? [`text is not taken with op: ${newWordsGo(op)}.`] : []),
+          ...(args.link_preview !== undefined ? [`link_preview is not taken with op: ${cardGoes(op)}.`] : []),
+        ].join(' '));
+      }
       if (special) {
         const {link,chat,id,account,op:_op,replacement,entities_json,...others}=rest;
         if (Object.values(others).some(v=>v!==undefined)) throw new GatewayError('INVALID_ARGUMENT','Use only arguments for the selected special post operation.');
@@ -283,6 +290,10 @@ const tgEditPost = defineTool({
     }
     if ([args.old_url, args.new_url, args.selector, args.find, args.replacement, args.style, args.entities_json, args.all, args.occurrence].some(v => v !== undefined)) {
       throw new GatewayError('INVALID_ARGUMENT', 'Edit operation arguments require op.');
+    }
+    if (args.text === undefined || args.text.trim() === '') {
+      // Not "Message text is empty.": that would steer a model to the older plain text, which removes the formatting of the post.
+      throw new GatewayError('INVALID_ARGUMENT', 'Pass op, the edit to make (replace_range fixes words and keeps the formatting, set_link_preview changes the link card), with its settings in request_json; op=capabilities lists them.');
     }
     const text = assertMessageText(args.text);
     const { accountId, chatKey, postId } = await locatePost(ctx, args);

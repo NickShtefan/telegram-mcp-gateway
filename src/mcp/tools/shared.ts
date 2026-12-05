@@ -14,7 +14,7 @@ import type { ToolContext } from '../tool.js';
 export const accountArg = z
   .string()
   .optional()
-  .describe('Gateway account to use. Omit for your default account; tg_status lists your accounts.');
+  .describe('Gateway account; omit for your default. tg_status lists them.');
 
 export const chatArg = z.string().describe('Chat: @username, t.me link, invite link, or a numeric chat id printed by other tools.');
 
@@ -31,6 +31,11 @@ export function chatLabel(chat: Pick<EntityRecord, 'username' | 'title' | 'peerK
 
 export function chatHeader(chat: EntityRecord): string {
   return `${chatLabel(chat)} [${chatTypeOf(chat)}]`;
+}
+
+/** Whether a message header names its author: a broadcast channel is not named as the author of its own posts. */
+export function authorShown(chat: Pick<EntityRecord, 'peerKey' | 'meta'> | null): (m: MessageDto) => boolean {
+  return m => !(chat?.meta.broadcast === true && m.author.peerKey === chat.peerKey);
 }
 
 /** Chat message link, or null for chats without links. */

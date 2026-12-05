@@ -52,6 +52,17 @@ beforeEach(async () => {
 afterEach(async()=>{await client.close();gw.cleanup()});
 
 describe('channel link preview settings',()=>{
+  it('takes the card settings in request_json as the older form takes them',async()=>{
+    const settings={preview_url:second,preview_size:'large',preview_position:'top'};
+    const flat=await draft(settings);
+    const json=await draft({request_json:JSON.stringify(settings)});
+    expect(json.structured?.status,json.text).toBe('preview');
+    const {approval_id:_json,...shown}=json.structured!;
+    const {approval_id:_flat,...flatShown}=flat.structured!;
+    expect(shown).toEqual(flatShown);
+    expect((await draft({request_json:JSON.stringify({preview_size:'huge'})})).text).toContain('request_json key "preview_size"');
+  });
+
   it('selects one URL on a multi-link post, shows the full change, and preserves entities on the wire',async()=>{
     expect((await inspect()).structured).toMatchObject({view:'preview',card:{kind:'off'},candidates:[first,second]});
     expect((await draft({preview_mode:'enable'})).structured).toMatchObject({status:'choose_url',candidates:[first,second]});

@@ -65,7 +65,9 @@ export interface ToolContext {
 
 export type ToolShape = Record<string, z.ZodTypeAny>;
 
-export interface ToolDef<S extends ToolShape = ToolShape> {
+type Args<S extends ToolShape> = { [K in keyof S]: z.infer<S[K]> };
+
+export interface ToolDef<S extends ToolShape = ToolShape, H extends ToolShape = ToolShape> {
   name: string;
   toolset: string;
   /** Always available regardless of toolset selection, so agents can inspect gateway status. */
@@ -73,6 +75,11 @@ export interface ToolDef<S extends ToolShape = ToolShape> {
   title: string;
   description: string;
   input: S;
+  /**
+   * Arguments of an older form of the call, or for programs: taken and checked as the schema would, but left out of the schema the
+   * model reads, which shows only the current form.
+   */
+  hiddenInput?: H;
   /** Where a setting passed as an argument of its own belongs, appended to the refusal of an unknown argument. */
   strictInputHint?: string;
   /**
@@ -82,19 +89,57 @@ export interface ToolDef<S extends ToolShape = ToolShape> {
   strictInput?: boolean;
   /** Whether the tool leaves Telegram state unchanged. */
   readOnly: boolean;
-  handler(args: { [K in keyof S]: z.infer<S[K]> }, context: ToolContext): Promise<ToolOutput>;
+  handler(args: Args<S> & Partial<Args<H>>, context: ToolContext): Promise<ToolOutput>;
 }
 
 /** Helps TypeScript infer argument types from the schema. */
-export function defineTool<S extends ToolShape>(def: ToolDef<S>): ToolDef<S> {
+export function defineTool<S extends ToolShape, H extends ToolShape = Record<never, z.ZodTypeAny>>(def: ToolDef<S, H>): ToolDef<S, H> {
+  // An argument both advertised and hidden would be checked by the hidden schema after the advertised one, and the two can differ.
+  const both = Object.keys(def.hiddenInput ?? {}).filter(key => Object.hasOwn(def.input, key));
+  if (both.length > 0) throw new Error(`${def.name}: ${both.join(', ')} is both in input and in hiddenInput.`);
   return def;
 }
 
-/** Names the arguments a tool does not take and the ones it does. */
-function unknownArguments(tool: ToolDef, extra: string[], strict: boolean): string {
+/** Account choice: advertised only to a profile with more than one account, since with one there is nothing to choose. */
+const ACCOUNT = 'account';
+
+/** Whether an argument may be left out with nothing put in its place: only such an argument can be left out of the schema. */
+const omissible = (schema: z.ZodTypeAny): boolean => {
+  const empty = schema.safeParse(undefined);
+  return empty.success && empty.data === undefined;
+};
+
+/** The schema a model reads, and the arguments taken besides it. */
+function advertised(tool: ToolDef, principal: Principal): { shown: ToolShape; hidden: ToolShape } {
+  const hidden: ToolShape = { ...(tool.hiddenInput ?? {}) };
+  const shown: ToolShape = { ...tool.input };
+  if (principal.accounts.length <= 1 && Object.hasOwn(shown, ACCOUNT) && omissible(shown[ACCOUNT]!)) {
+    hidden[ACCOUNT] = shown[ACCOUNT]!;
+    delete shown[ACCOUNT];
+  }
+  return { shown, hidden };
+}
+
+/**
+ * Checks the hidden arguments of a call, which the SDK does not see in the schema, by their own schemas: types, bounds, defaults and
+ * required ones hold as for the others. A wrong one is refused by the tool with INVALID_ARGUMENT, where the SDK answers a wrong
+ * advertised one before the tool runs, with isError and "MCP error -32602: Input validation error".
+ */
+function checkHidden(hidden: ToolShape, args: Record<string, unknown>): Record<string, unknown> {
+  if (Object.keys(hidden).length === 0) return args;
+  const parsed = z.looseObject(hidden).safeParse(args);
+  if (!parsed.success) {
+    throw new GatewayError('INVALID_ARGUMENT', parsed.error.issues.slice(0, 3).map(issue => `Invalid argument "${issue.path.join('.')}": ${issue.message}.`).join(' '));
+  }
+  return parsed.data;
+}
+
+/** Names the arguments a tool does not take and the ones it does, as its schema shows them. */
+function unknownArguments(tool: ToolDef, shown: ToolShape, extra: string[], strict: boolean): string {
   const names = extra.slice(0, 5).map(key => JSON.stringify(key.slice(0, 40))).join(', ') + (extra.length > 5 ? ` and ${extra.length - 5} more` : '');
   const verb = strict ? 'Unknown' : 'Ignored';
-  return `${verb} argument${extra.length === 1 ? '' : 's'} ${names}: ${tool.name} takes ${Object.keys(tool.input).join(', ')}.`;
+  const takes = Object.keys(shown);
+  return `${verb} argument${extra.length === 1 ? '' : 's'} ${names}: ${tool.name} takes ${takes.length > 0 ? takes.join(', ') : 'no arguments'}.`;
 }
 
 /** Agent error text: code, explanation, and retry timing when available. */
@@ -150,6 +195,7 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
   for (const tool of tools) {
     if (!tool.always && !options.toolsets.includes(tool.toolset)) continue;
     registered.push(tool.name);
+    const { shown, hidden } = advertised(tool, options.principal);
 
     server.registerTool(
       tool.name,
@@ -157,7 +203,7 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
         title: tool.title,
         description: tool.description,
         // Loose, so that an argument the tool does not take reaches the handler wrapper and is named rather than dropped unseen.
-        inputSchema: z.looseObject(tool.input),
+        inputSchema: z.looseObject(shown),
         annotations: {
           readOnlyHint: tool.readOnly,
           destructiveHint: !tool.readOnly,
@@ -170,15 +216,17 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
         // Only the arguments of the tool reach the services and the audit journal. One it does not take is never dropped unseen:
         // a write, or a read that starts costly work, would do something other than asked (a post meant for later sent now), so it is
         // refused; another read answers with a note.
-        const extra = Object.keys(input).filter(key => !Object.hasOwn(tool.input, key));
-        const args = extra.length === 0 ? input : Object.fromEntries(Object.entries(input).filter(([key]) => Object.hasOwn(tool.input, key)));
+        const known = (key: string): boolean => Object.hasOwn(shown, key) || Object.hasOwn(hidden, key);
+        const extra = Object.keys(input).filter(key => !known(key));
+        let args = extra.length === 0 ? input : Object.fromEntries(Object.entries(input).filter(([key]) => known(key)));
         const strict = !tool.readOnly || tool.strictInput === true;
-        const unknown = extra.length === 0 ? '' : unknownArguments(tool, extra, strict);
+        const unknown = extra.length === 0 ? '' : unknownArguments(tool, shown, extra, strict);
         // Notes come before the answer, and after an error, which is read first.
         const notes = unknown && !strict ? [unknown] : [];
         const noted = (): string => notes.map(note => `Note: ${note}`).join('\n');
         try {
           if (unknown && strict) throw new GatewayError('INVALID_ARGUMENT', unknown + (tool.strictInputHint ? ' ' + tool.strictInputHint : ''));
+          args = checkHidden(hidden, args);
           const output = await tool.handler(args as never, { ...context, note: text => { notes.push(text); } });
           if (notes.length > 0) {
             output.text = output.error ? `${output.text}\n${noted()}` : `${noted()}\n${output.text}`;

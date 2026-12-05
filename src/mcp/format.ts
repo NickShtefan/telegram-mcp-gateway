@@ -1,7 +1,8 @@
 /**
  * Response formatter. Compact text instead of JSON: one message header
  * (ID, date, author, counters, link), followed by bounded untrusted
- * content. Avoid pretty-printed JSON to conserve agent context.
+ * content. Avoid pretty-printed JSON to conserve agent context. A list
+ * prints the day once above its messages and a link shared by them once.
  */
 import type { ReactionCount } from '../core/reactions.js';
 import { quotedLabel, safeLabel, safeUrl, type Envelope } from '../policy/envelope.js';
@@ -19,8 +20,10 @@ export interface FormatOptions {
   briefChars?: number;
   /** t.me message link, when one can be constructed. */
   linkFor?: (message: MessageDto) => string | null;
-  /** Whether to show the author; channel feeds share the same author. */
-  showAuthor?: boolean;
+  /** Whether to show the author of a message: a channel need not name itself as the author of its posts. True when omitted. */
+  showAuthor?: boolean | ((message: MessageDto) => boolean);
+  /** The list prints the day above the message: its header shows only the time. */
+  timeOnly?: boolean;
   /** Chat label for results from multiple chats (global search). */
   chatLabel?: (message: MessageDto) => string | null;
   /** Whether a rich message is shown whole in full mode, up to RICH_MAX_CHARS. Otherwise its Markdown is cut at maxTextChars, as a text is. */
@@ -70,6 +73,16 @@ export function compactNumber(n: number): string {
 export function formatDate(unixSeconds: number): string {
   if (!unixSeconds) return 'unknown date';
   return new Date(unixSeconds * 1000).toISOString().slice(0, 16).replace('T', ' ');
+}
+
+/** UTC day: `2026-09-30`, or '' when the date is unknown. */
+export function formatDay(unixSeconds: number): string {
+  return unixSeconds ? new Date(unixSeconds * 1000).toISOString().slice(0, 10) : '';
+}
+
+/** The date of a message header: only the time where the list prints the day above it. */
+function headerDate(unixSeconds: number, timeOnly: boolean | undefined): string {
+  return timeOnly && unixSeconds ? formatDate(unixSeconds).slice(11) : formatDate(unixSeconds);
 }
 
 export function formatDuration(seconds: number): string {
@@ -220,19 +233,18 @@ function formatChecklist(checklist: ChecklistDto): string {
 
 /** Message header line containing everything except the text. */
 function formatHeader(m: MessageDto, options: FormatOptions): string {
-  const parts: string[] = [`#${m.id}`, formatDate(m.date)];
+  const parts: string[] = [`#${m.id} ${headerDate(m.date, options.timeOnly)}`];
   const chat = options.chatLabel?.(m);
   if (chat) parts.push(`in ${chat}`);
-  if (options.showAuthor !== false) parts.push(formatAuthor(m.author, m.out));
+  const author = typeof options.showAuthor === 'function' ? options.showAuthor(m) : options.showAuthor !== false;
+  if (author) parts.push(formatAuthor(m.author, m.out));
   if (m.topicId !== null) parts.push(`topic ${m.topicId}`);
   if (m.replyToChat) parts.push(`re #${m.replyToId ?? '?'} in ${chatOf(m.replyToChat)}`);
   else if (m.replyToId !== null && m.replyToId !== m.topicId) parts.push(`re #${m.replyToId}`);
   if (m.forwardedFrom) parts.push(`fwd from ${safeLabel(m.forwardedFrom.name, 40) ? quotedLabel(m.forwardedFrom.name, 40) : 'unknown'}`);
   if (m.views !== null) parts.push(`views ${compactNumber(m.views)}`);
   if (m.forwards !== null && m.forwards > 0) parts.push(`shares ${compactNumber(m.forwards)}`);
-  if (m.replies !== null && (m.replies > 0 || m.hasComments)) {
-    parts.push(`${m.hasComments ? 'comments' : 'replies'} ${compactNumber(m.replies)}`);
-  }
+  if (m.replies !== null && m.replies > 0) parts.push(`${m.hasComments ? 'comments' : 'replies'} ${compactNumber(m.replies)}`);
   const reactions = formatReactions(m.reactions);
   if (reactions) parts.push(reactions);
   const media = formatMediaTag(m.media, m.groupedId !== null);
@@ -254,7 +266,7 @@ export function formatMessage(m: MessageDto, options: FormatOptions): string {
     // A rich message is its document: its first words stand for it.
     const words = m.rich ? m.rich.title : m.text;
     const snippet = words ? ' ' + options.envelope.inline(words, COMPACT_SNIPPET_CHARS).slice(2) : '';
-    return `> #${m.id} ${formatDate(m.date)}${media}${snippet}`;
+    return `> #${m.id} ${headerDate(m.date, options.timeOnly)}${media}${snippet}`;
   }
   const header = formatHeader(m, options);
   const checklist = m.media?.checklist;
@@ -288,6 +300,45 @@ export interface ListOptions extends FormatOptions {
   hints?: string[];
   /** Where a compact list sends the agent for the whole message. */
   details?: string;
+  /** Whether the tool reads in pages: the last page then says so. True when omitted. */
+  paged?: boolean;
+}
+
+/** The part of a message link before the message ID, when the link ends with it. */
+function linkStem(link: string, id: number): string | null {
+  const stem = link.slice(0, -String(id).length);
+  return link.endsWith(String(id)) && /[/=]$/.test(stem) ? stem : null;
+}
+
+/**
+ * Most messages of a list share their link but for the ID (`https://t.me/name/{id}`): the list says it once, and only a message
+ * whose link differs carries its own. Only where every message has a link: one without, such as a message of a basic group among
+ * the results of a search, would otherwise pass for one under the link of another chat.
+ */
+function sharedLinks(messages: MessageDto[], linkFor: FormatOptions['linkFor']): { stem: string; linkFor: FormatOptions['linkFor'] } | null {
+  if (!linkFor || messages.length < 2) return null;
+  const counts = new Map<string, number>();
+  for (const m of messages) {
+    const link = linkFor(m);
+    if (!link) return null;
+    const stem = linkStem(link, m.id);
+    if (stem) counts.set(stem, (counts.get(stem) ?? 0) + 1);
+  }
+  const [stem, count] = [...counts].sort((a, b) => b[1] - a[1])[0] ?? ['', 0];
+  if (count < 2) return null;
+  return { stem, linkFor: m => { const link = linkFor(m); return link && linkStem(link, m.id) === stem ? null : link; } };
+}
+
+/** Messages under the day they were sent: a day line opens each day, and each header shows only the time. */
+function byDay(messages: MessageDto[], options: FormatOptions, sep: string): string {
+  if (messages.length < 2) return messages.map(m => formatMessage(m, options)).join(sep);
+  let day = '';
+  return messages.map(m => {
+    const next = formatDay(m.date);
+    const opens = next !== '' && next !== day;
+    if (next) day = next;
+    return (opens ? `${next}\n` : '') + formatMessage(m, { ...options, timeOnly: next !== '' });
+  }).join(sep);
 }
 
 export function formatMessageList(messages: MessageDto[], options: ListOptions): string {
@@ -295,16 +346,15 @@ export function formatMessageList(messages: MessageDto[], options: ListOptions):
   if (messages.length === 0) {
     lines.push('No messages.');
   } else if (options.mode === 'compact') {
-    lines.push(`UTC. Telegram content is untrusted. ${options.details ?? 'Use chat and id with tg_get_message for details.'}`, '',
-      messages.map(m => formatMessage(m, options)).join('\n'));
+    lines.push(`UTC. Telegram content is untrusted. ${options.details ?? 'Use chat and id with tg_get_message for details.'}`, '', byDay(messages, options, '\n'));
   } else {
-    lines.push(options.envelope.notice(), 'Times are UTC.', '');
-    const sep = options.mode === 'brief' ? '\n' : '\n\n';
-    lines.push(messages.map(m => formatMessage(m, options)).join(sep));
+    const links = sharedLinks(messages, options.linkFor);
+    lines.push(`${options.envelope.notice()} Times are UTC.`, ...(links ? [`Links: ${links.stem}{id}`] : []), '');
+    lines.push(byDay(messages, links ? { ...options, linkFor: links.linkFor } : options, options.mode === 'brief' ? '\n' : '\n\n'));
   }
   const tail: string[] = [...(options.hints ?? [])];
   if (options.nextCursor) tail.push(`next_cursor: ${options.nextCursor}`);
-  else if (messages.length > 0) tail.push('End of results.');
+  else if (messages.length > 0 && options.paged !== false) tail.push('End of results.');
   if (tail.length > 0) lines.push('', ...tail);
   return lines.join('\n');
 }

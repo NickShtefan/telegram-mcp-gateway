@@ -58,13 +58,13 @@ describe('compact read output', () => {
     expect(shownIds(second.text)).toEqual([25,24,23,22,21,20,19,18,17,16]);
     expect(gateway.tg.last('messages.GetHistory').request.offsetId).toBe(26);
     const conventionalPage = await client.call('tg_read_history', { chat, limit: 2, cursor });
-    expect(conventionalPage.text).toMatch(/#25 \|[\s\S]*#24 \|/);
+    expect(conventionalPage.text).toMatch(/\n#25 [^\n]*\|[\s\S]*\n#24 /);
     expect(gateway.tg.last('messages.GetHistory').request.offsetId).toBe(26);
     await client.call('tg_read_history', { chat, mode: 'compact', limit: 100 });
     expect(gateway.tg.last('messages.GetHistory').request.limit).toBe(30);
     const legacy = await client.call('tg_read_history', { chat });
     expect(gateway.tg.last('messages.GetHistory').request.limit).toBe(30);
-    expect(legacy.text).toContain('#35 | ');
+    expect(legacy.text).toMatch(/\n#35 \d\d:\d\d \| /);
     expect(legacy.text).toContain('views 900');
   });
 

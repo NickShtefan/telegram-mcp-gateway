@@ -471,7 +471,7 @@ describe('index toolset: local indexing and search', () => {
     expect(bikes.text).toContain('Local search "bicycle": 2 of 2 matches in 1 indexed chat(s)');
     expect(bikes.text).toContain('#110');
     expect(bikes.text).toContain('#108');
-    expect(bikes.text).toContain('https://t.me/fixture_market/110');
+    expect(bikes.text).toContain('\nLinks: https://t.me/fixture_market/{id}\n');
     expect(bikes.text).toMatch(/> Selling bicycles Stels/);
     expect(bikes.text).toContain('Index last synced: 2026-10-01 12:00 UTC');
     // Messages outside the selected period were not indexed.
@@ -485,6 +485,19 @@ describe('index toolset: local indexing and search', () => {
     expect((await agent.call('tg_local_search', { query: 'CAFÉ' })).text).toContain('#108');
     // None of the searches called Telegram.
     expect(gw.tg.calls.length).toBe(before);
+  });
+
+  it('does not name a broadcast channel as the author of its own posts in a local search', async () => {
+    const news = () => rawChannel(500, { username: 'fixture_channel', title: 'Fixture Channel' });
+    gw.tg.on('messages.GetHistory', () => ({
+      messages: [rawMessage(500, 71, { post: true, date: at(1), message: 'Bicycle news' }), rawMessage(500, 70, { post: true, date: at(2), message: 'Bicycle review' })],
+      chats: [news()],
+      users: [],
+    }));
+    expect((await agent.call('tg_index', { chat: '@fixture_channel', since: '30d' })).isError).toBe(false);
+    const found = await agent.call('tg_local_search', { query: 'bicycle' });
+    expect(found.text).toContain('#71');
+    expect(found.text).not.toMatch(/\n#7[01] [^\n]*@fixture_channel/);
   });
 
   it('handles short query words and punctuation safely', async () => {

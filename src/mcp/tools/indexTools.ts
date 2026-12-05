@@ -13,7 +13,7 @@ import { boundedInt, clampLimit, describeWindow, parseWindow } from '../args.js'
 import { decodeCursor, encodeCursor } from '../cursor.js';
 import { compactNumber, formatDate, formatMessageList } from '../format.js';
 import { defineTool, isDirectChat, type ToolContext, type ToolDef } from '../tool.js';
-import { accountArg, chatLabel, cursorArg, sinceArg, untilArg } from './shared.js';
+import { accountArg, authorShown, chatLabel, cursorArg, sinceArg, untilArg } from './shared.js';
 
 /** Time to wait for indexing before returning job_id. */
 const INDEX_WAIT_MS = 20_000;
@@ -211,6 +211,7 @@ const tgLocalSearch = defineTool({
             return chat ? messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: m.id, topicId: m.topicId ?? undefined }) : null;
           },
           chatLabel: targets.length > 1 ? m => (chatFor(m) ? chatLabel(chatFor(m)!) : null) : undefined,
+          showAuthor: m => authorShown(chatFor(m))(m),
           nextCursor: more ? encodeCursor('lsearch', { o: offset + limit, q: query }) : null,
           hints: hints.filter(Boolean),
         },

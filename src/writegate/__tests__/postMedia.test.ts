@@ -57,6 +57,22 @@ beforeEach(async()=>{
 afterEach(async()=>{await client.close();gw.cleanup();});
 
 describe('conditional channel media edits',()=>{
+  it('takes the source and the options as an object in request_json, as the older form takes them',async()=>{
+    const flat=await draft({media_source:source,media_options_json:JSON.stringify({spoiler:true})});
+    expect(flat.structured?.status,flat.text).toBe('preview');
+    for (const key of ['media_options','media_options_json']) {
+      const json=await draft({request_json:JSON.stringify({media_source:source,[key]:{spoiler:true}})});
+      expect(json.structured?.status,json.text).toBe('preview');
+      const {approval_id:_json,...shown}=json.structured!;
+      const {approval_id:_flat,...flatShown}=flat.structured!;
+      expect(shown).toEqual(flatShown);
+    }
+    const id=(await draft({request_json:JSON.stringify({media_source:source,media_options:{spoiler:true}})})).structured!.approval_id;
+    expect((await confirm(id)).structured?.outcome).toBe('verified');
+    // A media option the schema does not know is refused, from request_json as from the older string.
+    expect((await draft({request_json:JSON.stringify({media_source:source,media_options:{blur:true}})})).text).toContain('Invalid media_options_json');
+  });
+
   it('replaces one album item without resubmitting captions; verifies every item',async()=>{
     posts[42].groupedId=posts[43].groupedId=bigInt(99);
     const view=await client.call('tg_get_message',{link,view:'media'});

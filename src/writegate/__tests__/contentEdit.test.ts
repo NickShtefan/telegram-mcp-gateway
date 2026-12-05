@@ -396,3 +396,107 @@ describe('content edits through MCP', () => {
     expect(gw.tg.callsOf('messages.EditMessage')).toHaveLength(0);
   });
 });
+
+describe('the settings of an edit in request_json', () => {
+  const settings = (op: string, value: unknown, extra = {}) => draft(op, { request_json: typeof value === 'string' ? value : JSON.stringify(value), ...extra });
+  const pending = () => gw.services.writeGate.store.listApprovals('user_a', ['pending']);
+
+  it('prepares the same edit as the arguments of the older form, keeping the formatting around it', async () => {
+    setPost('hello wrld', [new Api.MessageEntityBold({ offset: 0, length: 5 })]);
+    const flat = await draft('replace_range', { find: 'wrld', replacement: 'world' });
+    const json = await settings('replace_range', { find: 'wrld', replacement: 'world' });
+    expect(json.isError, json.text).toBe(false);
+    const { approval_id: id, ...shown } = json.structured!;
+    const { approval_id: _flatId, ...flatShown } = flat.structured!;
+    expect(shown).toEqual(flatShown);
+    expect((await approve(id)).structured?.outcome).toBe('verified');
+    expect(post.message).toBe('hello world');
+    expect((post.entities as Api.TypeMessageEntity[]).map(e => [e.className, e.offset, e.length])).toEqual([['MessageEntityBold', 0, 5]]);
+  });
+
+  it('takes the entities as the array itself or written as a string, under either name', async () => {
+    const entities = [{ type: 'bold', offset: 0, length: 2 }];
+    for (const value of [{ replacement: 'Hi there', entities }, { replacement: 'Hi there', entities_json: entities }, { replacement: 'Hi there', entities_json: JSON.stringify(entities) }]) {
+      const p = await settings('replace_content', value);
+      expect(p.isError, p.text).toBe(false);
+      expect(p.structured).toMatchObject({ status: 'preview' });
+    }
+    expect(pending()).toHaveLength(3);
+  });
+
+  it('refuses what it cannot take whole, before anything is prepared', async () => {
+    const refusals: Array<[Promise<{ isError: boolean; text: string }>, string]> = [
+      [settings('replace_range', '{"find":"hello",', {}), 'request_json is not valid JSON'],
+      [settings('replace_range', ['find']), 'request_json must be a JSON object'],
+      [settings('replace_range', { find: 'hello', replacement: 'Hi', schedule: '2h' }), 'request_json has no key "schedule". It takes old_url, new_url,'],
+      [settings('replace_range', { op: 'replace_range', find: 'hello', replacement: 'Hi' }), '"op" is an argument of tg_edit_post of its own, not a key of request_json.'],
+      [settings('replace_range', { find: 'hello', replacement: 'Hi' }, { find: 'world' }), 'find is given both as an argument and in request_json'],
+      [settings('replace_content', { replacement: 'Hi', entities: [], entities_json: '[]' }), 'request_json gives entities_json twice.'],
+      [settings('replace_range', { find: 'hello', occurrence: 0, all: 'yes' }), 'request_json key "occurrence": Too small: expected number to be >0. request_json key "all"'],
+      [settings('add_format', { find: 'hello', style: 'loud' }), 'request_json key "style"'],
+      [client.call('tg_edit_post', { link, request_json: '{"find":"hello","replacement":"Hi"}' }), 'request_json holds the settings of op: pass op too.'],
+      // The older plain text is never the way pointed to: it would replace the whole text and remove its formatting.
+      [settings('replace_range', { find: 'hello', text: 'Hi' }), '"text" is not a key of request_json: new words go in request_json "replacement", with op=replace_range'],
+      [draft('replace_range', { find: 'hello', text: 'Hi' }), 'text is not taken with op: new words go in request_json "replacement"'],
+      [settings('replace_range', { find: 'hello', link_preview: true }), 'op=set_link_preview with request_json "preview_mode" changes the link card'],
+      [settings('replace_range', { find: 'hello', replacement: 'Hi', account: 'agent' }), '"account" is not a key of request_json: it is an argument of its own'],
+      // Without op the older plain text is not asked for either: "Message text is empty." would point to it.
+      [client.call('tg_edit_post', { link }), 'Pass op, the edit to make (replace_range fixes words and keeps the formatting'],
+      [client.call('tg_edit_post', { chat: '@fixture_channel', id: 42 }), 'Pass op, the edit to make'],
+      [client.call('tg_edit_post', { link, link_preview: false }), 'set_link_preview changes the link card'],
+      [client.call('tg_edit_post', { link, text: '  ' }), 'Pass op, the edit to make'],
+      // The pointer stays within the op the model chose.
+      [settings('add_format', { text: 'hello', style: 'bold' }), '"text" is not a key of request_json: the words to format go in request_json "find", with "style".'],
+      [settings('replace_link_url', { text: 'https://b.example' }), 'addresses go in request_json "old_url" and "new_url"'],
+      [settings('edit_keyboard', { text: 'Read' }), 'button labels go in request_json "special_options_json"'],
+      [settings('close_poll', { text: 'Done' }), 'op=close_poll takes no text'],
+      [draft('set_link_preview', { link_preview: false }), 'link_preview is not taken with op: request_json "preview_mode" turns the card on ("enable") or off ("disable").'],
+      [settings('replace_range', { find: 'hello', replacement: 'Hi', response_format: 'structured' }), 'request_json has no key "response_format"'],
+      // Hidden arguments of the older form are checked by their schemas, every wrong one named.
+      [draft('replace_range', { find: 'hello', occurrence: 0, all: 'yes' }), 'Invalid argument "occurrence": Too small: expected number to be >0. Invalid argument "all"'],
+      // A setting invented beside op is refused with where settings belong.
+      [draft('replace_range', { schedule_date: 5 }), 'Unknown argument "schedule_date": tg_edit_post takes link, chat, id, op, request_json, account. The settings of an op are keys of request_json; op=capabilities lists them.'],
+      // A setting of another op is refused by the op, as an argument of its own is.
+      [settings('replace_range', { find: 'hello', replacement: 'Hi', preview_size: 'large' }), 'Card settings require op=set_link_preview.'],
+    ];
+    for (const [call, message] of refusals) {
+      const reply = await call;
+      expect(reply.isError, message).toBe(true);
+      expect(reply.text, message).toContain(message);
+    }
+    expect(pending()).toEqual([]);
+  });
+
+  it('keeps a scheduled post within its own op, never pointing to an edit of the published post with the same number', async () => {
+    const scheduled = { chat: '@fixture_channel', id: 42, op: 'edit_scheduled' };
+    const asked = (extra: Record<string, unknown>) => client.call('tg_edit_post', { ...scheduled, ...extra });
+    const replies: Array<[{ isError: boolean; text: string }, string]> = [
+      [await asked({ request_json: '{"text":"Later"}' }), 'the new text of a scheduled post goes in request_json "replacement", with "entities_json" beside it ([] for none)'],
+      [await asked({ text: 'Later' }), 'the new text of a scheduled post goes in request_json "replacement"'],
+      [await asked({ request_json: '{"link_preview":false}' }), 'the link card of a scheduled post is not changed here; op=edit_scheduled changes the text'],
+      [await asked({ link_preview: false }), 'the link card of a scheduled post is not changed here'],
+      [await asked({ request_json: '{"preview_mode":"disable"}' }), 'op=edit_scheduled changes the text ("replacement" with "entities_json"), date and repeat of a scheduled post; its link card and media are not changed here.'],
+      [await asked({ preview_url: 'https://a.example' }), 'its link card and media are not changed here'],
+      [await asked({ request_json: '{"media_source":"upload:a.png"}' }), 'its link card and media are not changed here'],
+      [await asked({ media_options_json: '{"spoiler":true}' }), 'its link card and media are not changed here'],
+    ];
+    for (const [reply, message] of replies) {
+      expect(reply.isError, message).toBe(true);
+      expect(reply.text, message).toContain(message);
+      expect(reply.text, message).not.toMatch(/replace_range|replace_content|set_link_preview|replace_media/);
+    }
+    expect(pending()).toEqual([]);
+  });
+
+  it('serves the settings of every op on request, without asking Telegram', async () => {
+    const before = gw.tg.calls.length;
+    const reference = await client.call('tg_edit_post', { op: 'capabilities' });
+    expect(reference.isError).toBe(false);
+    expect(gw.tg.calls.length).toBe(before);
+    for (const op of ['replace_range', 'add_format', 'remove_format', 'replace_content', 'clear_caption', 'replace_visible_url', 'replace_link_url', 'set_link_preview', 'replace_media', 'edit_scheduled', 'edit_keyboard', 'close_poll']) {
+      expect(reference.text, op).toMatch(new RegExp(`^- (.*, )?${op}\\b`, 'm'));
+    }
+    // A fixed date would be copied, and would one day lie in the past or more than a year ahead.
+    expect(reference.text.split('\n').find(line => line.startsWith('- edit_scheduled'))).not.toMatch(/\d{9}/);
+  });
+});

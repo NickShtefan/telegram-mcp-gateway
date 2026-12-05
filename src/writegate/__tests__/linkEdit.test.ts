@@ -48,6 +48,20 @@ beforeEach(async () => {
 afterEach(async () => { await client.close(); gw.cleanup(); });
 
 describe('hidden-link edit contract', () => {
+  it('takes the settings in request_json as the older form takes them, and confirms the same edit', async () => {
+    const flat = await request(client);
+    const json = await client.call('tg_edit_post', { link, op: 'replace_link_url', request_json: JSON.stringify({ old_url: oldUrl, new_url: newUrl }) });
+    expect(json.isError, json.text).toBe(false);
+    const { approval_id: id, ...shown } = json.structured!;
+    const { approval_id: _flat, ...flatShown } = flat.structured!;
+    expect(shown).toEqual(flatShown);
+    expect((await confirm(String(id))).structured).toMatchObject({ outcome: 'verified', differences: [] });
+    expect(gw.tg.last('messages.EditMessage').request.entities[1]).toMatchObject({ url: newUrl });
+    // A setting of another op is refused by this one, from request_json as from an argument of its own.
+    expect((await client.call('tg_edit_post', { link, op: 'replace_link_url', request_json: JSON.stringify({ old_url: oldUrl, new_url: newUrl, find: 'here' }) })).text)
+      .toContain('Unexpected arguments for replace_link_url.');
+  });
+
   it('verifies exact text and all untouched entities and preserves legacy reads', async () => {
     const ordinary = await client.call('tg_get_message', { link });
     expect(ordinary.structured).toBeUndefined();
