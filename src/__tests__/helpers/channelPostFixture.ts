@@ -79,6 +79,10 @@ for (const id of [35,36,38]) {
   posts.set(id,rawMessage(500,id,{post:true,message:id===35?'Album caption':'',media:fixturePhoto(id),
     groupedId:id===38?undefined:bigInt(350),entities:id===35?[new Api.MessageEntityBold({offset:0,length:5})]:[]}));
 }
+// A price list sent as a PDF file, with a preview of its first page: tg_get_media downloads it whole by default.
+posts.set(34, rawMessage(500, 34, { post: true, message: 'Price list', media: new Api.MessageMediaDocument({ document: new Api.Document({ id: bigInt(34), accessHash: bigInt(1),
+  fileReference: Buffer.from('fixture'), date: 1, mimeType: 'application/pdf', size: bigInt(300_000), dcId: 1,
+  thumbs: [new Api.PhotoSize({ type: 'm', w: 320, h: 452, size: 20_000 })], attributes: [new Api.DocumentAttributeFilename({ fileName: 'price.pdf' })] }) }) }));
 gw.tg.on('messages.GetHistory',()=>({messages:[...posts.values()],chats:[channel]}));
 function fixtureCard(url: string, manual = false, forceSmallMedia = false, forceLargeMedia = false) {
   return new Api.MessageMediaWebPage({manual,forceSmallMedia,forceLargeMedia,webpage:new Api.WebPage({

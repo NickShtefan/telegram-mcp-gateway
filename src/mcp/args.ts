@@ -2,6 +2,7 @@
  * Parses tool arguments. Schemas are flat (strings, numbers, enums), so
  * dates arrive as strings and are converted here to Unix seconds.
  */
+import { z } from 'zod';
 import { GatewayError } from '../core/errors.js';
 
 const RELATIVE_RE = /^(\d{1,4})\s*(m|min|h|d|w|mo|y)$/i;
@@ -65,9 +66,24 @@ export function parseWindow(since: string | undefined, until: string | undefined
   return { minDate, maxDate };
 }
 
-export function clampLimit(value: number | undefined, fallback: number, max: number): number {
+/**
+ * A whole number whose schema advertises its bounds without refusing a value outside them: the handler takes the nearest bound
+ * and says so in a note, which costs the model nothing, where a refusal would cost it a call.
+ */
+export function boundedInt(min: number, max: number) {
+  return z.number().int().meta({ minimum: min, maximum: max });
+}
+
+/** Explains a number taken other than given. `where` names the setting that lowered the bound, such as ` with mode=full`. */
+function clamped(name: string, value: number, used: number, max: number, where: string): string {
+  return value > max ? `${name} ${value} is over the maximum of ${max}${where}; used ${max}.` : `${name} ${value} is under the minimum; used ${used}.`;
+}
+
+export function clampLimit(value: number | undefined, fallback: number, max: number, note?: (text: string) => void, name = 'limit', where = ''): number {
   if (value === undefined || !Number.isFinite(value)) return fallback;
-  return Math.min(Math.max(1, Math.trunc(value)), max);
+  const used = Math.min(Math.max(1, Math.trunc(value)), max);
+  if (used !== value) note?.(clamped(name, value, used, max, where));
+  return used;
 }
 
 /** Human-readable date window for response headers. */
@@ -80,7 +96,9 @@ export function describeWindow(window: DateWindow): string {
 }
 
 /** A number from 0 to max, allowing zero for additional-message counts. */
-export function clampCount(value: number | undefined, max: number): number {
+export function clampCount(value: number | undefined, max: number, note?: (text: string) => void, name = 'count'): number {
   if (value === undefined || !Number.isFinite(value)) return 0;
-  return Math.min(Math.max(0, Math.trunc(value)), max);
+  const used = Math.min(Math.max(0, Math.trunc(value)), max);
+  if (used !== value) note?.(clamped(name, value, used, max, ''));
+  return used;
 }

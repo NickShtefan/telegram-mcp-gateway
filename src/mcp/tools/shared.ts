@@ -4,7 +4,7 @@
  */
 import { z } from 'zod';
 import { GatewayError } from '../../core/errors.js';
-import { safeLabel } from '../../policy/envelope.js';
+import { quotedLabel, safeLabel } from '../../policy/envelope.js';
 import { messageLink, parseRef } from '../../services/links.js';
 import type { MessageDto } from '../../services/messages.js';
 import { chatTypeOf } from '../../services/resolve.js';
@@ -26,8 +26,7 @@ export const topicArg = z.number().int().positive().max(2_147_483_647).optional(
 /** Chat header label: `@username` or a quoted title. */
 export function chatLabel(chat: Pick<EntityRecord, 'username' | 'title' | 'peerKey'>): string {
   if (chat.username) return `@${safeLabel(chat.username, 40)}`;
-  const title = safeLabel(chat.title, 60);
-  return title ? `"${title}" (id ${chat.peerKey})` : `id ${chat.peerKey}`;
+  return safeLabel(chat.title, 60) ? `${quotedLabel(chat.title, 60)} (id ${chat.peerKey})` : `id ${chat.peerKey}`;
 }
 
 export function chatHeader(chat: EntityRecord): string {

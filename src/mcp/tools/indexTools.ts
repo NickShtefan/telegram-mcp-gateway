@@ -9,7 +9,7 @@ import { messageLink } from '../../services/links.js';
 import { INDEX_DEFAULT_DAYS, INDEX_MAX_DAYS, INDEX_MAX_PER_RUN, type IndexedChat, type IndexJobParams, type IndexJobResult } from '../../services/localIndex.js';
 import type { MessageDto } from '../../services/messages.js';
 import type { EntityRecord, JobRecord } from '../../storage/port.js';
-import { clampLimit, describeWindow, parseWindow } from '../args.js';
+import { boundedInt, clampLimit, describeWindow, parseWindow } from '../args.js';
 import { decodeCursor, encodeCursor } from '../cursor.js';
 import { compactNumber, formatDate, formatMessageList } from '../format.js';
 import { defineTool, isDirectChat, type ToolContext, type ToolDef } from '../tool.js';
@@ -85,6 +85,7 @@ const tgIndex = defineTool({
     account: accountArg,
   },
   readOnly: true,
+  strictInput: true,
   handler: async (args, ctx) => {
     const { services, principal } = ctx;
     if (args.job_id) {
@@ -153,14 +154,14 @@ const tgLocalSearch = defineTool({
     since: sinceArg,
     until: untilArg,
     mode: z.enum(['brief', 'full']).optional().describe('brief (default) or full texts.'),
-    limit: z.number().int().optional().describe('Results per page: default 20, max 50.'),
+    limit: boundedInt(1, 50).optional().describe('Results per page, default 20.'),
     cursor: cursorArg,
     account: accountArg,
   },
   readOnly: true,
   handler: async (args, ctx) => {
     const { services, principal } = ctx;
-    const limit = clampLimit(args.limit, 20, 50);
+    const limit = clampLimit(args.limit, 20, 50, ctx.note);
     const window = parseWindow(args.since, args.until, ctx.now());
     const query = args.query.trim();
 

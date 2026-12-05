@@ -24,6 +24,7 @@ beforeEach(async () => {
   gw.tg.on('contacts.ResolveUsername', () => ({ peer: { channelId: 500n }, chats: [rawChannel(500, { username: 'fixture_channel' })] }));
   gw.tg.on('channels.GetMessages', () => ({ messages: [post] }));
   gw.tg.on('messages.EditMessage', () => ({ className: 'Updates', updates: [] }));
+  gw.tg.on('channels.GetParticipant', () => ({ participant: { className: 'ChannelParticipantCreator' } }));
 });
 afterEach(async () => { await client.close(); gw.cleanup(); });
 

@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto';
 import { peerKeyOfPeer } from '../core/entities.js';
 import { GatewayError } from '../core/errors.js';
-import { safeLabel } from '../policy/envelope.js';
+import { quotedLabel } from '../policy/envelope.js';
 import type { ChecklistItemTarget, PollOptionTarget } from './sendPayload.js';
 
 /** A message as Telegram returns it, with the parts a route reads. */
@@ -108,5 +108,5 @@ export function protectedAnswer(message: RouteSource, chatProtects: unknown, id:
  * with every kind of double quote turned into a single one, so that they cannot close the quotes the gateway puts around them.
  */
 export function shownWords(text: string, max = 100): string {
-  return `"${safeLabel(text, max).replace(/["\u201C\u201D\u201E\u201F\u00AB\u00BB\u2033\uFF02]/g, "'")}"`;
+  return quotedLabel(text, max);
 }

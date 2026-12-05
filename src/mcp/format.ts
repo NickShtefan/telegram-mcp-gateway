@@ -4,7 +4,7 @@
  * content. Avoid pretty-printed JSON to conserve agent context.
  */
 import type { ReactionCount } from '../core/reactions.js';
-import { safeLabel, type Envelope } from '../policy/envelope.js';
+import { quotedLabel, safeLabel, safeUrl, type Envelope } from '../policy/envelope.js';
 import type { ButtonDto } from '../services/buttons.js';
 import type { AuthorDto, ChecklistDto, MediaDto, MessageDto, RichDto } from '../services/messages.js';
 
@@ -82,10 +82,18 @@ export function formatDuration(seconds: number): string {
 
 function authorLabel(author: AuthorDto): string {
   if (author.username) return `@${safeLabel(author.username, 40)}`;
-  const name = safeLabel(author.name, 40);
-  if (name) return author.kind === 'user' && author.peerKey ? `${name} (id ${author.peerKey})` : name;
+  if (safeLabel(author.name, 40)) {
+    const name = quotedLabel(author.name, 40);
+    return author.kind === 'user' && author.peerKey ? `${name} (id ${author.peerKey})` : name;
+  }
   if (author.kind === 'anonymous') return 'anonymous';
   return author.peerKey ? `id ${author.peerKey}` : 'unknown';
+}
+
+/** Another chat as tools take it: its @username, or its title and ID. */
+function chatOf(chat: AuthorDto): string {
+  if (chat.username) return `@${safeLabel(chat.username, 40)}`;
+  return safeLabel(chat.name, 40) ? `${quotedLabel(chat.name, 40)} (id ${chat.peerKey})` : `id ${chat.peerKey}`;
 }
 
 /**
@@ -121,9 +129,9 @@ function formatMediaTag(media: MediaDto | null, grouped: boolean): string {
     case 'sticker':
       return '[sticker]';
     case 'document':
-      return `[file${media.fileName ? ' ' + safeLabel(media.fileName, 40) : ''}]`;
+      return `[file${media.fileName && safeLabel(media.fileName, 40) ? ' ' + quotedLabel(media.fileName, 40) : ''}]`;
     case 'webpage':
-      return media.url ? `[link ${safeLabel(media.url, 80)}]` : '[link]';
+      return media.url ? `[link ${safeUrl(media.url, 80)}]` : '[link]';
     case 'poll':
       return '[poll]';
     case 'checklist':
@@ -157,9 +165,7 @@ function buttonCount(m: MessageDto): number {
 }
 
 /** Quoted button or link label: untrusted text flattened to one line. */
-function quoted(text: string, maxChars: number): string {
-  return `"${safeLabel(text, maxChars).replace(/"/g, "'")}"`;
-}
+const quoted = (text: string, maxChars: number): string => quotedLabel(text, maxChars);
 
 const URL_MAX_CHARS = 300;
 
@@ -171,7 +177,7 @@ function formatButtons(m: MessageDto): string {
   const items: string[] = [];
   m.buttons.forEach((row, r) => {
     row.forEach((button, p) => {
-      const kind = BUTTON_KIND[button.kind] + (button.needsPassword ? ', asks for the 2FA password' : '') + (button.url ? ` ${safeLabel(button.url, URL_MAX_CHARS)}` : '');
+      const kind = BUTTON_KIND[button.kind] + (button.needsPassword ? ', asks for the 2FA password' : '') + (button.url ? ` ${safeUrl(button.url, URL_MAX_CHARS)}` : '');
       items.push(`${r + 1}.${p + 1} ${quoted(button.text, 48)} (${kind})`);
     });
   });
@@ -184,7 +190,7 @@ const HIDDEN_LINKS_MAX = 20;
 /** Hidden links on one line: linked words and their destinations. */
 function formatHiddenLinks(m: MessageDto): string {
   if (m.hiddenLinks.length === 0) return '';
-  const shown = m.hiddenLinks.slice(0, HIDDEN_LINKS_MAX).map(link => `${quoted(link.text, 48)} ${safeLabel(link.url, URL_MAX_CHARS)}`);
+  const shown = m.hiddenLinks.slice(0, HIDDEN_LINKS_MAX).map(link => `${quoted(link.text, 48)} ${safeUrl(link.url, URL_MAX_CHARS)}`);
   const rest = m.hiddenLinks.length - shown.length;
   return `hidden links: ${shown.join(' | ')}${rest > 0 ? ` | +${rest} more` : ''}`;
 }
@@ -206,8 +212,8 @@ function checklistText(checklist: ChecklistDto): string {
 
 /** What others may do with a checklist and who marked which item when: names come from Telegram and are flattened to one line. */
 function formatChecklist(checklist: ChecklistDto): string {
-  // A name cannot pass for the next entry of the list: the separator is taken out of it.
-  const marked = checklist.items.flatMap((item, index) => (item.done ? [`${index + 1} by ${formatAuthor(item.done.by).replace(/\|/g, '¦')} ${formatDate(item.done.date)}`] : []));
+  // A name cannot pass for the next entry of the list: it is quoted, and the separator is taken out of it.
+  const marked = checklist.items.flatMap((item, index) => (item.done ? [`${index + 1} by ${formatAuthor(item.done.by)} ${formatDate(item.done.date)}`] : []));
   return `checklist: ${checklist.othersCanMark ? 'others may' : 'only its author may'} mark items, ${checklist.othersCanAdd ? 'others may' : 'only its author may'} add items`
     + (marked.length ? `; done: ${marked.join(' | ')}` : '');
 }
@@ -219,8 +225,9 @@ function formatHeader(m: MessageDto, options: FormatOptions): string {
   if (chat) parts.push(`in ${chat}`);
   if (options.showAuthor !== false) parts.push(formatAuthor(m.author, m.out));
   if (m.topicId !== null) parts.push(`topic ${m.topicId}`);
-  if (m.replyToId !== null && m.replyToId !== m.topicId) parts.push(`re #${m.replyToId}`);
-  if (m.forwardedFrom) parts.push(`fwd from ${safeLabel(m.forwardedFrom.name, 40) || 'unknown'}`);
+  if (m.replyToChat) parts.push(`re #${m.replyToId ?? '?'} in ${chatOf(m.replyToChat)}`);
+  else if (m.replyToId !== null && m.replyToId !== m.topicId) parts.push(`re #${m.replyToId}`);
+  if (m.forwardedFrom) parts.push(`fwd from ${safeLabel(m.forwardedFrom.name, 40) ? quotedLabel(m.forwardedFrom.name, 40) : 'unknown'}`);
   if (m.views !== null) parts.push(`views ${compactNumber(m.views)}`);
   if (m.forwards !== null && m.forwards > 0) parts.push(`shares ${compactNumber(m.forwards)}`);
   if (m.replies !== null && (m.replies > 0 || m.hasComments)) {

@@ -7,9 +7,9 @@ import { makeTestGateway, type TestGateway } from '../../__tests__/helpers/gatew
  * Sizes are UTF-8 bytes of the serialized `tools/list` result, not model tokens.
  */
 const PROFILES: Array<{ name: string; toolsets: string[]; tools: number; catalogBytes: number; instructionBytes: number }> = [
-  { name: 'core', toolsets: ['core'], tools: 11, catalogBytes: 14_700, instructionBytes: 260 },
-  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 25_930, instructionBytes: 500 },
-  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 32_830, instructionBytes: 500 },
+  { name: 'core', toolsets: ['core'], tools: 11, catalogBytes: 14_900, instructionBytes: 260 },
+  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 26_380, instructionBytes: 500 },
+  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 33_240, instructionBytes: 500 },
 ];
 
 let gw: TestGateway;
@@ -28,6 +28,15 @@ describe('context cost of connecting to the gateway', () => {
     await client.close();
   });
 
+  it('advertises the real bounds of every number, not the bounds of any safe integer', async () => {
+    const client = await gw.client('user_a', ['core', 'discover', 'analytics', 'index', 'write']);
+    const tools = await client.tools();
+    expect(JSON.stringify(tools)).not.toContain('9007199254740991');
+    const limit = (tools.find(tool => tool.name === 'tg_read_history')!.inputSchema as { properties: Record<string, object> }).properties.limit;
+    expect(limit).toMatchObject({ type: 'integer', minimum: 1, maximum: 100 });
+    await client.close();
+  });
+
   it('structured publishing costs a read-only session nothing and a write session three arguments', async () => {
     const reader = await gw.client('user_a', ['core']);
     expect(JSON.stringify(await reader.tools())).not.toMatch(/request_json|op=prepare/);
@@ -43,8 +52,9 @@ describe('context cost of connecting to the gateway', () => {
     expect(JSON.stringify(send)).not.toMatch(/tg-spoiler|formatted_date|idempotency/);
     // File bytes never travel through MCP: the catalog offers no operation that hands out an upload route.
     expect(JSON.stringify(send)).not.toMatch(/upload_prepare|\/upload/);
-    // Confirmation takes no new argument: the approval ID itself is only issued after the full preview.
-    expect(Object.keys((tools.find(tool => tool.name === 'tg_confirm')!.inputSchema as { properties: object }).properties)).toEqual(['approval_id', 'action', 'text']);
+    // Confirmation takes no argument of structured sends: the approval ID itself is only issued after the full preview. It takes the
+    // account that every other Telegram tool takes, only to refuse another one than the request's.
+    expect(Object.keys((tools.find(tool => tool.name === 'tg_confirm')!.inputSchema as { properties: object }).properties)).toEqual(['approval_id', 'action', 'text', 'account']);
     await writer.close();
   });
 

@@ -11,7 +11,7 @@ import { peerKeyOfPeer, toInputChannel, toInputPeer, toInputUser } from '../core
 import { sha256Hex } from '../core/crypto.js';
 import { GatewayError, isGatewayError } from '../core/errors.js';
 import type { Logger } from '../core/log.js';
-import { safeLabel } from '../policy/envelope.js';
+import { safeLabel, unquotable } from '../policy/envelope.js';
 import type { Tg, TgCallOptions } from '../core/tg.js';
 import type { ScopeAction } from '../policy/scopes.js';
 import type { EntityRecord } from '../storage/port.js';
@@ -787,7 +787,8 @@ export class SendService {
     }
   }
 
-  private async assertPosts(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord, facts?: AccountFacts): Promise<void> {
+  /** Refuses a post to a broadcast channel the account has no right to post to, before anything is prepared. */
+  async assertPosts(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord, facts?: AccountFacts): Promise<void> {
     const posts = facts?.posts ?? await this.canPost(plan, chat);
     if (facts) facts.posts = posts;
     if (!posts) throw new GatewayError('WRITE_FORBIDDEN', 'This Telegram account cannot post to this channel. It needs to be the creator or an admin with the Post Messages right.');
@@ -1589,7 +1590,7 @@ export class SendService {
    */
   senderLabel(accountId: string, peerKey: string, chatKey: string, premium = false): string {
     const record = this.known(accountId, peerKey);
-    const name = record?.username ? `@${safeLabel(record.username, 40)}` : `"${safeLabel(record?.title, 60).replace(/"/g, "'") || 'untitled'}"`;
+    const name = record?.username ? `@${safeLabel(record.username, 40)}` : `"${unquotable(record?.title, 60) || 'untitled'}"`;
     return `${name} (${peerKey === chatKey ? 'this group itself, the account stays anonymous' : 'channel'}, ID ${peerKey}${premium ? ', Premium accounts only' : ''})`;
   }
 

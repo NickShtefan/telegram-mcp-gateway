@@ -16,6 +16,24 @@ import { normalizeMedia, type MediaDto, type MediaKind } from './messages.js';
 import { richFileSources } from './richMessage.js';
 
 export type MediaSize = 'thumb' | 'full';
+/** What a call asks for: one size for every file, or `auto`, a preview of a picture and the whole of a file that is not one. */
+export type MediaRequest = MediaSize | 'auto';
+
+/** Kinds that are useless as a preview: under `auto` they are downloaded whole, up to AUTO_WHOLE_BYTES. */
+const WHOLE_KINDS: ReadonlySet<MediaKind> = new Set(['document', 'audio', 'voice']);
+
+/**
+ * The largest file `auto` downloads whole. One download holds the queue of its account, which other calls wait behind for at most
+ * 15 seconds, and a download that runs past its deadline stops the gateway: a larger file comes as its preview, or waits for size=full.
+ */
+export const AUTO_WHOLE_BYTES = 5 * 1024 * 1024;
+/** What one `auto` call downloads whole in all: an album or a rich message of many files takes the rest as previews. */
+export const AUTO_CALL_BYTES = 20 * 1024 * 1024;
+
+/** A picture or a video sent as a file: `auto` takes its preview, as for a photo, when it has one. */
+function pictureFile(media: MediaDto): boolean {
+  return media.kind === 'document' && /^(image|video)\//i.test(media.mime ?? '');
+}
 
 export interface MediaFile {
   messageId: number;
@@ -28,6 +46,8 @@ export interface MediaFile {
   mime: string;
   /** File already existed on disk; no Telegram call was made. */
   cached: boolean;
+  /** Why this file is a preview though the call asked for it whole. */
+  note?: string;
 }
 
 export interface MediaSkip {
@@ -144,6 +164,13 @@ function targetsOf(raw: RawMessage, messageId: number, rich: RichPick | undefine
   });
 }
 
+/** A size for a note: megabytes rounded up to a tenth, so a file just over a limit never reads as the limit; bytes below one megabyte. */
+function megabytes(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${bytes} bytes`;
+  const tenths = Math.ceil((bytes * 10) / 1024 / 1024) / 10;
+  return `${Number.isInteger(tenths) ? tenths : tenths.toFixed(1)} MB`;
+}
+
 /** On-disk chat name: negative keys use n plus digits, positive keys use u plus digits. */
 export function chatDirName(chatKey: string): string {
   return chatKey.startsWith('-') ? `n${chatKey.slice(1)}` : `u${chatKey}`;
@@ -170,11 +197,11 @@ export class MediaService {
   }
 
   /**
-   * Downloads media from raw teleproto messages. Previews are the default;
-   * full images consume model context and require an explicit request.
+   * Downloads media from raw teleproto messages. Under `auto` pictures come as previews, since a full image costs model context,
+   * and other files whole up to AUTO_WHOLE_BYTES.
    * With `rich`, a rich message is downloaded as the files it shows, numbered in their order.
    */
-  async download(accountId: string, chatKey: string, rawMessages: unknown[], size: MediaSize, options?: TgCallOptions, rich?: RichPick): Promise<MediaResult> {
+  async download(accountId: string, chatKey: string, rawMessages: unknown[], size: MediaRequest, options?: TgCallOptions, rich?: RichPick): Promise<MediaResult> {
     const result: MediaResult = { files: [], skipped: [] };
     // Private message IDs are account-specific, so their caches must be separate; one call writes one chat directory.
     const chatDir = join(this.root, accountId, chatDirName(chatKey));
@@ -182,6 +209,8 @@ export class MediaService {
     // SharedFiles does not remember the refusal, so the next call checks again; each write still re-checks the chain.
     let dirChecked: Promise<void> | undefined;
     const targets = (rawMessages as RawMessage[]).flatMap(raw => (typeof raw?.id === 'number' ? targetsOf(raw, raw.id, rich) : []));
+    // What this call has taken whole under auto, by the sizes Telegram states.
+    let spent = 0;
 
     for (const { messageId, file, media, sizes, source } of targets) {
       const skip = (reason: string): void => { result.skipped.push({ messageId, ...(file === undefined ? {} : { file }), reason }); };
@@ -194,17 +223,40 @@ export class MediaService {
       let thumb: string | undefined;
       let ext = '.jpg';
       let mime = 'image/jpeg';
+      const preview = pickThumbType(sizes);
+      let whole = size === 'full';
+      let note: string | undefined;
+      if (size === 'auto' && WHOLE_KINDS.has(media.kind) && !(preview && pictureFile(media))) {
+        // A document, a song or a voice message comes whole up to AUTO_WHOLE_BYTES, and up to AUTO_CALL_BYTES in one call; a larger one,
+        // or one past that, as its preview. Telegram states the size of every document; one without it is downloaded whole and still held
+        // to the size limit once its bytes have arrived. A picture sent as a file without a preview is taken as a file.
+        const bytes = media.sizeBytes;
+        const cap = Math.min(AUTO_WHOLE_BYTES, this.maxFullBytes);
+        const over = bytes !== undefined && bytes > this.maxFullBytes;
+        const big = bytes !== undefined && bytes > cap;
+        whole = !big && spent + (bytes ?? 0) <= AUTO_CALL_BYTES;
+        if (whole) spent += bytes ?? 0;
+        else {
+          const why = over ? this.overLimit(bytes!) : big ? `file is ${megabytes(bytes!)}, more than the ${megabytes(cap)} downloaded whole by default`
+            : `the files before it took the ${megabytes(AUTO_CALL_BYTES)} one call downloads whole by default`;
+          const full = over ? '' : '; size=full downloads it whole';
+          if (!preview) {
+            skip(`${why}${full ? '' : ' and has no preview'}${full}`);
+            continue;
+          }
+          note = `${why}: this is its preview${full}`;
+        }
+      }
 
-      if (size === 'thumb') {
-        const type = pickThumbType(sizes);
-        if (!type) {
-          skip(file === undefined ? 'no preview available' : 'no preview available; size=full downloads the file');
+      if (!whole) {
+        if (!preview) {
+          skip('no preview available; size=full downloads the file');
           continue;
         }
-        thumb = type;
+        thumb = preview;
       } else if (!isPhoto) {
         if (media.sizeBytes !== undefined && media.sizeBytes > this.maxFullBytes) {
-          skip(`file is ${Math.round(media.sizeBytes / 1024 / 1024)} MB, over the ${Math.round(this.maxFullBytes / 1024 / 1024)} MB limit; use size=thumb for a preview`);
+          skip(this.sizeLimitReason(media.sizeBytes, preview !== null));
           continue;
         }
         mime = media.mime ?? 'application/octet-stream';
@@ -216,12 +268,12 @@ export class MediaService {
       // A file of a rich message is named with the ID of its photo or document too: after an edit, another file can stand at its place.
       const held = file === undefined ? '' : `${String((source as { id?: unknown } | null)?.id ?? '').replace(/[^0-9]/g, '')}-`;
       const path = join(chatDir, `${messageId}-${file === undefined ? '' : `${held}${file}-`}${thumb ? 'thumb' : 'full'}${ext}`);
-      const found = (bytes: number, cached: boolean): MediaFile => ({ messageId, ...(file === undefined ? {} : { file }), kind: media.kind, size: thumb ? 'thumb' : 'full', path, bytes, mime, cached });
+      const found = (bytes: number, cached: boolean): MediaFile => ({ messageId, ...(file === undefined ? {} : { file }), kind: media.kind, size: thumb ? 'thumb' : 'full', path, bytes, mime, cached, ...(note ? { note } : {}) });
       // Only owned regular files count as cache hits; never follow planted symlinks.
       if ((await this.files.isOwnRegularFile(path)) && lstatSync(path).size > 0) {
         const bytes = lstatSync(path).size;
-        if (size === 'full' && bytes > this.maxFullBytes) {
-          skip(this.sizeLimitReason(bytes));
+        if (whole && bytes > this.maxFullBytes) {
+          skip(this.sizeLimitReason(bytes, preview !== null));
           continue;
         }
         result.files.push(found(bytes, true));
@@ -235,8 +287,8 @@ export class MediaService {
           skip('Telegram returned an empty file');
           continue;
         }
-        if (size === 'full' && buffer.length > this.maxFullBytes) {
-          skip(this.sizeLimitReason(buffer.length));
+        if (whole && buffer.length > this.maxFullBytes) {
+          skip(this.sizeLimitReason(buffer.length, preview !== null));
           continue;
         }
         await this.write(path, buffer);
@@ -249,8 +301,12 @@ export class MediaService {
     return result;
   }
 
-  private sizeLimitReason(bytes: number): string {
-    return `file is ${bytes} bytes, over the ${this.maxFullBytes} byte limit; use size=thumb for a preview`;
+  private overLimit(bytes: number): string {
+    return `file is ${megabytes(bytes)}, over the ${this.maxFullBytes >= 1024 * 1024 ? megabytes(this.maxFullBytes) : `${this.maxFullBytes} byte`} limit`;
+  }
+
+  private sizeLimitReason(bytes: number, preview = true): string {
+    return `${this.overLimit(bytes)}${preview ? '; use size=thumb for a preview' : ' and has no preview'}`;
   }
 
   private async fetch(accountId: string, messageId: number, source: unknown, thumb: string | undefined, options?: TgCallOptions): Promise<Buffer | null> {

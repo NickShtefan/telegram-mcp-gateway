@@ -7,7 +7,7 @@ import { Api } from 'teleproto';
 import { toInputPeer } from '../core/entities.js';
 import { GatewayError, isGatewayError } from '../core/errors.js';
 import type { Tg } from '../core/tg.js';
-import { safeLabel } from '../policy/envelope.js';
+import { quotedLabel } from '../policy/envelope.js';
 import type { EntityRecord } from '../storage/port.js';
 import type { Approvals } from '../writegate/approvals.js';
 import type { HistoryService } from './history.js';
@@ -62,7 +62,7 @@ export function checklistState(raw: unknown): ChecklistState | null {
 }
 
 /** A text of a checklist written by anyone, shown on one line in quotes it cannot close. */
-const shown = (text: string): string => `"${safeLabel(text, 200).replace(/"/g, "'")}"`;
+const shown = (text: string): string => quotedLabel(text, 200);
 /** Items named by their places: "2 and 3", "1, 2 and 4". */
 function places(marks: Array<{ position: number }>): string {
   const numbers = marks.map(mark => String(mark.position));

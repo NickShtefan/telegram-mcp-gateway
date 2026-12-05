@@ -59,6 +59,8 @@ export interface ToolContext {
    * write to a chat without displaying its messages.
    */
   openChat(ref: string, accountId: string, action?: ScopeAction): Promise<{ parsed: ParsedRef; chat: EntityRecord }>;
+  /** Adds a line to the answer of this call, before its text: what the tool did other than asked, such as a limit it lowered. */
+  note(text: string): void;
 }
 
 export type ToolShape = Record<string, z.ZodTypeAny>;
@@ -71,10 +73,13 @@ export interface ToolDef<S extends ToolShape = ToolShape> {
   title: string;
   description: string;
   input: S;
-  /** With this discriminator present, reject extra fields. Legacy callers can attach ignored metadata. */
-  strictInputWhen?: keyof S & string;
-  /** Where the arguments of the selected operation belong, appended to the refusal of an unknown one. */
+  /** Where a setting passed as an argument of its own belongs, appended to the refusal of an unknown argument. */
   strictInputHint?: string;
+  /**
+   * Refuses an argument it does not take, as a write tool does, though it changes nothing in Telegram: the call starts work that
+   * costs many requests or a job, which a guessed argument ("limit" for "max_rows") would spend on something other than asked.
+   */
+  strictInput?: boolean;
   /** Whether the tool leaves Telegram state unchanged. */
   readOnly: boolean;
   handler(args: { [K in keyof S]: z.infer<S[K]> }, context: ToolContext): Promise<ToolOutput>;
@@ -83,6 +88,13 @@ export interface ToolDef<S extends ToolShape = ToolShape> {
 /** Helps TypeScript infer argument types from the schema. */
 export function defineTool<S extends ToolShape>(def: ToolDef<S>): ToolDef<S> {
   return def;
+}
+
+/** Names the arguments a tool does not take and the ones it does. */
+function unknownArguments(tool: ToolDef, extra: string[], strict: boolean): string {
+  const names = extra.slice(0, 5).map(key => JSON.stringify(key.slice(0, 40))).join(', ') + (extra.length > 5 ? ` and ${extra.length - 5} more` : '');
+  const verb = strict ? 'Unknown' : 'Ignored';
+  return `${verb} argument${extra.length === 1 ? '' : 's'} ${names}: ${tool.name} takes ${Object.keys(tool.input).join(', ')}.`;
 }
 
 /** Agent error text: code, explanation, and retry timing when available. */
@@ -126,6 +138,7 @@ function createToolContext(options: RegisterOptions): ToolContext {
       assertNotDirect(found.chat);
       return found;
     },
+    note: () => {},
   };
 }
 
@@ -143,7 +156,8 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
       {
         title: tool.title,
         description: tool.description,
-        inputSchema: tool.strictInputWhen ? z.looseObject(tool.input) : tool.input,
+        // Loose, so that an argument the tool does not take reaches the handler wrapper and is named rather than dropped unseen.
+        inputSchema: z.looseObject(tool.input),
         annotations: {
           readOnlyHint: tool.readOnly,
           destructiveHint: !tool.readOnly,
@@ -153,14 +167,25 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
       },
       async (input: Record<string, unknown>) => {
         const startedAt = context.now();
-        // Strip client metadata before handing legacy arguments to services or the audit journal.
-        const args = tool.strictInputWhen ? Object.fromEntries(Object.entries(input).filter(([key]) => Object.hasOwn(tool.input, key))) : input;
+        // Only the arguments of the tool reach the services and the audit journal. One it does not take is never dropped unseen:
+        // a write, or a read that starts costly work, would do something other than asked (a post meant for later sent now), so it is
+        // refused; another read answers with a note.
+        const extra = Object.keys(input).filter(key => !Object.hasOwn(tool.input, key));
+        const args = extra.length === 0 ? input : Object.fromEntries(Object.entries(input).filter(([key]) => Object.hasOwn(tool.input, key)));
+        const strict = !tool.readOnly || tool.strictInput === true;
+        const unknown = extra.length === 0 ? '' : unknownArguments(tool, extra, strict);
+        // Notes come before the answer, and after an error, which is read first.
+        const notes = unknown && !strict ? [unknown] : [];
+        const noted = (): string => notes.map(note => `Note: ${note}`).join('\n');
         try {
-          if (tool.strictInputWhen && args[tool.strictInputWhen] !== undefined && Object.keys(args).length !== Object.keys(input).length) {
-            const unknown = Object.keys(input).filter(key => !Object.hasOwn(tool.input, key)).slice(0, 5).map(key => JSON.stringify(key.slice(0, 40)));
-            throw new GatewayError('INVALID_ARGUMENT', `Unknown argument for the selected operation: ${unknown.join(', ')}.${tool.strictInputHint ? ' ' + tool.strictInputHint : ''}`);
+          if (unknown && strict) throw new GatewayError('INVALID_ARGUMENT', unknown + (tool.strictInputHint ? ' ' + tool.strictInputHint : ''));
+          const output = await tool.handler(args as never, { ...context, note: text => { notes.push(text); } });
+          if (notes.length > 0) {
+            output.text = output.error ? `${output.text}\n${noted()}` : `${noted()}\n${output.text}`;
+            // A client may show the model only structuredContent: the notes go there too.
+            const own = output.structuredContent?.notes;
+            if (output.structuredContent) output.structuredContent = { ...output.structuredContent, notes: [...notes, ...(Array.isArray(own) ? own : [])] };
           }
-          const output = await tool.handler(args as never, context);
           options.services.audit.record({
             userId: options.principal.userId,
             accountId: output.accountId ?? null,
@@ -183,13 +208,13 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
           const error = toGatewayError(err, options.log, tool.name);
           options.services.audit.record({
             userId: options.principal.userId,
-            accountId: typeof args.account === 'string' ? args.account : null,
+            accountId: typeof args.account === 'string' && args.account ? args.account : null,
             tool: tool.name,
             args,
             startedAt,
             error,
           });
-          return { content: [{ type: 'text' as const, text: formatToolError(error) }], isError: true };
+          return { content: [{ type: 'text' as const, text: formatToolError(error) + (notes.length > 0 ? `\n${noted()}` : '') }], isError: true };
         }
       },
     );

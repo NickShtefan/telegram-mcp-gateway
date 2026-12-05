@@ -96,7 +96,7 @@ Link-card edits use the same approval executor, cross-account post lock, active 
 | `stats.ts` | Public channel counters and daily participant-count snapshots |
 | `localIndex.ts` | SQLite trigram FTS5 search; short terms filter before counts and pagination |
 | `export.ts` | JSONL/CSV export: authors hashed, phone numbers masked (`phones.ts`) |
-| `media.ts` | Photos, albums, video thumbnails and the files of a rich message (by their place in its reading order) in the shared directory; metadata and actual full-file size checks, cache checks and directory quotas |
+| `media.ts` | Photos, albums, video thumbnails, documents, music and voice messages, and the files of a rich message (by their place in its reading order) in the shared directory; by default previews of pictures and whole files up to 5 MiB a file and 20 MiB a call; metadata and actual full-file size checks, cache checks and directory quotas |
 | `write.ts` | Replies, sends, channel post edits, reactions, joins and limits; inline-button press with message revalidation |
 | `sendPayload.ts`, `sendMarkup.ts` | Structured send contract: strict JSON and request schema, canonical plan and digest, idempotency keys; local Markdown/HTML compilation to text and entity ranges |
 | `sendPlan.ts`, `send.ts`, `sendCapabilities.ts` | Immutable intents, paged previews, status and restart recovery; request building, single submission, read-back comparison; on-demand reference |

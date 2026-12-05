@@ -566,7 +566,7 @@ describe('reading a large checklist and who marked it', () => {
     checklist(52, ['A', 'B'], { done: [1] });
     const named = (await agent.call('tg_get_message', { chat: '@fixture_group', id: 52 })).text;
     expect(named).not.toContain('| 2 by @boss');
-    expect(named).toContain('done: 1 by x \u00a6 2 by @boss');
+    expect(named).toContain('done: 1 by "x \u00a6 2 by @boss" (id 42)');
   });
 });
 

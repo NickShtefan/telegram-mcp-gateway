@@ -109,6 +109,8 @@ export interface MessageDto {
   /** Shared ID for messages in an album. */
   groupedId: string | null;
   replyToId: number | null;
+  /** The chat of the message replied to, when it is another chat than this one. */
+  replyToChat?: AuthorDto | null;
   /** Forum topic. */
   topicId: number | null;
   forwardedFrom: ForwardDto | null;
@@ -333,7 +335,7 @@ interface RawMessage {
   replies?: { replies?: number; comments?: boolean } | null;
   reactions?: unknown;
   groupedId?: unknown;
-  replyTo?: { replyToMsgId?: number; replyToTopId?: number; forumTopic?: boolean } | null;
+  replyTo?: { replyToMsgId?: number; replyToTopId?: number; forumTopic?: boolean; replyToPeerId?: unknown } | null;
   fwdFrom?: { fromId?: unknown; fromName?: string; channelPost?: number; postAuthor?: string } | null;
   postAuthor?: string;
   post?: boolean;
@@ -371,6 +373,10 @@ export function normalizeMessage(raw: unknown, index: EntityIndex, chatKeyFallba
     topicId = m.replyTo.replyToTopId ?? m.replyTo.replyToMsgId ?? null;
   }
 
+  // A reply may answer a message of another chat: its ID then names a message there, not here.
+  const replyPeer = m.replyTo?.replyToPeerId ? authorFromPeer(m.replyTo.replyToPeerId, index) : null;
+  const replyToChat = replyPeer?.peerKey && replyPeer.peerKey !== chatKey ? replyPeer : null;
+
   let forwardedFrom: ForwardDto | null = null;
   if (m.fwdFrom) {
     const from = m.fwdFrom.fromId ? authorFromPeer(m.fwdFrom.fromId, index) : null;
@@ -396,6 +402,7 @@ export function normalizeMessage(raw: unknown, index: EntityIndex, chatKeyFallba
     media: normalizeMedia(m.media, index),
     groupedId: m.groupedId !== undefined && m.groupedId !== null ? String(m.groupedId) : null,
     replyToId: m.replyTo?.replyToMsgId ?? null,
+    ...(replyToChat ? { replyToChat } : {}),
     topicId,
     forwardedFrom,
     hiddenLinks: extractHiddenLinks(text, m.entities),

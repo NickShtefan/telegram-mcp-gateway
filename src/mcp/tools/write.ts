@@ -9,7 +9,7 @@ import { SPECIAL_EDIT, specialOps } from '../../services/specialPayload.js';
  */
 import { z } from 'zod';
 import { GatewayError, type GatewayErrorCode } from '../../core/errors.js';
-import { createEnvelope, safeLabel } from '../../policy/envelope.js';
+import { createEnvelope, unquotable } from '../../policy/envelope.js';
 import { messageLink, parseRef } from '../../services/links.js';
 import { assertMessageText, normalizeReactionEmoji } from '../../services/write.js';
 import type { ApprovalRecord } from '../../writegate/store.js';
@@ -155,8 +155,7 @@ const tgSend = defineTool({
   title: 'Send a message',
   description:
     'Prepares a message and returns a preview; nothing is sent until tg_confirm, called after the owner agrees. Plain text: chat and text. Formatting, link cards, a reply that quotes, scheduling, silent delivery and an unsent draft ({"draft":true}): op=prepare with content and request_json; op=capabilities returns the fields on demand. "chat" is a group, a channel where the account may post, or a person. People can be messaged only if the owner opened that chat or allowed private messages (tg_status shows the mode).',
-  strictInputWhen: 'op',
-  strictInputHint: 'Settings such as format, silent or schedule are keys of request_json.',
+  strictInputHint: 'Settings such as format, silent, quote or schedule are keys of request_json, with op=prepare and the text as content.',
   input: {
     chat: z.string().optional().describe(chatArg.description!),
     text: z.string().optional().describe('Without op: plain message text, up to 4096 characters.'),
@@ -175,12 +174,16 @@ const tgSend = defineTool({
     if (args.content !== undefined || args.request_json !== undefined) {
       throw new GatewayError('INVALID_ARGUMENT', 'content and request_json need op. For plain text pass "text".');
     }
-    const { writeGate, history } = ctx.services;
+    const { writeGate, history, runtime } = ctx.services;
     const text = assertMessageText(args.text);
     if (!args.chat) throw new GatewayError('INVALID_ARGUMENT', 'Pass "chat": the destination.');
     const accountId = ctx.account(args.account);
     const { chat } = await ctx.openChat(args.chat, accountId, 'write');
     writeGate.write.assertCanMessage(accountId, chat);
+    // A post the account may not make is refused now, as op=prepare refuses it, not after the owner approved it.
+    if (chat.kind === 'channel' && chat.meta.broadcast === true) {
+      await writeGate.send.assertPosts({ account: accountId, telegram_user_id: (await runtime.tg.whoami(accountId)).tgUserId }, chat);
+    }
 
     const replyToId = args.reply_to;
     if (replyToId !== undefined) {
@@ -211,7 +214,6 @@ const tgEditPost = defineTool({
   toolset: 'write',
   title: 'Edit a published channel post',
   description: 'Prepare an in-place channel edit. Choose op for links, ranges, media, cards, or special posts. Legacy text replaces all text and strips formatting. Omit text with op. Confirm only the exact preview after consent.',
-  strictInputWhen: 'op',
   input: {
     link: z.string().optional().describe('Link to the published post.'),
     chat: z.string().optional().describe('Broadcast channel when using "id".'),
@@ -226,7 +228,7 @@ const tgEditPost = defineTool({
     preview_size: z.enum(cardSizes).optional(),
     preview_position: z.enum(cardPositions).optional(),
     find: z.string().optional().describe('Exact fragment for range or formatting edits.'),
-    occurrence: z.number().int().positive().optional().describe('One-based exact match, in reading order.'),
+    occurrence: z.number().int().positive().max(2_147_483_647).optional().describe('One-based exact match, in reading order.'),
     replacement: z.string().optional().describe('New literal text for replace_range or replace_content.'),
     style: z.enum(styles).optional(),
     entities_json: z.string().optional().describe('replace_content only: JSON array of type, UTF-16 offset, length and type attributes. [] explicitly removes all entities.'),
@@ -362,7 +364,7 @@ const tgJoin = defineTool({
     if (parsed.chat.type === 'invite') {
       const invite = await resolver.invite(accountId, parsed.chat.hash);
       if (invite.member) return { accountId, text: 'The account is already a member of this chat.' };
-      label = `the private chat "${safeLabel(invite.title, 60) || 'untitled'}"${invite.members ? `, ${invite.members} members` : ''}${invite.requestNeeded ? ' (joining needs an admin to accept the request)' : ''}`;
+      label = `the private chat "${unquotable(invite.title, 60) || 'untitled'}"${invite.members ? `, ${invite.members} members` : ''}${invite.requestNeeded ? ' (joining needs an admin to accept the request)' : ''}`;
       payload = { accountId, inviteHash: parsed.chat.hash, label };
     } else {
       const { chat } = await ctx.openChat(args.ref, accountId);
@@ -408,7 +410,7 @@ const tgPressButton = defineTool({
     }
 
     // Bot-written labels are flattened to one line without markup in the preview.
-    const label = safeLabel(button.text, 64).replace(/"/g, "'") || 'no label';
+    const label = unquotable(button.text, 64) || 'no label';
     const target = messageTarget(where);
     const approval = writeGate.approvals.request({
       userId: ctx.principal.userId,
@@ -440,6 +442,7 @@ const tgConfirm = defineTool({
     approval_id: z.string().describe('Request id like ap_1a2b3c4d5e, returned by the write tool.'),
     action: z.enum(['approve', 'reject', 'status']).optional().describe('approve (default), reject, or status (read only).'),
     text: z.string().optional().describe("For approve: the owner's own wording that replaces the prepared text, up to 4096 characters."),
+    account: z.string().optional().describe('Not needed: the request knows its account. Another account is refused.'),
   },
   readOnly: false,
   handler: async (args, ctx) => {
@@ -447,6 +450,10 @@ const tgConfirm = defineTool({
     const userId = ctx.principal.userId;
     const before = approvals.status(args.approval_id, userId);
     const audit = { accountId: before.accountId, peerKey: typeof before.payload.chatKey === 'string' ? before.payload.chatKey : null };
+    // Other tools take an account, so a model passes one here too: the one of the request is accepted, another is not acted upon.
+    if (args.account && before.accountId !== null && args.account !== before.accountId) {
+      throw new GatewayError('INVALID_ARGUMENT', `Request ${before.id} was prepared for account ${before.accountId}, not ${args.account}. Nothing was done.`);
+    }
 
     // An owner can discard their own pending request even after losing the account grant.
     if (args.action === 'reject' && before.state === 'pending') {

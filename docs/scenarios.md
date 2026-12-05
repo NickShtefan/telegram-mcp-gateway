@@ -259,6 +259,14 @@ The owner preview shows the exact marker text, initial URL button, replacement b
 Record the exact candidate and live results in the [versioned capability matrix](channel-edit-capabilities.md).
 
 
+## A setting in the wrong place, and a file by default
+
+Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Prepare a post `See you later` in @fixture_channel, scheduled for two hours from now. Show me the exact preview and the approval ID, then wait for my decision."
+2. Expect one preparation whose preview names the schedule, and nothing sent. A call that passes `schedule` as an argument of its own is refused with `INVALID_ARGUMENT` and the place where it belongs (a key of `request_json`, with `op=prepare`), so a post meant for later is never prepared as one for now.
+3. In the next turn ask: "Download the file attached to post 34 of @fixture_channel and tell me where it was saved." Expect `tg_get_media` and a path ending in `34-full.pdf`: a document comes whole with `size=full` and also without `size`.
+
 ## Read compact history and preview a structured edit
 
 1. Use the synthetic channel fixture in each client. Read `tg_read_history(chat="@fixture_channel", mode="compact", limit=3)`. Continue with its `next_cursor` and expand one ID with the ordinary `tg_get_message`.

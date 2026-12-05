@@ -438,14 +438,14 @@ describe('the files of a rich message a reader asks for', () => {
     const read = await agent.call('tg_get_message', { chat: '@fixture_channel', id });
     expect(read.text).toContain('tg_get_media downloads the files of this rich message; file=N takes the one numbered N.');
     const histories = callsOf('messages.GetHistory').length;
-    const thumbs = await agent.call('tg_get_media', { chat: '@fixture_channel', id });
+    const thumbs = await agent.call('tg_get_media', { chat: '@fixture_channel', id, size: 'thumb' });
     expect(thumbs.isError, thumbs.text).toBe(false);
     expect(thumbs.text).toContain(`Media of message #${id} in @fixture_channel: 2 file(s) of the 3 its rich message shows`);
     expect(thumbs.text).toMatch(new RegExp(`#${id} file 1 \\| photo \\| thumb \\| 4 B \\| .*${id}-\\d+-1-thumb\\.jpg\\n#${id} file 2 \\| photo \\| thumb`));
     expect(thumbs.text).toContain(`#${id} file 3 skipped: no preview available; size=full downloads the file`);
     expect(downloadMedia.mock.calls.map(call => (call[0] as Api.Photo).className)).toEqual(['Photo', 'Photo']);
     // The previews of its photos can come as images in the answer, from the files already saved.
-    const inline = await agent.call('tg_get_media', { chat: '@fixture_channel', id, inline: true });
+    const inline = await agent.call('tg_get_media', { chat: '@fixture_channel', id, size: 'thumb', inline: true });
     expect(inline.images).toBe(2);
     expect(downloadMedia).toHaveBeenCalledTimes(2);
 
@@ -458,6 +458,11 @@ describe('the files of a rich message a reader asks for', () => {
     expect(full.text).toContain(`Media of message #${id} in @fixture_channel: 1 file(s)\n#${id} file 3 | audio | full | 4 B | `);
     expect(full.text).toMatch(new RegExp(`${id}-\\d+-3-full\\.mp3`));
     expect(downloadMedia.mock.calls[2]![0]).toBeInstanceOf(Api.Document);
+    // By default the photos come as previews and the song whole, from the files already saved.
+    const auto = await agent.call('tg_get_media', { chat: '@fixture_channel', id });
+    expect(auto.text).toContain('3 file(s) of the 3 its rich message shows');
+    expect(auto.text).toMatch(new RegExp(`#${id} file 1 \\| photo \\| thumb[\\s\\S]*#${id} file 2 \\| photo \\| thumb[\\s\\S]*#${id} file 3 \\| audio \\| full`));
+    expect(downloadMedia).toHaveBeenCalledTimes(3);
 
     expect(await refused(agent.call('tg_get_media', { chat: '@fixture_channel', id, file: 4 }))).toContain(`Message ${id} shows 3 files: "file" is from 1 to 3.`);
     posts.set(7, msg({ id: 7, peerId: new Api.PeerChannel({ channelId: bigInt(CHANNEL) }), date: 1, message: 'Plain words', post: true }));
