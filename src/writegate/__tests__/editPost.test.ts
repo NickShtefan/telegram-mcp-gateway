@@ -25,6 +25,7 @@ beforeEach(async () => {
   gw.tg.on('channels.GetMessages', () => ({ messages: [post] }));
   gw.tg.on('messages.EditMessage', () => ({ className: 'Updates', updates: [] }));
   gw.tg.on('channels.GetParticipant', () => ({ participant: { className: 'ChannelParticipantCreator' } }));
+  gw.tg.on('help.GetConfig', () => ({ messageLengthMax: 4096, captionLengthMax: 1024 }));
 });
 afterEach(async () => { await client.close(); gw.cleanup(); });
 
@@ -172,7 +173,7 @@ describe('published channel posts', () => {
     expect(edit.text).toContain('Current channel');
     expect(edit.text).toContain('channel ID -1000000000800');
     const publish = await client.call('tg_send', { chat: '@fixture_channel', text: 'New announcement' });
-    expect(gw.services.writeGate.approvals.status(approval(publish.text), 'user_a').payload.chatKey).toBe('-1000000000800');
+    expect(publish.text).toContain('To: @fixture_channel (channel, ID -1000000000800).');
   });
 
   it('surfaces Telegram edit permissions and treats an identical edit as a no-op', async () => {

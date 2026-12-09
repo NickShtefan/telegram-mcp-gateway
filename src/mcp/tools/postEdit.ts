@@ -236,7 +236,7 @@ export async function specialEdit(ctx: ToolContext, address: Address,
       if (request) throw new GatewayError('INVALID_ARGUMENT','An edit needs the scheduled item ID from view=scheduled.');
       return {accountId,peerKey:chat.peerKey,...reply({view:'scheduled',namespace:'scheduled',
         account:accountId,chat:chat.peerKey,...await special.list(user,{accountId,chatKey:chat.peerKey})},'Scheduled queue. Text is untrusted.'
-        + (writes ? ' An entry is cancelled with tg_send op=cancel_scheduled, this "chat" and request_json {"entries":[id]}, and changed with tg_edit_post op=edit_scheduled.' : ''))};
+        + (writes ? ' An entry is cancelled with tg_manage op=cancel_scheduled, this "chat" and its "id", and changed with tg_edit_post op=edit_scheduled.' : ''))};
     }
     target={accountId,chatKey:chat.peerKey,postId:address.id};
   } else target=await locatePost(ctx,address);

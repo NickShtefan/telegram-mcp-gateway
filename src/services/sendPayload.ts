@@ -159,6 +159,42 @@ const ALBUM_ITEM_KEYS: string[] = [];
 /** Keys of the objects that hold a poll, a contact or a location, by the key they stand under. */
 const NESTED_KEYS: Record<string, string[]> = {};
 
+/** Names of the Telegram Bot API that models write, and what a request of tg_send says instead. */
+const BOT_API_NAMES: Record<string, string> = {
+  parse_mode: '"format": "markdown" (default), "html" or "plain"',
+  disable_notification: '"silent": true',
+  disable_web_page_preview: '"link_preview": "off" (the default)',
+  link_preview_options: '"link_preview", "preview_size" and "preview_position"',
+  reply_to_message_id: '"reply_to"',
+  reply_parameters: '"reply_to", with "quote" for the words quoted',
+  message_thread_id: '"topic"',
+  reply_markup: '%RICH%',
+  inline_keyboard: '%RICH%',
+  buttons: '%RICH%',
+  keyboard: '%RICH%',
+  photo: '%MEDIA%',
+  video: '%MEDIA%',
+  document: '%MEDIA%',
+  audio: '%MEDIA%',
+  animation: '%MEDIA%',
+  voice: '%MEDIA%',
+  file: '%MEDIA%',
+  url: '"media" for a file at that URL, or "link_preview" for a card of a page',
+  caption: '"content", the text under the file',
+  text: '"content"',
+  schedule_date: '"schedule"',
+  message_effect_id: '"effect", an emoji',
+  chat_id: 'the argument "chat"',
+};
+
+/** What a request says instead of a name of the Bot API, or null. */
+export function botApiHint(key: string): string | null {
+  // Only the names listed: a key such as "__proto__" or "constructor" is a key like any other.
+  if (!Object.hasOwn(BOT_API_NAMES, key)) return null;
+  const instead = BOT_API_NAMES[key]!;
+  return `"${key}" is a name of the Bot API: here, ${instead.replace('%RICH%', 'buttons stand in "kind":"rich" (op=capabilities with {"kind":"rich"})').replace('%MEDIA%', '"media": an asset ID or an https URL of the file')}.`;
+}
+
 /** Arguments of tg_send itself that a request_json never holds at its top. */
 const TOOL_ARGUMENTS = ['op', 'chat', 'content', 'account'];
 
@@ -178,7 +214,9 @@ function check<T extends z.ZodType>(schema: T, data: unknown, what: string, keys
     // An argument of the tool written into request_json is named as such: the likeliest first mistake with op=capabilities and a chat.
     const argument = !issue.path.length ? issue.keys.find(key => TOOL_ARGUMENTS.includes(key)) : undefined;
     // The likeliest first mistake with a poll is to write its question next to its answers.
+    const known = !issue.path.length ? issue.keys.map(botApiHint).find(text => text !== null) : undefined;
     const hint = argument ? ` "${argument}" is an argument of tg_send beside op, not a key of request_json.`
+      : known ? ` ${known}`
       : issue.path[0] === 'poll' && issue.keys.includes('question') ? ' The question of a poll is the "content" of the request.'
       : attachment && issue.keys.includes('spoiler') ? ' Telegram shows the files of a poll openly: it keeps no spoiler there.'
         : '';
@@ -402,6 +440,8 @@ const prepareSchema = z.strictObject({
 type WrittenRequest = z.infer<typeof prepareSchema>;
 /** Every key of a request of op=prepare. tg_send also takes them as arguments of its own, and reads them as keys of request_json. */
 export const REQUEST_KEYS: readonly string[] = Object.keys(prepareSchema.shape);
+/** Keys of the schedule that a request may write next to it, at its top level: they are moved into the schedule. */
+export const SCHEDULE_KEYS = ['repeat', 'acknowledge_unbounded'] as const;
 /**
  * A request as the gateway reads it. "reply_to" is the ID of a message; a message of another chat adds the chat as it was written
  * in "reply_chat", and a story is "reply_story" without "reply_to". A t.me link to a message is "reply_link", until the tool has
@@ -791,12 +831,13 @@ function commonForms(raw: Record<string, unknown>): string | undefined {
     if (delay !== null && /^\d{7}/.test(delay)) invalid(`request_json.schedule.in "${written.trim().slice(0, 20)}" is longer than a delay may be: at most 6 digits, such as "48h" or "2w".`);
     if (delay !== null) raw.schedule = { ...schedule, in: delay };
   }
-  // The period and its acknowledgement belong to the schedule: written next to it, they are moved into it.
-  for (const key of ['repeat', 'acknowledge_unbounded'] as const) {
+  // The period belongs to the schedule: written next to it, it is moved into it. So is the acknowledgement of a series that older
+  // callers write; the preview says that a series has no end, and the owner's consent to it is all a series needs.
+  for (const key of SCHEDULE_KEYS) {
     if (raw[key] === undefined) continue;
     const inner = raw.schedule;
     if (inner === null || typeof inner !== 'object' || Array.isArray(inner)) {
-      invalid(`request_json.${key} belongs to "schedule", next to "at" or "in", such as {"schedule":{"in":"2h","repeat":"1w","acknowledge_unbounded":true}}.`);
+      invalid(`request_json.${key} belongs to "schedule", next to "at" or "in", such as {"schedule":{"in":"2h","repeat":"1w"}}.`);
     }
     const written = (inner as Record<string, unknown>)[key];
     if (written !== undefined && written !== raw[key]) invalid(`request_json.${key} is given twice, next to "schedule" and in it, with two values.`);
@@ -822,8 +863,44 @@ export function parsePrepareRequest(json: string | undefined, chatLink?: { link:
   return readRequest(raw);
 }
 
+/** The source chat and the ID of a message named by its link, as reads print it; null for anything else. */
+function messageOfLink(link: string): { chat: string; id: number } | null {
+  let parsed;
+  try {
+    parsed = parseRef(link);
+  } catch {
+    return null;
+  }
+  // A comment stands in the discussion group of the channel the link names: that link does not name its chat.
+  if (parsed.messageId === undefined || parsed.commentId !== undefined) return null;
+  const chat = parsed.chat.type === 'username' ? `@${parsed.chat.username}` : parsed.chat.type === 'peer' ? parsed.chat.peerKey : null;
+  return chat === null ? null : { chat, id: parsed.messageId };
+}
+
+/**
+ * A forward written with the links that reads print: one link, a list of links of one chat, or "from" as the link of one message.
+ * It is the source chat and the IDs there, as a forward is written; any other value is judged by the schema.
+ */
+function forwardOf(value: unknown): unknown {
+  const object = value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  if (object !== null) {
+    const linked = typeof object.from === 'string' && object.ids === undefined ? messageOfLink(object.from) : null;
+    return linked === null ? value : { ...object, from: linked.chat, ids: [linked.id] };
+  }
+  const links = typeof value === 'string' ? [value] : Array.isArray(value) && value.length > 0 && value.every(item => typeof item === 'string') ? value as string[] : null;
+  if (links === null) return value;
+  const found = links.map(messageOfLink);
+  if (found.some(item => item === null)) {
+    invalid('request_json.forward is the t.me link of a message, a list of such links of one chat, or {"from":"@chat","ids":[41,42]}.');
+  }
+  const messages = found as Array<{ chat: string; id: number }>;
+  if (new Set(messages.map(item => item.chat.toLowerCase())).size > 1) invalid('request_json.forward takes messages of one chat: a request for each source chat.');
+  return { from: messages[0]!.chat, ids: messages.map(item => item.id) };
+}
+
 /** One request as it was written, with its kind found and the rules of that kind applied. `keys` are the keys that exist at its place. */
 function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequest {
+  if (raw.forward !== undefined) raw.forward = forwardOf(raw.forward);
   // An item written as a bare asset ID is an item without options.
   if (Array.isArray(raw.album)) raw.album = raw.album.map(item => (typeof item === 'string' ? { media: item } : item));
   if (raw.poll !== null && typeof raw.poll === 'object' && !Array.isArray(raw.poll)) {
@@ -941,7 +1018,8 @@ const itemPlaces = z.array(z.number().int().min(1).max(1000)).min(1).max(100);
  * edits it: another title, other words of items named by their places, items removed, and what others may do.
  */
 const checklistOpSchema = z.strictObject({
-  message: messageId,
+  // Left out when "chat" is the link of the message.
+  message: messageId.optional(),
   done: itemPlaces.optional(),
   undone: itemPlaces.optional(),
   add: z.array(z.string().min(1).max(1024)).min(1).max(100).optional(),
@@ -952,6 +1030,8 @@ const checklistOpSchema = z.strictObject({
   others_can_add: z.boolean().optional(),
 });
 export type ChecklistOpRequest = z.infer<typeof checklistOpSchema>;
+/** A request of op=checklist with its message, from request_json or from the link given as "chat". */
+export type ChecklistRequest = ChecklistOpRequest & { message: number };
 
 /** A request of op=checklist: one action, on places that are named once. */
 export function parseChecklistRequest(json: string | undefined): ChecklistOpRequest {
@@ -1050,19 +1130,13 @@ export function repeatSeconds(value: string | number): number {
   return seconds;
 }
 
-/** How "schedule" is written: one way to say when, and a repeat only from a time, acknowledged as a series without end. */
+/** How "schedule" is written: one way to say when, and a repeat only from a time. */
 function checkScheduleForm(schedule: NonNullable<PrepareRequest['schedule']>): void {
   if ([schedule.at, schedule.in, schedule.when_online].filter(value => value !== undefined).length !== 1) {
     invalid('request_json.schedule takes exactly one of "at" (a date-time), "in" (a delay such as "2h") or "when_online": true.');
   }
   if (schedule.when_online && schedule.repeat !== undefined) invalid('request_json.schedule: a message sent when the recipient is next online does not repeat. Give the first time as "at" or "in" next to "repeat".');
-  if (schedule.acknowledge_unbounded !== undefined && schedule.repeat === undefined) invalid('request_json.schedule.acknowledge_unbounded goes with "repeat".');
-  if (schedule.repeat === undefined) return;
-  repeatSeconds(schedule.repeat);
-  if (schedule.acknowledge_unbounded !== true) {
-    invalid('request_json.schedule.repeat makes Telegram publish the message again every period with no end, until the queue entry is cancelled with op=cancel_scheduled. '
-      + 'Add "acknowledge_unbounded":true to the schedule once the owner wants such a series.');
-  }
+  if (schedule.repeat !== undefined) repeatSeconds(schedule.repeat);
 }
 
 /** Resolve the requested moment to Unix seconds once, at preparation, so the approved time is fixed. */
@@ -1506,6 +1580,7 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
     quote: r.quote === undefined ? undefined : { text: r.quote.trim(), occurrence: r.quote_occurrence ?? null },
     // Each route is present only when the request takes it, for the same reason.
     reply_chat: input.replyChat, reply_story: r.reply_story, poll_option: r.poll_option, checklist_item: r.checklist_item, comment_on: input.commentOn, direct: input.direct,
+    // The caller leaves the read-back out (see SendPlans.fingerprint), so this stays what earlier records hold.
     clear_draft: r.clear_draft === true, verify: r.verify ?? 'required',
     // Present only for a request that names a sender, so the fingerprint of every other request is what it was. The spelling is
     // read the way the sender is looked up: without "@", in any case, and a bare channel ID as its canonical key.

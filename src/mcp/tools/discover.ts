@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { GatewayError } from '../../core/errors.js';
 import { quotedLabel, safeLabel } from '../../policy/envelope.js';
 import { FIND_MAX, FORWARD_SCAN_MAX, type FoundChat } from '../../services/discover.js';
-import { boundedInt, clampLimit, describeWindow, parseWindow } from '../args.js';
+import { aliased, boundedInt, clampLimit, describeWindow, parseWindow } from '../args.js';
 import { compactNumber, formatDate } from '../format.js';
 import { defineTool, isDirectChat, type ToolContext, type ToolDef } from '../tool.js';
 import { accountArg, chatArg, chatLabel, sinceArg } from './shared.js';
@@ -99,6 +99,8 @@ const tgForwardSources = defineTool({
     since: sinceArg,
     account: accountArg,
   },
+  // The name tg_channel_stats gives the number of posts.
+  hiddenInput: { max_posts: boundedInt(1, FORWARD_SCAN_MAX).optional() },
   readOnly: true,
   strictInput: true,
   handler: async (args, ctx) => {
@@ -106,7 +108,7 @@ const tgForwardSources = defineTool({
     const { chat } = await ctx.openChat(args.chat, accountId);
     if (chat.kind === 'user') throw new GatewayError('INVALID_ARGUMENT', 'Pass a channel or a group, not a person.');
     const window = parseWindow(args.since, undefined, ctx.now());
-    const posts = clampLimit(args.posts, 200, FORWARD_SCAN_MAX, ctx.note, 'posts');
+    const posts = clampLimit(aliased(args.posts, args.max_posts, 'posts', 'max_posts'), 200, FORWARD_SCAN_MAX, ctx.note, 'posts');
     const result = await ctx.services.discover.forwardSources(accountId, chat, { posts, minDate: window.minDate });
 
     const share = result.scanned > 0 ? Math.round((result.forwards / result.scanned) * 100) : 0;

@@ -271,11 +271,15 @@ export function isValidUsername(value: string): boolean {
  * The title of a chat, when that is what a reference is: text that is no other form of reference and does not look like a link or an
  * id. A bare word that could be a username stays a username.
  */
+/** "id", then a space, ":" or "=", then the number: the form listings print a chat ID in. */
+const ID_FORM = /^id(?:\s+|\s*[:=]\s*)(?=[-+]?\d+$)/i;
+
 export function chatTitleOf(input: unknown): string | null {
   if (typeof input !== 'string') return null;
   const raw = input.trim();
-  // A title has a letter, a digit or a symbol such as an emoji; a number alone is an id.
-  if (raw === '' || raw.length > 255 || !/[\p{L}\p{N}\p{So}]/u.test(raw) || /^[-+]?\d+$/.test(raw)) return null;
+  // A title has a letter, a digit or a symbol such as an emoji; a number alone is an id, and so is "id", a space or ":" or "=", and a
+  // number. "id12345" without one is a username; "ID 2024" is the ID 2024, not a title.
+  if (raw === '' || raw.length > 255 || !/[\p{L}\p{N}\p{So}]/u.test(raw) || /^[-+]?\d+$/.test(raw) || ID_FORM.test(raw)) return null;
   if (/^(@|tg:|[a-z][a-z\d+.-]*:\/\/)/i.test(raw) || /^(www\.)?(t\.me|telegram\.(me|dog))\//i.test(raw)) return null;
   try {
     parseRef(raw);
@@ -295,7 +299,8 @@ export function parseRef(input: string): ParsedRef {
   if (typeof input !== 'string') {
     throw new GatewayError('INVALID_ARGUMENT', `Invalid chat or message reference: expected a string, got ${typeof input}. ${ACCEPTED_FORMS}`);
   }
-  const raw = input.trim();
+  // Listings print a chat as "id -1001234567890": that form is taken back as the ID it names. "id12345" is a username.
+  const raw = input.trim().replace(ID_FORM, '');
   if (raw === '') return fail(input, 'the reference is empty');
 
   if (/^tg:/i.test(raw)) return parseTgLink(raw, input);

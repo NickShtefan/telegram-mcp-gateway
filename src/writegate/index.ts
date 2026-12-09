@@ -122,18 +122,6 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     { editable: true },
   );
 
-  approvals.register(
-    'send',
-    async approval => {
-      const p = approval.payload as { accountId: string; chatKey: string; text: string; replyToId?: number; linkPreview?: boolean };
-      const sent = await write.send({ userId: approval.userId, accountId: p.accountId }, chatOf(approval, p.accountId, p.chatKey, 'write'), p.text, {
-        replyToId: p.replyToId,
-        linkPreview: p.linkPreview,
-      });
-      return { summary: sent.link ? `Sent: ${sent.link}` : 'Sent', data: { message_id: sent.messageId } };
-    },
-    { editable: true },
-  );
 
   approvals.register('edit', async approval => {
     const p = approval.payload as { accountId: string; chatKey: string; postId: number; revision: string; text: string; linkPreview: boolean };

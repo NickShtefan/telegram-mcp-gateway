@@ -154,8 +154,8 @@ export function specialRefusal(post: PublishedPost) {
   if (post.replyMarkup) return 'This edit cannot preserve the existing keyboard. Keyboard changes require edit_keyboard and its own preview.';
   const type = post.media?.className;
   if (type === 'MessageMediaPaidMedia') return 'Paid media cannot be edited without changing access or payment terms.';
-  if (type === 'MessageMediaToDo') return 'Checklist items and completion state are outside the supported edit matrix.';
+  if (type === 'MessageMediaToDo') return 'A checklist is changed by tg_send op=checklist: "chat" as the link of the message, and request_json such as {"edit":{"2":"new words"}}, {"remove":[3]}, {"done":[1]} or {"add":["item"]}.';
   if (type === 'MessageMediaPoll') return 'Use close_poll to close a poll or quiz. Changes to its question, answers and votes are unsupported.';
-  if (post.richMessage) return 'The gateway cannot safely resubmit rich-message content.';
+  if (post.richMessage) return 'A rich message is not edited by the gateway: resending it could lose what Telegram keeps in it. A corrected one is sent with tg_send; tg_manage op=delete removes this one.';
   return undefined;
 }

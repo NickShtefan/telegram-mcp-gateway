@@ -1,6 +1,6 @@
 /**
- * `tg_manage`: delete a message this account sent, pin or unpin a message, vote in a poll, mark a chat read, leave a group or
- * channel. Like every write, it prepares a request and returns a preview with `approval_id`; the gateway acts after `tg_confirm`,
+ * `tg_manage`: delete a message this account sent, cancel an entry of the schedule queue, pin or unpin a message, vote in a poll,
+ * mark a chat read, leave a group or channel. Like every write, it prepares a request and returns a preview with `approval_id`; the gateway acts after `tg_confirm`,
  * called by the agent once the owner has consented.
  */
 import { z } from 'zod';
@@ -15,10 +15,22 @@ import { formatDate, formatMessage } from '../format.js';
 import { defineTool, type ToolContext, type ToolOutput } from '../tool.js';
 import { accountArg, chatLabel, locateMessage, type MessageLocation } from './shared.js';
 import { confirmNote, messageTarget } from './writeNote.js';
+import { structuredSend } from './send.js';
 
-const OPS = ['delete', 'pin', 'unpin', 'vote', 'mark_read', 'leave'] as const;
+const OPS = ['delete', 'cancel_scheduled', 'pin', 'unpin', 'vote', 'mark_read', 'leave', 'capabilities'] as const;
 type Op = (typeof OPS)[number];
 interface Args { op: Op; link?: string; chat?: string; id?: number; topic?: number; answers?: number[]; notify?: boolean; account?: string }
+
+/** What each op takes, for a model that asks: the description names them, this says how. */
+const MANAGE_CAPABILITIES = [
+  'tg_manage prepares one action and returns a preview; nothing happens until tg_confirm, called after the owner agrees. A message is named by "link", or by "chat" and "id".',
+  '- delete: a message this account sent, for everyone. It cannot be undone.',
+  '- cancel_scheduled: "chat" and "id", the ID of an entry of its schedule queue (tg_get_message view=scheduled lists them). A message already published is never deleted by it.',
+  '- pin, unpin: any message the account may pin; "notify":true notifies the members.',
+  '- vote: "answers", the numbers of the answers as tg_get_message shows them, such as [2]; [] takes the vote back.',
+  '- mark_read: "chat" (a topic link, or "topic", in a forum) and optional "id", the last message to mark read.',
+  '- leave: "chat" alone, a group or channel.',
+].join('\n');
 
 /** Arguments that belong to some ops only: any other op refuses them rather than ignoring them. */
 const OWN: Record<'answers' | 'notify' | 'topic', Op[]> = { answers: ['vote'], notify: ['pin'], topic: ['mark_read'] };
@@ -65,14 +77,18 @@ function deletedFrom(chat: EntityRecord): string {
   return chat.meta.broadcast === true ? 'from the channel' : 'for everyone in the chat';
 }
 
-async function messageOf(ctx: ToolContext, where: MessageLocation): Promise<MessageDto> {
+async function messageOf(ctx: ToolContext, where: MessageLocation, deleting = false): Promise<MessageDto> {
   const message = await ctx.services.writeGate.actions.message(where.accountId, where.chat, where.messageId);
-  if (!message) throw new GatewayError('MESSAGE_NOT_FOUND', `Message #${where.messageId} not found in ${chatLabel(where.chat)}: it was deleted or the ID is wrong.`);
+  if (!message) {
+    throw new GatewayError('MESSAGE_NOT_FOUND', `Message #${where.messageId} not found in ${chatLabel(where.chat)}: it was deleted or the ID is wrong.`
+      // A model that deletes by the ID of a queue entry is told where that ID belongs.
+      + (deleting ? ' An entry of the schedule queue is no message yet: op=cancel_scheduled removes it by its queue ID.' : ''));
+  }
   return message;
 }
 
 async function prepareDelete(ctx: ToolContext, where: MessageLocation): Promise<ToolOutput> {
-  const message = await messageOf(ctx, where);
+  const message = await messageOf(ctx, where, true);
   if (!message.out) invalid(`Message #${where.messageId} was not sent by this account: tg_manage deletes only messages this account sent.`);
   const telegramUserId = await telegramUserOf(ctx, where.accountId);
   assertNoneWaiting(ctx, 'delete', p => p.accountId === where.accountId && p.chatKey === where.chat.peerKey && p.messageId === where.messageId, 'Deleting this message');
@@ -217,16 +233,16 @@ async function prepareLeave(ctx: ToolContext, args: Args): Promise<ToolOutput> {
 export const tgManage = defineTool({
   name: 'tg_manage',
   toolset: 'write',
-  title: 'Delete, pin, vote, mark read or leave',
+  title: 'Delete, cancel a scheduled entry, pin, vote, mark read or leave',
   description:
-    'Prepares an action and returns a preview; nothing happens until tg_confirm, after the owner agrees. delete: a message this account sent, for everyone. pin, unpin. vote: "answers" numbered as tg_get_message shows them, [] takes the vote back. mark_read: a chat or topic, up to "id" or its newest message. leave: a group or channel.',
+    'Prepares an action and returns a preview; nothing happens until tg_confirm, after the owner agrees. delete: a message this account sent, for everyone. cancel_scheduled: a schedule queue entry, its ID as "id". pin, unpin. vote: "answers" as tg_get_message numbers them. mark_read: a chat or topic. leave: a group or channel. op=capabilities: what each takes.',
   input: {
     op: z.enum(OPS).describe('The action.'),
     link: z.string().optional().describe('t.me link to the message (a comment link works too).'),
     chat: z.string().optional().describe('Chat, when "link" is not given; the chat itself for mark_read and leave.'),
-    id: z.number().int().positive().max(2_147_483_647).optional().describe('Message ID, when "link" is not given; for mark_read, the last message to mark read.'),
+    id: z.number().int().positive().max(2_147_483_647).optional().describe('Message ID, when "link" is not given; for mark_read the last one to mark, for cancel_scheduled the queue ID.'),
     topic: z.number().int().positive().max(2_147_483_647).optional().describe('For mark_read in a forum: the topic, as tg_list_topics shows it.'),
-    answers: z.array(z.number().int().min(1).max(100)).max(100).optional().describe('For vote: numbers of the answers, from 1.'),
+    answers: z.array(z.number().int().min(1).max(100)).max(100).optional().describe('For vote: numbers of the answers, from 1; [] takes the vote back.'),
     notify: z.boolean().optional().describe('For pin: true notifies the members. Default false.'),
     account: accountArg,
   },
@@ -235,7 +251,18 @@ export const tgManage = defineTool({
     for (const [key, ops] of Object.entries(OWN) as Array<[keyof typeof OWN, Op[]]>) {
       if (args[key] !== undefined && !ops.includes(args.op)) invalid(`"${key}" belongs to op=${ops.join(', op=')}, not op=${args.op}.`);
     }
+    if (args.op === 'capabilities') return { text: MANAGE_CAPABILITIES };
     ctx.services.writeGate.actions.assertWrites(ctx.principal.userId);
+    if (args.op === 'cancel_scheduled') {
+      // The cancellation tg_send prepares with op=cancel_scheduled: an entry of the queue is no message of the chat, so its ID is
+      // never looked up as one.
+      if (args.link !== undefined || args.chat === undefined || args.id === undefined) invalid('op=cancel_scheduled takes "chat" and "id", the queue ID that tg_get_message view=scheduled shows.');
+      // An entry of the queue has no link: a link names a published message, which this op never removes.
+      let linked: number | undefined;
+      try { linked = parseRef(args.chat).messageId; } catch { /* a title or another form: looked up as "chat" is */ }
+      if (linked !== undefined) invalid(`"chat" is the chat of the schedule queue, not a link to message ${linked}: give the chat, and the queue ID as "id". A published message is deleted with op=delete.`);
+      return structuredSend(ctx, { op: 'cancel_scheduled', chat: args.chat, request_json: JSON.stringify({ entries: [args.id] }), account: args.account });
+    }
     if (args.op === 'mark_read') {
       if (args.link !== undefined) invalid('op=mark_read takes "chat" (a topic link reads that topic) and "id", not "link".');
       return prepareRead(ctx, args);

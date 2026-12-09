@@ -159,13 +159,26 @@ describe('a scheduled message that repeats', () => {
     }
   });
 
-  it('needs the acknowledgement that the series has no end, and a first time', async () => {
-    expect(await refusal('Daily', { schedule: { in: '2h', repeat: '1d' } })).toContain('Add "acknowledge_unbounded":true to the schedule once the owner wants such a series.');
-    expect(await refusal('Daily', { schedule: { in: '2h', acknowledge_unbounded: true } })).toContain('request_json.schedule.acknowledge_unbounded goes with "repeat".');
+  it('needs a first time, and no acknowledgement beyond the owner\'s consent to a preview that says the series has no end', async () => {
+    // The preview says that a series has no end; the owner consents to it there. The acknowledgement older callers write is taken
+    // and changes nothing, as the argument "repeat" is taken beside the schedule.
+    const bare = await prepare('Daily', { schedule: { in: '2h', repeat: '1d' } });
+    expect(bare.isError, bare.text).toBe(false);
+    expect(bare.text).toContain('with no end: until the entry is cancelled with op=cancel_scheduled, or Telegram stops it.');
+    expect((await prepare('Daily', { schedule: { in: '2h', repeat: '1d', acknowledge_unbounded: true } })).text).toContain('Nothing new was prepared');
+    expect((await agent.call('tg_send', { chat: '@fixture_channel', content: 'Daily', schedule: '2h', repeat: '1d' })).text).toContain('Nothing new was prepared');
+    expect((await prepare('Once', { schedule: { in: '2h', acknowledge_unbounded: true } })).text).not.toContain('again every');
     expect(await refusal('Daily', { schedule: { repeat: '1d', acknowledge_unbounded: true } })).toContain('request_json.schedule takes exactly one of "at" (a date-time), "in" (a delay such as "2h") or "when_online": true.');
     expect(await refusal('Daily', { schedule: { in: '2h', at: DATE } })).toContain('takes exactly one of');
     expect(await refusal('Daily', { schedule: { when_online: true, repeat: '1d', acknowledge_unbounded: true } }, '@ann_user'))
       .toContain('a message sent when the recipient is next online does not repeat');
+    // acknowledge_unbounded is taken as true only: false says the series was not meant.
+    expect(await refusal('Daily', { schedule: { in: '2h', repeat: '1d', acknowledge_unbounded: false } })).toContain('acknowledge_unbounded');
+    // A series where the profile may only send could not be cancelled through the gateway, which reads the queue to cancel it.
+    writePrivateMode(gw.storage, 'user_a', 'agent', 'send');
+    expect(await refusal('Daily', { schedule: { in: '2h', repeat: '1d' } }, '@ann_user'))
+      .toContain('A series repeats until it is cancelled, and cancelling it reads the schedule queue of the chat, which this profile may send to but not read.');
+    expect((await prepare('Once', { schedule: { in: '2h' } }, '@ann_user')).isError).toBe(false);
     expect(sent()).toHaveLength(0);
   });
 
@@ -261,7 +274,7 @@ describe('a scheduled message that repeats', () => {
     const refused = await cancel(intent);
     expect(refused.text).toContain('2 entries of the queue could continue its series: queue IDs 33, 34. They cannot be told apart.');
     // Named by their IDs they are nobody's: no request sends them back to itself.
-    const byId = await agent.call('tg_send', { op: 'cancel_scheduled', chat: '@fixture_channel', request_json: json({ entries: [33] }) });
+    const byId = await agent.call('tg_send', { op: 'cancel_scheduled', chat: '@fixture_channel', entries: [33] });
     expect(byId.isError, byId.text).toBe(false);
   });
 
@@ -327,14 +340,16 @@ describe('a scheduled message that repeats', () => {
     expect(queue.size).toBe(0);
   });
 
-  it('sends a cancellation of the entry that continues a series by its queue ID to its request', async () => {
+  it('cancels the entry that continues a series, named by its queue ID, through its request', async () => {
     const intent = String((await confirm(await prepare('Daily', { schedule: SERIES }))).structured!.intent_id);
     clock = (DATE + 60) * 1000;
     queue.delete(30);
     queue.set(31, entry(31, 'Daily', { date: DATE + DAY, scheduleRepeatPeriod: DAY }));
     const byId = await agent.call('tg_send', { op: 'cancel_scheduled', chat: '@fixture_channel', request_json: json({ entries: [31] }) });
-    expect(byId.isError, byId.text).toBe(true);
-    expect(byId.text).toContain(`Queue entry 31 was scheduled through this gateway by intent ${intent}: cancel it with request_json {"intent_id":"${intent}"}`);
+    expect(byId.isError, byId.text).toBe(false);
+    expect(byId.text).toContain(`Queue entry 31 was scheduled through this gateway by intent ${intent}: the cancellation goes through that request, which keeps its record.`);
+    expect(byId.text).toContain('removed with its whole series');
+    expect(byId.structured).toMatchObject({ intent_id: intent, entries: [31] });
   });
 
   it('keeps the period and the record of a series an interrupted execution had sent', async () => {

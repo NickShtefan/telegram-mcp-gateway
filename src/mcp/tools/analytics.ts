@@ -2,10 +2,11 @@
  * `analytics` toolset: channel statistics from public counters. The gateway
  * calculates numbers; the agent interprets them (decision 7).
  */
+import { z } from 'zod';
 import { GatewayError } from '../../core/errors.js';
 import { messageLink } from '../../services/links.js';
 import { STATS_MAX_DAYS, STATS_MAX_POSTS } from '../../services/stats.js';
-import { boundedInt, clampLimit } from '../args.js';
+import { aliased, boundedInt, clampLimit, parseWindow } from '../args.js';
 import { compactNumber, formatDate } from '../format.js';
 import { defineTool, type ToolDef } from '../tool.js';
 import { accountArg, chatArg, chatHeader } from './shared.js';
@@ -24,14 +25,22 @@ const tgChannelStats = defineTool({
     max_posts: boundedInt(1, STATS_MAX_POSTS).optional().describe('Stop after this many posts, default 300. Every 100 posts is one request.'),
     account: accountArg,
   },
+  // The names other tools give the same things: a start of the period, and a number of posts.
+  hiddenInput: { since: z.string().optional(), posts: boundedInt(1, STATS_MAX_POSTS).optional() },
   readOnly: true,
   strictInput: true,
   handler: async (args, ctx) => {
     const accountId = ctx.account(args.account);
     const { chat } = await ctx.openChat(args.chat, accountId);
     if (chat.kind === 'user') throw new GatewayError('INVALID_ARGUMENT', 'Statistics exist for channels and groups, not for people.');
-    const days = clampLimit(args.days, 30, STATS_MAX_DAYS, ctx.note, 'days');
-    const report = await ctx.services.stats.channel(accountId, chat, { days, maxPosts: clampLimit(args.max_posts, 300, STATS_MAX_POSTS, ctx.note, 'max_posts') });
+    if (args.days !== undefined && args.since !== undefined) throw new GatewayError('INVALID_ARGUMENT', '"since" and "days" both name the period: pass one.');
+    // A start of the period is the number of days up to now, counted whole.
+    const start = args.since !== undefined ? parseWindow(args.since, undefined, ctx.now()).minDate! : undefined;
+    if (start !== undefined && start > ctx.now() / 1000) throw new GatewayError('INVALID_ARGUMENT', '"since" is the start of the period, a time before now: "30d" or "2026-09-01".');
+    const since = start !== undefined ? Math.max(1, Math.ceil((ctx.now() / 1000 - start) / 86_400)) : undefined;
+    const days = clampLimit(args.days ?? since, 30, STATS_MAX_DAYS, ctx.note, 'days');
+    const maxPosts = clampLimit(aliased(args.max_posts, args.posts, 'max_posts', 'posts'), 300, STATS_MAX_POSTS, ctx.note, 'max_posts');
+    const report = await ctx.services.stats.channel(accountId, chat, { days, maxPosts });
     const s = report.stats;
     const fresh = ctx.services.runtime.storage.entities.get(accountId, chat.peerKey) ?? chat;
     const isChannel = fresh.meta.broadcast === true;

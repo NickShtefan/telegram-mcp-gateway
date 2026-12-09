@@ -168,6 +168,21 @@ describe('tg_list_dialogs: account chats', () => {
     expect(gw.tg.callsOf('messages.GetDialogs').length).toBe(listed + 2);
   });
 
+  it('tg_resolve takes a title, and every tool takes the "id -100..." form that listings print', async () => {
+    gw.tg.on('messages.GetHistory', () => ({ count: 0, messages: [], chats, users: [] }));
+    gw.tg.on('contacts.ResolveUsername', () => { throw new GatewayError('CHAT_NOT_FOUND', 'not found'); });
+    const card = await user_a.call('tg_resolve', { ref: 'News without' });
+    expect(card.text).toContain('Note: Chat "News without" found by its title: "News without a link", id -1000000000800.');
+    expect(card.text).not.toContain('Invalid chat or message reference');
+    const none = await user_a.call('tg_resolve', { ref: 'Berlin flea market' });
+    expect(none.text).toContain('No chat of this account is titled "Berlin flea market".');
+    for (const written of ['-1000000000800', 'id -1000000000800', 'ID: -1000000000800', 'id=-1000000000800']) {
+      const read = await user_a.call('tg_read_history', { chat: written });
+      expect(read.isError, `${written}: ${read.text}`).toBe(false);
+      expect(read.text, written).toContain('"News without a link" (id -1000000000800) [channel]: 0 messages');
+    }
+  });
+
   it('finds neither a closed private chat nor one the owner blocked by its title', async () => {
     gw.tg.on('messages.GetHistory', () => ({ count: 0, messages: [], chats, users: [] }));
     gw.tg.on('messages.GetDialogs', (req: DialogsRequest) => req.folderId === 1
@@ -565,6 +580,8 @@ describe('analytics toolset: channel statistics', () => {
     expect(first.text).toMatch(/By week \(Monday, UTC\):\n2026-09-28 \| 2 posts \| avg views 225/);
     // Statistics do not contain post texts.
     expect(first.text).not.toContain('Buy the course');
+    // A start of the period, as the reading tools take it, is the number of days up to now.
+    expect((await agent.call('tg_channel_stats', { chat: '@fixture_channel', since: '2w' })).text).toContain('for the last 14 days:');
 
     // Three days later, subscriber growth is visible against the first snapshot.
     clock += 3 * DAY * 1000;
@@ -900,7 +917,8 @@ describe('all toolset contracts', () => {
       'tg_similar_channels',
       'tg_status',
     ]);
-    const writes = new Set(['tg_confirm', 'tg_edit_post', 'tg_join', 'tg_manage', 'tg_press_button', 'tg_react', 'tg_reply', 'tg_send']);
+    // tg_index changes no Telegram state, but it deletes an index the gateway keeps.
+    const writes = new Set(['tg_confirm', 'tg_edit_post', 'tg_index', 'tg_join', 'tg_manage', 'tg_press_button', 'tg_react', 'tg_reply', 'tg_send']);
     for (const tool of tools) {
       expect(tool.annotations?.readOnlyHint, tool.name).toBe(!writes.has(tool.name));
       const schema = JSON.stringify(tool.inputSchema);

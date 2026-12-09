@@ -61,8 +61,9 @@ describe('context cost of connecting to the gateway', () => {
     // File bytes never travel through MCP: the catalog offers no operation that hands out an upload route.
     expect(JSON.stringify(send)).not.toMatch(/upload_prepare|\/upload/);
     // Confirmation takes no argument of structured sends: the approval ID itself is only issued after the full preview. It takes the
-    // account that every other Telegram tool takes, only to refuse another one than the request's.
-    expect(Object.keys((tools.find(tool => tool.name === 'tg_confirm')!.inputSchema as { properties: object }).properties)).toEqual(['approval_id', 'action', 'text', 'account']);
+    // account that every other Telegram tool takes, only to refuse another one than the request's. The owner's own wording for the
+    // older reply and edit forms is taken, not advertised.
+    expect(Object.keys((tools.find(tool => tool.name === 'tg_confirm')!.inputSchema as { properties: object }).properties)).toEqual(['approval_id', 'action', 'account']);
     await writer.close();
   });
 
@@ -95,6 +96,19 @@ describe('context cost of connecting to the gateway', () => {
     const other = await single.call('tg_list_topics', { chat: '@fixture_market', account: 'user_a' });
     expect(other.text).toContain('Account "user_a" is not available to you.');
     await single.close();
+  });
+
+  it('a profile that cannot edit is not offered the edit views of tg_get_message, and may still name one', async () => {
+    const reader = await gw.client('user_a', ['core']);
+    const schema = (await reader.tools()).find(tool => tool.name === 'tg_get_message')!.inputSchema as { properties: object };
+    expect(Object.keys(schema.properties)).not.toContain('view');
+    const named = await reader.call('tg_get_message', { chat: '@fixture_channel', view: 'scheduled' });
+    expect(named.text).not.toContain('Ignored argument');
+    expect((await reader.call('tg_get_message', { chat: '@fixture_channel', id: 1, view: 'sideways' })).text).toContain('Invalid argument "view"');
+    await reader.close();
+    const writer = await gw.client('user_a', ['core', 'write']);
+    expect(Object.keys(((await writer.tools()).find(tool => tool.name === 'tg_get_message')!.inputSchema as { properties: object }).properties)).toContain('view');
+    await writer.close();
   });
 
   it('a first structured post needs one reference call, one preparation and one confirmation', async () => {

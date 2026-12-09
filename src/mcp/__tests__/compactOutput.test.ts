@@ -88,7 +88,7 @@ describe('compact read output', () => {
       ['tg_press_button', { link, row: 1, button: 1, data: 'x' }],
       ['tg_manage', { op: 'delete', link, revoke: false }],
       ['tg_confirm', { approval_id: 'ap_0000000000', schedule: '1h' }],
-      ['tg_export', { chat, limit: 50 }],
+      ['tg_export', { chat, rows: 50 }],
     ] as const) {
       const reply = await client.call(tool, args);
       expect(reply.isError, tool).toBe(true);
@@ -97,14 +97,25 @@ describe('compact read output', () => {
     const every = await gateway.client('user_a', ['core', 'discover', 'analytics', 'index', 'write']);
     for (const [tool, args] of [
       ['tg_index', { chat, limit: 50 }],
-      ['tg_channel_stats', { chat, posts: 100 }],
-      ['tg_forward_sources', { chat, max_posts: 100 }],
+      ['tg_channel_stats', { chat, period: 7 }],
+      ['tg_forward_sources', { chat, count: 100 }],
     ] as const) {
       const reply = await every.call(tool, args);
       expect(reply.text, tool).toMatch(new RegExp(`^Error: INVALID_ARGUMENT\\nUnknown argument "\\w+": ${tool} takes [^\\n]+$`));
     }
-    await every.close();
     expect(gateway.tg.calls.length).toBe(calls);
+    // The names other tools give the same thing are taken, and refused beside the name of the tool, where one would be dropped.
+    for (const [tool, args, refusal] of [
+      ['tg_export', { chat, limit: 50, max_rows: 50 }, '"limit" is another name of "max_rows": pass one.'],
+      ['tg_channel_stats', { chat, posts: 100, max_posts: 100 }, '"posts" is another name of "max_posts": pass one.'],
+      ['tg_channel_stats', { chat, since: '7d', days: 7 }, '"since" and "days" both name the period: pass one.'],
+      ['tg_channel_stats', { chat, since: '2099-01-01' }, '"since" is the start of the period, a time before now: "30d" or "2026-09-01".'],
+      ['tg_forward_sources', { chat, max_posts: 100, posts: 100 }, '"max_posts" is another name of "posts": pass one.'],
+    ] as const) {
+      const reply = await every.call(tool, args);
+      expect(reply.text, tool).toContain(refusal);
+    }
+    await every.close();
   });
 
   it('gives the notes of a read to a client that shows only structuredContent', async () => {

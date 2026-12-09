@@ -84,7 +84,9 @@ const tgIndex = defineTool({
     job_id: z.string().optional().describe('Check a running indexing job instead of starting one.'),
     account: accountArg,
   },
-  readOnly: true,
+  // Telegram is left as it is, but action=remove deletes an index the gateway keeps: a client that approves read-only tools
+  // unasked asks before it.
+  readOnly: false,
   strictInput: true,
   handler: async (args, ctx) => {
     const { services, principal } = ctx;

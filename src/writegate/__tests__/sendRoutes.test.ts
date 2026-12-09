@@ -200,7 +200,7 @@ describe('request keys of the routes', () => {
     // The kind may be an argument of its own, as the settings of a message may.
     expect((await agent.call('tg_send', { op: 'capabilities', kind: 'routes' })).text).toBe(routes.text);
     expect((await agent.call('tg_send', { op: 'capabilities', kind: 'routes', request_json: json({ kind: 'text' }) })).text).toContain('"kind" is given both as an argument and in request_json.');
-    expect((await agent.call('tg_send', { op: 'status', kind: 'text', request_json: json({ intent_id: 'in_0123456789ab' }) })).text).toContain('"kind" is a setting of a message to prepare, not of op=status.');
+    expect((await agent.call('tg_send', { op: 'status', kind: 'text', request_json: json({ intent_id: 'in_0123456789ab' }) })).text).toContain('"kind" is no key of op=status, which takes "intent_id", "approval_id".');
     // "text" beside a kind that takes no format is refused for being content, not for a format the call never wrote.
     const forward = await agent.call('tg_send', { chat: '@fixture_group', text: 'x', forward: { from: '@other_group', ids: [80] } });
     expect(forward.isError).toBe(true);
@@ -245,6 +245,24 @@ describe('a comment on a channel post', () => {
     discussion.set(31, { group: GROUP, root: 3031 });
     store(GROUP, 3031, { message: 'post 31' });
     expect((await prepare('Nice post!', { comment_on: 31 })).structured).toMatchObject({ state: 'prepared' });
+  });
+
+  it('answers a post in the channel when "chat" names the channel of its link, as its ID does', async () => {
+    store(CHANNEL, 31, { message: 'post 31', post: true });
+    const byId = await prepare('Follow-up', { reply_to: 31 });
+    expect(byId.isError, byId.text).toBe(false);
+    const byLink = await prepare('Follow-up', { reply_to: 'https://t.me/fixture_channel/31' });
+    expect(byLink.text).toContain('Nothing new was prepared');
+    // However "chat" spells the channel: its handle without "@", its ID, the form listings print, a t.me/c link of the post.
+    for (const [chat, link] of [['fixture_channel', 'https://t.me/fixture_channel/31'], ['-1000000000500', 'https://t.me/fixture_channel/31'],
+      ['id -1000000000500', 'https://t.me/fixture_channel/31'], ['@fixture_channel', 'https://t.me/c/500/31']]) {
+      const spelled = await agent.call('tg_send', { chat, content: 'Follow-up', request_json: json({ reply_to: link }) });
+      expect(spelled.text, `${chat} ${link}`).toContain('Nothing new was prepared');
+    }
+    expect(gw.tg.callsOf('messages.GetDiscussionMessage')).toHaveLength(0);
+    // The link given as "chat" itself, or with no "chat", comments under the post.
+    const comment = await agent.call('tg_send', { chat: `https://t.me/fixture_channel/${POST}`, content: 'Follow-up' });
+    expect(comment.text).toContain(`comment on post ${POST} of @fixture_channel`);
   });
 
   it('answers a comment of the thread with the thread named, and refuses a message outside it', async () => {
@@ -575,8 +593,8 @@ describe('a reply by the link of the message', () => {
     for (const reply_to of ['92', 'https://t.me/fixture_group/92', { id: 92 }, { message_id: '92' }]) {
       expect((await agent.call('tg_send', { chat: '@fixture_group', content: 'Same chat.', reply_to })).text, JSON.stringify(reply_to)).toContain('Nothing new was prepared');
     }
-    // The plain call answers a message by its ID as before; another form of it is a request to prepare, in plain text.
-    expect((await agent.call('tg_send', { chat: '@fixture_group', text: 'Plain.', reply_to: 1.5 })).text).toContain('"reply_to" is the ID of a message: a whole number from 1, not 1.5.');
+    // Plain text is prepared as content is, in plain text, and its reply_to is read the same way.
+    expect((await agent.call('tg_send', { chat: '@fixture_group', text: 'Plain.', reply_to: 1.5 })).text).toContain('request_json.reply_to: a message ID of this chat');
     const plain = await agent.call('tg_send', { chat: '@fixture_group', text: '**Plain.**', reply_to: '92' });
     expect(plain.text).toMatch(/^Prepared, nothing sent yet: tg_send v1/);
     expect(plain.text).toContain('**Plain.**');

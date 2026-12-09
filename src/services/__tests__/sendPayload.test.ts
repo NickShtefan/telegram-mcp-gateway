@@ -97,8 +97,10 @@ describe('prepare request', () => {
   it('reads "when_online" written as a word, and a repeat only with its acknowledgement', () => {
     for (const written of ['when_online', 'when online', 'When-Online']) expect(parsePrepareRequest(JSON.stringify({ schedule: written })).schedule).toEqual({ when_online: true });
     expect(parsePrepareRequest('{"schedule":{"in":"2h","repeat":"weekly","acknowledge_unbounded":true}}').schedule).toEqual({ in: '2h', repeat: 'weekly', acknowledge_unbounded: true });
-    expect(failure(() => parsePrepareRequest('{"schedule":{"in":"2h","repeat":"weekly"}}'))).toContain('Add "acknowledge_unbounded":true');
-    expect(failure(() => parsePrepareRequest('{"schedule":{"in":"2h","repeat":"1w","acknowledge_unbounded":false}}'))).toContain('request_json.schedule.acknowledge_unbounded');
+    // The acknowledgement is taken from older callers and is no longer needed: the preview says the series has no end.
+    expect(parsePrepareRequest('{"schedule":{"in":"2h","repeat":"weekly"}}').schedule).toEqual({ in: '2h', repeat: 'weekly' });
+    // false would say the series was not meant: it is refused, as it always was.
+    expect(failure(() => parsePrepareRequest('{"schedule":{"in":"2h","repeat":"1w","acknowledge_unbounded":false}}'))).toContain('acknowledge_unbounded');
     expect(failure(() => parsePrepareRequest('{"schedule":{"in":"2h","repeat":"6h","acknowledge_unbounded":true}}'))).toContain('schedule.repeat is a period Telegram repeats by');
     // Written next to the schedule, the period and its acknowledgement are read as part of it.
     expect(parsePrepareRequest('{"schedule":{"at":"2030-01-15T09:00:00Z"},"repeat":"1w","acknowledge_unbounded":true}').schedule).toEqual({ at: '2030-01-15T09:00:00Z', repeat: '1w', acknowledge_unbounded: true });
@@ -444,6 +446,14 @@ describe('a forward', () => {
     expect(failure(() => parsePrepareRequest('{"forward":{"from":"@source","ids":[1],"drop_captions":true}}'))).toContain('request_json.forward.drop_captions applies to a copy');
     expect(failure(() => parsePrepareRequest('{"forward":{"from":"  ","ids":[1]}}'))).toContain('request_json.forward.from is the source chat');
     expect(failure(() => parsePrepareRequest('{"forward":{"chat":"@source","ids":[1]}}'))).toContain('request_json.forward: unknown key "chat". Keys: from, ids, as, drop_captions.');
+    // The links that reads print name the messages, alone, as a list of one chat, or as "from".
+    expect(parsePrepareRequest('{"forward":"https://t.me/source/42"}').forward).toEqual({ from: '@source', ids: [42] });
+    expect(parsePrepareRequest('{"forward":["https://t.me/source/42","t.me/Source/43"],"silent":true}').forward).toEqual({ from: '@source', ids: [42, 43] });
+    expect(parsePrepareRequest('{"forward":"https://t.me/c/800/5"}').forward).toEqual({ from: '-1000000000800', ids: [5] });
+    expect(parsePrepareRequest('{"forward":{"from":"https://t.me/source/42","as":"copy"}}').forward).toEqual({ from: '@source', ids: [42], as: 'copy' });
+    expect(failure(() => parsePrepareRequest('{"forward":["https://t.me/source/42","https://t.me/other/1"]}'))).toContain('request_json.forward takes messages of one chat');
+    expect(failure(() => parsePrepareRequest('{"forward":"@source"}'))).toContain('request_json.forward is the t.me link of a message, a list of such links of one chat, or {"from":"@chat","ids":[41,42]}.');
+    expect(failure(() => parsePrepareRequest('{"forward":"https://t.me/source/42?comment=7"}'))).toContain('request_json.forward is the t.me link of a message');
     for (const key of ['reply_to', 'clear_draft', 'format', 'entities', 'media', 'album', 'preview_size']) {
       const value = key === 'reply_to' ? 5 : key === 'clear_draft' ? true : key === 'entities' ? [] : key === 'album' ? ['as_0123456789ab', 'as_0123456789ac'] : key === 'media' ? 'as_0123456789ab' : key === 'format' ? 'html' : 'large';
       expect(failure(() => parsePrepareRequest(JSON.stringify({ forward: { from: '@source', ids: [1] }, [key]: value }))), key).toContain(`request_json.${key} does not apply to "kind":"forward".`);

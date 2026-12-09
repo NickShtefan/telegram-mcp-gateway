@@ -191,7 +191,7 @@ describe('a request of several parts', () => {
     expect(done.structured).not.toHaveProperty('message_id');
     expect(done.structured).not.toHaveProperty('namespace');
     expect(done.structured).not.toHaveProperty('stopped');
-    expect(done.text).toContain('verified. All 4 parts were read back and match the approved plan: part 1 message 100; part 2 message 101; part 3 messages 102, 103; part 4 message 104 https://t.me/fixture_channel/100');
+    expect(done.text).toContain('verified. All 4 parts were read back and match the approved plan: part 1 message 100; part 2 message 101; part 3 messages 102, 103; part 4 message 104 (links https://t.me/fixture_channel/{id})');
     // Every file is uploaded, and those of the album stored, before the first part is sent; then one request per part, in order.
     const order = gw.tg.calls.map(call => call.className).filter(name => /^messages\.(Send|UploadMedia)|^upload\./.test(name));
     expect(order.filter(name => name.startsWith('messages.Send'))).toEqual(['messages.SendMessage', 'messages.SendMedia', 'messages.SendMultiMedia', 'messages.SendMedia']);
@@ -765,10 +765,12 @@ describe('what makes two requests of several parts one', () => {
     const repeated = await prepare(request());
     expect(repeated.text).toContain('Nothing new was prepared');
     expect(repeated.structured).toMatchObject({ intent_id: first.structured!.intent_id, state: 'verified' });
+    // The read-back changes nothing Telegram receives: a request that names another one is the same request.
+    expect((await prepare(request(() => undefined, { verify: 'receipt_only' }))).structured).toMatchObject({ intent_id: first.structured!.intent_id });
     // Anything that makes another message, another order or another answer makes another request.
     const others = [request(parts => { parts[0].text = 'First!'; }), request(parts => { parts[2].reply_to = { part: 1 }; }), request(parts => { delete parts[1].reply_to; }),
       request(parts => { parts.reverse(); delete parts[1].reply_to; }), request(parts => { parts.pop(); }), request(parts => { parts[1].spoiler = true; }),
-      request(() => undefined, { silent: true }), request(() => undefined, { verify: 'receipt_only' }), request(() => undefined, { clear_draft: true })];
+      request(() => undefined, { silent: true }), request(() => undefined, { clear_draft: true })];
     const seen = new Set([first.structured!.intent_id, first.structured!.digest]);
     for (const other of others) {
       const reply = await prepare(other);
@@ -795,7 +797,7 @@ describe('the outcome of a request of several parts', () => {
     const done = await confirm(reply);
     expect(done.structured, done.text).toMatchObject({ state: 'acknowledged_unverified', differences: ['part 3: text'],
       parts: [{ part: 1, state: 'verified', message_id: 100 }, { part: 2, state: 'verified', message_ids: [101, 102] }, { part: 3, state: 'acknowledged_unverified', message_id: 103, differences: ['text'] }] });
-    expect(done.text).toContain('acknowledged_unverified. Telegram accepted all 3 parts: part 1 message 100; part 2 messages 101, 102; part 3 message 103 https://t.me/fixture_channel/100; '
+    expect(done.text).toContain('acknowledged_unverified. Telegram accepted all 3 parts: part 1 message 100; part 2 messages 101, 102; part 3 message 103 (links https://t.me/fixture_channel/{id}); '
       + 'part 3: the read-back differs in: text. Do not send them again.');
     expect(stepsOf(reply).map(step => step.state)).toEqual(['verified', 'verified', 'verified', 'acknowledged']);
     // A status call that finds it unchanged notes nothing as verified, whatever the other parts are.
@@ -856,7 +858,7 @@ describe('the outcome of a request of several parts', () => {
     const later = await status(reply);
     expect(callsOf('channels.GetMessages').map(call => (call.request as any).id.map((item: any) => item.id))).toEqual([[101, 102]]);
     expect(later.structured, later.text).toMatchObject({ state: 'partial', parts: [{ part: 1, state: 'verified' }, { part: 2, state: 'acknowledged_unverified', read_error: 'MESSAGE_NOT_FOUND' }, { part: 3, state: 'not_sent' }], stopped: { part: 3 } });
-    expect(later.text).toContain('partial. 2 of 3 parts are in the chat: part 1 message 100; part 2 messages 101, 102 https://t.me/fixture_channel/101; part 2: the read-back failed (MESSAGE_NOT_FOUND). '
+    expect(later.text).toContain('partial. 2 of 3 parts are in the chat: part 1 message 100; part 2 messages 101, 102 (links https://t.me/fixture_channel/{id}); part 2: the read-back failed (MESSAGE_NOT_FOUND). '
       + 'Part 3: The gateway was interrupted before it was sent (UNAVAILABLE). Nothing is sent again or taken back. op=resume with this intent_id prepares exactly what was not sent, for a new approval.');
     expect(sends()).toHaveLength(0);
   });
@@ -1712,7 +1714,8 @@ describe('what a request of several parts costs', () => {
     expect(late.text).toContain('Nothing was sent: This Telegram account cannot post to this channel.');
     expect(sends()).toHaveLength(0);
     vi.spyOn(gw.services.writeGate.send, 'canVerify').mockReturnValue(false);
-    expect(await refusal({ parts: [{ text: 'A' }, { text: 'B' }] })).toMatch(/ACCESS_DENIED\s+This profile may send to this chat but not read it[^\n]*Add "verify":"receipt_only" to request_json/);
+    // A read-back asked for where the profile may not read is refused; without a word on it, the receipt alone is checked.
+    expect(await refusal({ verify: 'required', parts: [{ text: 'A' }, { text: 'B' }] })).toMatch(/ACCESS_DENIED\s+This profile may send to this chat but not read it[^\n]*Without "verify":"required" the request is prepared with Telegram's receipt alone/);
   });
 
   it('takes as many parts as the owner allows, and says where that limit comes from', async () => {

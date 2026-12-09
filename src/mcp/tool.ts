@@ -93,8 +93,12 @@ export interface ToolDef<S extends ToolShape = ToolShape, H extends ToolShape = 
    * model reads, which shows only the current form.
    */
   hiddenInput?: H;
+  /** Arguments that act only with the write toolset: a profile without it is not offered them, and may still pass them. */
+  writeInput?: ReadonlyArray<keyof S & string>;
   /** Where a setting passed as an argument of its own belongs, appended to the refusal of an unknown argument. */
   strictInputHint?: string;
+  /** What the tool takes instead of an argument it does not know, such as a name of another API; null when nothing is known. */
+  argumentHint?: (key: string) => string | null;
   /**
    * Refuses an argument it does not take, as a write tool does, though it changes nothing in Telegram: the call starts work that
    * costs many requests or a job, which a guessed argument ("limit" for "max_rows") would spend on something other than asked.
@@ -123,12 +127,17 @@ const omissible = (schema: z.ZodTypeAny): boolean => {
 };
 
 /** The schema a model reads, and the arguments taken besides it. */
-function advertised(tool: ToolDef, principal: Principal): { shown: ToolShape; hidden: ToolShape } {
+function advertised(tool: ToolDef, principal: Principal, toolsets: readonly string[]): { shown: ToolShape; hidden: ToolShape } {
   const hidden: ToolShape = { ...(tool.hiddenInput ?? {}) };
   const shown: ToolShape = { ...tool.input };
-  if (principal.accounts.length <= 1 && Object.hasOwn(shown, ACCOUNT) && omissible(shown[ACCOUNT]!)) {
-    hidden[ACCOUNT] = shown[ACCOUNT]!;
-    delete shown[ACCOUNT];
+  const unoffered = [
+    ...(principal.accounts.length <= 1 ? [ACCOUNT] : []),
+    ...(toolsets.includes('write') ? [] : tool.writeInput ?? []),
+  ];
+  for (const key of unoffered) {
+    if (!Object.hasOwn(shown, key) || !omissible(shown[key]!)) continue;
+    hidden[key] = shown[key]!;
+    delete shown[key];
   }
   return { shown, hidden };
 }
@@ -152,7 +161,8 @@ function unknownArguments(tool: ToolDef, shown: ToolShape, extra: string[], stri
   const names = extra.slice(0, 5).map(key => JSON.stringify(key.slice(0, 40))).join(', ') + (extra.length > 5 ? ` and ${extra.length - 5} more` : '');
   const verb = strict ? 'Unknown' : 'Ignored';
   const takes = Object.keys(shown);
-  return `${verb} argument${extra.length === 1 ? '' : 's'} ${names}: ${tool.name} takes ${takes.length > 0 ? takes.join(', ') : 'no arguments'}.`;
+  const hints = extra.map(key => tool.argumentHint?.(key) ?? null).filter(hint => hint !== null);
+  return `${verb} argument${extra.length === 1 ? '' : 's'} ${names}: ${tool.name} takes ${takes.length > 0 ? takes.join(', ') : 'no arguments'}.${hints.length ? ` ${hints.join(' ')}` : ''}`;
 }
 
 /** Agent error text: code, explanation, and retry timing when available. */
@@ -290,7 +300,7 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
   for (const tool of tools) {
     if (!tool.always && !options.toolsets.includes(tool.toolset)) continue;
     registered.push(tool.name);
-    const { shown, hidden } = advertised(tool, options.principal);
+    const { shown, hidden } = advertised(tool, options.principal, options.toolsets);
 
     server.registerTool(
       tool.name,
@@ -322,7 +332,7 @@ export function registerTools(server: McpServer, tools: ToolDef[], options: Regi
         try {
           if (unknown && strict) throw new GatewayError('INVALID_ARGUMENT', unknown + (tool.strictInputHint ? ' ' + tool.strictInputHint : ''));
           args = checkHidden(hidden, args);
-          const output = await tool.handler(args as never, createToolContext(options, text => { notes.push(text); }, call?.signal));
+          const output = await tool.handler(args as never, createToolContext(options, text => { if (!notes.includes(text)) notes.push(text); }, call?.signal));
           if (notes.length > 0) {
             output.text = output.error ? `${output.text}\n${noted()}` : `${noted()}\n${output.text}`;
             // A client may show the model only structuredContent: the notes go there too.
