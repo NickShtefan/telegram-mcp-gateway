@@ -37,7 +37,7 @@ describe('published channel posts', () => {
     expect((await approve(approval(publish.text))).text).toContain(link);
     expect(gw.tg.last('messages.SendMessage').request.replyTo).toBeUndefined();
     const preview = await draft();
-    expect(preview.text).toMatch(/<<<TG:\w+\nOriginal text\nTG:\w+>>>/);
+    expect(preview.text).toMatch(/\n> Original text\n/);
     expect(preview.text).toContain(link);
     expect(preview.text).toContain('New text');
     expect(gw.tg.callsOf('messages.EditMessage')).toHaveLength(0);

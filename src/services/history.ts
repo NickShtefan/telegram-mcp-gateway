@@ -27,6 +27,11 @@ export interface HistoryParams {
   reader?: EntityRecord;
   /** Only messages newer than this ID: the read mark of the account, for its unread messages. */
   minId?: number;
+  /**
+   * Read forward: the messages just after this ID, up to `limit`, in place of the newest. `offsetId` and the date bounds do not
+   * apply, and the next page is the one after the newest message read.
+   */
+  after?: number;
 }
 
 export interface HistoryPage {
@@ -34,7 +39,7 @@ export interface HistoryPage {
   /** Raw teleproto messages in the same order, needed for media downloads. */
   raw: unknown[];
   total: number | null;
-  /** Next-page ID, or null when there are no more messages. */
+  /** Next-page ID, or null when there are no more messages. Read forward (`after`), the newest message read. */
   nextOffsetId: number | null;
 }
 
@@ -57,12 +62,17 @@ export class HistoryService {
 
   async page(accountId: string, chat: EntityRecord, params: HistoryParams, options?: TgCallOptions): Promise<HistoryPage> {
     const limit = Math.min(Math.max(1, params.limit), PAGE_MAX);
-    const offsetId = params.offsetId ?? 0;
+    const after = params.after;
+    // Forward, the window starts `limit` messages newer than the first one older than after + 1, that is than `after` itself.
+    const offsetId = after !== undefined ? after + 1 : params.offsetId ?? 0;
     // offsetDate applies only to the first page; later pages use offsetId.
-    const offsetDate = offsetId === 0 && params.maxDate ? params.maxDate : 0;
+    const offsetDate = after === undefined && offsetId === 0 && params.maxDate ? params.maxDate : 0;
     const peer = toInputPeer(chat);
 
-    const common = { peer, offsetId, offsetDate, addOffset: 0, limit, maxId: 0, minId: params.minId ?? 0, hash: bigInt.zero };
+    const common = {
+      peer, offsetId, offsetDate, addOffset: after !== undefined ? -limit : 0, limit, maxId: 0,
+      minId: after !== undefined ? Math.max(after, params.minId ?? 0) : params.minId ?? 0, hash: bigInt.zero,
+    };
     const { peer: parentPeer, ...from } = common;
     const result = params.reader
       ? await this.tg.invoke(accountId, new Api.messages.GetSavedHistory({ ...from, parentPeer, peer: toInputPeer(params.reader) }), options)
@@ -72,6 +82,10 @@ export class HistoryService {
 
     const fetched = rawMessages(result);
     const dtos = normalizeMessages(result, chat.peerKey, await this.selfIn(accountId, chat));
+    if (after !== undefined) {
+      const newest = Math.max(after, ...fetched.map(m => m.id ?? 0));
+      return { messages: dtos, raw: fetched, total: totalCount(result), nextOffsetId: fetched.length < limit ? null : newest };
+    }
 
     let reachedMinDate = false;
     let kept = dtos;

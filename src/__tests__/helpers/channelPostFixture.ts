@@ -140,6 +140,14 @@ gw.tg.on('messages.Search', req => {
     : String((m as { message?: string }).message ?? '').toLowerCase().includes(String(req.q).toLowerCase()));
   return { className: 'messages.Messages', messages: kept, chats: [inGroup ? group : channel], users: inGroup ? [reader, host] : [] };
 });
+// A search of the chats of the account by words: the posts of the channel and the messages of the group, newest first.
+gw.tg.on('messages.SearchGlobal', req => {
+  const q = String(req.q ?? '').toLowerCase();
+  const has = (m: unknown) => q !== '' && String((m as { message?: string }).message ?? '').toLowerCase().includes(q);
+  const found = [...(req.broadcastsOnly || req.usersOnly ? [] : groupChat.filter(has)), ...(req.groupsOnly || req.usersOnly ? [] : [...posts.values()].filter(has))]
+    .sort((a, b) => (b as { date: number }).date - (a as { date: number }).date);
+  return { className: 'messages.Messages', messages: found, chats: [channel, group], users: [reader, host] };
+});
 function fixtureCard(url: string, manual = false, forceSmallMedia = false, forceLargeMedia = false) {
   return new Api.MessageMediaWebPage({manual,forceSmallMedia,forceLargeMedia,webpage:new Api.WebPage({
     id:bigInt(40),hash:0,url,displayUrl:url,hasLargeMedia:true,

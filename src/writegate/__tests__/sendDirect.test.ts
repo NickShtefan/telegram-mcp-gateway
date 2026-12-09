@@ -606,7 +606,7 @@ describe('the supergroup of the direct messages outside its channel', () => {
       messages: [CHANNEL, MONO].map(id => ({ className: 'Message', id: 100, date: Math.floor(START / 1000) - 60, peerId: { className: 'PeerChannel', channelId: BigInt(id) } })),
       chats: [channel(), mono()], users: [] }));
     const dialogs = await agent.call('tg_list_dialogs', {});
-    expect(dialogs.text).toContain(key(CHANNEL));
+    expect(dialogs.text).toContain('@fixture_channel "Fixture Channel" | channel');
     expect(dialogs.text).not.toContain(key(MONO));
     gw.tg.on('messages.SearchGlobal', () => ({
       messages: [{ className: 'Message', id: 100, peerId: { className: 'PeerChannel', channelId: BigInt(MONO) }, date: Math.floor(START / 1000) - 60, message: 'refund please' }],

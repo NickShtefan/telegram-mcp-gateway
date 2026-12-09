@@ -60,8 +60,9 @@ describe('compact read output', () => {
     const conventionalPage = await client.call('tg_read_history', { chat, limit: 2, cursor });
     expect(conventionalPage.text).toMatch(/\n#25 [^\n]*\|[\s\S]*\n#24 /);
     expect(gateway.tg.last('messages.GetHistory').request.offsetId).toBe(26);
+    // A compact line costs less than a brief one: it reads as many.
     await client.call('tg_read_history', { chat, mode: 'compact', limit: 100 });
-    expect(gateway.tg.last('messages.GetHistory').request.limit).toBe(30);
+    expect(gateway.tg.last('messages.GetHistory').request.limit).toBe(100);
     const legacy = await client.call('tg_read_history', { chat });
     expect(gateway.tg.last('messages.GetHistory').request.limit).toBe(30);
     expect(legacy.text).toMatch(/\n#35 \d\d:\d\d \| /);
@@ -69,14 +70,14 @@ describe('compact read output', () => {
   });
 
   it('answers a read with an argument it does not take, and names that argument first', async () => {
-    const read = await client.call('tg_read_history', { chat, mode: 'compact', query: 'bike', unseen: true });
+    const read = await client.call('tg_read_history', { chat, mode: 'compact', words: 'bike', unseen: true });
     expect(read.isError).toBe(false);
-    expect(read.text.split('\n')[0]).toBe('Note: Ignored arguments "query", "unseen": tg_read_history takes chat, mode, limit, since, until, topic, unread, direct, cursor, account.');
+    expect(read.text.split('\n')[0]).toBe('Note: Ignored arguments "words", "unseen": tg_read_history takes chat, mode, limit, since, until, topic, unread, after_id, before_id, direct, cursor, account.');
     expect(shownIds(read.text)).toEqual([35,34,33,32,31,30,29,28,27,26]);
     // A failing read keeps its notes too, after the error, which is read first.
-    const failed = await client.call('tg_read_history', { chat, cursor: 'c1.bad', query: 'bike', limit: 500 });
+    const failed = await client.call('tg_read_history', { chat, cursor: 'c1.bad', words: 'bike', limit: 500 });
     expect(failed.isError).toBe(true);
-    expect(failed.text).toMatch(/^Error: [A-Z_]+\n[\s\S]*\nNote: Ignored argument "query": tg_read_history takes [^\n]+\nNote: limit 500 is over the maximum of 100; used 100\.$/);
+    expect(failed.text).toMatch(/^Error: [A-Z_]+\n[\s\S]*\nNote: Ignored argument "words": tg_read_history takes [^\n]+\nNote: limit 500 is over the maximum of 100; used 100\.$/);
   });
 
   it('refuses an argument that a write tool, or a tool that starts costly work, does not take, before anything is done', async () => {
@@ -151,7 +152,7 @@ describe('compact read output', () => {
     // Two notes of one call come one per line, the argument the tool does not take first.
     const both = await client.call('tg_read_history', { chat, limit: 500, unseen: true });
     expect(both.text.split('\n').slice(0, 2)).toEqual([
-      'Note: Ignored argument "unseen": tg_read_history takes chat, mode, limit, since, until, topic, unread, direct, cursor, account.',
+      'Note: Ignored argument "unseen": tg_read_history takes chat, mode, limit, since, until, topic, unread, after_id, before_id, direct, cursor, account.',
       'Note: limit 500 is over the maximum of 100; used 100.',
     ]);
     // A number within its bounds adds nothing.

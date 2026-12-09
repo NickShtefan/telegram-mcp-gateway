@@ -99,7 +99,7 @@ describe('tg_manage: delete', () => {
     expect(reply.isError, reply.text).toBe(false);
     expect(reply.text).toContain('Delete https://t.me/fixture_channel/10, sent by this account 2026-09-21 14:23 UTC, from the channel. It cannot be undone.');
     // What goes is shown as content of the chat.
-    expect(reply.text).toMatch(/The message as it is now:\n#10 2026-09-21 14:23[^\n]*\n<<<TG:[0-9a-f]+\nOur post\nTG:/);
+    expect(reply.text).toMatch(/The message as it is now:\n#10 2026-09-21 14:23[^\n]*\n> Our post(\n|$)/);
     expect(reply.text).not.toContain('Text, exactly as it will be sent');
     expect(gw.tg.callsOf('channels.DeleteMessages')).toHaveLength(0);
     expect((await user_a.call('tg_manage', { op: 'delete', chat: '@fixture_channel', id: 10 })).text).toContain('already prepared');

@@ -19,6 +19,17 @@ export interface CommentsPage {
   messages: MessageDto[];
   total: number | null;
   nextOffsetId: number | null;
+  /** The copy of the post in the discussion group, which every comment of its thread answers or stands under, when known. */
+  rootId?: number;
+}
+
+/** The message a comment stands under: the root of its thread, which a reply to another comment names as its top. */
+function threadRoot(raw: unknown[]): number | undefined {
+  for (const m of raw as Array<{ replyTo?: { replyToMsgId?: number; replyToTopId?: number } }>) {
+    const root = m?.replyTo?.replyToTopId ?? m?.replyTo?.replyToMsgId;
+    if (typeof root === 'number') return root;
+  }
+  return undefined;
 }
 
 export interface DiscussionRoot {
@@ -87,10 +98,12 @@ export class CommentsService {
       const raw = (result as { messages?: unknown[] }).messages ?? [];
       const messages = normalizeMessages(result);
       const last = raw[raw.length - 1] as { id?: number } | undefined;
+      const rootId = threadRoot(raw);
       return {
         messages,
         total: totalCount(result),
         nextOffsetId: raw.length < limit || typeof last?.id !== 'number' ? null : last.id,
+        ...(rootId !== undefined ? { rootId } : {}),
       };
     } catch (err) {
       return commentsUnavailable(err);
@@ -112,15 +125,17 @@ export class CommentsService {
     const collected: MessageDto[] = [];
     let offsetId = 0;
     let total: number | null = null;
+    let rootId: number | undefined;
     while (collected.length < scan) {
       const page = await this.page(accountId, chat, postId, { limit: Math.min(PAGE_MAX, scan - collected.length), offsetId }, options);
       total = page.total ?? total;
+      rootId ??= page.rootId;
       collected.push(...page.messages);
       if (page.nextOffsetId === null) break;
       offsetId = page.nextOffsetId;
     }
     const ranked = [...collected].sort((a, b) => totalReactions(b.reactions) - totalReactions(a.reactions) || b.id - a.id);
-    return { messages: ranked.slice(0, params.limit), total, nextOffsetId: null, scanned: collected.length };
+    return { messages: ranked.slice(0, params.limit), total, nextOffsetId: null, scanned: collected.length, ...(rootId !== undefined ? { rootId } : {}) };
   }
 
   /** Discussion-thread root needed for comment search and replies. */
@@ -173,6 +188,7 @@ export class CommentsService {
       messages: normalizeMessages(result, discussion.peerKey),
       total: totalCount(result),
       nextOffsetId: raw.length < limit || typeof last?.id !== 'number' ? null : last.id,
+      rootId,
     };
   }
 }

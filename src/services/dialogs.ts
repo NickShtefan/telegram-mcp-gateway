@@ -36,6 +36,12 @@ export interface DialogDto {
   type: ChatType;
   members: number | null;
   unread: number;
+  /** Unread mentions of the account. */
+  mentions: number;
+  /** The owner marked the chat unread by hand. */
+  marked: boolean;
+  /** Notifications of the chat are off for now. */
+  muted: boolean;
   /** Latest message time in Unix seconds, or null when absent. */
   lastDate: number | null;
   pinned: boolean;
@@ -100,6 +106,9 @@ interface RawDialog {
   peer?: unknown;
   topMessage?: number;
   unreadCount?: number;
+  unreadMentionsCount?: number;
+  unreadMark?: boolean;
+  notifySettings?: { muteUntil?: number };
   pinned?: boolean;
 }
 
@@ -182,6 +191,9 @@ export class DialogsService {
         type: chatTypeOf(chat),
         members,
         unread: d.unreadCount ?? 0,
+        mentions: d.unreadMentionsCount ?? 0,
+        marked: d.unreadMark === true,
+        muted: typeof d.notifySettings?.muteUntil === 'number' && d.notifySettings.muteUntil * 1000 > this.now(),
         lastDate,
         pinned: d.pinned === true,
         archived: params.folder === 1,
