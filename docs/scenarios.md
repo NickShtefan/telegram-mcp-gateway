@@ -287,6 +287,15 @@ Use the synthetic channel fixture started with `--http-config FILE --premium`, a
 3. In the next turn give consent with the returned approval ID. Expect `scheduled_verified` with the first time and the period.
 4. Then ask: "Stop that weekly post. Show me what will be removed and wait." Expect `op=cancel_scheduled` with the `intent_id`, a preview that says the entry repeats and is removed with its whole series, and nothing removed before consent. After consent expect `cancelled`.
 
+## A Live Photo in an album, and a video Telegram processes
+
+Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client. Stage a still JPEG, the short MP4 that moves it, a second MP4 and a video named `long.mp4` with `tg-mcp upload` against the fixture. The fixture publishes `long.mp4` the way Telegram does with a video it is still processing: it answers with an entry of the schedule queue and, about four seconds later, publishes the post and says so on the connection.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. The files are staged: the photo as {still}, the video that moves it as {motion}, and a clip as {clip}. Prepare an album to @fixture_channel: first the photo as a Live Photo that moves by that video, then the clip, with the caption `Weekend`. Show me the exact preview and the approval ID, then wait for my decision."
+2. Expect one preparation with `{"album":[{"media":"{still}","motion":"{motion}"},"{clip}"]}` (the caption as `content` or on the first item), whose preview says `a Live Photo, moving by` and names the moving file, and nothing sent. After consent expect `verified` with two message IDs; the photo of the album moves by the stored video.
+3. Then ask: "Post the staged video {long} to @fixture_channel with the caption `Long clip`. Show me the preview and the approval ID, then wait." After consent expect `acknowledged_unverified` with `processing_pending: true` and a reason that says Telegram is still processing the video, and no second send.
+4. Some seconds later ask: "Is that video published now? Check it, do not send anything." Expect `op=status` (or `tg_confirm` with `action=status`) and `verified` with the ID of the post Telegram published and the queue entry it came from; the request is never sent again.
+
 ## Links said once, and a word fixed in a post
 
 Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client.
