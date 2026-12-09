@@ -18,7 +18,7 @@ import { isAssetId } from './fileUrl.js';
 import type { HistoryService } from './history.js';
 import { entityOf, parseSpans, type Span } from './postEntities.js';
 import { awaitsPublication, journaledParts, journaledStop, partSettled, unsentRest, unwatched, type AccountFacts, type PartReport, type SendAsOption, type PartStop, type SendOutcome, type SendService } from './send.js';
-import { compileMarkup, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
+import { compileMarkup, MarkupError, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
 import { allowsCaption, checkMediaOptions, companionSpec, defaultPresentation, describeMedia, mediaSpec, named, NO_LENGTH, uploadMinutes } from './sendMedia.js';
 import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, liveFor, labelProblem, MAX_TEXT_CONTENT, partError, partsFingerprint, planAttachments, canonicalJson, planDigest, planMessages, requestFingerprint, resolveMoment, senderSpelling,
   pollContent, repeatSeconds, resolveSchedule, richContent, retainedSince, SEND_CONTRACT, WHEN_ONLINE, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ChecklistSpec, type ContactSpec, type ForwardPlan, type PollAttachmentRequest, type PollPlace, type PollPlaces, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
@@ -312,7 +312,8 @@ function hostTime(unix: number): string {
 
 /** Whether a text written as plain would read as markup: a poll and a checklist send it as its characters. */
 export function marked(text: string): boolean {
-  try { return compileMarkup(text, 'markdown').spans.length > 0; } catch { return false; }
+  // Markup it cannot compile, such as a button outside a rich message, is markup all the same.
+  try { return compileMarkup(text, 'markdown').spans.length > 0; } catch (err) { return err instanceof MarkupError; }
 }
 
 /** A note on the invisible characters a text keeps, or null. */

@@ -221,7 +221,7 @@ describe('a rich message', () => {
     expect(((row.buttons[1]!.type as Api.InputInlineButtonTypeUserProfile).userId as Api.InputUser).accessHash.toString()).toBe('127');
     // A profile the account does not know cannot be named on a button, and a classic message holds no buttons.
     expect(await refused(prepare({ kind: 'rich' }, '[Ask](tg://user?id=77){button}'))).toContain('User 77 is not known to this account. Resolve them with tg_resolve first, then prepare again.');
-    expect(await refused(prepare({}, '[Open](https://example.org){button}'))).toContain('Buttons stand only in a rich message ("kind":"rich")');
+    expect(await refused(prepare({}, '[Open](https://example.org){button}'))).toContain('A button stands only in a rich message ("kind":"rich"), not here');
   });
 
   it('refuses before approval what does not make one rich message', async () => {

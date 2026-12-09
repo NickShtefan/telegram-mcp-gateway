@@ -211,8 +211,9 @@ class Parser {
         // The side the row keeps to stands after the name, with or without "|": ::: buttons center.
         const sides = (bar >= 0 ? [...flags, ...(text.text === '' ? [] : [text.text.toLowerCase()])] : text.text.toLowerCase().split(/\s+/).filter(Boolean));
         if (sides.length > 1 || (sides.length === 1 && !ALIGNS.includes(sides[0]!))) this.fail('::: buttons takes left, center or right, or nothing for a row as wide as the message.', restAt);
+        // Buttons on lines of their own, blank lines between them or not.
         const blocks = this.blocks(inner);
-        const pieces = blocks.length === 1 && blocks[0]!.t === 'paragraph' ? blocks[0].text : null;
+        const pieces = blocks.every(block => block.t === 'paragraph') ? blocks.flatMap(block => (block as { text: Inline[] }).text) : null;
         if (!pieces || pieces.some(piece => piece.t !== 'button' && !(piece.t === 'text' && piece.v.trim() === ''))) {
           this.fail('::: buttons holds buttons only, each [label](https://...){button} on a line of its own.', line.at);
         }
@@ -514,7 +515,7 @@ function jsonButton(value: unknown, path: string): ButtonPiece {
   const label = string(button.text, `${path}.text`);
   const copy = button.url === undefined;
   const target = copy ? string(button.copy_text, `${path}.copy_text`) : string(button.url, `${path}.url`);
-  const style = button.style === undefined ? undefined : string(button.style, `${path}.style`);
+  const style = button.style === undefined || button.style === null ? undefined : string(button.style, `${path}.style`);
   try {
     return inlineOf([buttonNode(buttonTarget(target, target, 0, copy ? 'copy' : 'address'), buttonStyle(style, label, 0), markdownInline(label, 0, label.length, true), label, 0)])[0] as ButtonPiece;
   } catch (err) {
@@ -597,7 +598,7 @@ function jsonBlock(value: unknown, path: string, depth: number): Block {
       return mapOf(block, key => (key ? `${path}.${key}` : path), words(block.caption, `${path}.caption`, true), words(block.credit, `${path}.credit`, true));
     case 'buttons': {
       if (!Array.isArray(block.buttons)) invalid(`${path}.buttons is an array of buttons: {"text":"Open","url":"https://..."}.`);
-      const align = block.align === undefined || block.align === null ? null : typeof block.align === 'string' && ALIGNS.includes(block.align) ? block.align as Align
+      const align = block.align === undefined || block.align === null ? null : typeof block.align === 'string' && ALIGNS.includes(block.align.toLowerCase()) ? block.align.toLowerCase() as Align
         : invalid(`${path}.align is "left", "center" or "right"; without it the row is as wide as the message.`);
       return buttonRowOf((block.buttons as unknown[]).map((item, index) => jsonButton(item, `${path}.buttons.${index}`)), align, key => (key ? `${path}.${key}` : path));
     }
@@ -741,12 +742,15 @@ function escapeText(value: string, before = '', after = ''): string {
     const next = i + 1 < value.length ? value[i + 1] : outAfter;
     // A brace before # or "button" would make an anchor or a button of the link before it.
     const escape = SPECIAL.has(ch) || (ch === '=' && (next === '=' || previous === '=')) || (ch === '!' && next === '[')
-      || (ch === '{' && (next === '#' || value.slice(i + 1, i + 7).toLowerCase() === 'button')) || (parens && (ch === '(' || ch === ')'));
+      || (ch === '{' && (next === '#' || BUTTON_START.test(value.slice(i, i + 16)))) || (parens && (ch === '(' || ch === ')'));
     out += escape ? `\\${ch}` : ch;
     i++;
   }
   return out;
 }
+
+/** Words the parser takes for the start of a button: written in words, their brace is escaped. */
+const BUTTON_START = /^\{[ \t]*button(?![\p{L}\p{N}_-])/iu;
 
 function escapeUrl(url: string): string {
   return url.replace(/[\\()]/g, ch => `\\${ch}`);
@@ -1018,13 +1022,14 @@ function markdownOf(block: Block, reading: boolean, check: Check = false, second
           : `${listLabel(block.start + index, block.ordered).slice(0, second ? -1 : undefined)}${second ? ')' : ''}`;
         const check = item.checked === undefined ? '' : item.checked ? '[x] ' : '[ ] ';
         let body = inner(item.blocks);
-        if (item.checked === undefined && /^\[( |x|X)\]/.test(body)) body = `\\${body}`;
+        // Only what the parser takes for a checkbox is escaped: [x] before a space or the end of the line, not [x](...) of a link or button.
+        if (item.checked === undefined && /^\[( |x|X)\](?:[ \t\n]|$)/.test(body)) body = `\\${body}`;
         return `${marker} ${check}${indent(body, marker.length + 1)}`.trimEnd();
       }).join('\n');
     case 'quote': {
       if (block.credit.length) return `::: quote${block.collapsed ? ' collapsed' : ''} | ${renderInline(block.credit)}\n${inner(block.blocks)}\n:::`;
       const body = inner(block.blocks);
-      const lines = [...(block.collapsed ? ['[!collapsed]'] : []), ...(/^\[!collapsed\]/i.test(body) ? [`\\${body}`] : [body]).join('\n').split('\n')];
+      const lines = [...(block.collapsed ? ['[!collapsed]'] : []), ...(/^\[!collapsed\][ \t]*(?:\n|$)/i.test(body) ? [`\\${body}`] : [body]).join('\n').split('\n')];
       return lines.map(line => (line === '' ? '>' : `> ${line}`)).join('\n');
     }
     case 'pullquote': return `::: pullquote${block.credit.length ? ` | ${renderInline(block.credit)}` : ''}\n${paragraphLines(block.text)}\n:::`;
@@ -1061,7 +1066,8 @@ function markdownOf(block: Block, reading: boolean, check: Check = false, second
       const credit = plain === '' ? '' : ` "${paired(plain) ? plain : withParens(() => renderInline(block.credit, '"', '"'))}"`;
       return `![${renderInline(block.caption, '[', ']')}](${block.media}${credit})`;
     }
-    case 'buttons': return `::: buttons${block.align ? ` ${block.align}` : ''}\n${block.buttons.map(button => renderInline([button])).join('\n')}\n:::`;
+    // A label is written as the words of a paragraph: a line in it that would start a block, or end the row, is escaped.
+    case 'buttons': return `::: buttons${block.align ? ` ${block.align}` : ''}\n${paragraphLines(block.buttons.flatMap((button, index): Inline[] => (index ? [{ t: 'text', v: '\n' }, button] : [button])))}\n:::`;
     case 'other': return [`[${block.what}]${block.text.length ? ` ${wordsOf(block.text)}` : ''}`, ...(block.blocks.length ? [inner(block.blocks)] : [])].join('\n');
   }
 }
@@ -1216,7 +1222,17 @@ const readOnly = new WeakMap<Block, boolean>();
 
 /** Whether words hold what a reading shows but Markdown cannot state. */
 function holdsReadOnly(text: Inline[]): boolean {
-  return text.some(piece => piece.t === 'auto' || piece.t === 'other' || (piece.t === 'button' && (piece.kind === 'other' || piece.style === 'link')) || ('c' in piece && holdsReadOnly(piece.c)));
+  return text.some(piece => piece.t === 'auto' || piece.t === 'other' || (piece.t === 'button' && !authorable(piece)) || ('c' in piece && holdsReadOnly(piece.c)));
+}
+
+/**
+ * Whether this build writes a button as it was read: not one of a bot, one styled as a link, an address that names a profile (which
+ * this build sends as a profile, another kind), or words to copy on several lines.
+ */
+function authorable(button: ButtonPiece): boolean {
+  if (button.kind === 'other' || button.style === 'link') return false;
+  if (button.kind === 'url') return !/^tg:\/\/user(?![\p{L}\p{N}._-])/iu.test(button.value);
+  return button.kind !== 'copy' || !/[\n\r]/.test(button.value);
 }
 
 /** Whether a block holds what a reading shows but Markdown cannot state. Each block is looked at once. */

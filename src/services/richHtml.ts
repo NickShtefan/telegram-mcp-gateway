@@ -231,11 +231,14 @@ function hoisted(nodes: Node[]): Node[] {
     const children = hoisted(node.children);
     const before: Node[] = [];
     const after: Node[] = [];
+    // A label keeps its no-break spaces, as Telegram does; ordinary spaces at its edge are layout.
+    const lead = node.type === 'button' ? /^ +/ : /^[^\S\n]+/;
+    const trail = node.type === 'button' ? / +$/ : /[^\S\n]+$/;
     for (;;) {
       const first = children[0];
       if (!first || !isTextNode(first)) break;
       if (BREAKS.has(first)) { before.push(children.shift()!); continue; }
-      const space = /^[^\S\n]+/.exec(first.value)?.[0];
+      const space = lead.exec(first.value)?.[0];
       if (!space) break;
       before.push({ type: 'text', value: space });
       if (first.value === space) children.shift(); else children[0] = { type: 'text', value: first.value.slice(space.length) };
@@ -244,7 +247,7 @@ function hoisted(nodes: Node[]): Node[] {
       const last = children[children.length - 1];
       if (!last || !isTextNode(last)) break;
       if (BREAKS.has(last)) { after.unshift(children.pop()!); continue; }
-      const space = /[^\S\n]+$/.exec(last.value)?.[0];
+      const space = trail.exec(last.value)?.[0];
       if (!space) break;
       after.unshift({ type: 'text', value: space });
       if (last.value === space) children.pop(); else children[children.length - 1] = { type: 'text', value: last.value.slice(0, -space.length) };
@@ -544,7 +547,7 @@ class Builder {
    */
   private button(element: Element, children: () => Node[]): Node {
     const { attrs, at } = element;
-    const type = attrs.get('type');
+    const type = attrs.get('type')?.toLowerCase();
     if (type !== undefined && BOT_BUTTON_TYPES.has(type)) this.fail(`<tg-button type="${type}"> is a button of bots. A user account sends type="url" (an http, https or tg:// address; tg://user?id=... opens a profile) or type="copy_text".`, at);
     if (type === undefined || !Object.hasOwn(BUTTON_TYPES, type)) this.fail('<tg-button> takes type="url" with url, or type="copy_text" with text.', at);
     const takes = BUTTON_TYPES[type]!;
@@ -563,7 +566,7 @@ class Builder {
 
   /** A row of buttons: <tg-button> tags only, with align left, center or right, or none for a row as wide as the message. */
   private buttonRow(element: Element): Block {
-    const align = element.attrs.get('align');
+    const align = element.attrs.get('align')?.toLowerCase();
     if (align !== undefined && !['left', 'center', 'right'].includes(align)) this.fail('<tg-button-row> takes align="left", "center" or "right", or none for a row as wide as the message.', element.at);
     const stray = element.children.find(child => !blank(child) && (isText(child) || child.tag !== 'tg-button'));
     if (stray) this.fail('<tg-button-row> holds <tg-button> tags only.', stray.at);

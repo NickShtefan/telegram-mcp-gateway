@@ -34,8 +34,14 @@ export type ButtonStyle = typeof BUTTON_STYLES[number];
 export type ButtonTarget = { kind: 'url' | 'user' | 'copy'; value: string };
 /** The most characters a button copies, as Telegram counts them (a character is a code point: an emoji counts once). */
 export const COPY_TEXT_MAX = 256;
+/** A character that shows: not a space, a control or an invisible format character such as U+200B. */
+const VISIBLE = /[^\p{White_Space}\p{Cc}\p{Cf}]/u;
 /** How a button is written after its label and target: {button} or {button primary}. */
 const BUTTON_AT = /\{button(?:[ \t]+([^\s}]*))?[ \t]*\}/iy;
+/** The start of what is meant as a button, made or not. */
+const BUTTON_WORD = /\{[ \t]*button(?![\p{L}\p{N}_-])/iuy;
+const NOT_A_BUTTON = 'A button is [label](target){button}, or {button primary}, {button danger} or {button success}, right after the parentheses of its target, '
+  + 'which stands on one line. To write the words, escape the brace: \\{button}.';
 const BUTTON_TARGETS = 'a button opens an http, https or tg:// address, the profile of a user (tg://user?id=...), or copies a text (copy:words)';
 
 /**
@@ -48,11 +54,14 @@ export function buttonTarget(target: string, source: string, index: number, kind
     const length = [...text].length;
     if (length === 0 || length > COPY_TEXT_MAX) fail(`A button copies 1 to ${COPY_TEXT_MAX} characters, not ${length}.`, source, index);
     if (/\p{Cs}/u.test(text)) fail('The text a button copies holds an unpaired UTF-16 surrogate.', source, index);
+    if (!VISIBLE.test(text)) fail('A button copies words: these characters are all spaces or invisible.', source, index);
+    if (/[\n\r]/.test(text)) fail('The words a button copies stand on one line.', source, index);
     return { kind: 'copy', value: text };
   }
-  const user = /^tg:\/\/user\?(.*)$/i.exec(target);
-  if (user) {
-    const id = new URLSearchParams(user[1]).get('id');
+  if (/^tg:\/\/user(?![\p{L}\p{N}._-])/iu.test(target)) {
+    // The profile of a user, however its address is written: tg://user?id=123, also in capitals.
+    const user = /^tg:\/\/user\/?\?([^#]*)$/i.exec(target);
+    const id = user ? [...new URLSearchParams(user[1])].find(([key]) => key.toLowerCase() === 'id')?.[1] : undefined;
     if (!id || !/^[1-9]\d{0,18}$/.test(id)) fail('A button to the profile of a user needs the decimal ID of the user: tg://user?id=123.', source, index);
     return { kind: 'user', value: id };
   }
@@ -76,7 +85,7 @@ export function buttonStyle(name: string | undefined, source: string, index: num
 export function buttonNode(target: ButtonTarget, style: ButtonStyle | null, label: Node[], source: string, index: number): Node {
   const stray = label.find(node => node.type !== 'text' && node.type !== 'custom_emoji');
   if (stray) fail('A button label holds words and custom emoji only: Telegram shows it without styles, links, mentions, dates or formulas.', source, index);
-  if (!label.some(node => node.type === 'custom_emoji' || ('value' in node && node.value.trim() !== ''))) fail('A button needs a label: the words or custom emoji people tap.', source, index);
+  if (!label.some(node => node.type === 'custom_emoji' || ('value' in node && VISIBLE.test(node.value)))) fail('A button needs a label: the words or custom emoji people tap, not only spaces or invisible characters.', source, index);
   return { type: 'button', attrs: { button: { ...target, style } }, children: label };
 }
 export type Node = { type: 'text'; value: string } | { type: string; attrs?: Attrs; children: Node[] };
@@ -497,6 +506,11 @@ export function markdownInline(s: string, start: number, end: number, rich = fal
         continue;
       }
     }
+    // Words that look like a button where none is made are a mistake of its syntax, never words to send as they are.
+    if (rich && ch === '{') {
+      BUTTON_WORD.lastIndex = i;
+      if (BUTTON_WORD.test(s)) fail(NOT_A_BUTTON, s, i);
+    }
     if (rich && ch === '{' && s[i + 1] === '#') {
       ANCHOR_AT.lastIndex = i;
       const anchor = ANCHOR_AT.exec(s);
@@ -528,7 +542,7 @@ export function markdownInline(s: string, start: number, end: number, rich = fal
         BUTTON_AT.lastIndex = link.next;
         const button = !image ? BUTTON_AT.exec(s) : null;
         if (button && link.next + button[0].length <= end) {
-          if (!rich) fail('Buttons stand only in a rich message ("kind":"rich"): Telegram drops buttons a user account puts under a classic message.', s, i);
+          if (!rich) fail('A button stands only in a rich message ("kind":"rich"), not here: Telegram drops the buttons a user account puts under any other message. To write the words, escape the brace: \\{button}.', s, i);
           flush();
           items.push({ node: nested(buttonNode(buttonTarget(link.url.startsWith('copy:') ? link.target : link.url, s, i), buttonStyle(button[1], s, link.next), label, s, i), label, rich, s, i) });
           i = link.next + button[0].length;
