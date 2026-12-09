@@ -24,6 +24,7 @@ import type { AssetService } from './assets.js';
 import { checkSpans, coverageEntities, describeEntity, entityOf, isAutomatic, type Span } from './postEntities.js';
 import { allowsCaption, heldMedia, mediaDifferences, named, PART_BYTES, uploadedMedia, uploadMinutes, uploadParts, type HeldCompanions, type StoredCompanions } from './sendMedia.js';
 import { forwardDifferences, forwardHint, sourceMessage, type ForwardedMessage, type SourceMessage } from './sendForward.js';
+import { seriesDigest, type QueueMessage } from './queueEntry.js';
 import { quoteDifferences, quoteHint, sourceDigest } from './sendQuote.js';
 import { readQuotePieces, richQuoteLength } from './richQuote.js';
 import { discussionRoot } from './comments.js';
@@ -428,6 +429,7 @@ export class SendService {
 
   /** A schedule date that is too near would be published at once by Telegram instead of queued. */
   checkSchedule(plan: SendPlan, phase: 'prepare' | 'submit'): void {
+    if (plan.schedule_at === WHEN_ONLINE && plan.repeat !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'A message sent when the recipient is next online does not repeat.');
     if (plan.schedule_at === null || plan.schedule_at === WHEN_ONLINE) return;
     const now = Math.floor(this.deps.now() / 1000);
     if (plan.schedule_at - now < this.deps.minLeadSeconds) {
@@ -519,7 +521,7 @@ export class SendService {
     const [user] = await this.deps.tg.invoke(plan.account, new Api.users.GetUsers({ id: [toInputUser(chat)] }), { expectedTelegramUserId: plan.telegram_user_id });
     const status = user?.className === 'User' ? user.status?.className : undefined;
     if (status !== 'UserStatusOnline' && status !== 'UserStatusOffline') {
-      throw new GatewayError('INVALID_ARGUMENT', `This person does not let this account see when they were last online, and Telegram sends "when_online" only to someone whose exact last-seen time it shows (SCHEDULE_STATUS_PRIVATE). Nothing was prepared. ${timed}`);
+      throw new GatewayError('INVALID_ARGUMENT', `This person does not let this account see when they were last online, and Telegram sends "when_online" only to someone whose exact last-seen time it shows (SCHEDULE_STATUS_PRIVATE). ${timed}`);
     }
   }
 
@@ -739,7 +741,10 @@ export class SendService {
    * An album of the source stays an album only when all of its messages are forwarded: a part of one is refused
    * with the IDs that complete it. One reading of the neighbourhood serves every album that lies whole inside it.
    */
-  async assertWholeAlbums(userId: string, plan: Pick<ForwardPlan, 'account' | 'telegram_user_id' | 'source'>, items: ForwardItem[]): Promise<void> {
+  async assertWholeAlbums(userId: string, plan: Pick<ForwardPlan, 'account' | 'telegram_user_id' | 'source' | 'repeat'>, items: ForwardItem[]): Promise<void> {
+    // Telegram repeats a forward of one message only, and a message of an album is forwarded with the whole album.
+    const grouped = plan.repeat !== undefined ? items.find(item => item.album) : undefined;
+    if (grouped) throw new GatewayError('INVALID_ARGUMENT', `Message ${grouped.id} belongs to an album, which is forwarded whole, and Telegram repeats a forward of one message only. Forward a message outside an album, or omit "repeat".`);
     const source = this.sourceOf(userId, plan);
     const listed = new Set(items.map(item => item.id));
     const whole = new Map<string, number[]>();
@@ -1364,7 +1369,9 @@ export class SendService {
       if (differences.length) return unverified({ differences, ...linked });
       // What Telegram decided at delivery is part of the result: the value a dice rolled.
       const rolled = plan.kind === 'dice' && found[0]?.media?.className === 'MessageMediaDice' && namespace === 'published' ? { dice_value: found[0].media.value } : {};
-      return { state: settled(namespace === 'scheduled' ? 'scheduled_verified' : 'verified'), result: { ...base, differences: [], ...linked, ...rolled } };
+      // What a series publishes each time, as it was verified: the entry that continues it is recognized by this after the content was pruned.
+      const series = plan.repeat !== undefined && namespace === 'scheduled' && found.length === 1 ? { series_sha256: seriesDigest(found[0] as unknown as QueueMessage) } : {};
+      return { state: settled(namespace === 'scheduled' ? 'scheduled_verified' : 'verified'), result: { ...base, differences: [], ...linked, ...rolled, ...series } };
     } catch (err) {
       return unverified({ read_error: isGatewayError(err) ? err.code : 'UNAVAILABLE', ...(isGatewayError(err) && err.retryAfter ? { retry_after: err.retryAfter } : {}) });
     }

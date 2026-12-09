@@ -352,6 +352,11 @@ describe('a comment on a channel post', () => {
     expect(await refusal({ comment_on: POST, schedule: { in: '2h', repeat: '1w', acknowledge_unbounded: true } }))
       .toContain('While that limit is on (TG_MCP_LIMIT_REPLIES), a comment is not repeated. Schedule it without "repeat".');
     expect(sends()).toHaveLength(0);
+    // Without that limit nothing is left uncounted, and the comment repeats.
+    vi.spyOn(gw.services.writeGate.write, 'dailyLimits', 'get').mockReturnValue({ repliesPerDay: 0, newDialogsPerDay: 0, joinsPerDay: 0, reactionsPerDay: 0 });
+    const shown = await prepare('Hello', { comment_on: POST, schedule: { in: '2h', repeat: '1w', acknowledge_unbounded: true } });
+    expect(shown.isError, shown.text).toBe(false);
+    expect(shown.text).toContain('(604800 seconds)');
   });
 
   it('tells a model that cannot post in the channel that comments go to its group', async () => {

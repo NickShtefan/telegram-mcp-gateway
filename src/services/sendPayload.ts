@@ -1042,8 +1042,10 @@ function checkScheduleForm(schedule: NonNullable<PrepareRequest['schedule']>): v
 export function resolveSchedule(schedule: NonNullable<PrepareRequest['schedule']>, nowMs: number): number {
   const now = Math.floor(nowMs / 1000);
   if (schedule.when_online) return WHEN_ONLINE;
-  if (schedule.in !== undefined) return now + delaySeconds(schedule.in);
-  return resolveMoment(schedule.at!, 'schedule.at');
+  const at = schedule.in !== undefined ? now + delaySeconds(schedule.in) : resolveMoment(schedule.at!, 'schedule.at');
+  // The last dates Telegram can name stand for "when online", not for a time.
+  if (at >= WHEN_ONLINE) invalid('Telegram schedules messages at most 367 days ahead.');
+  return at;
 }
 
 /** A date-time or Unix seconds as Unix seconds. `what` names the key in a refusal. */

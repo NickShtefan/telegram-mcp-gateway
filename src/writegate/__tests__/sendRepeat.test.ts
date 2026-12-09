@@ -7,7 +7,7 @@ import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } fr
 import { png } from '../../__tests__/helpers/mediaFiles.js';
 import { GatewayError } from '../../core/errors.js';
 import { writePrivateMode } from '../../policy/scopes.js';
-import { queueEntry, type QueueMessage } from '../../services/queueEntry.js';
+import { queueEntry, seriesDigest, type QueueMessage } from '../../services/queueEntry.js';
 import { WHEN_ONLINE } from '../../services/sendPayload.js';
 
 const CHANNEL = 500;
@@ -245,16 +245,129 @@ describe('a scheduled message that repeats', () => {
     expect((await cancel(intent)).text).toContain('Nothing is left to cancel. Queue entry 31: cancelled.');
   });
 
-  it('names the entries that could continue a series when it cannot tell them apart, and finds none with another text', async () => {
+  it('names the entries that could continue a series when it cannot tell them apart, and follows no entry that was changed', async () => {
     const intent = String((await confirm(await prepare('Daily', { schedule: SERIES }))).structured!.intent_id);
     clock = (DATE + 60) * 1000;
     queue.delete(30);
     queue.set(31, entry(31, 'Daily, edited', { date: DATE + DAY, scheduleRepeatPeriod: DAY }));
-    expect((await cancel(intent)).text).toContain('Queue entry 30 of intent');
+    const changed = await cancel(intent);
+    expect(changed.text).toContain('Queue entry 30 of intent');
+    expect(changed.text).toContain('The request repeats, and no entry continues its series now. Just after one of its times Telegram may still be publishing it: try again in a minute. '
+      + 'An entry of the series that was changed since it was verified, with edit_scheduled or in Telegram, is not followed: tg_get_message with view=scheduled and "chat" lists the queue');
     queue.set(33, entry(33, 'Daily', { date: DATE + DAY, scheduleRepeatPeriod: DAY }));
-    queue.set(34, entry(34, 'Daily', { date: DATE + 2 * DAY, scheduleRepeatPeriod: DAY }));
+    queue.set(34, entry(34, 'Daily', { date: DATE + DAY, scheduleRepeatPeriod: DAY }));
+    // A time after the next one is no entry this series has now.
+    queue.set(35, entry(35, 'Daily', { date: DATE + 2 * DAY, scheduleRepeatPeriod: DAY }));
     const refused = await cancel(intent);
     expect(refused.text).toContain('2 entries of the queue could continue its series: queue IDs 33, 34. They cannot be told apart.');
+    // Named by their IDs they are nobody's: no request sends them back to itself.
+    const byId = await agent.call('tg_send', { op: 'cancel_scheduled', chat: '@fixture_channel', request_json: json({ entries: [33] }) });
+    expect(byId.isError, byId.text).toBe(false);
+  });
+
+  it('follows its series by what was verified after the approved content was pruned', async () => {
+    const intent = String((await confirm(await prepare('Daily', { schedule: SERIES }))).structured!.intent_id);
+    expect(store().get(intent)!.result).toMatchObject({ series_sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    // A week later the private content is gone, and the series waits for its eighth time.
+    clock = (DATE + 7 * DAY + 60) * 1000;
+    gw.services.writeGate.sendPlans.sweep();
+    expect(store().get(intent)!.plan).toBeNull();
+    queue.delete(30);
+    queue.set(31, entry(31, 'Daily', { date: DATE + 8 * DAY, scheduleRepeatPeriod: DAY }));
+    const asked = await cancel(intent);
+    expect(asked.isError, asked.text).toBe(false);
+    expect(asked.text).toContain('the series waits as entry 31 now');
+    expect(asked.text).not.toContain('is no longer kept');
+    expect((await confirm(asked)).structured).toMatchObject({ state: 'cancelled' });
+  });
+
+  it('takes no entry of another request, of another time, of another content or from before its own', async () => {
+    const first = String((await confirm(await prepare(undefined, { dice: '🎲', schedule: SERIES }))).structured!.intent_id);
+    const other = await confirm(await prepare('Daily', { schedule: { at: DATE + 2 * DAY, repeat: '1d', acknowledge_unbounded: true } }));
+    const daily = String((await confirm(await prepare('Daily', { schedule: SERIES }))).structured!.intent_id);
+    expect(other.structured).toMatchObject({ state: 'scheduled_verified', message_id: 31 });
+    // The second time of both series of this day has passed; the owner removed what was left of them in Telegram.
+    clock = (DATE + DAY + 60) * 1000;
+    queue.delete(30);
+    queue.delete(32);
+    // The series that starts a day later waits for its first time, which is the next time of this one.
+    expect((await cancel(daily)).text).toContain('no entry continues its series now');
+    // A dice of another kind, one rolled anew, and one of the right kind from before the series.
+    queue.set(40, entry(40, '', { date: DATE + 2 * DAY, scheduleRepeatPeriod: DAY, media: new Api.MessageMediaDice({ value: 0, emoticon: '🎯' }) }));
+    queue.set(29, entry(29, '', { date: DATE + 2 * DAY, scheduleRepeatPeriod: DAY, media: new Api.MessageMediaDice({ value: 0, emoticon: '🎲' }) }));
+    expect((await cancel(first)).text).toContain('no entry continues its series now');
+    queue.set(41, entry(41, '', { date: DATE + 2 * DAY, scheduleRepeatPeriod: DAY, media: new Api.MessageMediaDice({ value: 4, emoticon: '🎲' }) }));
+    const asked = await cancel(first);
+    expect(asked.isError, asked.text).toBe(false);
+    expect(asked.structured).toMatchObject({ entries: [41] });
+  });
+
+  it('cancels the series under its new queue ID when Telegram published an entry as it was being removed', async () => {
+    const intent = String((await confirm(await prepare('Daily', { schedule: SERIES }))).structured!.intent_id);
+    // The cancellation is confirmed just as the first time comes.
+    clock = (DATE - 200) * 1000;
+    const asked = await cancel(intent);
+    let raced = false;
+    gw.tg.on('messages.DeleteScheduledMessages', (req: { id: number[] }) => {
+      if (raced) { for (const id of req.id) queue.delete(id); return reply(new Api.UpdateDeleteScheduledMessages({ peer: channelPeer(), messages: req.id })); }
+      raced = true;
+      queue.delete(30);
+      queue.set(31, entry(31, 'Daily', { date: DATE + DAY, scheduleRepeatPeriod: DAY }));
+      return reply(new Api.UpdateDeleteScheduledMessages({ peer: channelPeer(), messages: [30], sentMessages: [700] }));
+    });
+    clock = (DATE - 100) * 1000;
+    const lost = await confirm(asked);
+    expect(lost.text).toContain('Queue entry 30: not cancelled. Telegram had published it as message 700');
+    const again = await cancel(intent);
+    expect(again.isError, again.text).toBe(false);
+    expect(again.text).toContain('The series was scheduled as queue entry 30. A time of it has passed: Telegram published the message then, and the series waits as entry 31 now.');
+    expect(again.text).toContain('Settled before. Queue entry 30: not cancelled. Telegram had published it as message 700');
+    expect((await confirm(again)).structured).toMatchObject({ state: 'cancelled' });
+    expect(recordOf(intent)).toMatchObject({ queue: [31] });
+    expect(queue.size).toBe(0);
+  });
+
+  it('sends a cancellation of the entry that continues a series by its queue ID to its request', async () => {
+    const intent = String((await confirm(await prepare('Daily', { schedule: SERIES }))).structured!.intent_id);
+    clock = (DATE + 60) * 1000;
+    queue.delete(30);
+    queue.set(31, entry(31, 'Daily', { date: DATE + DAY, scheduleRepeatPeriod: DAY }));
+    const byId = await agent.call('tg_send', { op: 'cancel_scheduled', chat: '@fixture_channel', request_json: json({ entries: [31] }) });
+    expect(byId.isError, byId.text).toBe(true);
+    expect(byId.text).toContain(`Queue entry 31 was scheduled through this gateway by intent ${intent}: cancel it with request_json {"intent_id":"${intent}"}`);
+  });
+
+  it('keeps the period and the record of a series an interrupted execution had sent', async () => {
+    const shown = await prepare('Daily', { schedule: SERIES });
+    const intent = String(shown.structured!.intent_id);
+    store().transition(intent, ['prepared'], 'executing');
+    store().updateStep(intent, 0, 0, { state: 'acknowledged', messageId: 30, namespace: 'scheduled' });
+    gw.services.writeGate.sendPlans.recover();
+    expect(store().get(intent)).toMatchObject({ state: 'acknowledged_unverified', keepUntil: 2_147_483_647_000 });
+    expect(store().get(intent)!.result).toMatchObject({ schedule_date: DATE, schedule_repeat_period: DAY });
+  });
+
+  it('refuses the dates Telegram keeps for "when online" as a time', async () => {
+    for (const at of [WHEN_ONLINE, '2038-01-19T03:14:06Z', WHEN_ONLINE + 1]) {
+      expect(await refusal('Late', { schedule: { at, repeat: '1d', acknowledge_unbounded: true } }), String(at)).toContain('Telegram schedules messages at most 367 days ahead.');
+    }
+    expect(sent()).toHaveLength(0);
+  });
+
+  it('refuses a forward of a message of an album before it reads the album', async () => {
+    posts.set(12, new Api.Message({ id: 12, peerId: channelPeer(), date: 1, message: 'In an album', entities: [], out: true, post: true, groupedId: bigInt(77) }));
+    expect(await refusal(undefined, { forward: { from: '@fixture_channel', ids: [12] }, schedule: SERIES }))
+      .toContain('Message 12 belongs to an album, which is forwarded whole, and Telegram repeats a forward of one message only.');
+    expect(callsOf('messages.GetHistory')).toHaveLength(0);
+  });
+
+  it('recognizes the entries of one series whatever Telegram changes from one time to the next', () => {
+    const poll = (id: number, pollId: number, date: number) => entry(id, '', { date, scheduleRepeatPeriod: DAY, media: new Api.MessageMediaPoll({
+      poll: new Api.Poll({ id: bigInt(pollId), hash: bigInt.zero, question: new Api.TextWithEntities({ text: 'Lunch?', entities: [] }),
+        answers: ['Yes', 'No'].map((text, index) => new Api.PollAnswer({ text: new Api.TextWithEntities({ text, entities: [] }), option: Buffer.from([index]) })) }),
+      results: new Api.PollResults({}) }) });
+    expect(seriesDigest(poll(30, 1, DATE) as unknown as QueueMessage)).toBe(seriesDigest(poll(31, 2, DATE + DAY) as unknown as QueueMessage));
+    expect(seriesDigest(entry(30, 'Daily') as unknown as QueueMessage)).not.toBe(seriesDigest(entry(31, 'Weekly') as unknown as QueueMessage));
   });
 
   it('marks a waiting entry whose period differs from the approved one', () => {
@@ -271,7 +384,7 @@ describe('a message sent when the recipient is next online', () => {
     const done = await confirm(shown);
     expect(done.structured, done.text).toMatchObject({ state: 'scheduled_verified', namespace: 'scheduled' });
     expect(resultOf(done)).toMatchObject({ schedule_date: WHEN_ONLINE });
-    expect(done.text).toContain('Queue entry 30 matches the approved plan and waits until the recipient is next online; Telegram delivers it then.');
+    expect(done.text).toContain('Queue entry 30 matches the approved plan and waits until the recipient is next online; Telegram delivers it then, and may have done so since: the gateway does not follow it.');
     expect(sent()[0]).toMatchObject({ scheduleDate: WHEN_ONLINE });
     expect(sent()[0].scheduleRepeatPeriod).toBeUndefined();
     // It is cancelled like any entry, and shown with what it waits for.
@@ -299,6 +412,17 @@ describe('a message sent when the recipient is next online', () => {
     expect(await refusal('Hi', { schedule: 'when_online' }, '@agent_acc')).toContain('In Saved Messages Telegram delivers a "when_online" message at once.');
     expect(await refusal('Lunch?', { poll: { answers: ['Yes', 'No'], close_in: '1h' }, schedule: 'when_online' }, '@ann_user'))
       .toContain('a poll sent when the recipient is next online has no timer');
+    expect(sent()).toHaveLength(0);
+  });
+
+  it('is refused at confirmation when the last-seen time became hidden since the preview', async () => {
+    const shown = await prepare('Hi', { schedule: 'when_online' }, '@ann_user');
+    annStatus = { className: 'UserStatusRecently' };
+    const done = await confirm(shown);
+    expect(done.isError, done.text).toBe(true);
+    expect(done.text).toContain('Nothing was sent');
+    expect(done.text).toContain('This person does not let this account see when they were last online');
+    expect(done.text).not.toContain('Nothing was prepared');
     expect(sent()).toHaveLength(0);
   });
 

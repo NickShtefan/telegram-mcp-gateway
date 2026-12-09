@@ -28,7 +28,7 @@ const NOT_CONTENT = new Set(['CONSTRUCTOR_ID', 'SUBCLASS_OF_ID', 'classType', 'o
 
 /** Everything a message holds, as plain data. Absent, false and empty fields are alike: Telegram leaves such fields out. */
 function content(value: unknown): unknown {
-  if (value === null || value === undefined || value === false) return undefined;
+  if (value === null || value === undefined || value === false || value === '') return undefined;
   // Large numbers come as plain big integers or as objects of the SDK: both are told as the same digits.
   if (typeof value === 'bigint') return String(value);
   if (typeof value !== 'object') return value;
@@ -52,6 +52,26 @@ function content(value: unknown): unknown {
     return kept === undefined ? [] : [[key, kept] as const];
   });
   return Object.fromEntries(fields);
+}
+
+/** What differs between the entries of one series: each time it passes, Telegram queues the message again under a new ID for the next time. */
+const OCCURRENCE = new Set(['id', 'date', 'editDate', 'scheduleRepeatPeriod']);
+
+/**
+ * A digest of what an entry of a series holds, the same for every entry of it: what is published each time. A poll is created anew for
+ * each time and a dice is rolled anew, so their ID and value are left out.
+ */
+export function seriesDigest(message: QueueMessage): string {
+  const all = content(message) as Record<string, unknown>;
+  const kept: Record<string, unknown> = Object.fromEntries(Object.entries(all).filter(([key]) => !OCCURRENCE.has(key)));
+  // The kind of an object is read from the message itself: it is not one of the fields its content is made of.
+  const kind = (message.media as { className?: string } | null | undefined)?.className;
+  const media = kept.media as Record<string, unknown> | undefined;
+  if (media && kind === 'MessageMediaDice') kept.media = Object.fromEntries(Object.entries(media).filter(([key]) => key !== 'value'));
+  if (media && kind === 'MessageMediaPoll' && media.poll && typeof media.poll === 'object') {
+    kept.media = { ...media, poll: Object.fromEntries(Object.entries(media.poll as Record<string, unknown>).filter(([key]) => key !== 'id')) };
+  }
+  return sha256Hex(canonicalJson(kept));
 }
 
 /** What is attached and everything there is to say about it. Files of a poll are named besides its question and answers. */

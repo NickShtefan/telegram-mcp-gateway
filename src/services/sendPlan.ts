@@ -284,7 +284,6 @@ function withStaged(request: PrepareRequest, staged: ReadonlyMap<string, string>
   return out;
 }
 
-/** The same moment on the gateway host's clock, when that differs from UTC. */
 /**
  * The "When:" line of a preview of a plan that waits in the queue for the recipient to be online, or that repeats; null for one queued
  * entry at one time. `entries` is what waits in the queue.
@@ -302,6 +301,7 @@ function waitLine(plan: Pick<SendPlan, 'schedule_at' | 'repeat'>, entries: strin
 /** How long the record of a series is kept: nothing says when Telegram stops publishing it. */
 const SERIES_MS = 2_147_483_647_000;
 
+/** The same moment on the gateway host's clock, when that differs from UTC. */
 function hostTime(unix: number): string {
   const offset = -new Date(unix * 1000).getTimezoneOffset();
   if (offset === 0) return '';
@@ -1310,7 +1310,7 @@ export class SendPlans {
     // Telegram repeats one message: an album is sent with no period, and a forward repeats only when it is one message.
     if (plan.repeat !== undefined && plan.kind === 'album') invalid('Telegram repeats one message, not an album. Send the album without "repeat", or each file as a message of its own.');
     if (plan.repeat !== undefined && plan.kind === 'forward' && plan.items.length > 1) {
-      invalid(`Telegram repeats a forward of one message only, and this one forwards ${plan.items.length}${request.forward!.ids.length === 1 ? ', the whole album the message belongs to' : ''}. Forward one message per request, or omit "repeat".`);
+      invalid(`Telegram repeats a forward of one message only, and this one forwards ${plan.items.length}. Forward one message per request, or omit "repeat".`);
     }
     // Every file the plan uploads: the attachments of a message or an album, and the files of a poll.
     const files = planAttachments(plan);
@@ -1745,7 +1745,7 @@ export class SendPlans {
 
   private assertQuota(userId: string): void {
     if (this.deps.store.count(userId) >= INTENT_QUOTA) {
-      throw new GatewayError('LIMIT_REACHED', `This profile holds ${INTENT_QUOTA} publishing records, the gateway limit. Records are removed about 30 to 60 days after they are created.`);
+      throw new GatewayError('LIMIT_REACHED', `This profile holds ${INTENT_QUOTA} publishing records, the gateway limit. Records are removed about 30 to 60 days after they are created; one of a queue entry is kept until its date, and one of a series or of a message for when the recipient is next online until it is cancelled.`);
     }
   }
 
@@ -2013,7 +2013,8 @@ export class SendPlans {
     const accepted = steps.some(step => step.state === 'acknowledged' || step.state === 'verified');
     const open = steps.flatMap((step, index) => (step.state === 'acknowledged' || step.state === 'verified' ? [] : [index + 1]));
     const delivered = { message_id: ids.find(id => id !== null) ?? null, ...(steps.length > 1 ? { message_ids: ids } : {}), namespace: steps.find(step => step.namespace)?.namespace ?? null,
-      ...(typeof (intent.plan as { schedule_at?: unknown } | null)?.schedule_at === 'number' ? { schedule_date: (intent.plan as { schedule_at: number }).schedule_at } : {}) };
+      ...(typeof (intent.plan as { schedule_at?: unknown } | null)?.schedule_at === 'number' ? { schedule_date: (intent.plan as { schedule_at: number }).schedule_at } : {}),
+      ...(typeof (intent.plan as { repeat?: unknown } | null)?.repeat === 'number' ? { schedule_repeat_period: (intent.plan as { repeat: number }).repeat } : {}) };
     // A plan of several parts is one request per part: what the journal proves is said part by part, with what stopped the rest.
     const parts = intent.kind === 'parts' && accepted ? journaledParts(steps) : null;
     const stopped = parts ? journaledStop(steps) : null;
@@ -2166,7 +2167,7 @@ export function describeOutcome(state: IntentState, result: Record<string, unkno
     const many = ids !== null && ids.length !== 1;
     const entry = many ? `Queue entries ${ids!.join(', ')}` : `Queue entry ${ids ? ids[0] : id}`;
     if (date === WHEN_ONLINE) {
-      return `scheduled_verified. ${entry} ${many ? 'match' : 'matches'} the approved plan and ${many ? 'wait' : 'waits'} until the recipient is next online; Telegram delivers ${many ? 'them' : 'it'} then. Queue IDs are not post IDs.`;
+      return `scheduled_verified. ${entry} ${many ? 'match' : 'matches'} the approved plan and ${many ? 'wait' : 'waits'} until the recipient is next online; Telegram delivers ${many ? 'them' : 'it'} then, and may have done so since: the gateway does not follow ${many ? 'them' : 'it'}. Queue IDs are not post IDs.`;
     }
     const period = typeof r.schedule_repeat_period === 'number' ? r.schedule_repeat_period : null;
     if (period !== null) {
