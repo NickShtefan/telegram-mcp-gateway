@@ -28,7 +28,11 @@ interface Target {
   /** The Telegram user the account was signed in as at the preview: message IDs of private chats and basic groups are that user's. */
   telegramUserId?: string | null;
 }
-export interface DeletePlan extends Target { messageId: number; revision: string; where: string }
+export interface DeletePlan extends Target {
+  messageId: number; revision?: string; where: string;
+  /** Several messages of the chat deleted together, each with the revision the preview showed; messageId is then the first. */
+  messages?: Array<{ id: number; revision: string }>;
+}
 export interface PinPlan extends Target { messageId: number; revision: string; unpin: boolean; notify: boolean; where: string }
 export interface VotePlan extends Target {
   messageId: number; poll: string; options: string[]; answers: number[]; where: string;
@@ -110,6 +114,12 @@ export class MessageActions {
     return found.messages.find(m => m.id === id && m.chatKey === chat.peerKey) ?? null;
   }
 
+  /** Messages of the chat as they are now; those that are gone are left out. */
+  async messages(accountId: string, chat: EntityRecord, ids: number[], options?: TgCallOptions): Promise<MessageDto[]> {
+    const found = await this.deps.history.byIds(accountId, chat, ids, options);
+    return found.messages.filter(m => ids.includes(m.id) && m.chatKey === chat.peerKey);
+  }
+
   /** The read mark of a chat or of one topic of a forum. */
   readMark(accountId: string, chat: EntityRecord, topicId: number | null, options?: TgCallOptions): Promise<ReadMark | null> {
     return this.deps.dialogs.readMark(accountId, chat, topicId ?? undefined, options);
@@ -161,11 +171,11 @@ export class MessageActions {
    * Sends one write. An error after which Telegram may have acted is journaled as a write and passed on with its unknown outcome;
    * the gateway never sends it again. `retries` keeps teleproto's own retries, for a write that is the same at any repetition.
    */
-  private async send(userId: string, plan: Target, kind: WriteRecord['kind'], messageId: number | null, request: Api.AnyRequest, retries = false): Promise<unknown> {
+  private async send(userId: string, plan: Target, kind: WriteRecord['kind'], messageId: number | number[] | null, request: Api.AnyRequest, retries = false): Promise<unknown> {
     try {
       return await this.deps.tg.invoke(plan.accountId, request as never, this.bound(plan, { write: true, ...(retries ? {} : { singleAttempt: true }) }));
     } catch (err) {
-      if (isGatewayError(err) && err.outcomeUnknown) this.record(userId, plan, kind, messageId);
+      if (isGatewayError(err) && err.outcomeUnknown) for (const id of Array.isArray(messageId) ? messageId : [messageId]) this.record(userId, plan, kind, id);
       throw err;
     }
   }
@@ -184,8 +194,9 @@ export class MessageActions {
   }
 
   async delete(userId: string, plan: DeletePlan): Promise<{ summary: string; data?: Record<string, unknown> }> {
+    if (plan.messages) return this.deleteMany(userId, plan, plan.messages);
     const chat = this.chat(userId, plan);
-    const message = await this.approvedMessage(chat, plan, 'deleted');
+    const message = await this.approvedMessage(chat, { ...plan, revision: plan.revision ?? '' }, 'deleted');
     if (!message.out) throw new GatewayError('WRITE_FORBIDDEN', `Message #${plan.messageId} was not sent by this account. Nothing was deleted.`);
     const request = chat.kind === 'channel'
       ? new Api.channels.DeleteMessages({ channel: toInputChannel(chat), id: [plan.messageId] })
@@ -198,6 +209,31 @@ export class MessageActions {
       : left === undefined ? `${subject(plan.where)} is deleted. It was not read back.`
         : `Telegram accepted the deletion of ${plan.where}, but still returns the message: read the chat.`;
     return { summary, data: { message_id: plan.messageId, verified: left === null } };
+  }
+
+  /** Messages of one chat deleted in one request, after each is found as the preview showed it: one changed or gone stops them all. */
+  private async deleteMany(userId: string, plan: DeletePlan, approved: Array<{ id: number; revision: string }>): Promise<{ summary: string; data?: Record<string, unknown> }> {
+    const chat = this.chat(userId, plan);
+    const ids = approved.map(m => m.id);
+    const found = await this.messages(plan.accountId, chat, ids, this.bound(plan));
+    for (const { id, revision } of approved) {
+      const message = found.find(m => m.id === id);
+      if (!message) throw new GatewayError('MESSAGE_NOT_FOUND', `Message #${id} is gone: it was deleted. Nothing was deleted. Prepare the others again.`);
+      if (messageRevision(message) !== revision) {
+        throw new GatewayError('EDIT_CONFLICT', `Message #${id} changed since the preview. Nothing was deleted. Read it again and prepare a new request.`);
+      }
+      if (!message.out) throw new GatewayError('WRITE_FORBIDDEN', `Message #${id} was not sent by this account. Nothing was deleted.`);
+    }
+    const request = chat.kind === 'channel'
+      ? new Api.channels.DeleteMessages({ channel: toInputChannel(chat), id: ids })
+      : new Api.messages.DeleteMessages({ id: ids, revoke: true });
+    await this.send(userId, plan, 'delete', ids, request);
+    for (const id of ids) this.record(userId, plan, 'delete', id);
+    const left = await this.messages(plan.accountId, chat, ids, this.bound(plan)).then(list => list.map(m => m.id)).catch(() => undefined);
+    const summary = left === undefined ? `The ${plan.where} are deleted. They were not read back.`
+      : left.length === 0 ? `The ${plan.where} are deleted. Read back: they are gone.`
+        : `Telegram accepted the deletion of the ${plan.where}, but still returns #${left.join(', #')}: read the chat.`;
+    return { summary, data: { message_ids: ids, verified: left !== undefined && left.length === 0 } };
   }
 
   async pin(userId: string, plan: PinPlan): Promise<{ summary: string; data?: Record<string, unknown> }> {
@@ -349,6 +385,12 @@ export class MessageActions {
       const mark = await this.readMark(plan.accountId, chat, plan.topicId ?? null, options);
       if (!mark) return 'Telegram did not return the read mark.';
       return `Telegram shows it read up to #${mark.readInboxMaxId}: it was ${mark.readInboxMaxId >= (plan.maxId ?? 0) ? 'done' : 'not done'}.`;
+    }
+    if (kind === 'delete' && Array.isArray(payload.messages)) {
+      const ids = (payload.messages as Array<{ id: number }>).map(m => m.id);
+      const left = (await this.messages(plan.accountId, chat, ids, options)).map(m => m.id);
+      return left.length === 0 ? 'Telegram no longer returns the messages: they were deleted.'
+        : `Telegram still returns #${left.join(', #')}: ${left.length === ids.length ? 'they were not deleted' : 'those were not deleted'}.`;
     }
     const message = await this.message(plan.accountId, chat, plan.messageId ?? 0, options);
     if (kind === 'delete') return message === null ? 'Telegram no longer returns the message: it was deleted.' : 'Telegram still returns the message: it was not deleted.';

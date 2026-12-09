@@ -133,7 +133,7 @@ const RULES: Rule[] = [
     match: /CHANNEL_PRIVATE|CHAT_ADMIN_REQUIRED|CHANNEL_PUBLIC_GROUP_NA/,
     code: 'CHAT_PRIVATE',
     message:
-      'This chat is private or the account is not a member. The owner has to join it first (joining goes through tg_join with confirmation).',
+      'This chat is private or the account is not a member. The owner has to join it first (joining goes through tg_manage op=join with confirmation).',
   },
   {
     match: /USERNAME_NOT_OCCUPIED|USERNAME_INVALID|CHANNEL_INVALID|PEER_ID_INVALID|CHAT_ID_INVALID|USER_ID_INVALID|INPUT_USER_DEACTIVATED/,

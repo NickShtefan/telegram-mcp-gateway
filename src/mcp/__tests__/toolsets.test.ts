@@ -889,8 +889,12 @@ describe('all toolset contracts', () => {
   it('gives each tool a flat schema, short description, and correct read hint', async () => {
     const everything = await gw.client('user_a', ['core', 'discover', 'analytics', 'index', 'write']);
     const tools = await everything.tools();
-    // tg_reply is answered for clients that call it by name, but no longer listed: tg_send comments under a post by its link.
+    // tg_reply is answered for clients that call it by name, but no longer listed: tg_send comments under a post by its link. So are
+    // tg_react, tg_join and tg_press_button, ops of tg_manage now.
     expect((await everything.call('tg_reply', { link: 'not a link', text: 'x' })).text).toContain('Invalid chat or message reference "not a link"');
+    for (const [name, args] of [['tg_react', { emoji: '👍' }], ['tg_join', {}], ['tg_press_button', { row: 1, button: 1 }]] as const) {
+      expect((await everything.call(name, { link: 'not a link', ...args })).text, name).toContain('Invalid chat or message reference "not a link"');
+    }
     await everything.close();
     expect(tools.map(t => t.name).sort()).toEqual([
       'tg_channel_stats',
@@ -903,13 +907,10 @@ describe('all toolset contracts', () => {
       'tg_get_media',
       'tg_get_message',
       'tg_index',
-      'tg_join',
       'tg_list_dialogs',
       'tg_list_topics',
       'tg_local_search',
       'tg_manage',
-      'tg_press_button',
-      'tg_react',
       'tg_read_history',
       'tg_resolve',
       'tg_search_chat',
@@ -933,6 +934,6 @@ describe('all toolset contracts', () => {
     }
     // The gateway only provides tools; it never launches agents, watches chats, or manages assignments.
     expect(tools.map(t => t.name).filter(n => /watch|inbox|rule|task|runner/.test(n))).toEqual([]);
-    expect(tools).toHaveLength(24);
+    expect(tools).toHaveLength(21);
   });
 });

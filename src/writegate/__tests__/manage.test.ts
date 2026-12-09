@@ -119,6 +119,128 @@ describe('tg_manage: delete', () => {
     expect(gw.tg.callsOf('channels.DeleteMessages')).toHaveLength(1);
   });
 
+  it('deletes several messages of a chat under one approval, each as it was shown', async () => {
+    put(channelKey(CHANNEL), rawMessage(CHANNEL, 12, { out: true, post: true, message: 'Test one' }));
+    put(channelKey(CHANNEL), rawMessage(CHANNEL, 13, { out: true, post: true, message: 'Test two' }));
+    const reply = await user_a.call('tg_manage', { op: 'delete', chat: '@fixture_channel', ids: [13, 10, 12] });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('Delete 3 messages in @fixture_channel, all sent by this account: #10, #12, #13, from the channel. It cannot be undone.');
+    expect(reply.text).toMatch(/The messages as they are now:\n#10 [^\n]*\n> Our post\n#12 [^\n]*\n> Test one\n#13 [^\n]*\n> Test two$/);
+    // One of them again, alone or among others, is already prepared.
+    expect((await user_a.call('tg_manage', { op: 'delete', chat: '@fixture_channel', id: 12 })).text).toContain('Deleting this message is already prepared');
+    expect((await user_a.call('tg_manage', { op: 'delete', chat: '@fixture_channel', ids: [13] })).text).toContain('already prepared');
+    expect(gw.tg.callsOf('channels.DeleteMessages')).toHaveLength(0);
+    const done = await confirm(approvalIdOf(reply.text));
+    expect(done.text).toBe('Done: The 3 messages in @fixture_channel are deleted. Read back: they are gone.');
+    expect(gw.tg.last('channels.DeleteMessages').request.id).toEqual([10, 12, 13]);
+    expect(gw.tg.callsOf('channels.DeleteMessages')).toHaveLength(1);
+    expect(store().writesSince('agent', 'delete', 0)).toBe(3);
+  });
+
+  it('refuses several messages that are not all this account\'s, gone, named twice or named with a link', async () => {
+    put(channelKey(CHANNEL), rawMessage(CHANNEL, 12, { out: true, post: true, message: 'Test one' }));
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ chat: '@fixture_channel', ids: [10, 11] }, 'Message #11 was not sent by this account: tg_manage deletes only messages this account sent. Nothing was prepared.'],
+      [{ chat: '@fixture_channel', ids: [10, 98, 99] }, 'Messages #98, #99 were not found in @fixture_channel: deleted, or the ID is wrong.'],
+      [{ chat: '@fixture_channel', ids: [10, 10] }, 'Name each message once in "ids".'],
+      [{ chat: 'https://t.me/fixture_channel/10', ids: [10, 12] }, 'not a link to one of them'],
+      [{ chat: 'https://t.me/fixture_channel/10', ids: [12] }, '"chat" links to message 10, and "id" is 12: pass one.'],
+      [{ link: 'https://t.me/fixture_channel/10', ids: [12] }, '"ids" takes "chat"'],
+      [{ op: 'pin', chat: '@fixture_channel', ids: [12] }, '"ids" belongs to op=delete, not op=pin.'],
+    ];
+    for (const [args, text] of cases) {
+      const reply = await user_a.call('tg_manage', { op: 'delete', ...args });
+      expect(reply.isError, JSON.stringify(args)).toBe(true);
+      expect(reply.text, JSON.stringify(args)).toContain(text);
+    }
+    // One that changed after the preview stops all of them.
+    const reply = await user_a.call('tg_manage', { op: 'delete', chat: '@fixture_channel', ids: [10, 12] });
+    put(channelKey(CHANNEL), rawMessage(CHANNEL, 12, { out: true, post: true, message: 'Test one, edited', editDate: 1_790_001_000 }));
+    const changed = await confirm(approvalIdOf(reply.text));
+    expect(changed.text).toContain('Message #12 changed since the preview. Nothing was deleted.');
+    expect(gw.tg.callsOf('channels.DeleteMessages')).toHaveLength(0);
+  });
+
+  it('confirms several requests the owner agreed to together, in turn, and stops at the first that fails', async () => {
+    put(channelKey(CHANNEL), rawMessage(CHANNEL, 12, { out: true, post: true, message: 'Test one' }));
+    put(channelKey(CHANNEL), rawMessage(CHANNEL, 13, { out: true, post: true, message: 'Test two' }));
+    const [a, b] = [10, 12].map(async id => approvalIdOf((await user_a.call('tg_manage', { op: 'delete', chat: '@fixture_channel', id })).text));
+    const both = await user_a.call('tg_confirm', { approval_ids: [await a, await b] });
+    expect(both.isError, both.text).toBe(false);
+    expect(both.text).toBe(`${await a}: Done: Message https://t.me/fixture_channel/10 is deleted. Read back: the message is gone.\n\n`
+      + `${await b}: Done: Message https://t.me/fixture_channel/12 is deleted. Read back: the message is gone.`);
+    expect(gw.tg.callsOf('channels.DeleteMessages')).toHaveLength(2);
+
+    // A request that fails stops the ones after it, which stay as they were.
+    put(channelKey(CHANNEL), rawMessage(CHANNEL, 14, { out: true, post: true, message: 'Test three' }));
+    const c = approvalIdOf((await user_a.call('tg_manage', { op: 'delete', chat: '@fixture_channel', id: 13 })).text);
+    const d = approvalIdOf((await user_a.call('tg_manage', { op: 'delete', chat: '@fixture_channel', id: 14 })).text);
+    put(channelKey(CHANNEL), rawMessage(CHANNEL, 13, { out: true, post: true, message: 'Test two, edited', editDate: 1_790_001_000 }));
+    const stopped = await user_a.call('tg_confirm', { approval_ids: [c, d] });
+    expect(stopped.isError).toBe(true);
+    expect(stopped.text).toContain(`${c}: Error: EDIT_CONFLICT\nThe action was confirmed but failed: Message #13 changed since the preview.`);
+    expect(stopped.text).toContain(`Not confirmed after ${c}: ${d}. Each still waits: confirm them without ${c} once it is dealt with.`);
+    expect(gw.tg.callsOf('channels.DeleteMessages')).toHaveLength(2);
+    expect((await status(d)).text).toMatch(new RegExp(`^Request ${d} is waiting for`));
+    // The same list again: the request that failed is not done, and stops the rest again.
+    const again = await user_a.call('tg_confirm', { approval_ids: [c, d] });
+    expect(again.isError).toBe(true);
+    expect(again.text).toContain(`${c}: Request ${c} is already failed`);
+    expect(again.text).toContain(`Not confirmed after ${c}: ${d}.`);
+    expect(gw.tg.callsOf('channels.DeleteMessages')).toHaveLength(2);
+
+    // Rejecting and reading the status act on every request; none of them acts in Telegram.
+    const e = approvalIdOf((await user_a.call('tg_manage', { op: 'pin', chat: '@fixture_channel', id: 14 })).text);
+    const looked = await user_a.call('tg_confirm', { approval_ids: [c, d, e], action: 'status' });
+    expect(looked.isError, looked.text).toBe(false);
+    expect(looked.text.split('\n\n').map(line => line.split(':')[0])).toEqual([c, d, e]);
+    const rejected = await user_a.call('tg_confirm', { approval_ids: [d, e], action: 'reject' });
+    expect(rejected.text).toBe(`${d}: Request ${d} is rejected. Nothing was done in Telegram.\n\n${e}: Request ${e} is rejected. Nothing was done in Telegram.`);
+    // Every request is found, and of the account named, before any is acted upon.
+    const f = approvalIdOf((await user_a.call('tg_manage', { op: 'pin', chat: '@fixture_channel', id: 14 })).text);
+    for (const [args, text] of [[{ approval_ids: [f, 'ap_0000000000'], action: 'reject' }, 'Approval "ap_0000000000" not found.'],
+      [{ approval_ids: [f], account: 'user_b' }, `Request ${f} was prepared for account agent, not user_b. Nothing was done.`]] as const) {
+      const reply = await user_a.call('tg_confirm', args);
+      expect(reply.isError).toBe(true);
+      expect(reply.text).toContain(text);
+    }
+    expect((await status(f)).text).toMatch(new RegExp(`^Request ${f} is waiting for`));
+
+    const refusals: Array<[Record<string, unknown>, string]> = [
+      [{}, 'Pass "approval_id", or "approval_ids"'],
+      [{ approval_id: d, approval_ids: [d] }, 'Pass "approval_id", or "approval_ids"'],
+      [{ approval_ids: [d, d] }, 'Name each request once in "approval_ids".'],
+      [{ approval_ids: [d], text: 'Other words' }, '"text" rewords one request'],
+      [{ approval_id: d, account: 'user_b' }, `Request ${d} was prepared for account agent, not user_b. Nothing was done.`],
+    ];
+    for (const [args, text] of refusals) {
+      const reply = await user_a.call('tg_confirm', args);
+      expect(reply.isError, JSON.stringify(args)).toBe(true);
+      expect(reply.text).toContain(text);
+    }
+    expect(gw.tg.callsOf('channels.DeleteMessages')).toHaveLength(2);
+  });
+
+  it('stops a batch at an action whose outcome is unknown, and journals each message of a deletion so cut off', async () => {
+    put(channelKey(CHANNEL), rawMessage(CHANNEL, 12, { out: true, post: true, message: 'Test one' }));
+    put(channelKey(CHANNEL), rawMessage(CHANNEL, 13, { out: true, post: true, message: 'Test two' }));
+    const a = approvalIdOf((await user_a.call('tg_manage', { op: 'delete', chat: '@fixture_channel', ids: [10, 12] })).text);
+    const b = approvalIdOf((await user_a.call('tg_manage', { op: 'pin', chat: '@fixture_channel', id: 13 })).text);
+    gw.tg.on('channels.DeleteMessages', () => { throw new GatewayError('UNAVAILABLE', 'Telegram did not return a definitive result for the write.', { outcomeUnknown: true }); });
+    const reply = await user_a.call('tg_confirm', { approval_ids: [a, b] });
+    expect(reply.isError).toBe(true);
+    expect(reply.text).toContain(`${a}: Error: UNAVAILABLE\nThe action was confirmed but failed: Telegram did not return a definitive result for the write.\noutcome: unknown`);
+    expect(reply.text).toContain(`Not confirmed after ${a}: ${b}. Each still waits: confirm them without ${a} once it is dealt with, after tg_confirm action=status has read what it did.`);
+    expect(gw.tg.callsOf('messages.UpdatePinnedMessage')).toHaveLength(0);
+    expect(store().writesSince('agent', 'delete', 0)).toBe(2);
+  });
+
+  it('deletes one message named in "ids" as one named by "id"', async () => {
+    const reply = await user_a.call('tg_manage', { op: 'delete', chat: '@fixture_channel', ids: [10] });
+    expect(reply.text).toContain('Delete https://t.me/fixture_channel/10, sent by this account');
+    expect((await confirm(approvalIdOf(reply.text))).text).toBe('Done: Message https://t.me/fixture_channel/10 is deleted. Read back: the message is gone.');
+  });
+
   it('deletes only messages this account sent, as they were shown', async () => {
     const other = await user_a.call('tg_manage', { op: 'delete', link: 'https://t.me/fixture_channel/11' });
     expect(other.isError).toBe(true);
@@ -628,6 +750,20 @@ describe('tg_manage: unknown outcomes, restarts and identity', () => {
     expect(seen).toContain('The gateway restarted while this action was being executed.');
     expect(seen).toContain('The outcome is unknown: Telegram may have done it. Telegram no longer returns the message: it was deleted.');
     expect(store().writesSince('agent', 'delete', 0)).toBe(1);
+    expect(gw.tg.callsOf('channels.DeleteMessages')).toHaveLength(0);
+  });
+
+  it('journals each message of a deletion of several cut off by a restart', async () => {
+    put(channelKey(CHANNEL), rawMessage(CHANNEL, 12, { out: true, post: true, message: 'Test one' }));
+    const reply = await user_a.call('tg_manage', { op: 'delete', chat: '@fixture_channel', ids: [10, 12] });
+    const id = approvalIdOf(reply.text);
+    store().transitionApproval(id, ['pending'], 'executing');
+    chatOf(channelKey(CHANNEL)).delete(10);
+    expect(gw.services.writeGate.approvals.recover()).toBe(1);
+    expect(store().writesSince('agent', 'delete', 0)).toBe(2);
+    const seen = (await status(id)).text;
+    expect(seen).toContain('The gateway restarted while this action was being executed.');
+    expect(seen).toContain('The outcome is unknown: Telegram may have done it.');
     expect(gw.tg.callsOf('channels.DeleteMessages')).toHaveLength(0);
   });
 

@@ -42,7 +42,7 @@ Ordered from highest impact to lower impact.
 
 **User separation.** Gateway tokens separate logical access. Shell-enabled clients sharing an OS identity may read each other's files or tokens. Separate identities/permissions are needed to protect against malicious same-user access.
 
-**Closed-chat gatekeepers.** Marketplace bots often allow about a minute for verification. Joining does not solve it. `tg_press_button` can press a simple owner-confirmed callback, but preview/consent/confirmation may exceed the window; manual verification is more reliable. No image/task CAPTCHA solving.
+**Closed-chat gatekeepers.** Marketplace bots often allow about a minute for verification. Joining does not solve it. `tg_manage` `op=press` can press a simple owner-confirmed callback, but preview/consent/confirmation may exceed the window; manual verification is more reliable. No image/task CAPTCHA solving.
 
 **Bot buttons.** A button can vote, buy, delete, or accept terms; bot-defined labels may not describe the real action. The two-step preview shows author, label, and position; confirmation reloads the message and rejects changed buttons. Links, payment, login, and 2FA-password buttons are unsupported. The gateway cannot infer the action behind a callback; the owner decides.
 
