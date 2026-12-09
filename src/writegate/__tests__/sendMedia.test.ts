@@ -821,7 +821,8 @@ describe('what Telegram does to a file', () => {
     (post as { invertMedia?: boolean }).invertMedia = (message as { invertMedia?: boolean }).invertMedia;
     change(post);
     posts.set(id, post);
-    if (tell) gw.services.writeGate.queuePublished.observe('agent', '1001', `-100${String(CHANNEL).padStart(10, '0')}`, [entry], [id]);
+    // The word comes on the connection of the account, as the client pool hands it to the gateway.
+    if (tell) gw.queueUpdate('agent', '1001', new Api.UpdateDeleteScheduledMessages({ peer: channelPeer(), messages: [entry], sentMessages: [id] }));
   };
 
   it('follows a video Telegram is still processing to the post Telegram names, and reads that post once', async () => {
@@ -881,15 +882,19 @@ describe('what Telegram does to a file', () => {
     const done = await confirm(reply);
     // Telegram did not say why the entry is in the queue: the gateway does not say it either.
     expect(done.text).toContain('Telegram answered with an entry of the schedule queue, although no schedule was asked for, and did not say why. The ID is a queue entry, not a post.');
-    expect(sendStore().steps(intentOf(reply))[0]!.evidence).toEqual({ processing: true });
+    expect(sendStore().steps(intentOf(reply))[0]!.evidence).toEqual({ processing: true, processing_at: clock });
     const observe = gw.services.writeGate.queuePublished.observe.bind(gw.services.writeGate.queuePublished);
     const chat = '-1000000000500';
-    // Another account, another Telegram user, another chat, an update that names no post or another number of them: nothing moves.
+    // Another account, another Telegram user, another chat, an update that names another number of posts, or a post that is no ID or
+    // that it names twice: nothing moves.
     observe('user_a', '1001', chat, [100], [400]);
     observe('agent', '2002', chat, [100], [400]);
     observe('agent', '1001', '-1000000000501', [100], [400]);
-    observe('agent', '1001', chat, [100], undefined);
     observe('agent', '1001', chat, [100, 101], [400]);
+    observe('agent', '1001', chat, [100], [0]);
+    observe('agent', '1001', chat, [100, 101], [400, 400]);
+    observe('agent', '1001', chat, [100, 100], [400, 401]);
+    observe('user_a', '1001', chat, [100], undefined);
     expect(sendStore().steps(intentOf(reply))[0]).toMatchObject({ messageId: 100, namespace: 'scheduled' });
     // An entry the owner scheduled is not a video in processing: Telegram's word about it moves nothing either.
     gw.tg.on('messages.SendMedia', async req => deliver(req, channelPeer()));
@@ -916,6 +921,57 @@ describe('what Telegram does to a file', () => {
     expect(callsOf('messages.GetScheduledMessages')).toHaveLength(0);
   });
 
+  it('takes Telegram\'s word that it removed an entry without publishing it, also without read-back, and names no post', async () => {
+    processing();
+    const reply = await prepare({ media: await stage(mp4({ video: [1280, 720], seconds: 30 }), 'clip.mp4'), verify: 'receipt_only' }, 'Clip');
+    await confirm(reply);
+    queue.delete(100);
+    gw.queueUpdate('agent', '1001', new Api.UpdateDeleteScheduledMessages({ peer: channelPeer(), messages: [100] }));
+    expect(sendStore().steps(intentOf(reply))[0]).toMatchObject({ messageId: 100, namespace: 'scheduled', evidence: { processing: true, queue_removed: true } });
+    const gone = await status(reply);
+    expect(gone.structured).toMatchObject({ state: 'acknowledged_unverified', namespace: 'scheduled', processing_done: true, queue_ids: [100], video_processing_pending: true });
+    expect(gone.structured!.processing_pending).toBeUndefined();
+    expect(gone.text).toContain('The queue entry is gone, and Telegram did not tell the gateway what it became: it may have published the video while the gateway was not running, or the entry was deleted.');
+    // Nothing is read for it, and nothing is sent again.
+    expect(callsOf('messages.GetScheduledMessages')).toHaveLength(0);
+    expect(callsOf('channels.GetMessages')).toHaveLength(0);
+    expect(callsOf('messages.SendMedia')).toHaveLength(1);
+  });
+
+  it('takes no word of an entry noted more than a day ago, nor of an ID another message of the chat holds', async () => {
+    processing();
+    const late = await prepare({ media: await stage(mp4({ video: [1280, 720], seconds: 30 }), 'a.mp4'), verify: 'receipt_only' }, 'Late');
+    await confirm(late);
+    clock += 24 * 3600_000 + 1;
+    publish(100, 400);
+    expect(sendStore().steps(intentOf(late))[0]).toMatchObject({ messageId: 100, namespace: 'scheduled' });
+    // A message of another request of the chat that Telegram gave the same queue ID: Telegram's word names neither.
+    const first = await prepare({ media: await stage(mp4({ video: [1280, 720], seconds: 31 }), 'b.mp4') }, 'First');
+    await confirm(first);
+    const entry = Number(sendStore().steps(intentOf(first))[0]!.messageId);
+    gw.tg.on('messages.SendMedia', async req => deliver(req, channelPeer()));
+    nextId = entry;
+    const timed = await prepare({ media: await stage(mp4({ video: [1280, 720], seconds: 32 }), 'c.mp4'), schedule: { in: '1h' } }, 'Later');
+    expect((await confirm(timed)).structured).toMatchObject({ state: 'scheduled_verified', message_id: entry });
+    publish(entry, 401);
+    expect(sendStore().steps(intentOf(first))[0]).toMatchObject({ messageId: entry, namespace: 'scheduled' });
+    expect(sendStore().steps(intentOf(timed))[0]).toMatchObject({ messageId: entry, namespace: 'scheduled' });
+  });
+
+  it('reads the post Telegram named while its queue was read, and does not call the entry gone', async () => {
+    processing();
+    const reply = await prepare({ media: await stage(mp4({ video: [1280, 720], seconds: 30 }), 'clip.mp4') }, 'Clip');
+    // Telegram publishes the video while the gateway reads the queue after the send: the entry is not there any more.
+    gw.tg.on('messages.GetScheduledMessages', () => {
+      publish(100, 300);
+      return { messages: [], chats: [channel()], users: [] };
+    });
+    const done = await confirm(reply);
+    expect(done.structured, done.text).toMatchObject({ state: 'verified', message_id: 300, namespace: 'published', queue_ids: [100], differences: [] });
+    expect(done.text).not.toContain('is gone');
+    expect(callsOf('messages.SendMedia')).toHaveLength(1);
+  });
+
   it('says what a request without read-back knows once Telegram has named the post', async () => {
     processing();
     const reply = await prepare({ media: await stage(mp4({ video: [1280, 720], seconds: 30 }), 'clip.mp4'), verify: 'receipt_only' }, 'Clip');
@@ -926,7 +982,7 @@ describe('what Telegram does to a file', () => {
     publish(100, 206);
     const later = await status(reply);
     expect(later.structured).toMatchObject({ state: 'acknowledged_unverified', message_id: 206, namespace: 'published', queue_ids: [100] });
-    expect(later.text).toContain('acknowledged_unverified. Telegram accepted message 206; read-back was not requested (receipt only). Do not send it again. Telegram published it from queue entry 100 once it had processed the video, and said so.');
+    expect(later.text).toContain('acknowledged_unverified. Telegram accepted message 206; read-back was not requested (receipt only). Do not send it again. Telegram published it from queue entry 100 and said so.');
     expect(later.structured!.processing_pending).toBeUndefined();
     expect(callsOf('channels.GetMessages')).toHaveLength(0);
     expect(callsOf('messages.GetScheduledMessages')).toHaveLength(0);

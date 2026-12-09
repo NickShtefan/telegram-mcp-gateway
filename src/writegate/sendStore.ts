@@ -10,6 +10,11 @@ const str = (v: unknown): string => (v === null || v === undefined ? '' : String
 const strOrNull = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
 const num = (v: unknown): number => (typeof v === 'bigint' ? Number(v) : Number(v ?? 0));
 const numOrNull = (v: unknown): number | null => (v === null || v === undefined ? null : num(v));
+/**
+ * How long after a message came back as a queue entry the gateway takes Telegram's word of the post it became. Telegram processes a video
+ * in minutes; a word that comes much later more likely speaks of another entry that has the same ID by now.
+ */
+export const PROCESSING_MS = 24 * 3600_000;
 function json<T>(v: unknown, fallback: T): T {
   if (typeof v !== 'string' || v === '') return fallback;
   try { return JSON.parse(v) as T; } catch { return fallback; }
@@ -186,19 +191,31 @@ export class SendStore {
   }
 
   /**
-   * Telegram published entries of the schedule queue of a chat as these messages (`[entry, message]`), and said so in an update. A message
-   * of a request that Telegram answered with a queue entry while it processed a video is now that message: its step moves to it, and keeps
-   * the entry it came from. No other step is touched, and an entry that names more than one step is left as it is. Returns the pairs that moved a step.
+   * The one step a queue entry of a chat names, when Telegram speaks of it: a message of a request of this account and Telegram user that
+   * Telegram answered with a queue entry although no schedule was asked for, noted at most `PROCESSING_MS` ago. An entry that names
+   * any other step of the chat as well, of any request or account, names none: queue IDs of a chat may come round again.
+   */
+  private processingStep(accountId: string, telegramUserId: string, chatKey: string, entry: number): Row | null {
+    const rows = this.db.prepare(`SELECT s.intent_id AS intent_id, s.step AS step, s.member AS member, s.evidence AS evidence, i.account_id AS account_id, i.tg_user_id AS tg_user_id
+      FROM send_steps s JOIN send_intents i ON i.id = s.intent_id WHERE i.chat_key = ? AND s.namespace = 'scheduled' AND s.message_id = ?`).all(chatKey, entry) as Row[];
+    if (rows.length !== 1) return null;
+    const row = rows[0]!;
+    const evidence = json<Record<string, unknown>>(row.evidence, {});
+    const since = typeof evidence.processing_at === 'number' ? evidence.processing_at : null;
+    return str(row.account_id) === accountId && str(row.tg_user_id) === telegramUserId && evidence.processing === true && since !== null && this.now() - since <= PROCESSING_MS ? row : null;
+  }
+
+  /**
+   * Telegram published entries of the schedule queue of a chat as these messages (`[entry, message]`), and said so in an update. The step
+   * such an entry names (see `processingStep`) is now that message: it moves to it, and keeps the entry it came from. No other step is
+   * touched. Returns the pairs that moved a step.
    */
   publishProcessed(accountId: string, telegramUserId: string, chatKey: string, pairs: Array<[number, number]>): Array<[number, number]> {
     const moved: Array<[number, number]> = [];
     this.db.transaction(() => {
       for (const [entry, message] of pairs) {
-        const rows = this.db.prepare(`SELECT s.intent_id AS intent_id, s.step AS step, s.member AS member, s.evidence AS evidence FROM send_steps s JOIN send_intents i ON i.id = s.intent_id
-          WHERE i.account_id = ? AND i.tg_user_id = ? AND i.chat_key = ? AND s.namespace = 'scheduled' AND s.message_id = ? AND json_extract(s.evidence, '$.processing') = 1`)
-          .all(accountId, telegramUserId, chatKey, entry) as Row[];
-        if (rows.length !== 1) continue;
-        const row = rows[0]!;
+        const row = this.processingStep(accountId, telegramUserId, chatKey, entry);
+        if (!row) continue;
         const evidence = { ...json<Record<string, unknown>>(row.evidence, {}), queue_id: entry };
         this.db.prepare(`UPDATE send_steps SET message_id = ?, namespace = 'published', evidence = ?, updated_at = ? WHERE intent_id = ? AND step = ? AND member = ?`)
           .run(message, JSON.stringify(evidence), this.now(), str(row.intent_id), num(row.step), num(row.member));
@@ -206,6 +223,25 @@ export class SendStore {
       }
     });
     return moved;
+  }
+
+  /**
+   * Telegram removed entries of the schedule queue of a chat and named no message for them. The step such an entry names (see
+   * `processingStep`) stays the entry, noted as removed: no post is named for it. Returns the entries that noted a step.
+   */
+  removeProcessed(accountId: string, telegramUserId: string, chatKey: string, entries: number[]): number[] {
+    const noted: number[] = [];
+    this.db.transaction(() => {
+      for (const entry of entries) {
+        const row = this.processingStep(accountId, telegramUserId, chatKey, entry);
+        if (!row) continue;
+        const evidence = { ...json<Record<string, unknown>>(row.evidence, {}), queue_removed: true };
+        this.db.prepare('UPDATE send_steps SET evidence = ?, updated_at = ? WHERE intent_id = ? AND step = ? AND member = ?')
+          .run(JSON.stringify(evidence), this.now(), str(row.intent_id), num(row.step), num(row.member));
+        noted.push(entry);
+      }
+    });
+    return noted;
   }
 
   /** Whether a request of this account to this chat is being sent right now: its acknowledgement may not be journaled yet. */

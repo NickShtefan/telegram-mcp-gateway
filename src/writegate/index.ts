@@ -206,7 +206,7 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     return `account ${accountId}${account?.username ? ` (@${account.username})` : ''}`;
   };
   const sendStore = new SendStore(storage, now);
-  // Telegram's word about entries of a schedule queue it published: a video it processed for a request of the gateway becomes its post.
+  // Telegram's word about entries of a schedule queue that left it: a message it held for a request of the gateway, a video it processed, becomes its post.
   const queuePublished = new QueuePublished({ store: sendStore, now, log: log.child('send') });
   runtime.pool.observeQueue?.((accountId, telegramUserId, update) => {
     const chatKey = peerKeyOfPeer(update.peer);
@@ -216,7 +216,7 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     chat: (userId, accountId, chatKey, action) => chatOf({ userId }, accountId, chatKey, action),
     mentionUser: (accountId, id) => storage.entities.get(accountId, id),
     minLeadSeconds: runtime.config.scheduleMinLeadSeconds ?? DEFAULT_SCHEDULE_LEAD_SECONDS, log: log.child('send'),
-    queueJournaled: (accountId, telegramUserId, chatKey) => queuePublished.replay(accountId, telegramUserId, chatKey) });
+    queueJournaled: (accountId, telegramUserId, chatKey, since) => queuePublished.replay(accountId, telegramUserId, chatKey, since) });
   // Assigned below: both need what the other one knows, and neither is used before both exist.
   let sendCancel!: SendCancel;
   const sendPlans = new SendPlans({ healCancellation: (userId, intentId) => sendCancel.heal(userId, intentId), partsMax: runtime.config.sendPartsMax ?? DEFAULT_PARTS_MAX, send, store: sendStore, approvals, tg: runtime.tg, history: deps.history, now, log: log.child('send'),

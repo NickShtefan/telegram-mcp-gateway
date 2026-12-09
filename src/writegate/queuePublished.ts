@@ -1,7 +1,8 @@
 /**
- * What Telegram says, unasked, about entries of a schedule queue that it published: `updateDeleteScheduledMessages` with `sent_messages`
- * names the message each entry became. The gateway keeps only what concerns its own requests whose video Telegram was still processing,
- * and asks Telegram nothing for it: an update it did not receive, while it was not running, is not looked for.
+ * What Telegram says, unasked, about entries of a schedule queue that left it: `updateDeleteScheduledMessages` names the entries, and with
+ * `sent_messages` the message each one became when Telegram published it. The gateway keeps only what concerns its own messages that
+ * Telegram answered with a queue entry although no schedule was asked for, and asks Telegram nothing for it: an update it did not receive,
+ * while it was not running, is not looked for.
  */
 import type { Logger } from '../core/log.js';
 import type { SendStore } from './sendStore.js';
@@ -12,9 +13,23 @@ const PENDING_MS = 120_000;
 const PENDING_MAX = 64;
 
 export interface QueuePublishedDeps {
-  store: Pick<SendStore, 'publishProcessed' | 'sending'>;
+  store: Pick<SendStore, 'publishProcessed' | 'removeProcessed' | 'sending'>;
   now: () => number;
   log: Logger;
+}
+
+const valid = (id: number | undefined): id is number => Number.isSafeInteger(id) && id! > 0;
+
+/**
+ * The entries of one update with the messages they became. An entry or a message named twice, or an ID that is not one, says nothing
+ * certain about it: such a pair is left out.
+ */
+function pairsOf(entries: number[], sent: number[]): Array<[number, number]> {
+  const count = (list: number[], id: number): number => list.filter(item => item === id).length;
+  return entries.flatMap((entry, index): Array<[number, number]> => {
+    const post = sent[index];
+    return valid(entry) && valid(post) && count(entries, entry) === 1 && count(sent, post) === 1 ? [[entry, post]] : [];
+  });
 }
 
 export class QueuePublished {
@@ -25,40 +40,62 @@ export class QueuePublished {
 
   /**
    * Telegram removed `entries` from the schedule queue of a chat; `sent` are the messages they became, in the same order, when it
-   * published them. An update without them, or with another count, names no message and is not kept.
+   * published them. Without them it published none of them: an entry of the gateway's is then noted as removed. An update whose
+   * messages do not match its entries one to one names nothing and is not kept.
    */
   observe(accountId: string, telegramUserId: string, chatKey: string, entries: number[], sent: number[] | undefined): void {
-    if (!sent || sent.length !== entries.length || entries.length === 0) return;
-    const pairs = entries.map((entry, index): [number, number] => [entry, sent[index]!]);
+    if (entries.length === 0) return;
     try {
+      if (!sent || sent.length === 0) {
+        const removed = [...new Set(entries.filter(valid))];
+        const noted = this.deps.store.removeProcessed(accountId, telegramUserId, chatKey, removed);
+        if (noted.length) this.deps.log.info('queue entries the gateway follows were removed unpublished', { account: accountId, entries: noted.length });
+        return;
+      }
+      if (sent.length !== entries.length) return;
+      const pairs = pairsOf(entries, sent);
+      if (!pairs.length) return;
       const moved = this.deps.store.publishProcessed(accountId, telegramUserId, chatKey, pairs);
       const left = pairs.filter(([entry]) => !moved.some(([done]) => done === entry));
+      const now = this.deps.now();
+      this.prune(now);
       // The reply that named the entry may still be on its way to the journal: what a request of this chat may need is kept a moment.
       if (left.length && this.deps.store.sending(accountId, chatKey)) {
         const key = `${accountId}\n${telegramUserId}\n${chatKey}`;
-        const now = this.deps.now();
-        const kept = [...(this.pending.get(key) ?? []).filter(item => now - item.at < PENDING_MS), ...left.map(pair => ({ pair, at: now }))];
+        const kept = [...(this.pending.get(key) ?? []), ...left.map(pair => ({ pair, at: now }))];
         this.pending.set(key, kept.slice(-PENDING_MAX));
       }
-      if (moved.length) this.deps.log.info('queue entries of processed videos were published', { account: accountId, entries: moved.length });
+      if (moved.length) this.deps.log.info('queue entries the gateway follows were published', { account: accountId, entries: moved.length });
     } catch (err) {
-      this.deps.log.error('could not record published queue entries', { account: accountId, error: (err as Error).message });
+      this.deps.log.error('could not record what became of queue entries', { account: accountId, error: (err as Error).message });
     }
   }
 
-  /** A request of this chat journaled its queue entries: what Telegram said of them a moment earlier applies now. */
-  replay(accountId: string, telegramUserId: string, chatKey: string): void {
+  /**
+   * A request of this chat, sent at `since`, journaled its queue entries: what Telegram said of entries a moment earlier applies now,
+   * but only what it said after that request was sent.
+   */
+  replay(accountId: string, telegramUserId: string, chatKey: string, since: number): void {
     const key = `${accountId}\n${telegramUserId}\n${chatKey}`;
-    const now = this.deps.now();
-    const kept = (this.pending.get(key) ?? []).filter(item => now - item.at < PENDING_MS);
-    if (!kept.length) { this.pending.delete(key); return; }
+    this.prune(this.deps.now());
+    const kept = (this.pending.get(key) ?? []).filter(item => item.at >= since);
+    if (!kept.length) return;
     try {
       const moved = this.deps.store.publishProcessed(accountId, telegramUserId, chatKey, kept.map(item => item.pair));
-      const left = kept.filter(item => !moved.some(([entry]) => entry === item.pair[0]));
+      const left = (this.pending.get(key) ?? []).filter(item => !moved.some(([entry]) => entry === item.pair[0]));
       if (left.length) this.pending.set(key, left);
       else this.pending.delete(key);
     } catch (err) {
-      this.deps.log.error('could not record published queue entries', { account: accountId, error: (err as Error).message });
+      this.deps.log.error('could not record what became of queue entries', { account: accountId, error: (err as Error).message });
+    }
+  }
+
+  /** Entries remembered longer than a request takes to journal its acknowledgement are forgotten, in every chat. */
+  private prune(now: number): void {
+    for (const [key, items] of this.pending) {
+      const kept = items.filter(item => now - item.at < PENDING_MS);
+      if (kept.length) this.pending.set(key, kept);
+      else this.pending.delete(key);
     }
   }
 }

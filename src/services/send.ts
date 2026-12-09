@@ -52,8 +52,11 @@ export interface SendDeps {
   now(): number;
   /** Seconds a schedule date must still be ahead when the send request leaves. */
   minLeadSeconds: number;
-  /** A request journaled queue entries of a video Telegram is processing: what Telegram said of them a moment earlier applies now. */
-  queueJournaled?(accountId: string, telegramUserId: string, chatKey: string): void;
+  /**
+   * A request sent at `since` journaled queue entries of messages Telegram publishes itself later: what Telegram said of them a moment
+   * earlier, after that request was sent, applies now.
+   */
+  queueJournaled?(accountId: string, telegramUserId: string, chatKey: string, since: number): void;
   log: Logger;
 }
 
@@ -83,11 +86,32 @@ function queueReason(video: boolean, watched: boolean): string {
 }
 /** The end of that reason for a plan that reads nothing back. */
 export const UNWATCHED = 'With receipt_only nothing is read back: op=status gives the ID of the post once Telegram has told the gateway, if the gateway was running then';
+/** The end of that reason as builds before this one wrote it: they did not follow the entry at all. */
+const UNWATCHED_BEFORE = 'With receipt_only the gateway does not look when that happens; read the chat later';
+/** Whether a reason says that the gateway reads nothing back of an entry: `now` follows Telegram's word of the post, `before` nothing. */
+export function unwatched(reason: unknown): 'now' | 'before' | null {
+  return typeof reason !== 'string' ? null : reason.endsWith(UNWATCHED) ? 'now' : reason.endsWith(UNWATCHED_BEFORE) ? 'before' : null;
+}
 /** Some items of an album are published and the others are still in the queue. */
-const PROCESSING_SOME = 'Telegram has published some items of the album and still holds the others in the queue while it processes their video. op=status reads them once Telegram has told the gateway their IDs';
-/** The entry left the queue and nobody said what became of it. */
-const GONE = 'The queue entry is gone, and Telegram did not tell the gateway what it became: it may have published the video while the gateway was not running, or the entry was deleted. '
-  + 'The gateway does not guess which post it is. Read the chat to see it';
+function processingSome(video: boolean, watched: boolean): string {
+  return `Telegram has published some items of the album and still holds the others in the queue${video ? ' while it processes their video' : ''}. `
+    + (watched ? 'When Telegram tells the gateway the IDs of their posts, op=status reads them' : UNWATCHED);
+}
+/** The entry left the queue and nobody said what became of it; `items` names the items of an album it concerns. */
+function goneReason(video: boolean, items?: number[]): string {
+  const many = items !== undefined && items.length > 1;
+  const which = !items ? 'The queue entry is' : `The queue ${many ? 'entries' : 'entry'} of item${many ? 's' : ''} ${items.join(', ')} ${many ? 'are' : 'is'}`;
+  return `${which} gone, and Telegram did not tell the gateway what ${many ? 'they' : 'it'} became: it may have published ${many ? 'them' : video && !items ? 'the video' : 'it'} while the gateway `
+    + `was not running, or the ${many ? 'entries were' : 'entry was'} deleted. The gateway does not guess which post it is. Read the chat to see it`;
+}
+
+/**
+ * A report of messages Telegram, or some of them, still holds in the queue of a chat to publish them itself later, or of a plan of several
+ * parts whose part does. An entry that is gone is not waited for.
+ */
+export function awaitsPublication(report: Record<string, unknown> | undefined): boolean {
+  return (report?.namespace === 'scheduled' || report?.processing_pending === true) && report?.processing_done !== true;
+}
 
 /** `processing`: an unscheduled message came back as a queue entry; `videoProcessing`: Telegram marked it as a video it is still processing. */
 interface Evidence { messageId: number | null; namespace: 'published' | 'scheduled'; videoProcessing?: boolean }
@@ -171,7 +195,7 @@ export interface AccountFacts {
 interface UploadMeter { uploaded: number; total: number; first: StepRecord }
 
 /** One message of a plan as the journal or a fresh acknowledgement knows it. */
-export type Member = Pick<StepRecord, 'messageId' | 'namespace'> & { evidence?: StepRecord['evidence']; state?: StepState };
+export type Member = Pick<StepRecord, 'messageId' | 'namespace'> & Partial<Pick<StepRecord, 'intentId' | 'step' | 'member'>> & { evidence?: StepRecord['evidence']; state?: StepState };
 
 /** The owner stopped the request. That holds for all of it, so it is never named as the refusal of one part. */
 class OwnerStop extends GatewayError {}
@@ -197,7 +221,8 @@ export interface PartStop { part: number; state: 'not_sent' | 'unknown' | 'owner
 
 /** What an accepted part reports that keeps the parts after it from being sent, or null. */
 function stopAfter(report: PartReport): 'processing' | 'incomplete' | null {
-  return report.namespace === 'scheduled' ? 'processing' : report.message_id === null || report.missing_items !== undefined ? 'incomplete' : null;
+  return report.namespace === 'scheduled' || report.processing_pending === true || report.processing_done === true ? 'processing'
+    : report.message_id === null || report.missing_items !== undefined ? 'incomplete' : null;
 }
 
 /**
@@ -250,12 +275,17 @@ export function unsentRest(intentId: string, reports: PartReport[]): { from: num
     return { refusal: `It is not known whether all of ${numbers(unsure)} of intent ${intentId} arrived, so the rest is not sent after it. Check the chat for it. Then send what is missing as a new request.` };
   }
   if (from < 1 || reports.slice(from).some(report => report.state !== 'not_sent')) return { refusal: `Intent ${intentId} has no unsent rest after a part that is in the chat.` };
-  const video = reports.slice(0, from).find(report => report.namespace === 'scheduled' && report.processing_done !== true);
-  if (typeof video?.reason === 'string' && video.reason.endsWith(UNWATCHED)) {
-    return { refusal: `Part ${video.part} of intent ${intentId} is a video Telegram was still processing, and with "verify":"receipt_only" the gateway does not read the queue. `
+  const video = reports.slice(0, from).find(report => awaitsPublication(report));
+  const held = !video ? '' : video.video_processing_pending === true ? `Telegram is still processing the video of part ${video.part} of intent ${intentId} and publishes it itself`
+    : `Telegram still holds part ${video.part} of intent ${intentId} in the schedule queue and publishes it itself`;
+  if (video && unwatched(video.reason) === 'before') {
+    return { refusal: `${held}, and with "verify":"receipt_only" the gateway does not look when that happens. Look for it in the chat, then send the rest as a new request.` };
+  }
+  if (video && unwatched(video.reason) === 'now') {
+    return { refusal: `${held}, and with "verify":"receipt_only" the gateway does not read the queue. `
       + 'op=status gives the ID of the post once Telegram has told the gateway; otherwise look for it in the chat, then send the rest as a new request.' };
   }
-  if (video) return { refusal: `Telegram is still processing the video of part ${video.part} of intent ${intentId}. Read it with op=status until that says that the video is published, then call op=resume again.` };
+  if (video) return { refusal: `${held}. Read it with op=status until that says that ${video.video_processing_pending === true ? 'the video' : 'it'} is published, then call op=resume again.` };
   return { from };
 }
 
@@ -1311,12 +1341,10 @@ export class SendService {
     const settled = (state: IntentState): IntentState => (missing.length ? 'partial' : state);
     const unverified = (extra: Record<string, unknown>): SendOutcome => ({ state: settled('acknowledged_unverified'), result: { ...base, ...extra } });
     if (delivered.length === 0) return unverified({ reason: 'Telegram acknowledged the request without returning a message ID.' });
-    if (namespace === null && plan.schedule_at === null && spaces.has('scheduled')) return unverified({ reason: PROCESSING_SOME, processing_pending: true });
+    // An unscheduled message that came back as a queue entry: Telegram publishes it itself, later, as it does with a video it processes.
+    if (plan.schedule_at === null && spaces.has('scheduled')) return this.verifyQueued(userId, plan, members, fetched, base, settled);
     if (namespace === null) return unverified({ reason: `Telegram returned the ${plan.kind === 'forward' ? 'messages' : 'items of the album'} in different ID spaces.` });
-    // An unscheduled message that came back as a queue entry: Telegram is still processing its video and publishes it itself.
-    const processing = plan.schedule_at === null && namespace === 'scheduled';
-    const video = members.some(member => member.evidence?.video_processing_pending === true);
-    if (plan.verify === 'receipt_only') return unverified({ reason: processing ? queueReason(video, false) : 'receipt_only', ...(processing ? { processing_pending: true } : {}) });
+    if (plan.verify === 'receipt_only') return unverified({ reason: 'receipt_only' });
     try {
       const chat = this.deps.chat(userId, plan.account, plan.chat, 'read');
       const options = { expectedTelegramUserId: plan.telegram_user_id };
@@ -1324,11 +1352,6 @@ export class SendService {
       if (namespace === 'scheduled') {
         const queue = await this.deps.tg.invoke(plan.account, new Api.messages.GetScheduledMessages({ peer: toInputPeer(chat), id: delivered }), options);
         messages = ('messages' in queue ? queue.messages : []).filter((m): m is Api.Message => m.className === 'Message' && delivered.includes(m.id) && peerKeyOfPeer(m.peerId) === plan.chat);
-        if (processing) {
-          this.deps.chat(userId, plan.account, plan.chat, 'read');
-          // The queue ID is not the ID of the post: only Telegram's word names the post, and none came for this entry.
-          return unverified(messages.length ? { reason: queueReason(video, true), processing_pending: true } : { reason: GONE, processing_done: true });
-        }
       } else {
         // A plan of several parts reads the chat once for all of them and hands each part what was read.
         const read = fetched ?? (await this.deps.history.byIds(plan.account, chat, delivered, options)).raw as Delivered[];
@@ -1399,6 +1422,69 @@ export class SendService {
   }
 
   /**
+   * A request sent without a schedule some of whose messages came back as entries of the schedule queue. Telegram publishes them itself
+   * and names the post each one became (see QueuePublished); until it has, the entry is not a post and no post is guessed for it. An
+   * entry still in the queue is waited for; one that left it without that word is reported gone. What Telegram published is read back
+   * once nothing is waited for any more, and an item whose entry is gone is not.
+   */
+  private async verifyQueued(userId: string, plan: Exclude<SendPlan, PartsPlan | DraftPlan>, members: Member[], fetched: Delivered[] | undefined,
+    base: Record<string, unknown>, settled: (state: IntentState) => IntentState): Promise<SendOutcome> {
+    const album = plan.kind === 'album' || plan.kind === 'forward';
+    const video = members.some(member => member.evidence?.video_processing_pending === true);
+    const cause = video ? { video_processing_pending: true } : {};
+    const queued = members.flatMap((member, index) => (member.namespace === 'scheduled' && member.messageId !== null ? [index] : []));
+    const posted = members.some(member => member.namespace === 'published' && member.messageId !== null);
+    // Each item is named in its own ID space: a post by its message ID, an item still in the queue by its entry. The entry each one is or came from is kept.
+    const named = !posted ? {} : { message_id: members.find(member => member.namespace === 'published' && member.messageId !== null)!.messageId, namespace: 'published',
+      ...(album ? { message_ids: members.map(member => (member.namespace === 'published' ? member.messageId : null)) } : {}) };
+    const entries = { queue_ids: members.map(member => (member.namespace === 'scheduled' ? member.messageId : typeof member.evidence?.queue_id === 'number' ? member.evidence.queue_id : null)) };
+    const unverified = (extra: Record<string, unknown>): SendOutcome => ({ state: settled('acknowledged_unverified'), result: { ...base, ...named, ...entries, ...cause, ...extra } });
+    // Telegram said it removed these entries and named no post for them.
+    let gone = queued.filter(index => members[index]!.evidence?.queue_removed === true);
+    let waiting = queued.filter(index => !gone.includes(index));
+    if (waiting.length && plan.verify === 'receipt_only') {
+      return unverified({ reason: posted ? processingSome(video, false) : queueReason(video, false), processing_pending: true, ...(gone.length && album ? { gone_items: gone.map(index => index + 1) } : {}) });
+    }
+    if (waiting.length) {
+      try {
+        const chat = this.deps.chat(userId, plan.account, plan.chat, 'read');
+        const ids = waiting.map(index => members[index]!.messageId!);
+        const queue = await this.deps.tg.invoke(plan.account, new Api.messages.GetScheduledMessages({ peer: toInputPeer(chat), id: ids }), { expectedTelegramUserId: plan.telegram_user_id });
+        const there = new Set(('messages' in queue ? queue.messages : []).filter((m): m is Api.Message => m.className === 'Message' && ids.includes(m.id) && peerKeyOfPeer(m.peerId) === plan.chat)
+          .map(message => message.id));
+        // Access may have been revoked while the queue was read: never report it afterwards.
+        this.deps.chat(userId, plan.account, plan.chat, 'read');
+        gone = [...gone, ...waiting.filter(index => !there.has(members[index]!.messageId!))].sort((a, b) => a - b);
+        waiting = waiting.filter(index => there.has(members[index]!.messageId!));
+      } catch (err) {
+        return unverified({ processing_pending: true, read_error: isGatewayError(err) ? err.code : 'UNAVAILABLE', ...(isGatewayError(err) && err.retryAfter ? { retry_after: err.retryAfter } : {}) });
+      }
+      // Telegram may have named a post while its queue was read: what the journal holds now is told instead of an entry that seems gone.
+      const now = gone.length ? this.journaled(members) : members;
+      // The post it names now was not part of any earlier reading of the chat.
+      if (now.some((member, index) => member.namespace !== members[index]!.namespace)) return this.verify(userId, plan, now);
+    }
+    const items = album ? { gone_items: gone.map(index => index + 1) } : {};
+    if (waiting.length) return unverified({ reason: posted ? processingSome(video, true) : queueReason(video, true), processing_pending: true, ...(gone.length ? items : {}) });
+    if (!posted) return unverified({ reason: goneReason(video, album && gone.length < members.length ? gone.map(index => index + 1) : undefined), processing_done: true, ...(album && gone.length < members.length ? items : {}) });
+    // Some of it is published and the rest is gone: what is published is read back as the items without IDs of an album are left out.
+    const read = await this.verify(userId, plan, members.map((member, index) => (gone.includes(index) ? { ...member, messageId: null, namespace: null } : member)), fetched);
+    const { missing_items: _missing, reason: _reason, ...facts } = read.result;
+    return { state: settled('acknowledged_unverified'), result: { ...base, ...facts, ...named, ...entries, ...cause, ...items, processing_done: true, reason: goneReason(video, gone.map(index => index + 1)) } };
+  }
+
+  /** The members of a request as its journal holds them now: Telegram may have named a post since they were read. */
+  private journaled(members: Member[]): Member[] {
+    const id = members.find(member => member.intentId !== undefined)?.intentId;
+    if (id === undefined) return members;
+    const steps = this.deps.store.steps(id);
+    return members.map(member => {
+      const now = steps.find(step => step.step === member.step && step.member === member.member);
+      return now && member.step !== undefined ? { ...member, messageId: now.messageId, namespace: now.namespace, evidence: now.evidence } : member;
+    });
+  }
+
+  /**
    * The parts of a plan as the journal or the acknowledgements know them. A part Telegram accepted is read back and compared as the
    * plan it was sent as, with one reading of the chat for all of them; a part that was not sent is reported by its journal.
    * `known` is what an earlier read-back found: a part about which nothing is left to find out is reported as it was.
@@ -1445,7 +1531,7 @@ export class SendService {
       const outcome = await this.verify(userId, answered === null ? part : { ...part, reply_to: first[answered] ?? null }, mine, fetched);
       const { namespace, differences, ...facts } = outcome.result;
       // Once Telegram has published a video it was processing, its queue ID names nothing any more.
-      reports.push({ part: index + 1, state: outcome.state, ...facts, ...(namespace === 'scheduled' ? { namespace } : {}), ...(facts.processing_done === true ? { message_id: null } : {}),
+      reports.push({ part: index + 1, state: outcome.state, ...facts, ...(namespace === 'scheduled' ? { namespace } : {}), ...(facts.processing_done === true && namespace === 'scheduled' ? { message_id: null } : {}),
         ...(Array.isArray(differences) && differences.length ? { differences } : {}) });
     }
     const accepted = reports.filter(report => report.state !== 'not_sent' && report.state !== 'unknown');
@@ -1487,6 +1573,8 @@ export class SendService {
     // From here the request may reach Telegram: this record must exist before the network call.
     this.mark(intent, steps, { state: 'submitting' });
     let reply: unknown;
+    // Telegram's word of an entry this request leaves in the queue comes after this moment, never before it.
+    const sentAt = this.deps.now();
     try {
       reply = await this.deps.tg.invoke(intent.accountId, request, {
         write: true, singleAttempt: true, expectedTelegramUserId: plan.telegram_user_id,
@@ -1529,7 +1617,7 @@ export class SendService {
     // Telegram gave, so that its word of the post it became moves the step there.
     const queued = evidence.map(item => plan.schedule_at === null && item.namespace === 'scheduled' && item.messageId !== null);
     steps.forEach((step, index) => {
-      if (queued[index]) step.evidence = { ...(step.evidence ?? {}), processing: true, ...(evidence[index]!.videoProcessing ? { video_processing_pending: true } : {}) };
+      if (queued[index]) step.evidence = { ...(step.evidence ?? {}), processing: true, processing_at: sentAt, ...(evidence[index]!.videoProcessing ? { video_processing_pending: true } : {}) };
     });
     try {
       // Persist the acknowledgement before the next network call: recovery then verifies instead of guessing.
@@ -1541,7 +1629,7 @@ export class SendService {
       throw new GatewayError('UNAVAILABLE', `Telegram accepted the message${ids.length ? ` as ID ${ids.join(', ')}` : ''}, but the gateway could not record it. Do not send it again; check the chat.`, { outcomeUnknown: true });
     }
     if (queued.some(Boolean) && this.deps.queueJournaled) {
-      this.deps.queueJournaled(intent.accountId, plan.telegram_user_id, plan.chat);
+      this.deps.queueJournaled(intent.accountId, plan.telegram_user_id, plan.chat, sentAt);
       // Telegram may have named the posts a moment before the entries were journaled: the read-back that follows reads those posts.
       const fresh = store.steps(intent.id);
       steps.forEach((step, index) => {
@@ -1597,7 +1685,8 @@ export class SendService {
     const sent = await this.submit(intent, plan, steps, request, planAttachments(plan).length > 0);
     if ('state' in sent) return sent;
     const { evidence, reply } = sent;
-    const outcome = await this.verify(intent.userId, plan, evidence.map((item, index) => ({ ...item, evidence: steps[index]!.evidence })));
+    const outcome = await this.verify(intent.userId, plan, evidence.map((item, index) => ({ ...item, evidence: steps[index]!.evidence,
+      intentId: intent.id, step: steps[index]!.step, member: steps[index]!.member })));
     // The value a dice rolled comes with Telegram's acknowledgement: it is reported also when the message is not read back.
     if (plan.kind === 'dice' && outcome.result.dice_value === undefined && evidence[0]!.namespace === 'published') {
       const carried = (reply as UpdatesLike | null)?.updates?.find(update => update?.message?.id === evidence[0]!.messageId)?.message as { media?: { className?: string; value?: unknown } } | undefined;
@@ -1873,7 +1962,7 @@ export class SendService {
       const sent = problem ? this.refused(intent, part, own, problem)
         : await this.submit(intent, sentAs, own, requests[index]!, index > 0 || planAttachments(plan).length > 0, ownerStop);
       if ('state' in sent) { stopped = { part: index, state: sent.error instanceof OwnerStop ? 'owner' : sent.state === 'unknown' ? 'unknown' : 'not_sent', result: sent.result, error: sent.error }; break; }
-      const mine = sent.evidence.map((item, member): Member => ({ ...item, evidence: own[member]!.evidence, state: 'acknowledged' }));
+      const mine = sent.evidence.map((item, member): Member => ({ ...item, evidence: own[member]!.evidence, state: 'acknowledged', intentId: intent.id, step: own[member]!.step, member: own[member]!.member }));
       members.push(...mine);
       accepted.push({ plan: sentAs, members: mine });
       // A video Telegram is still processing is published later, by Telegram: the parts after it would appear before it.

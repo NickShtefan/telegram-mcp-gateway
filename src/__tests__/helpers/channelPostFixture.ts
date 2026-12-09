@@ -352,7 +352,7 @@ gw.tg.on('messages.SendMedia', req => {
       scheduled.set(id, null);
       const post = 42 + posts.size + scheduled.size;
       posts.set(post, rawMessage(500, post, { ...fields, date: Math.floor(Date.now() / 1000) }));
-      gw.services.writeGate.queuePublished.observe('agent', '1001', '-1000000000500', [id], [post]);
+      gw.queueUpdate('agent', '1001', new Api.UpdateDeleteScheduledMessages({ peer: new Api.PeerChannel({ channelId: bigInt(500) }), messages: [id], sentMessages: [post] }));
     }, Number(process.env.FIXTURE_PROCESSING_MS ?? 4000)).unref();
     return { className: 'Updates', updates: [{ className: 'UpdateMessageID', id, randomId: req.randomId }, { className: 'UpdateNewScheduledMessage', message: entry }] };
   }
