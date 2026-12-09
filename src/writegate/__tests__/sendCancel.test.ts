@@ -42,6 +42,11 @@ const reply = (...updates: unknown[]) => ({ className: 'Updates', chats: [], use
 const answers = (make: (ids: number[]) => unknown) => gw.tg.on('messages.DeleteScheduledMessages', (req: { id: number[] }) => make(req.id));
 const readsQueue = () => gw.tg.on('messages.GetScheduledMessages', (req: { id: number[] }) => ({ messages: req.id.flatMap(id => (queue.has(id) ? [queue.get(id)!] : [])), chats: [channel()], users: [] }));
 const removesAll = () => answers(ids => { for (const id of ids) queue.delete(id); return reply(update(ids)); });
+/** The Telegram user each gateway account is logged in as, where it is not user 1001. */
+const loggedInAs = (users: Record<string, string>) => {
+  for (const [id, tgUserId] of Object.entries(users)) gw.storage.accounts.upsert({ id, status: 'active', username: `${id}_acc`, tgUserId });
+  vi.spyOn(gw.tg, 'whoami').mockImplementation(async (id: string) => ({ tgUserId: users[id] ?? '1001', username: `${id}_acc`, displayName: 'Test Account' }));
+};
 
 beforeEach(async () => {
   clock = START;
@@ -835,7 +840,7 @@ describe('who may cancel, and what', () => {
     expect((await cancel('in_000000000000')).text).toContain('Intent "in_000000000000" not found.');
     expect((await cancel(undefined)).text).toContain('request_json needs "intent_id"');
     const intent = await schedule('Tonight');
-    expect((await agent.call('tg_send', { op: 'cancel_scheduled', chat: '@fixture_channel', request_json: json({ intent_id: intent }) })).text).toContain('op=cancel_scheduled takes request_json with "intent_id" only.');
+    expect((await agent.call('tg_send', { op: 'cancel_scheduled', chat: '@fixture_channel', request_json: json({ intent_id: intent }) })).text).toContain('op=cancel_scheduled takes "chat" with request_json {"entries":[12]}');
     expect((await agent.call('tg_send', { op: 'cancel_scheduled', account: 'user_a', request_json: json({ intent_id: intent }) })).text)
       .toContain(`Intent ${intent} belongs to account agent. Omit "account", or name that one.`);
     expect((await agent.call('tg_send', { op: 'cancel_scheduled', account: 'agent', request_json: json({ intent_id: intent }) })).structured).toMatchObject({ entries: [30] });
@@ -951,14 +956,17 @@ describe('what a cancelled request leaves behind', () => {
     const other = await schedule('Another');
     const moved = store().get(intent)!.keepUntil!;
     expect(moved).toBe(DATE * 1000);
-    const { special } = gw.services.writeGate as unknown as { special: { deps: { queueEntryMoves(account: string, chat: string, entry: number, until: number): void } } };
-    special.deps.queueEntryMoves('agent', '-1000000000500', 30, moved + 86_400_000);
+    const { special } = gw.services.writeGate as unknown as { special: { deps: { queueEntryMoves(telegramUser: string | null, chat: string, entry: number, until: number): void } } };
+    special.deps.queueEntryMoves('1001', '-1000000000500', 30, moved + 86_400_000);
     expect(store().get(intent)!.keepUntil).toBe(moved + 86_400_000);
-    // Neither an earlier date, another account or chat, nor another entry changes it.
-    special.deps.queueEntryMoves('agent', '-1000000000500', 30, 5);
-    special.deps.queueEntryMoves('shared', '-1000000000500', 30, moved * 2);
-    special.deps.queueEntryMoves('agent', '-1000000000501', 30, moved * 2);
+    // Neither an earlier date, the queue of another Telegram user, another chat, nor another entry changes it.
+    special.deps.queueEntryMoves('1001', '-1000000000500', 30, 5);
+    special.deps.queueEntryMoves('1002', '-1000000000500', 30, moved * 2);
+    special.deps.queueEntryMoves('1001', '-1000000000501', 30, moved * 2);
     expect(store().get(intent)!.keepUntil).toBe(moved + 86_400_000);
+    // A queue every admin shares names no Telegram user.
+    special.deps.queueEntryMoves(null, '-1000000000500', 30, moved + 2 * 86_400_000);
+    expect(store().get(intent)!.keepUntil).toBe(moved + 2 * 86_400_000);
     expect(store().get(other)!.keepUntil).toBe(DATE * 1000);
     // Moved in another client, it is kept longer once the gateway has seen it.
     queue.get(31)!.date += 40 * 86_400;
@@ -968,9 +976,276 @@ describe('what a cancelled request leaves behind', () => {
 
   it('is named by the reference, and adds nothing but its name to the catalog', async () => {
     const index = await agent.call('tg_send', { op: 'capabilities' });
-    expect(index.text).toContain('op=cancel_scheduled with the same prepares, for an approval of its own, to take it out of the schedule queue.');
+    expect(index.text).toContain('op=cancel_scheduled with the same, or "chat" + {"entries":[12]} (queue IDs), prepares a removal from the schedule queue.');
     const tool = (await agent.tools()).find(item => item.name === 'tg_send')!;
     expect((tool.inputSchema as any).properties.op.enum).toContain('cancel_scheduled');
     expect(json({ ...tool, inputSchema: undefined })).not.toContain('cancel');
+  });
+});
+
+describe('cancelling entries named by their queue IDs', () => {
+  const byIds = (ids: number[], extra: Record<string, unknown> = {}) =>
+    agent.call('tg_send', { op: 'cancel_scheduled', chat: '@fixture_channel', request_json: json({ entries: ids, ...extra }) });
+
+  it('cancels entries scheduled outside the gateway, and leaves an ID that is not in the queue alone', async () => {
+    queue.set(40, entry(40, 'Outside one'));
+    queue.set(41, entry(41, 'Outside two'));
+    const shown = await byIds([41, 40, 99]);
+    expect(shown.isError, shown.text).toBe(false);
+    expect(shown.text).toContain('queue entries named by their IDs');
+    expect(shown.text).toContain('Removes from the schedule queue: entries 40, 41.');
+    expect(shown.text).toContain('Not in the queue: entry 99 (published, removed, or a wrong ID). It is left alone.');
+    expect(shown.text).toContain('Outside two');
+    expect(shown.structured).toMatchObject({ entries: [40, 41], all_pages_issued: true });
+    expect(removals()).toHaveLength(0);
+    // The same request again returns the same approval.
+    expect((await byIds([40, 41, 99])).structured!.approval_id).toBe(shown.structured!.approval_id);
+
+    const done = await confirm(shown);
+    expect(done.isError, done.text).toBe(false);
+    expect(done.text).toContain('Done: cancellation');
+    expect(done.text).toContain('Queue entries 40, 41: cancelled.');
+    expect(removals()[0]!.request.id).toEqual([40, 41]);
+    const later = await confirm(shown, 'status');
+    expect(later.text).toContain('approval executed): Queue entries 40, 41: cancelled.');
+    expect((await confirm(shown)).text).toContain('Nothing was done by this call.');
+    expect(removals()).toHaveLength(1);
+    expect((await byIds([40])).text).toContain('Queue entry 40 is not in the schedule queue of');
+  });
+
+  it('points entries a request of this profile scheduled to that request', async () => {
+    const intent = await schedule('Tonight');
+    queue.set(45, entry(45, 'Outside'));
+    const reply = await byIds([30, 45]);
+    expect(reply.text).toContain(`Queue entry 30 was scheduled through this gateway by intent ${intent}: cancel it with request_json {"intent_id":"${intent}"} and without "chat"`);
+    expect(reply.text).toContain('Nothing was prepared.');
+    expect(gw.services.writeGate.store.listApprovals('user_a', ['pending']).filter(a => a.kind === 'send_cancel')).toEqual([]);
+  });
+
+  it('stops when an entry changed since the preview, and tells an unknown outcome after a restart', async () => {
+    queue.set(40, entry(40, 'Before'));
+    const shown = await byIds([40]);
+    queue.set(40, entry(40, 'After'));
+    const changed = await confirm(shown);
+    expect(changed.text).toContain('Queue entry 40 changed since the preview. Nothing was cancelled. Call op=cancel_scheduled with the same "chat" and request_json {"entries":[40]} again');
+    expect(removals()).toHaveLength(0);
+
+    const fresh = await byIds([40]);
+    expect(fresh.text).toContain('After');
+    const id = String(fresh.structured!.approval_id);
+    expect(gw.services.writeGate.store.transitionApproval(id, ['pending'], 'executing')).toBe(true);
+    gw.services.writeGate.approvals.recover();
+    const after = await confirm(fresh, 'status');
+    expect(after.text).toContain('It is not known whether queue entry 40 was cancelled: The gateway restarted while this action was being executed.');
+  });
+
+  it('reports what Telegram did instead: published, or a lost reply', async () => {
+    queue.set(40, entry(40, 'Soon'));
+    answers(ids => reply(update(ids, [501])));
+    const published = await confirm(await byIds([40]));
+    expect(published.text).toContain('Confirmed, with another outcome:');
+    expect(published.text).toContain('Queue entry 40: not cancelled. Telegram had published it as message 501');
+
+    queue.set(41, entry(41, 'Later'));
+    answers(() => { throw new GatewayError('TIMEOUT', 'lost', { outcomeUnknown: true }); });
+    const lost = await confirm(await byIds([41]));
+    expect(lost.isError).toBe(true);
+    expect(lost.text).toContain('It is not known whether queue entry 41 was cancelled. Call op=cancel_scheduled with the same "chat" and request_json {"entries":[41]} again');
+  });
+
+  it('cuts a long preview into pages, and issues the approval with the last one', async () => {
+    for (const id of [50, 51, 52, 53, 54]) queue.set(id, entry(id, `${id} `.repeat(1300)));
+    const first = await byIds([50, 51, 52, 53, 54]);
+    expect(first.structured).toMatchObject({ page: 0, all_pages_issued: false });
+    expect(first.structured!.approval_id).toBeUndefined();
+    expect(first.text).toContain('Continue with op=cancel_scheduled, the same "chat" and request_json {"entries":[50,51,52,53,54],"page":1}.');
+    const pages = Number(first.structured!.pages);
+    expect(pages).toBeGreaterThan(1);
+    expect((await byIds([50, 51, 52, 53, 54], { page: pages })).text).toContain(`This preview has ${pages} page(s), numbered from 0.`);
+    expect((await byIds([50, 51], { page: 1 })).text).toContain('This preview is no longer kept.');
+    let last = first;
+    for (let page = 1; page < pages; page++) last = await byIds([50, 51, 52, 53, 54], { page });
+    expect(last.structured).toMatchObject({ all_pages_issued: true });
+    expect((await confirm(last)).text).toContain('Queue entries 50, 51, 52, 53, 54: cancelled.');
+  });
+
+  it('points a channel entry to a request of another account of this profile, never to a request of another profile', async () => {
+    const intent = await schedule('Tonight');
+    // Another admin of the channel: a channel has one queue for every admin.
+    loggedInAs({ user_a: '1002' });
+    const other = await agent.call('tg_send', { op: 'cancel_scheduled', chat: '@fixture_channel', account: 'user_a', request_json: json({ entries: [30] }) });
+    expect(other.text).toContain(`Queue entry 30 was scheduled through this gateway by intent ${intent} of account agent: cancel it with request_json {"intent_id":"${intent}"}`);
+    const b = await gw.client('user_b', ALL, { structuredSends: true });
+    try {
+      const shown = await b.call('tg_send', { op: 'cancel_scheduled', chat: '@fixture_channel', request_json: json({ entries: [30] }) });
+      expect(shown.isError, shown.text).toBe(false);
+      expect(shown.text).not.toContain(intent);
+      expect(shown.text).toContain('Removes from the schedule queue: entry 30.');
+    } finally { await b.close(); }
+  });
+
+  it('does not point to a request the profile can no longer cancel, and looks under one Telegram user outside a channel', async () => {
+    const intent = await schedule('Tonight');
+    const key = '-1000000000500';
+    expect(store().intentsWithEntries('user_a', '1002', key, [30])).toEqual([]);
+    expect(store().intentsWithEntries('user_a', '1001', key, [30])).toEqual([{ intentId: intent, accountId: 'agent', entry: 30 }]);
+    expect(store().intentsWithEntries('user_a', null, key, [30])).toEqual([{ intentId: intent, accountId: 'agent', entry: 30 }]);
+    expect(store().intentsWithEntries('user_b', null, key, [30])).toEqual([]);
+    gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: 'fixture_channel', effect: 'deny' });
+    const denied = await agent.call('tg_send', { op: 'cancel_scheduled', chat: '@fixture_channel', account: 'user_a', request_json: json({ entries: [30] }) });
+    expect(denied.isError, denied.text).toBe(false);
+    expect(denied.text).not.toContain(intent);
+    gw.storage.scopes.remove('user_a', 'agent', 'fixture_channel');
+    gw.storage.accounts.revoke('agent', 'user_a');
+    const revoked = await agent.call('tg_send', { op: 'cancel_scheduled', chat: '@fixture_channel', account: 'user_a', request_json: json({ entries: [30] }) });
+    expect(revoked.isError, revoked.text).toBe(false);
+    expect(revoked.text).not.toContain(intent);
+    expect(revoked.text).toContain('Removes from the schedule queue: entry 30.');
+  });
+
+  it('tells a request that could not be used what became of its entry once it was cancelled by its ID', async () => {
+    const intent = await schedule('Tonight');
+    loggedInAs({ user_a: '1002' });
+    gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: 'fixture_channel', effect: 'deny' });
+    const shown = await agent.call('tg_send', { op: 'cancel_scheduled', chat: '@fixture_channel', account: 'user_a', request_json: json({ entries: [30] }) });
+    expect(shown.isError, shown.text).toBe(false);
+    expect((await confirm(shown)).text).toContain('Queue entry 30: cancelled.');
+    expect(store().get(intent)!.state).toBe('cancelled');
+    expect(recordOf(intent).entries).toEqual([expect.objectContaining({ entry: 30, outcome: 'cancelled' })]);
+  });
+
+  it('looks under the Telegram user of the call alone in a supergroup, whose queue each user keeps for itself', async () => {
+    const supergroup = () => rawChannel(CHANNEL, { username: 'fixture_channel', title: 'Fixture Group', broadcast: false, megagroup: true });
+    gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: BigInt(CHANNEL) }, chats: [supergroup()], users: [] }));
+    gw.tg.on('channels.GetChannels', () => ({ chats: [supergroup()] }));
+    gw.tg.on('messages.GetScheduledMessages', (req: { id: number[] }) => ({ messages: req.id.flatMap(id => (queue.has(id) ? [queue.get(id)!] : [])), chats: [supergroup()], users: [] }));
+    const intent = await schedule('Tonight');
+    // Another gateway account logged in as the same Telegram user has the same queue.
+    const same = await agent.call('tg_send', { op: 'cancel_scheduled', chat: '@fixture_channel', account: 'user_a', request_json: json({ entries: [30] }) });
+    expect(same.text).toContain(`Queue entry 30 was scheduled through this gateway by intent ${intent} of account agent:`);
+    // Another Telegram user has a queue of its own: its entry 30 is another message, and the request is left as it is.
+    gw.storage.accounts.upsert({ id: 'user_a', status: 'active', username: 'user_a_acc', tgUserId: '1002' });
+    vi.spyOn(gw.tg, 'whoami').mockImplementation(async (id: string) => ({ tgUserId: id === 'user_a' ? '1002' : '1001', username: `${id}_acc`, displayName: 'Test Account' }));
+    const other = await agent.call('tg_send', { op: 'cancel_scheduled', chat: '@fixture_channel', account: 'user_a', request_json: json({ entries: [30] }) });
+    expect(other.isError, other.text).toBe(false);
+    expect(other.text).not.toContain(intent);
+    expect((await confirm(other)).text).toContain('Queue entry 30: cancelled.');
+    expect(store().get(intent)!.state).toBe('scheduled_verified');
+  });
+
+  it('leaves a request whose schedule date has passed out of the redirect and of its record', async () => {
+    const intent = await schedule('Tonight');
+    clock = (DATE + 3600) * 1000;
+    // The queue holds an entry with the same ID again: another message.
+    queue.set(30, entry(30, 'Another message', { date: DATE + 86400 }));
+    const shown = await byIds([30]);
+    expect(shown.isError, shown.text).toBe(false);
+    expect(shown.text).not.toContain(intent);
+    expect((await confirm(shown)).text).toContain('Queue entry 30: cancelled.');
+    expect(store().get(intent)!.state).toBe('scheduled_verified');
+  });
+
+  it('keeps an approval made after an older preview of several pages, when that preview is continued', async () => {
+    for (const id of [50, 51, 52, 53, 54]) queue.set(id, entry(id, `${id} `.repeat(1300)));
+    const old = await byIds([50, 51, 52, 53, 54, 99]);
+    const pages = Number(old.structured!.pages);
+    expect(pages).toBeGreaterThan(1);
+    queue.set(50, entry(50, `${50} `.repeat(1299)));
+    let newer = await byIds([50, 51, 52, 53, 54]);
+    for (let page = 1; page < pages; page++) newer = await byIds([50, 51, 52, 53, 54], { page });
+    const kept = String(newer.structured!.approval_id);
+    let stale = old;
+    for (let page = 1; page < pages; page++) stale = await byIds([50, 51, 52, 53, 54, 99], { page });
+    const pending = gw.services.writeGate.store.listApprovals('user_a', ['pending']).map(a => a.id);
+    expect(pending).toContain(kept);
+    expect((await confirm(stale)).text).toContain('changed since the preview');
+    expect((await confirm(newer)).text).toContain('Queue entries 50, 51, 52, 53, 54: cancelled.');
+  });
+
+  it('counts neither a request that is still being sent nor one whose account is now another Telegram user', async () => {
+    const sending = await schedule('Tonight');
+    const record = store().get(sending)!;
+    expect(store().transition(sending, [record.state], 'executing', record.result ?? undefined)).toBe(true);
+    const shown = await byIds([30]);
+    expect(shown.isError, shown.text).toBe(false);
+    expect(shown.text).not.toContain(sending);
+    await confirm(shown);
+    expect(store().get(sending)!.state).toBe('executing');
+
+    const relogged = await schedule('Later');
+    loggedInAs({ agent: '1003' });
+    const other = await agent.call('tg_send', { op: 'cancel_scheduled', chat: '@fixture_channel', account: 'user_a', request_json: json({ entries: [31] }) });
+    expect(other.isError, other.text).toBe(false);
+    expect(other.text).not.toContain(relogged);
+  });
+
+  it('still points to a request whose entry the gateway moved past its first date', async () => {
+    const intent = await schedule('Tonight');
+    const { special } = gw.services.writeGate as unknown as { special: { deps: { queueEntryMoves(telegramUser: string | null, chat: string, entry: number, until: number): void } } };
+    special.deps.queueEntryMoves(null, '-1000000000500', 30, (DATE + 86_400) * 1000);
+    clock = (DATE + 3600) * 1000;
+    expect((await byIds([30])).text).toContain(`Queue entry 30 was scheduled through this gateway by intent ${intent}:`);
+  });
+
+  it('refuses a video Telegram is still processing, entries without "chat", and lists outside the bounds', async () => {
+    queue.set(40, entry(40, '', { videoProcessingPending: true }));
+    const processing = await byIds([40]);
+    expect(processing.text).toContain('Queue entry 40 is a video Telegram is still processing, published as soon as that ends: not a schedule that can be cancelled. Nothing was prepared.');
+    const loose = await agent.call('tg_send', { op: 'cancel_scheduled', request_json: json({ entries: [40] }) });
+    expect(loose.text).toContain('request_json "entries" goes with "chat", the chat of the schedule queue');
+    expect((await byIds([])).isError).toBe(true);
+    expect((await byIds(Array.from({ length: 101 }, (_, index) => index + 1))).isError).toBe(true);
+    expect(gw.services.writeGate.store.listApprovals('user_a', ['pending']).filter(a => a.kind === 'send_cancel')).toEqual([]);
+  });
+
+  it('declines only an older approval of the same entries, and refuses while an overlapping one is executed', async () => {
+    queue.set(40, entry(40, 'One'));
+    queue.set(41, entry(41, 'Two'));
+    const both = await byIds([40, 41]);
+    queue.set(40, entry(40, 'One, changed'));
+    const single = await byIds([40]);
+    const fresh = await byIds([40, 41]);
+    const pending = gw.services.writeGate.store.listApprovals('user_a', ['pending']).filter(a => a.kind === 'send_cancel').map(a => a.id);
+    expect(pending).toContain(single.structured!.approval_id);
+    expect(pending).toContain(fresh.structured!.approval_id);
+    expect(pending).not.toContain(both.structured!.approval_id);
+    expect(gw.services.writeGate.store.transitionApproval(String(single.structured!.approval_id), ['pending'], 'executing')).toBe(true);
+    const busy = await byIds([40, 41]);
+    expect(busy.text).toContain(`A cancellation of these queue entries is being executed under approval ${single.structured!.approval_id}.`);
+  });
+
+  it('reads the outcome only while the profile may still read the chat, and names an unclear entry with the call that reads it again', async () => {
+    queue.set(40, entry(40, 'Soon'));
+    answers(() => reply(update([], undefined)));
+    const shown = await byIds([40]);
+    const unclear = await confirm(shown);
+    expect(unclear.text).toContain('Queue entry 40: not known.');
+    expect(unclear.text).toContain('Call op=cancel_scheduled with the same "chat" and request_json {"entries":[40]} again: it reads the queue');
+    gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: 'fixture_channel', effect: 'deny' });
+    const closed = await confirm(shown, 'status');
+    expect(closed.text).toContain('ACCESS_DENIED');
+    expect(closed.text).not.toContain('Queue entry 40');
+  });
+
+  it('says once that the outcome is unknown when the reply was lost', async () => {
+    queue.set(41, entry(41, 'Later'));
+    answers(() => { throw new GatewayError('TIMEOUT', 'lost', { outcomeUnknown: true }); });
+    const shown = await byIds([41]);
+    await confirm(shown);
+    const later = await confirm(shown, 'status');
+    expect(later.text.split('It is not known whether').length).toBe(2);
+    expect(later.text.split('Call op=cancel_scheduled with the same').length).toBe(2);
+  });
+
+  it('refuses both forms at once, a message link as the chat, a repeated ID and content', async () => {
+    queue.set(40, entry(40, 'Soon'));
+    const call = (extra: Record<string, unknown>) => agent.call('tg_send', { op: 'cancel_scheduled', chat: '@fixture_channel', ...extra });
+    expect((await call({ request_json: json({ entries: [40], intent_id: 'in_000000000000' }) })).text).toContain('or request_json {"intent_id":"in_..."} without "chat"');
+    expect((await call({ request_json: json({ entries: [40, 40] }) })).text).toContain('request_json names queue entry 40 twice.');
+    expect((await call({ request_json: json({}) })).text).toContain('needs request_json {"entries":[12]}');
+    expect((await call({ content: 'x', request_json: json({ entries: [40] }) })).text).toContain('takes no content');
+    expect((await agent.call('tg_send', { op: 'cancel_scheduled', chat: 'https://t.me/fixture_channel/5', request_json: json({ entries: [40] }) })).text)
+      .toContain('"chat" is the chat of the schedule queue, not a link to message 5.');
+    expect(reads()).toHaveLength(0);
   });
 });

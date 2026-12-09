@@ -112,7 +112,7 @@ export function editSettings(json: string, given: EditSettings, op: string | und
 
 /** What op=capabilities returns: each operation with an example of its request_json. */
 export const EDIT_CAPABILITIES = [
-  'tg_edit_post changes a published post of a broadcast channel in place: pass link (or chat and id), op, and request_json, a JSON object written as a string. It returns a preview; nothing changes until tg_confirm, called after the owner agrees. Formatting and links outside the change stay.',
+  'tg_edit_post changes in place a channel post or an own message (group, comment, topic, private chat): pass link (or chat and id), op, and request_json, a JSON object written as a string. It returns a preview; nothing changes until tg_confirm, called after the owner agrees. Formatting and links outside the change stay.',
   'To see a post as these edits do: tg_get_message with link and view=content (its text, entities and the operations it allows), view=edit (hidden links), view=preview (link card), view=media or view=special (keyboard or poll); view=scheduled with chat lists the queue.',
   '',
   'op and its request_json:',
@@ -123,7 +123,7 @@ export const EDIT_CAPABILITIES = [
   '- replace_visible_url {"old_url":"https://a.example","new_url":"https://b.example"}: an address written in the text; "all":true replaces every match in one preview.',
   '- replace_link_url {"old_url":"https://a.example","new_url":"https://b.example"}: the address of a link hidden under words.',
   '- set_link_preview {"preview_mode":"enable","preview_url":"https://a.example","preview_size":"large","preview_position":"top"}: preview_mode is preserve, enable, disable or automatic; preview_size small, large or auto.',
-  '- replace_media {"media_source":"https://t.me/channel/7","media_options_json":{"spoiler":true}}: the photo, video or document of another post, or "upload:<file name>" from the inbox of the account. media_options_json also takes cover (a post link or "clear"), timestamp, and for an upload upload_as, width, height, duration and filename. Without media_source only the options change.',
+  '- replace_media {"media_source":"https://t.me/channel/7","media_options_json":{"spoiler":true}}: the photo, video or document of a channel post, or "upload:<file name>" from the inbox of the account. media_options_json also takes cover (a post link or "clear"), timestamp, and for an upload upload_as, width, height, duration and filename. Without media_source only the options change.',
   '- edit_scheduled, with chat and the id of the queue {"special_options_json":{"schedule_date":<UTC Unix seconds>,"schedule_repeat_period":604800}}: a time at least a minute and at most a year ahead, and seconds; "replacement" and "entities_json" change its text.',
   '- edit_keyboard {"special_options_json":{"rows":[[{"text":"Read","url":"https://a.example"}]]}}: link buttons, bot accounts only; {"rows":[]} removes them.',
   '- close_poll {}: ends the voting.',

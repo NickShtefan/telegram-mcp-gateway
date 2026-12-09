@@ -247,7 +247,9 @@ export const tgManage = defineTool({
     // One message, named one way: a link, or a chat and an ID. A chat given as a link to a message is that link.
     if (args.link !== undefined && (args.chat !== undefined || args.id !== undefined)) invalid('Pass "link", or "chat" and "id", not both.');
     // A chat named by its title carries no message: only a reference is parsed.
-    const linked = args.chat !== undefined && chatTitleOf(args.chat) === null ? parseRef(args.chat).messageId : undefined;
+    // A link to a comment names the comment, not the post it is under.
+    const ref = args.chat !== undefined && chatTitleOf(args.chat) === null ? parseRef(args.chat) : undefined;
+    const linked = ref?.commentId ?? ref?.messageId;
     if (linked !== undefined && args.id !== undefined && linked !== args.id) invalid(`"chat" links to message ${linked}, and "id" is ${args.id}: pass one.`);
     const address = linked !== undefined ? { link: args.chat, account: args.account } : args;
     const where = await locateMessage(ctx, address, 'write');

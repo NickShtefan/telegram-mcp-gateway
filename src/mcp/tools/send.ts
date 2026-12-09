@@ -9,11 +9,11 @@ import { chatTypeOf } from '../../services/resolve.js';
 import { capabilitiesIndex, destinationReference, kindReference } from '../../services/sendCapabilities.js';
 import type { AssetView } from '../../services/assets.js';
 import { PART_BYTES, UPLOAD_PARTS_PER_MINUTE } from '../../services/sendMedia.js';
-import { checkRoute, parseStrictJson, parseAssetRequest, parseCapabilitiesRequest, parseChecklistRequest, parseLookupRequest, parsePrepareRequest, SEND_CONTRACT, type PrepareRequest, type SendOp } from '../../services/sendPayload.js';
+import { checkRoute, parseStrictJson, parseAssetRequest, parseCapabilitiesRequest, parseChecklistRequest, parseLookupRequest, parsePrepareRequest, parseQueueCancelRequest, SEND_CONTRACT, type PrepareRequest, type SendOp } from '../../services/sendPayload.js';
 import { messageLink, parseRef, type ParsedRef } from '../../services/links.js';
 import { describeAsset } from '../../transport/upload.js';
 import { journaledParts } from '../../services/send.js';
-import { cancellationOf, cancellationState, cancellationView, describeCancellation, type Cancellation, type CancelPlan } from '../../services/sendCancel.js';
+import { cancelAgain, cancellationOf, cancellationState, cancellationView, describeCancellation, type Cancellation, type CancelPlan, type EntryOutcome } from '../../services/sendCancel.js';
 import { describeOutcome, INTENT_STATE_TEXT, outcomeError, partIds, type PreviewPage } from '../../services/sendPlan.js';
 import type { EntityRecord } from '../../storage/port.js';
 import type { IntentRecord, IntentState, StepRecord } from '../../writegate/sendStore.js';
@@ -417,7 +417,27 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
       structuredContent: markers('checklist', undefined, { message_id: request.message, approval_id: prepared.approval.id, expires_at: Math.floor(prepared.approval.expiresAt / 1000) }) };
   }
 
-  if (args.chat !== undefined || args.content !== undefined) invalid(`op=${args.op} takes request_json with "intent_id" only.`);
+  if (args.op === 'cancel_scheduled' && args.chat !== undefined) {
+    // Entries of the schedule queue named by their queue IDs, whoever scheduled them.
+    if (args.content !== undefined) invalid('op=cancel_scheduled takes no content: the queue IDs stand in request_json "entries".');
+    const request = parseQueueCancelRequest(args.request_json);
+    const accountId = ctx.account(args.account);
+    const { chat, parsed } = await ctx.openChat(args.chat, accountId, 'write');
+    if (parsed.messageId !== undefined) invalid(`"chat" is the chat of the schedule queue, not a link to message ${parsed.messageId}. Name the queue entries in request_json "entries".`);
+    const telegramUserId = (await ctx.services.runtime.tg.whoami(accountId)).tgUserId;
+    const shown = await ctx.services.writeGate.sendCancel.prepareEntries(userId, { accountId, telegramUserId, chatKey: chat.peerKey }, request.entries, request.page ?? 0, destinationLabel);
+    const { approval, entries, page, pages } = shown;
+    return { accountId, peerKey: chat.peerKey, text: shown.text,
+      structuredContent: markers('cancel_scheduled', undefined, { chat: chat.peerKey, entries, page, pages, all_pages_issued: approval !== null,
+        ...(approval ? { approval_id: approval.id, expires_at: Math.floor(approval.expiresAt / 1000) } : {}) }) };
+  }
+  if (args.chat !== undefined || args.content !== undefined) {
+    invalid(args.op === 'cancel_scheduled' ? 'op=cancel_scheduled takes request_json with "intent_id", or "chat" with request_json {"entries":[12]} (queue IDs).'
+      : `op=${args.op} takes request_json with "intent_id" only.`);
+  }
+  if (args.op === 'cancel_scheduled' && typeof args.request_json === 'string' && /"entries"\s*:/.test(args.request_json)) {
+    invalid('request_json "entries" goes with "chat", the chat of the schedule queue: op=cancel_scheduled, "chat" and request_json {"entries":[12]}.');
+  }
   const written = parseLookupRequest(args.request_json);
   // The approval of a preview names its intent as well.
   const lookup = { ...written, intent_id: written.intent_id ?? sendPlans.journal(written.approval_id!, userId).intent.id };
@@ -530,19 +550,21 @@ async function cancelApprovalReply(ctx: ToolContext, before: ApprovalRecord, arg
   const userId = ctx.principal.userId;
   if (args.text !== undefined) invalid('A cancellation has no text to replace. Confirm it as it was shown, or reject it.');
   const plan = before.payload as unknown as CancelPlan;
+  if (plan.intentId === undefined) return entriesApprovalReply(ctx, before, args, plan);
+  const intentId = plan.intentId;
   /** The approval in a word, and the record of the request, which holds what is known of every entry. */
   const recorded = async (lead: string, approval: ApprovalRecord): Promise<ToolOutput> => {
     let intent: IntentRecord | undefined;
     // The record is replaced when the same message was scheduled again after its cancellation.
-    try { ({ intent } = await sendPlans.status(userId, plan.intentId)); } catch (err) { if (!(err instanceof GatewayError && err.code === 'NOT_FOUND')) throw err; }
+    try { ({ intent } = await sendPlans.status(userId, intentId)); } catch (err) { if (!(err instanceof GatewayError && err.code === 'NOT_FOUND')) throw err; }
     const record = intent?.result?.cancellation as Cancellation | undefined;
     const said = (approval.result?.outcomes as Cancellation['entries'] | undefined) ?? null;
     const what = record ? describeCancellation(record) : said ? describeCancellation(cancellationOf(plan, said))
       : approval.state === 'executing' ? 'It is being executed. Read it again in a moment; do not confirm it again.'
         : approval.state === 'pending' ? 'It waits for the decision of the owner.'
           : approval.state === 'failed' ? `It cancelled nothing: ${String(approval.result?.message ?? approval.result?.error ?? 'it failed')}` : 'Nothing was cancelled.';
-    return { accountId: before.accountId, peerKey: plan.chatKey, text: `${lead} cancellation ${approval.id} of intent ${plan.intentId} (tg_send v${SEND_CONTRACT}, approval ${approval.state}): ${what}`,
-      structuredContent: markers('cancel_scheduled', intent, { intent_id: plan.intentId, approval_id: approval.id, approval_state: approval.state,
+    return { accountId: before.accountId, peerKey: plan.chatKey, text: `${lead} cancellation ${approval.id} of intent ${intentId} (tg_send v${SEND_CONTRACT}, approval ${approval.state}): ${what}`,
+      structuredContent: markers('cancel_scheduled', intent, { intent_id: intentId, approval_id: approval.id, approval_state: approval.state,
         ...(record ?? said ? { cancellation: cancellationView(record ?? cancellationOf(plan, said!)) } : {}) }) };
   };
   if (args.action === 'status') return recorded('Status of', approvals.readStatus(before.id, userId));
@@ -553,12 +575,12 @@ async function cancelApprovalReply(ctx: ToolContext, before: ApprovalRecord, arg
   if (outcomes) {
     const all = outcomes.every(item => item.outcome === 'cancelled');
     let intent: IntentRecord | undefined;
-    try { intent = sendPlans.own(plan.intentId, userId); } catch { /* Told from what is known here. */ }
+    try { intent = sendPlans.own(intentId, userId); } catch { /* Told from what is known here. */ }
     // The record of the request also covers its other entries. Should it lack what this call learned, that is added here.
     const of = cancellationOf(plan, outcomes, intent?.result?.cancellation as Cancellation | undefined);
     return { accountId: before.accountId, peerKey: plan.chatKey,
-      text: `${all ? 'Done' : 'Confirmed, with another outcome'}: cancellation ${before.id} of intent ${plan.intentId} (tg_send v${SEND_CONTRACT}, ${cancellationState(of)}): ${describeCancellation(of)}`,
-      structuredContent: markers('cancel_scheduled', intent, { intent_id: plan.intentId, approval_id: before.id, state: cancellationState(of), cancellation: cancellationView(of) }) };
+      text: `${all ? 'Done' : 'Confirmed, with another outcome'}: cancellation ${before.id} of intent ${intentId} (tg_send v${SEND_CONTRACT}, ${cancellationState(of)}): ${describeCancellation(of)}`,
+      structuredContent: markers('cancel_scheduled', intent, { intent_id: intentId, approval_id: before.id, state: cancellationState(of), cancellation: cancellationView(of) }) };
   }
   if (after.state === 'failed') {
     const result = after.result ?? {};
@@ -566,4 +588,46 @@ async function cancelApprovalReply(ctx: ToolContext, before: ApprovalRecord, arg
       retryAfter: typeof result.retry_after === 'number' ? result.retry_after : undefined, outcomeUnknown: result.outcome_unknown === true });
   }
   return recorded('State of', after);
+}
+
+/** tg_confirm of a cancellation of entries named by their queue IDs: the approval holds what became of them. */
+async function entriesApprovalReply(ctx: ToolContext, before: ApprovalRecord, args: { action?: string }, plan: CancelPlan): Promise<ToolOutput> {
+  const { approvals, sendCancel } = ctx.services.writeGate;
+  const userId = ctx.principal.userId;
+  const ids = plan.entries.map(entry => entry.id);
+  if (args.action === 'status' || before.state !== 'pending') {
+    // What became of the entries is read only while the profile may still read the chat.
+    const chat = ctx.services.runtime.storage.entities.get(plan.accountId, plan.chatKey);
+    if (!chat) throw new GatewayError('CHAT_NOT_FOUND', 'The chat of this cancellation is no longer available.');
+    ctx.services.scopes.assertAllowed(userId, plan.accountId, chat, 'read');
+  }
+  const named = `queue ${ids.length === 1 ? 'entry' : 'entries'} ${ids.join(', ')}`;
+  const again = `${cancelAgain(plan)}: it reads the queue and shows what still waits.`;
+  const reply = (lead: string, approval: ApprovalRecord, outcomes?: EntryOutcome[]): ToolOutput => {
+    const said = outcomes ?? (approval.result?.outcomes as EntryOutcome[] | undefined);
+    const result = approval.result ?? {};
+    const error = String(result.message ?? result.error ?? 'it failed');
+    const what = said ? describeCancellation(cancellationOf(plan, said), cancelAgain(plan))
+      : approval.state === 'executing' ? 'It is being executed. Read it again in a moment; do not confirm it again.'
+        : approval.state === 'pending' ? 'It waits for the decision of the owner.'
+          : approval.state === 'failed' && result.outcome_unknown === true
+            ? (error.startsWith('It is not known') ? error : `It is not known whether ${named} ${ids.length === 1 ? 'was' : 'were'} cancelled: ${error} ${again}`)
+            : approval.state === 'failed' ? `It cancelled nothing: ${error}` : 'Nothing was cancelled.';
+    const of = said ? cancellationOf(plan, said) : undefined;
+    return { accountId: before.accountId, peerKey: plan.chatKey, text: `${lead} cancellation ${approval.id} of ${named} (tg_send v${SEND_CONTRACT}, approval ${approval.state}): ${what}`,
+      structuredContent: markers('cancel_scheduled', undefined, { chat: plan.chatKey, entries: ids, approval_id: approval.id, approval_state: approval.state,
+        ...(of ? { state: cancellationState(of), cancellation: cancellationView(of) } : {}) }) };
+  };
+  if (args.action === 'status') return reply('Status of', approvals.readStatus(before.id, userId));
+  if (before.state !== 'pending') return reply('Nothing was done by this call. Recorded outcome of', before);
+  const after = await approvals.confirm(before.id, userId);
+  // What the execution of this call learned is the best evidence: it does not depend on what storage kept afterwards.
+  const outcomes = sendCancel.takeOutcome(before.id);
+  if (outcomes) return reply(outcomes.every(item => item.outcome === 'cancelled') ? 'Done:' : 'Confirmed, with another outcome:', after, outcomes);
+  if (after.state === 'failed') {
+    const result = after.result ?? {};
+    throw new GatewayError((typeof result.code === 'string' ? result.code : 'UNAVAILABLE') as GatewayErrorCode, String(result.message ?? result.error ?? `The cancellation failed. ${again}`), {
+      retryAfter: typeof result.retry_after === 'number' ? result.retry_after : undefined, outcomeUnknown: result.outcome_unknown === true });
+  }
+  return reply('State of', after);
 }

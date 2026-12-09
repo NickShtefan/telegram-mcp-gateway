@@ -63,14 +63,21 @@ const poll = new Api.Poll({id:bigInt(333),creator:true,hash:bigInt.zero,
   question:new Api.TextWithEntities({text:'Fixture poll',entities:[]}),
   answers:['A','B'].map((text,index)=>new Api.PollAnswer({text:new Api.TextWithEntities({text,entities:[]}),option:Buffer.from([index])}))});
 posts.set(33,rawMessage(500,33,{post:true,out:true,message:'',media:new Api.MessageMediaPoll({poll,results:new Api.PollResults({totalVoters:1})})}));
-gw.tg.on('messages.GetScheduledHistory',()=>({messages:[queue],chats:[channel]}));
+/** The schedule queue of the group: a reminder the owner scheduled in a Telegram app, outside the gateway. */
+const groupQueue = new Map<number, Record<string, unknown>>([[5, { ...rawMessage(700, 5, { out: true, message: 'Reminder: bring snacks on Friday', date: Math.floor(Date.now() / 1000) + 86_400 }), fromId: new Api.PeerUser({ userId: bigInt(1001) }) }]]);
+const inGroup = (peer: { channelId?: unknown } | undefined) => String(peer?.channelId) === '700';
+gw.tg.on('messages.GetScheduledHistory',req=>(inGroup(req.peer) ? { messages: [...groupQueue.values()], chats: [group] } : {messages:[queue],chats:[channel]}));
 /** Queue entries created through structured sends. Queue IDs are separate from published IDs. */
 const scheduled = new Map<number, Record<string, unknown> | null>();
-gw.tg.on('messages.GetScheduledMessages',req=>({messages:[...(req.id.includes(32)?[queue]:[]),
-  ...req.id.flatMap((id: number)=>scheduled.get(id)?[scheduled.get(id)]:[])],chats:[channel]}));
+gw.tg.on('messages.GetScheduledMessages',req=>(inGroup(req.peer) ? { messages: req.id.flatMap((id: number) => (groupQueue.has(id) ? [groupQueue.get(id)] : [])), chats: [group] }
+  : {messages:[...(req.id.includes(32)?[queue]:[]), ...req.id.flatMap((id: number)=>scheduled.get(id)?[scheduled.get(id)]:[])],chats:[channel]}));
 // A removed entry keeps its place in the map: IDs are counted from its size and are never given out twice. What Telegram answers
 // for an entry that is gone is not known; this double names only what it removed, and never publishes anything instead.
 gw.tg.on('messages.DeleteScheduledMessages',req=>{
+  if (inGroup(req.peer)) {
+    const removed = req.id.filter((id: number) => groupQueue.delete(id));
+    return { className: 'Updates', chats: [], users: [], updates: removed.length ? [new Api.UpdateDeleteScheduledMessages({ peer: new Api.PeerChannel({ channelId: bigInt(700) }), messages: removed })] : [] };
+  }
   const named=req.id.filter((id: number)=>scheduled.get(id));
   for (const id of named) scheduled.set(id,null);
   return {className:'Updates',chats:[],users:[],updates:named.length?[new Api.UpdateDeleteScheduledMessages({peer:new Api.PeerChannel({channelId:bigInt(500)}),messages:named})]:[]};
@@ -105,6 +112,8 @@ const groupBefore = [
   { ...rawMessage(700, 4195, { message: 'Original fixture post', fwdFrom: new Api.MessageFwdHeader({ date: 1, fromId: new Api.PeerChannel({ channelId: bigInt(500) }), channelPost: 42 }) }), fromId: hostPeer() },
   // A test the account sent earlier, which it may delete.
   { ...rawMessage(700, 4194, { message: 'Test, please ignore', out: true }), fromId: new Api.PeerUser({ userId: bigInt(1001) }) },
+  // A message of the account with a typo, which it may edit.
+  { ...rawMessage(700, 4193, { message: 'See you on Fridey!', out: true }), fromId: new Api.PeerUser({ userId: bigInt(1001) }) },
 ];
 const groupChat = [
   { ...rawMessage(700, 4202, { message: 'Yes, 19:00 at the usual place.' }), fromId: hostPeer() },
@@ -376,6 +385,13 @@ gw.tg.on('messages.EditMessage', req => {
     if (req.message!==undefined) queue.message=req.message;
     if (req.entities!==undefined) queue.entities=req.entities;
     return {className:'Updates',updates:[]};
+  }
+  if (String(req.peer?.channelId) === '700') {
+    // A message of the account in the group: its text and formatting change.
+    const own = groupBefore.find(m => (m as unknown as { id: number }).id === req.id) as Record<string, unknown> | undefined;
+    if (!own) throw new Error('Unknown fixture group message');
+    Object.assign(own, { message: req.message, entities: req.entities ?? [], editDate: Math.floor(Date.now() / 1000) });
+    return { className: 'Updates', updates: [] };
   }
   if (req.media?.className==='InputMediaPoll' && req.id===33) {
     const original=posts.get(33)!.media as Api.MessageMediaPoll;

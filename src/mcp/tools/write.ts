@@ -11,7 +11,7 @@ import { z } from 'zod';
 import { GatewayError, isGatewayError, type GatewayErrorCode } from '../../core/errors.js';
 import { createEnvelope, unquotable } from '../../policy/envelope.js';
 import { messageLink, parseRef } from '../../services/links.js';
-import { assertMessageText, normalizeReactionEmoji } from '../../services/write.js';
+import { assertMessageText, isBroadcast, normalizeReactionEmoji } from '../../services/write.js';
 import type { ApprovalRecord } from '../../writegate/store.js';
 import { CONTENT_EDIT, contentOps, editLeaves, formattedTextEdit } from '../../services/contentEdit.js';
 import { MEDIA_EDIT } from '../../services/mediaPayload.js';
@@ -248,14 +248,14 @@ const tgSend = defineTool({
 const tgEditPost = defineTool({
   name: 'tg_edit_post',
   toolset: 'write',
-  title: 'Edit a published channel post',
+  title: 'Edit a post or own message',
   strictInputHint: 'The settings of an op are keys of request_json; op=capabilities lists them.',
   description:
-    'Prepares an edit of a published channel post in place and returns a preview; nothing changes until tg_confirm, called after the owner agrees. A typo: op=replace_range with request_json {"find":"teh","replacement":"the"}; the formatting stays. Other edits (formatting, the whole text, links, the card, media, a scheduled post): op=capabilities lists them.',
+    'Prepares an in-place edit of a channel post or an own message (group, comment, private chat) and returns a preview; nothing changes until tg_confirm, called after the owner agrees. A typo: op=replace_range with request_json {"find":"teh","replacement":"the"}; the formatting stays. Other edits (formatting, the whole text, links, the card, media, a scheduled post): op=capabilities lists them.',
   input: {
-    link: z.string().optional().describe('Link to the published post.'),
-    chat: z.string().optional().describe('Broadcast channel when using "id".'),
-    id: z.number().int().positive().max(2_147_483_647).optional().describe('Published post ID when using "chat".'),
+    link: z.string().optional().describe('Link to the post or message.'),
+    chat: z.string().optional().describe('Chat when using "id".'),
+    id: z.number().int().positive().max(2_147_483_647).optional().describe('Message ID when using "chat".'),
     op: z.enum(['capabilities', LINK_EDIT, CARD_EDIT, MEDIA_EDIT, ...contentOps, ...specialOps]).optional().describe('The edit. capabilities lists the request_json of each.'),
     request_json: z.string().optional().describe('Settings of op: a JSON object written as a string.'),
     account: accountArg,
@@ -357,14 +357,16 @@ const tgEditPost = defineTool({
     if (post.caption && args.link_preview) throw new GatewayError('INVALID_ARGUMENT', 'Link previews apply only to text posts.');
     const linkPreview = args.link_preview ?? post.webpage;
     const link = messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: postId });
+    const broadcast = isBroadcast(chat);
+    const where = broadcast ? `${link} (channel ID ${chat.peerKey})` : `${link ?? `message #${postId}`} of this account in ${chatLabel(chat)} (chat ID ${chat.peerKey})`;
     const approval = approvals.request({
       userId: ctx.principal.userId, accountId, kind: 'edit',
       payload: { accountId, chatKey: chat.peerKey, postId, text, revision: post.revision, linkPreview },
-      title: `Replace the ${post.caption ? 'media caption' : 'text'} of ${link} (channel ID ${chat.peerKey}) with plain text. Existing formatting and hidden links are removed.${post.webpage && !linkPreview ? ' Remove the existing link preview.' : ''}`,
+      title: `Replace the ${post.caption ? 'media caption' : 'text'} of ${where} with plain text. Existing formatting and hidden links are removed.${post.webpage && !linkPreview ? ' Remove the existing link preview.' : ''}`,
     });
     const envelope = createEnvelope();
     return { accountId, peerKey: chat.peerKey, text: [
-      envelope.notice(), 'Current published text:', envelope.block(post.text), '', confirmNote(approval, ctx),
+      envelope.notice(), broadcast ? 'Current published text:' : 'Current text:', envelope.block(post.text), '', confirmNote(approval, ctx),
     ].join('\n') };
   },
 });
