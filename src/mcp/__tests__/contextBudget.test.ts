@@ -70,8 +70,9 @@ describe('context cost of connecting to the gateway', () => {
   it('an edit of a post advertises its target, op and request_json, and serves the settings of each op on request', async () => {
     const writer = await gw.client('user_a', ['core', 'write']);
     const edit = (await writer.tools()).find(tool => tool.name === 'tg_edit_post')!;
-    expect(Object.keys((edit.inputSchema as { properties: object }).properties)).toEqual(['link', 'chat', 'id', 'op', 'request_json', 'account']);
-    expect(bytes(edit)).toBeLessThanOrEqual(1_520);
+    expect(Object.keys((edit.inputSchema as { properties: object }).properties)).toEqual(['link', 'chat', 'id', 'op', 'request_json', 'content', 'account']);
+    // "content", the whole new text in Markdown, takes about 100 bytes of it.
+    expect(bytes(edit)).toBeLessThanOrEqual(1_620);
     const reference = await writer.call('tg_edit_post', { op: 'capabilities' });
     expect(reference.isError).toBe(false);
     expect(reference.text).toContain('- replace_range {"find":"teh","replacement":"the"}');

@@ -749,6 +749,34 @@ export function formattedTextEdit(state: PostEditState, after: string): { args: 
   return null;
 }
 
+/** Decorative styles: two ranges of one of them that overlap are one range. */
+const JOINED = new Set(['bold', 'italic', 'underline', 'strike', 'spoiler']);
+
+/**
+ * Ranges of two sources on one text: each once, and overlapping ranges of one decorative style joined. Ranges that only meet stay two:
+ * joined, they could cross a range of another kind that one of them ends against.
+ */
+export function mergeSpans(base: Span[], extra: Span[]): Span[] {
+  const key = (s: Span) => JSON.stringify(Object.entries(s).filter(([, v]) => v !== undefined).sort(([a], [b]) => a.localeCompare(b)));
+  const seen = new Set<string>();
+  const all = [...base, ...extra].filter(s => (seen.has(key(s)) ? false : (seen.add(key(s)), true)));
+  const out: Span[] = all.filter(s => !JOINED.has(s.type));
+  for (const type of JOINED) {
+    const ranges = all.filter(s => s.type === type).sort((a, b) => a.offset - b.offset);
+    for (const range of ranges) {
+      const last = out.findLast(s => s.type === type);
+      if (last && range.offset < last.offset + last.length) last.length = Math.max(last.length, range.offset + range.length - last.offset);
+      else out.push({ ...range });
+    }
+  }
+  return out.sort((a, b) => a.offset - b.offset || b.length - a.length);
+}
+
+/** The formatting of an old text that a whole new text does not keep: each range with its words, and a hidden link with its address. */
+export function formattingOf(before: string, original: Span[]): RemovedFormatting[] {
+  return original.filter(s => !isAutomatic(s.type)).map(s => ({ type: s.type, text: before.slice(s.offset, s.offset + s.length), ...(s.url ? { url: s.url } : {}) }));
+}
+
 export function assertContentLength(count: number, limit: number): void {
   if (count > limit) invalid('The content exceeds the account limit of ' + limit + ' Unicode code points.');
 }

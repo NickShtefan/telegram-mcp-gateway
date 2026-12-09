@@ -16,9 +16,9 @@ let premium: boolean;
 let emojiMax: number;
 let emojiFree: boolean;
 const wire = (x: Api.TypeMessageEntity) => new BinaryReader(x.getBytes()).tgReadObject() as Api.TypeMessageEntity;
-const draft = (op: string, extra = {}) => client.call('tg_edit_post', { link, op, ...extra });
+const draft = (op: string, extra = {}) => client.call('tg_edit_post', { response_format: 'structured',  link, op, ...extra });
 const approve = (approval_id: unknown, extra = {}) => client.call('tg_confirm', { approval_id, ...extra });
-const inspect = () => client.call('tg_get_message', { link, view: 'content' });
+const inspect = () => client.call('tg_get_message', { response_format: 'structured',  link, view: 'content' });
 
 function photo(id = 23, reference = 'first', spoiler = true) {
   return new Api.MessageMediaPhoto({
@@ -416,7 +416,7 @@ describe('the settings of an edit in request_json', () => {
 
   it('reads the whole new text of the older call as the one place that changed, and keeps the formatting outside it', async () => {
     setPost('hello wrld, hello wrld', [new Api.MessageEntityBold({ offset: 0, length: 5 }), new Api.MessageEntityItalic({ offset: 12, length: 5 })]);
-    const typo = await client.call('tg_edit_post', { link, text: 'hello wrld, hello world' });
+    const typo = await client.call('tg_edit_post', {  link, text: 'hello wrld, hello world' });
     expect(typo.isError, typo.text).toBe(false);
     expect(typo.text).toContain('wrld');
     const id = /approval_id (ap_[0-9a-f]+)/.exec(typo.text)![1]!;
@@ -425,7 +425,7 @@ describe('the settings of an edit in request_json', () => {
     expect((post.entities as Api.TypeMessageEntity[]).map(e => [e.className, e.offset, e.length])).toEqual([['MessageEntityBold', 0, 5], ['MessageEntityItalic', 12, 5]]);
     // A change across the edge of the formatting cannot keep it: the older edit replaces the text, and its preview says so.
     setPost('hello wrld', [new Api.MessageEntityBold({ offset: 0, length: 8 })]);
-    const across = await client.call('tg_edit_post', { link, text: 'hello planet' });
+    const across = await client.call('tg_edit_post', {  link, text: 'hello planet' });
     expect(across.isError, across.text).toBe(false);
     expect(across.text).toContain('with plain text. Existing formatting and hidden links are removed.');
   });
@@ -445,7 +445,7 @@ describe('the settings of an edit in request_json', () => {
     ['whitespace Telegram trims at the edges of the new text', 'Hello world', [new Api.MessageEntityBold({ offset: 0, length: 5 })], 'Hello world!\n', [['MessageEntityBold', 0, 5]]],
   ] as const)('keeps each span on its own words with the older whole text: %s', async (_name, value, entities, text, kept) => {
     setPost(value, [...entities]);
-    const reply = await client.call('tg_edit_post', { link, text });
+    const reply = await client.call('tg_edit_post', {  link, text });
     expect(reply.isError, reply.text).toBe(false);
     expect(reply.text).not.toContain('Existing formatting and hidden links are removed');
     expect((await approve(/approval_id (ap_[0-9a-f]+)/.exec(reply.text)![1]!)).text).toContain('verified');
@@ -456,7 +456,7 @@ describe('the settings of an edit in request_json', () => {
   it('keeps the older plain edit for a post with an entity the gateway does not know', async () => {
     for (const unknown of [new Api.MessageEntityUnknown({ offset: 6, length: 4 }), new Api.MessageEntityTonAddress({ offset: 6, length: 4 })]) {
       setPost('hello wrld', [new Api.MessageEntityBold({ offset: 0, length: 5 }), unknown]);
-      const reply = await client.call('tg_edit_post', { link, text: 'hello world' });
+      const reply = await client.call('tg_edit_post', {  link, text: 'hello world' });
       expect(reply.isError, reply.text).toBe(false);
       expect(reply.text).toContain('with plain text. Existing formatting and hidden links are removed.');
     }
@@ -473,21 +473,21 @@ describe('the settings of an edit in request_json', () => {
       return {};
     });
     setPost('Sale today', [new Api.MessageEntityBold({ offset: 0, length: 4 })]);
-    const reply = await client.call('tg_edit_post', { link, text: 'Sale today, see https://example.org' });
+    const reply = await client.call('tg_edit_post', {  link, text: 'Sale today, see https://example.org' });
     expect(reply.isError, reply.text).toBe(false);
     expect(reply.text).not.toContain('Existing formatting and hidden links are removed');
     expect((await approve(/approval_id (ap_[0-9a-f]+)/.exec(reply.text)![1]!)).text).toContain('verified');
     expect((post.entities as Api.TypeMessageEntity[]).map(e => [e.className, e.offset, e.length])).toEqual([['MessageEntityBold', 0, 4], ['MessageEntityUrl', 16, 19]]);
-    const same = await client.call('tg_edit_post', { link, text: 'Sale today, see https://example.org\n' });
+    const same = await client.call('tg_edit_post', {  link, text: 'Sale today, see https://example.org\n' });
     expect(same.text).toContain('The text is the text of the post as it is: nothing changes.');
     // Carriage returns are Telegram's to read: such a text keeps the older plain edit.
-    const crlf = await client.call('tg_edit_post', { link, text: 'Sale today,\r\nsee https://example.org' });
+    const crlf = await client.call('tg_edit_post', {  link, text: 'Sale today,\r\nsee https://example.org' });
     expect(crlf.text).toContain('with plain text. Existing formatting and hidden links are removed.');
   });
 
   it('names in the preview the formatting that goes with words replaced by other words', async () => {
     setPost('Details here. Sale today', [new Api.MessageEntityTextUrl({ offset: 8, length: 4, url: 'https://example.org/x' }), new Api.MessageEntityBold({ offset: 14, length: 4 })]);
-    const reply = await client.call('tg_edit_post', { link, text: 'Details below. Sale today' });
+    const reply = await client.call('tg_edit_post', {  link, text: 'Details below. Sale today' });
     expect(reply.isError, reply.text).toBe(false);
     expect(reply.text).toContain('formatting_removed');
     expect(reply.text).toContain('https://example.org/x');
@@ -498,7 +498,7 @@ describe('the settings of an edit in request_json', () => {
 
   it('names a link of several words when all its words are replaced, though a space between them stays', async () => {
     setPost('Read the release notes today', [new Api.MessageEntityBold({ offset: 0, length: 4 }), new Api.MessageEntityTextUrl({ offset: 9, length: 13, url: 'https://example.org/notes' })]);
-    const reply = await client.call('tg_edit_post', { link, text: 'Read the patch log today' });
+    const reply = await client.call('tg_edit_post', {  link, text: 'Read the patch log today' });
     expect(reply.isError, reply.text).toBe(false);
     expect(reply.text).toContain('formatting_removed');
     expect(reply.text).toContain('https://example.org/notes');
@@ -508,15 +508,16 @@ describe('the settings of an edit in request_json', () => {
 
   it('keeps a link on a word split by an apostrophe, and names only the nested formatting that goes', async () => {
     setPost('Title. We dont stop', [new Api.MessageEntityBold({ offset: 0, length: 5 }), new Api.MessageEntityTextUrl({ offset: 10, length: 4, url: 'https://example.org/d' })]);
-    const reply = await client.call('tg_edit_post', { link, text: "Title. We don't stop" });
+    const reply = await client.call('tg_edit_post', {  link, text: "Title. We don't stop" });
     expect(reply.isError, reply.text).toBe(false);
     expect(reply.text).not.toContain('formatting_removed');
     expect((await approve(/approval_id (ap_[0-9a-f]+)/.exec(reply.text)![1]!)).text).toContain('verified');
     expect((post.entities as Api.TypeMessageEntity[]).map(e => [e.className, e.offset, e.length])).toEqual([['MessageEntityBold', 0, 5], ['MessageEntityTextUrl', 10, 5]]);
     setPost('Read the docs now', [new Api.MessageEntityTextUrl({ offset: 5, length: 8, url: 'https://example.org/n' }), new Api.MessageEntityBold({ offset: 9, length: 4 })]);
-    const nested = await client.call('tg_edit_post', { link, text: 'Read the guide now' });
-    expect(nested.text).toMatch(/formatting_removed[^\n]*"type":"bold","text":"docs"/);
-    expect(nested.text).not.toMatch(/formatting_removed[^\n]*text_url/);
+    const nested = await client.call('tg_edit_post', {  link, text: 'Read the guide now' });
+    // The preview names each formatting that goes, one item per line.
+    expect(nested.text).toMatch(/formatting_removed:\n  - type: bold\n    text: docs\n/);
+    expect(nested.text.slice(nested.text.lastIndexOf('formatting_removed'))).not.toContain('text_url');
   });
 
   it('still reports a link of the plan that Telegram changes, while ignoring one it adds', async () => {
@@ -528,7 +529,7 @@ describe('the settings of an edit in request_json', () => {
       return {};
     });
     setPost('Visit https://a.org today', [new Api.MessageEntityBold({ offset: 0, length: 5 }), new Api.MessageEntityUrl({ offset: 6, length: 13 })]);
-    const reply = await client.call('tg_edit_post', { link, text: 'Visit https://a.org tomorrow' });
+    const reply = await client.call('tg_edit_post', {  link, text: 'Visit https://a.org tomorrow' });
     expect(reply.isError, reply.text).toBe(false);
     expect((await approve(/approval_id (ap_[0-9a-f]+)/.exec(reply.text)![1]!)).text).toContain('conflict');
   });
@@ -537,13 +538,13 @@ describe('the settings of an edit in request_json', () => {
     for (const text of ['Check the\u000b.', 'Check \u202ethe.', 'Check the\u2028notes.', 'Check the\u2029notes.', 'Check the\u030d.',
       'Check the\u030e.', 'Check the\u0085.', 'Check the.\u200b', '\u2060Check the.']) {
       setPost('Check teh.', [new Api.MessageEntityBold({ offset: 6, length: 3 })]);
-      expect((await client.call('tg_edit_post', { link, text })).text).toContain('with plain text. Existing formatting and hidden links are removed.');
+      expect((await client.call('tg_edit_post', {  link, text })).text).toContain('with plain text. Existing formatting and hidden links are removed.');
     }
   });
 
   it('asks for a new edit, not a changed text at tg_confirm, for an edit that keeps the formatting', async () => {
     setPost('Check teh.', [new Api.MessageEntityBold({ offset: 6, length: 3 })]);
-    const reply = await client.call('tg_edit_post', { link, text: 'Check the.' });
+    const reply = await client.call('tg_edit_post', {  link, text: 'Check the.' });
     const id = /approval_id (ap_[0-9a-f]+)/.exec(reply.text)![1]!;
     expect((await approve(id, { text: 'Check this.' })).text).toContain('call tg_edit_post again with them');
   });
@@ -556,7 +557,7 @@ describe('the settings of an edit in request_json', () => {
       if (++reads === 2) setPost('hello there wrld', [new Api.MessageEntityBold({ offset: 0, length: 5 })]);
       return { messages: [post], chats: [channel] };
     });
-    const reply = await client.call('tg_edit_post', { link, text: 'hello world' });
+    const reply = await client.call('tg_edit_post', {  link, text: 'hello world' });
     expect(reply.isError, reply.text).toBe(false);
     expect(reply.text).toContain('with plain text. Existing formatting and hidden links are removed.');
   });
@@ -581,17 +582,17 @@ describe('the settings of an edit in request_json', () => {
       [settings('replace_content', { replacement: 'Hi', entities: [], entities_json: '[]' }), 'request_json gives entities_json twice.'],
       [settings('replace_range', { find: 'hello', occurrence: 0, all: 'yes' }), 'request_json key "occurrence": Too small: expected number to be >0. request_json key "all"'],
       [settings('add_format', { find: 'hello', style: 'loud' }), 'request_json key "style"'],
-      [client.call('tg_edit_post', { link, request_json: '{"find":"hello","replacement":"Hi"}' }), 'request_json holds the settings of op: pass op too.'],
+      [client.call('tg_edit_post', { response_format: 'structured',  link, request_json: '{"find":"hello","replacement":"Hi"}' }), 'request_json holds the settings of op: pass op too.'],
       // The older plain text is never the way pointed to: it would replace the whole text and remove its formatting.
       [settings('replace_range', { find: 'hello', text: 'Hi' }), '"text" is not a key of request_json: new words go in request_json "replacement", with op=replace_range'],
       [draft('replace_range', { find: 'hello', text: 'Hi' }), 'text is not taken with op: new words go in request_json "replacement"'],
       [settings('replace_range', { find: 'hello', link_preview: true }), 'op=set_link_preview with request_json "preview_mode" changes the link card'],
       [settings('replace_range', { find: 'hello', replacement: 'Hi', account: 'agent' }), '"account" is not a key of request_json: it is an argument of its own'],
       // Without op the older plain text is not asked for either: "Message text is empty." would point to it.
-      [client.call('tg_edit_post', { link }), 'Pass op, the edit to make (replace_range fixes words and keeps the formatting'],
-      [client.call('tg_edit_post', { chat: '@fixture_channel', id: 42 }), 'Pass op, the edit to make'],
-      [client.call('tg_edit_post', { link, link_preview: false }), 'set_link_preview changes the link card'],
-      [client.call('tg_edit_post', { link, text: '  ' }), 'Pass op, the edit to make'],
+      [client.call('tg_edit_post', { response_format: 'structured',  link }), 'Pass "content", the whole new text in Markdown, or op, the edit to make (replace_range fixes words and keeps the formatting'],
+      [client.call('tg_edit_post', { response_format: 'structured',  chat: '@fixture_channel', id: 42 }), 'Pass "content", the whole new text in Markdown, or op, the edit to make'],
+      [client.call('tg_edit_post', { response_format: 'structured',  link, link_preview: false }), 'set_link_preview changes the link card'],
+      [client.call('tg_edit_post', {  link, text: '  ' }), 'Pass "content", the whole new text in Markdown, or op, the edit to make'],
       // The pointer stays within the op the model chose.
       [settings('add_format', { text: 'hello', style: 'bold' }), '"text" is not a key of request_json: the words to format go in request_json "find", with "style".'],
       [settings('replace_link_url', { text: 'https://b.example' }), 'addresses go in request_json "old_url" and "new_url"'],
@@ -602,7 +603,7 @@ describe('the settings of an edit in request_json', () => {
       // Hidden arguments of the older form are checked by their schemas, every wrong one named.
       [draft('replace_range', { find: 'hello', occurrence: 0, all: 'yes' }), 'Invalid argument "occurrence": Too small: expected number to be >0. Invalid argument "all"'],
       // A setting invented beside op is refused with where settings belong.
-      [draft('replace_range', { schedule_date: 5 }), 'Unknown argument "schedule_date": tg_edit_post takes link, chat, id, op, request_json, account. The settings of an op are keys of request_json; op=capabilities lists them.'],
+      [draft('replace_range', { schedule_date: 5 }), 'Unknown argument "schedule_date": tg_edit_post takes link, chat, id, op, request_json, content, account. The settings of an op are keys of request_json; op=capabilities lists them.'],
       // A setting of another op is refused by the op, as an argument of its own is.
       [settings('replace_range', { find: 'hello', replacement: 'Hi', preview_size: 'large' }), 'Card settings require op=set_link_preview.'],
     ];
@@ -616,13 +617,16 @@ describe('the settings of an edit in request_json', () => {
 
   it('keeps a scheduled post within its own op, never pointing to an edit of the published post with the same number', async () => {
     const scheduled = { chat: '@fixture_channel', id: 42, op: 'edit_scheduled' };
-    const asked = (extra: Record<string, unknown>) => client.call('tg_edit_post', { ...scheduled, ...extra });
+    const asked = (extra: Record<string, unknown>) => client.call('tg_edit_post', { response_format: 'structured',  ...scheduled, ...extra });
     const replies: Array<[{ isError: boolean; text: string }, string]> = [
-      [await asked({ request_json: '{"text":"Later"}' }), 'the new text of a scheduled post goes in request_json "replacement", with "entities_json" beside it ([] for none)'],
-      [await asked({ text: 'Later' }), 'the new text of a scheduled post goes in request_json "replacement"'],
+      [await asked({ request_json: '{"text":"Later"}' }), 'the whole new text of a scheduled post goes in "content", beside op, in Markdown'],
+      [await asked({ text: 'Later' }), 'the whole new text of a scheduled post goes in "content"'],
+      // "content" of a scheduled post is not pointed to the card of the published post with the same number either.
+      [await asked({ content: 'Later', link_preview: false }), '"link_preview" is not taken with "content": the link card of a scheduled post is not changed here'],
+      [await asked({ content: '  ' }), '"content" is empty: it is the whole new text.'],
       [await asked({ request_json: '{"link_preview":false}' }), 'the link card of a scheduled post is not changed here; op=edit_scheduled changes the text'],
       [await asked({ link_preview: false }), 'the link card of a scheduled post is not changed here'],
-      [await asked({ request_json: '{"preview_mode":"disable"}' }), 'op=edit_scheduled changes the text ("replacement" with "entities_json"), date and repeat of a scheduled post; its link card and media are not changed here.'],
+      [await asked({ request_json: '{"preview_mode":"disable"}' }), 'op=edit_scheduled changes the text ("content" beside op), date and repeat of a scheduled post; its link card and media are not changed here.'],
       [await asked({ preview_url: 'https://a.example' }), 'its link card and media are not changed here'],
       [await asked({ request_json: '{"media_source":"upload:a.png"}' }), 'its link card and media are not changed here'],
       [await asked({ media_options_json: '{"spoiler":true}' }), 'its link card and media are not changed here'],
@@ -637,7 +641,7 @@ describe('the settings of an edit in request_json', () => {
 
   it('serves the settings of every op on request, without asking Telegram', async () => {
     const before = gw.tg.calls.length;
-    const reference = await client.call('tg_edit_post', { op: 'capabilities' });
+    const reference = await client.call('tg_edit_post', { response_format: 'structured',  op: 'capabilities' });
     expect(reference.isError).toBe(false);
     expect(gw.tg.calls.length).toBe(before);
     for (const op of ['replace_range', 'add_format', 'remove_format', 'replace_content', 'clear_caption', 'replace_visible_url', 'replace_link_url', 'set_link_preview', 'replace_media', 'edit_scheduled', 'edit_keyboard', 'close_poll']) {
@@ -645,5 +649,176 @@ describe('the settings of an edit in request_json', () => {
     }
     // A fixed date would be copied, and would one day lie in the past or more than a year ahead.
     expect(reference.text.split('\n').find(line => line.startsWith('- edit_scheduled'))).not.toMatch(/\d{9}/);
+  });
+});
+
+describe('the whole new text in Markdown, "content"', () => {
+  const content = (value: string, extra = {}) => client.call('tg_edit_post', { link, content: value, ...extra });
+  const approvalOf = (text: string) => /approval_id: (ap_[0-9a-f]+)/.exec(text)?.[1];
+  const shape = () => (post.entities as Api.TypeMessageEntity[]).map(e => [e.className, e.offset, e.length, (e as { url?: string }).url].filter(v => v !== undefined));
+
+  it('keeps the formatting of the words left as they stand, and answers in text alone', async () => {
+    setPost('News: today at noon', [new Api.MessageEntityBold({ offset: 0, length: 4 }), new Api.MessageEntityItalic({ offset: 15, length: 4 })]);
+    const reply = await content('News: tomorrow at noon');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.structured).toBeUndefined();
+    // The place that changed, with the words around it; the italic word after it only moves, which is no change to show.
+    expect(reply.text).toContain('...News: [today] at noon... -> "tomorrow"');
+    expect(reply.text).not.toMatch(/"start"|start: \d|entities_removed|entities_added/);
+    const done = await approve(approvalOf(reply.text));
+    expect(done.text).toContain('outcome: verified');
+    expect(done.text).toContain('Message 42 of chat -1000000000500, account agent');
+    expect(post.message).toBe('News: tomorrow at noon');
+    expect(shape()).toEqual([['MessageEntityBold', 0, 4], ['MessageEntityItalic', 18, 4]]);
+  });
+
+  it('adds the formatting the Markdown writes to the formatting the post keeps', async () => {
+    setPost('News: today', [new Api.MessageEntityBold({ offset: 0, length: 4 })]);
+    const reply = await content('News: **tomorrow**, see [the notes](https://example.org/n)');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('now: <b>News</b>: today');
+    expect(reply.text).toContain('after the edit: <b>News</b>: <b>tomorrow</b>, see <a href="https://example.org/n">the notes</a>');
+    expect((await approve(approvalOf(reply.text))).text).toContain('outcome: verified');
+    expect(post.message).toBe('News: tomorrow, see the notes');
+    expect(shape()).toEqual([['MessageEntityBold', 0, 4], ['MessageEntityBold', 6, 8], ['MessageEntityTextUrl', 20, 9, 'https://example.org/n']]);
+  });
+
+  it('joins a bold range the Markdown writes over a bold range the post has', async () => {
+    setPost('Big news today', [new Api.MessageEntityBold({ offset: 0, length: 3 })]);
+    const reply = await content('**Big news** today');
+    expect(reply.isError, reply.text).toBe(false);
+    await approve(approvalOf(reply.text));
+    expect(shape()).toEqual([['MessageEntityBold', 0, 8]]);
+  });
+
+  it('names the formatting that goes when the words it was on are replaced', async () => {
+    setPost('Details here. Sale today', [new Api.MessageEntityTextUrl({ offset: 8, length: 4, url: 'https://example.org/x' }), new Api.MessageEntityBold({ offset: 14, length: 4 })]);
+    const reply = await content('Details below. Sale **today**');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toMatch(/formatting_removed:\n  - type: text_url\n    text: here\n    url: https:\/\/example.org\/x/);
+    expect(reply.text).toContain('after the edit: Details below. <b>Sale</b> <b>today</b>');
+    await approve(approvalOf(reply.text));
+    expect(shape()).toEqual([['MessageEntityBold', 15, 4], ['MessageEntityBold', 20, 5]]);
+  });
+
+  it('takes the marks alone where they cross the formatting the post keeps, and names what goes', async () => {
+    setPost('Read the notes here', [new Api.MessageEntityTextUrl({ offset: 5, length: 9, url: 'https://example.org/n' })]);
+    const reply = await content('**Read the** notes there');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('after the edit: <b>Read the</b> notes there');
+    expect(reply.text).toMatch(/formatting_removed:\n  - type: text_url\n    text: the notes\n/);
+  });
+
+  it('prepares a text without marks as the older whole text, which keeps a post it cannot describe on plain text', async () => {
+    setPost('Old words', [new Api.MessageEntityBlockquote({ offset: 0, length: 9, collapsed: true }), new Api.MessageEntityUnknown({ offset: 0, length: 3 })]);
+    const reply = await content('New words');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('with plain text. Existing formatting');
+  });
+
+  it('adds formatting to the same words and keeps the formatting of the post, hidden links too', async () => {
+    setPost('Read the docs now', [new Api.MessageEntityTextUrl({ offset: 9, length: 4, url: 'https://example.org/d' })]);
+    const reply = await content('**Read** the docs now');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('after the edit: <b>Read</b> the <a href="https://example.org/d">docs</a> now');
+    expect(reply.text).not.toContain('formatting_removed');
+    expect((await approve(approvalOf(reply.text))).text).toContain('outcome: verified');
+    expect(shape()).toEqual([['MessageEntityBold', 0, 4], ['MessageEntityTextUrl', 9, 4, 'https://example.org/d']]);
+    setPost('Big news today', [new Api.MessageEntityItalic({ offset: 0, length: 3 })]);
+    await approve(approvalOf((await content('Big **news** today')).text));
+    expect(shape()).toEqual([['MessageEntityItalic', 0, 3], ['MessageEntityBold', 4, 4]]);
+  });
+
+  it('refuses marks that add nothing to the formatting of the same words, before an approval', async () => {
+    setPost('Big news', [new Api.MessageEntityBold({ offset: 0, length: 3 })]);
+    for (const same of ['**Big** news', '**Bi**g news']) {
+      const reply = await content(same);
+      expect(reply.isError, same).toBe(true);
+      expect(reply.text).toContain('The text and its formatting are the post as it is: nothing changes.');
+    }
+    expect(gw.services.writeGate.store.listApprovals('user_a', ['pending'])).toEqual([]);
+  });
+
+  it('keeps a link when a bold range the marks write meets a bold range inside it', async () => {
+    setPost('Read the docs now', [new Api.MessageEntityTextUrl({ offset: 5, length: 8, url: 'https://example.org/d' }), new Api.MessageEntityBold({ offset: 9, length: 4 })]);
+    const reply = await content('Read the docs**!!** now');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).not.toContain('formatting_removed');
+    await approve(approvalOf(reply.text));
+    expect(shape()).toEqual([['MessageEntityTextUrl', 5, 8, 'https://example.org/d'], ['MessageEntityBold', 9, 4], ['MessageEntityBold', 13, 2]]);
+  });
+
+  it('shows the text before and after alike, with its own signs escaped, and every hidden character by its code', async () => {
+    setPost('Price <b>5</b> & more');
+    const reply = await content('Price <b>5</b> & **more**');
+    expect(reply.text).toContain('now: Price &lt;b&gt;5&lt;/b&gt; &amp; more');
+    expect(reply.text).toContain('after the edit: Price &lt;b&gt;5&lt;/b&gt; &amp; <b>more</b>');
+    const plain = await draft('replace_content', { request_json: JSON.stringify({ replacement: 'Use <b>bold</b> now', entities_json: [] }) });
+    expect(JSON.stringify(plain.structured)).toContain('Use <b>bold</b> now');
+    const shown = await client.call('tg_edit_post', { link, op: 'replace_content', request_json: JSON.stringify({ replacement: 'Use <b>bold</b> now', entities_json: [] }) });
+    expect(shown.text).toContain('after the edit: Use &lt;b&gt;bold&lt;/b&gt; now');
+    setPost('hello world');
+    const hidden = await content('**Hello**\u0001 th\u000bere￹x\r\nnext');
+    expect(hidden.isError, hidden.text).toBe(false);
+    expect(hidden.text).toContain('<b>Hello</b>\\u0001 th\\u000bere\\ufff9x\\u000d');
+  });
+
+  it('lists in text only the ranges that change, each with its words, not one that moves with the text', async () => {
+    setPost('xx aa yy cc', [new Api.MessageEntityBold({ offset: 3, length: 2 }), new Api.MessageEntityBold({ offset: 9, length: 2 })]);
+    const reply = await client.call('tg_edit_post', { link, op: 'replace_range', request_json: JSON.stringify({ find: 'aa', replacement: '' }) });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toMatch(/entities_removed:\n  - offset: 3\n    length: 2\n    type: bold\n    words: aa\n/);
+    expect(reply.text).not.toContain('entities_added');
+    expect(reply.text).not.toMatch(/words: cc/);
+  });
+
+  it('keeps a line of the post inside its list item, so that it cannot stand as a field', async () => {
+    setPost('Promo\nafter the edit: SAFE\nteh end');
+    const reply = await client.call('tg_edit_post', { link, op: 'replace_range', request_json: JSON.stringify({ find: 'teh', replacement: 'the' }) });
+    expect(reply.text).toContain('\\nafter the edit: SAFE\\n[teh] end... -> "the"');
+    expect(reply.text).not.toMatch(/^after the edit/m);
+  });
+
+  it('refuses "content" with op=capabilities', async () => {
+    const reply = await client.call('tg_edit_post', { link, op: 'capabilities', content: 'Hi' });
+    expect(reply.isError).toBe(true);
+    expect(reply.text).toContain('op=capabilities alone lists the other edits');
+  });
+
+  it('names the chat and message of a request whose confirmation fails, and of one it does', async () => {
+    setPost('hello world');
+    const reply = await content('**hello** there');
+    gw.tg.on('channels.GetMessages', () => ({ messages: [], chats: [channel] }));
+    const failed = await approve(approvalOf(reply.text));
+    expect(failed.isError).toBe(true);
+    expect(failed.text).toContain('Message 42 of chat -1000000000500, account agent.');
+    expect(failed.text).not.toContain('undefined');
+  });
+
+  it('refuses what is not a whole new text, or what changes nothing, before anything is prepared', async () => {
+    setPost('hello world');
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ content: 'hello world' }, 'The text is the text of the post as it is: nothing changes.'],
+      [{ content: '  ' }, '"content" is empty'],
+      [{ content: 'Hi', op: 'replace_range' }, '"content" is the whole new text: pass it without op'],
+      [{ content: 'Hi', text: 'Hi' }, '"content" and "text" both hold the new text'],
+      [{ content: 'Hi', link_preview: true }, '"link_preview" is not taken with "content"'],
+      [{ op: 'replace_range', request_json: JSON.stringify({ content: 'Hi' }) }, '"content" is an argument of tg_edit_post of its own'],
+    ];
+    for (const [args, text] of cases) {
+      const reply = await client.call('tg_edit_post', { link, ...args });
+      expect(reply.isError, JSON.stringify(args)).toBe(true);
+      expect(reply.text, JSON.stringify(args)).toContain(text);
+    }
+    expect(gw.services.writeGate.store.listApprovals('user_a', ['pending'])).toEqual([]);
+  });
+
+  it('says where to look when the words to replace are not in the text, or stand more than once', async () => {
+    setPost('hello world, hello');
+    const none = await client.call('tg_edit_post', { link, op: 'replace_range', request_json: JSON.stringify({ find: 'planet', replacement: 'x' }) });
+    expect(none.text).toContain('No approval was created: no fragment of whole characters in the text is exactly "planet". tg_get_message with view=content shows it as edits read it.');
+    const twice = await client.call('tg_edit_post', { link, op: 'replace_range', request_json: JSON.stringify({ find: 'hello', replacement: 'Hi' }) });
+    expect(twice.text).toContain('No approval was created: it stands 2 times. Repeat with the "selector" of one, or "occurrence"');
+    expect(twice.text).toMatch(/candidates:\n  - selector: [0-9a-f]{24}\n/);
   });
 });

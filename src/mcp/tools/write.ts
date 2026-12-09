@@ -13,7 +13,9 @@ import { createEnvelope } from '../../policy/envelope.js';
 import { messageLink } from '../../services/links.js';
 import { assertMessageText, isBroadcast } from '../../services/write.js';
 import type { ApprovalRecord } from '../../writegate/store.js';
-import { CONTENT_EDIT, contentOps, editLeaves, formattedTextEdit } from '../../services/contentEdit.js';
+import { CONTENT_EDIT, contentOps, editLeaves, formattedTextEdit, formattingOf, mergeSpans, type RemovedFormatting } from '../../services/contentEdit.js';
+import { compileMarkup } from '../../services/sendMarkup.js';
+import { describeEntity, type Span } from '../../services/postEntities.js';
 import { MEDIA_EDIT } from '../../services/mediaPayload.js';
 import { CARD_EDIT } from '../../services/cardEdit.js';
 import { LINK_EDIT } from '../../services/linkEdit.js';
@@ -227,19 +229,115 @@ const tgSend = defineTool({
   },
 });
 
+/**
+ * The whole new text of a post as plain text. Where it differs from a formatted post in words it leaves, the formatting stays on them;
+ * otherwise the text replaces the whole text and the preview says that the formatting goes.
+ */
+async function wholeText(ctx: ToolContext, args: { link?: string; chat?: string; id?: number; account?: string; response_format?: 'structured' }, given: string,
+  card?: boolean): Promise<ToolOutput> {
+  const text = assertMessageText(given);
+  const target = await locatePost(ctx, args);
+  const { accountId, chatKey, postId } = target;
+  const { write, approvals } = ctx.services.writeGate;
+  // A whole new text that differs from a formatted post in one place changes that place: the formatting stays. Where the change
+  // crosses formatting, the older form replaces the whole text and says that the formatting goes.
+  if (card === undefined) {
+    const state = await write.readPostEditState(ctx.principal.userId, target);
+    const before = state.post.message ?? '';
+    // Telegram drops whitespace at the edges of a message: a text that differs only there is the text of the post.
+    const wanted = text.trim();
+    if (before === wanted) throw new GatewayError('INVALID_ARGUMENT', 'The text is the text of the post as it is: nothing changes. op=capabilities lists the edits of its formatting.');
+    // A formatted post keeps its formatting where the new text leaves its words.
+    const kept = formattedTextEdit(state, wanted);
+    if (kept !== null) {
+      try {
+        return await contentEdit(ctx, { link: args.link, chat: args.chat, id: args.id, account: args.account, response_format: args.response_format }, kept.args,
+          plan => editLeaves(plan, wanted, kept.spans), kept.removed);
+      } catch (err) {
+        if (!isGatewayError(err, 'INVALID_ARGUMENT')) throw err;
+      }
+    }
+  }
+  const post = await write.inspectPost({ accountId, userId: ctx.principal.userId }, chatKey, postId);
+  const chat = post.chat;
+  if (post.caption && card) throw new GatewayError('INVALID_ARGUMENT', 'Link previews apply only to text posts.');
+  const linkPreview = card ?? post.webpage;
+  const link = messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: postId });
+  const broadcast = isBroadcast(chat);
+  const where = broadcast ? `${link} (channel ID ${chat.peerKey})` : `${link ?? `message #${postId}`} of this account in ${chatLabel(chat)} (chat ID ${chat.peerKey})`;
+  const approval = approvals.request({
+    userId: ctx.principal.userId, accountId, kind: 'edit',
+    payload: { accountId, chatKey: chat.peerKey, postId, text, revision: post.revision, linkPreview },
+    title: `Replace the ${post.caption ? 'media caption' : 'text'} of ${where} with plain text. Existing formatting and hidden links are removed.${post.webpage && !linkPreview ? ' Remove the existing link preview.' : ''}`,
+  });
+  const envelope = createEnvelope();
+  return { accountId, peerKey: chat.peerKey, text: [
+    envelope.notice(), broadcast ? 'Current published text:' : 'Current text:', envelope.block(post.text), '', confirmNote(approval, ctx),
+  ].join('\n') };
+}
+
+type EditInput = { link?: string; chat?: string; id?: number; account?: string; response_format?: 'structured'; text?: string; link_preview?: boolean }
+  & Record<string, unknown>;
+
+/**
+ * The whole new text of a post or message in Markdown. Words left as they stand keep their formatting, as the older whole text keeps
+ * it; the marks of Markdown add formatting. A scheduled post takes its whole new text with the formatting the Markdown writes.
+ */
+async function wholeContent(ctx: ToolContext, args: EditInput, content: string, op: string | undefined): Promise<ToolOutput> {
+  const invalid = (message: string): never => { throw new GatewayError('INVALID_ARGUMENT', message); };
+  if (args.text !== undefined) invalid('"content" and "text" both hold the new text: pass "content".');
+  if (args.link_preview !== undefined) invalid(`"link_preview" is not taken with "content": ${cardGoes(op)}.`);
+  if (op !== undefined && op !== 'edit_scheduled') invalid(`"content" is the whole new text: pass it without op, or with op=edit_scheduled for a scheduled post. With op=${op}, ${newWordsGo(op)}.`);
+  const settings = Object.keys(EDIT_SETTINGS).filter(key => args[key] !== undefined && !(op === 'edit_scheduled' && key === 'special_options_json'));
+  if (settings.length) invalid(`"content" is the whole new text, and takes no ${settings.map(key => `"${key}"`).join(', ')}.`);
+  const compiled = compileMarkup(content, 'markdown');
+  for (const note of compiled.notes ?? []) ctx.note(note);
+  const address = { link: args.link, chat: args.chat, id: args.id, account: args.account, response_format: args.response_format };
+  const wanted = compiled.text;
+  if (!wanted.trim()) invalid(`"content" is empty: it is the whole new text${op === 'edit_scheduled' ? '' : '; op=clear_caption empties the caption of a photo or document'}.`);
+  if (op === 'edit_scheduled') {
+    return specialEdit(ctx, address, { op, replacement: compiled.text, entities_json: JSON.stringify(compiled.spans),
+      ...(typeof args.special_options_json === 'string' ? { special_options_json: args.special_options_json } : {}) });
+  }
+  // Without marks it is the whole new text of the older call, and is prepared as that one is.
+  if (compiled.spans.length === 0) return wholeText(ctx, address, wanted);
+  const target = await locatePost(ctx, address);
+  const state = await ctx.services.writeGate.write.readPostEditState(ctx.principal.userId, target);
+  const before = state.post.message ?? '';
+  let original: Span[] = [];
+  try { original = (state.post.entities ?? []).map(describeEntity); } catch { /* the post holds an entity the gateway cannot describe: the edit refuses it */ }
+  const written = (base: Span[], removed: RemovedFormatting[]) => contentEdit(ctx, address,
+    { op: 'replace_content', replacement: wanted, entities_json: JSON.stringify(mergeSpans(base, compiled.spans)) }, undefined, removed);
+  if (before === wanted) {
+    // The same words with marks: the formatting of the post stays, and the marks add to it.
+    const form = (spans: Span[]) => JSON.stringify(mergeSpans(spans, []).map(span => JSON.stringify(span)).sort());
+    if (form(original) === form(mergeSpans(original, compiled.spans))) invalid('The text and its formatting are the post as it is: nothing changes.');
+    try { return await written(original, []); } catch (err) { if (!isGatewayError(err, 'INVALID_ARGUMENT')) throw err; }
+    return written([], formattingOf(before, original));
+  }
+  // The words left as they stand keep their formatting where the gateway can keep it, as the older whole text does, and the marks add
+  // to it. Where the two cannot stand together, as ranges that cross, the text takes only the formatting the marks write.
+  const kept = formattedTextEdit(state, wanted);
+  if (kept !== null) {
+    try { return await written(kept.spans, kept.removed); } catch (err) { if (!isGatewayError(err, 'INVALID_ARGUMENT')) throw err; }
+  }
+  return written([], formattingOf(before, original));
+}
+
 const tgEditPost = defineTool({
   name: 'tg_edit_post',
   toolset: 'write',
   title: 'Edit a post or own message',
   strictInputHint: 'The settings of an op are keys of request_json; op=capabilities lists them.',
   description:
-    'Prepares an in-place edit of a channel post or an own message (group, comment, private chat) and returns a preview; nothing changes until tg_confirm, called after the owner agrees. A typo: op=replace_range with request_json {"find":"teh","replacement":"the"}; the formatting stays. Other edits (formatting, the whole text, links, the card, media, a scheduled post): op=capabilities lists them.',
+    'Prepares an in-place edit of a channel post or an own message (group, comment, private chat) and returns a preview; nothing changes until tg_confirm, called after the owner agrees. A typo: op=replace_range with request_json {"find":"teh","replacement":"the"}. A whole new text: "content". Formatting stays. op=capabilities lists the other edits.',
   input: {
     link: z.string().optional().describe('Link to the post or message.'),
     chat: z.string().optional().describe('Chat when using "id".'),
     id: z.number().int().positive().max(2_147_483_647).optional().describe('Message ID when using "chat".'),
     op: z.enum(['capabilities', LINK_EDIT, CARD_EDIT, MEDIA_EDIT, ...contentOps, ...specialOps]).optional().describe('The edit. capabilities lists the request_json of each.'),
     request_json: z.string().optional().describe('Settings of op: a JSON object written as a string.'),
+    content: z.string().optional().describe('Whole new text in Markdown, without op: unchanged words keep their formatting, **marks** add more.'),
     account: accountArg,
   },
   hiddenInput: {
@@ -252,12 +350,18 @@ const tgEditPost = defineTool({
   },
   readOnly: false,
   handler: async (input, ctx) => {
-    if (input.op === 'capabilities') return { text: EDIT_CAPABILITIES };
+    if (input.op === 'capabilities') {
+      if (input.content !== undefined) throw new GatewayError('INVALID_ARGUMENT', '"content" is the whole new text: pass it without op. op=capabilities alone lists the other edits.');
+      return { text: EDIT_CAPABILITIES };
+    }
     const { request_json, op, ...given } = input;
     if (request_json !== undefined && op === undefined) throw new GatewayError('INVALID_ARGUMENT', 'request_json holds the settings of op: pass op too. op=capabilities lists them.');
     const args = { ...given, op, ...(request_json !== undefined ? editSettings(request_json, given, op) : {}) };
+    if (args.content !== undefined) {
+      const { content, ...rest } = args;
+      return wholeContent(ctx, rest, content, op);
+    }
     const { response_format, special_options_json, media_source, media_options_json, preview_mode, preview_url, preview_size, preview_position, ...rest } = args;
-    if (response_format !== undefined && op === undefined) throw new GatewayError('INVALID_ARGUMENT','Structured output requires op.');
 
     const special = op==='edit_scheduled'||op==='edit_keyboard'||op==='close_poll'||op==='live_location';
     if (!special && special_options_json !== undefined) throw new GatewayError('INVALID_ARGUMENT','Use special_options_json with a special post operation.');
@@ -309,47 +413,9 @@ const tgEditPost = defineTool({
     }
     if (args.text === undefined || args.text.trim() === '') {
       // Not "Message text is empty.": that would steer a model to the older plain text, which removes the formatting of the post.
-      throw new GatewayError('INVALID_ARGUMENT', 'Pass op, the edit to make (replace_range fixes words and keeps the formatting, set_link_preview changes the link card), with its settings in request_json; op=capabilities lists them.');
+      throw new GatewayError('INVALID_ARGUMENT', 'Pass "content", the whole new text in Markdown, or op, the edit to make (replace_range fixes words and keeps the formatting, set_link_preview changes the link card), with its settings in request_json; op=capabilities lists them.');
     }
-    const text = assertMessageText(args.text);
-    const target = await locatePost(ctx, args);
-    const { accountId, chatKey, postId } = target;
-    const { write, approvals } = ctx.services.writeGate;
-    // A whole new text that differs from a formatted post in one place changes that place: the formatting stays. Where the change
-    // crosses formatting, the older form replaces the whole text and says that the formatting goes.
-    if (args.link_preview === undefined) {
-      const state = await write.readPostEditState(ctx.principal.userId, target);
-      const before = state.post.message ?? '';
-      // Telegram drops whitespace at the edges of a message: a text that differs only there is the text of the post.
-      const wanted = text.trim();
-      if (before === wanted) throw new GatewayError('INVALID_ARGUMENT', 'The text is the text of the post as it is: nothing changes. op=capabilities lists the edits of its formatting.');
-      // A formatted post keeps its formatting where the new text leaves its words.
-      const kept = formattedTextEdit(state, wanted);
-      if (kept !== null) {
-        try {
-          return await contentEdit(ctx, { link: args.link, chat: args.chat, id: args.id, account: args.account, response_format: args.response_format }, kept.args,
-            plan => editLeaves(plan, wanted, kept.spans), kept.removed);
-        } catch (err) {
-          if (!isGatewayError(err, 'INVALID_ARGUMENT')) throw err;
-        }
-      }
-    }
-    const post = await write.inspectPost({ accountId, userId: ctx.principal.userId }, chatKey, postId);
-    const chat = post.chat;
-    if (post.caption && args.link_preview) throw new GatewayError('INVALID_ARGUMENT', 'Link previews apply only to text posts.');
-    const linkPreview = args.link_preview ?? post.webpage;
-    const link = messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: postId });
-    const broadcast = isBroadcast(chat);
-    const where = broadcast ? `${link} (channel ID ${chat.peerKey})` : `${link ?? `message #${postId}`} of this account in ${chatLabel(chat)} (chat ID ${chat.peerKey})`;
-    const approval = approvals.request({
-      userId: ctx.principal.userId, accountId, kind: 'edit',
-      payload: { accountId, chatKey: chat.peerKey, postId, text, revision: post.revision, linkPreview },
-      title: `Replace the ${post.caption ? 'media caption' : 'text'} of ${where} with plain text. Existing formatting and hidden links are removed.${post.webpage && !linkPreview ? ' Remove the existing link preview.' : ''}`,
-    });
-    const envelope = createEnvelope();
-    return { accountId, peerKey: chat.peerKey, text: [
-      envelope.notice(), broadcast ? 'Current published text:' : 'Current text:', envelope.block(post.text), '', confirmNote(approval, ctx),
-    ].join('\n') };
+    return wholeText(ctx, args, args.text, args.link_preview);
   },
 });
 

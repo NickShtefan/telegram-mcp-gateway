@@ -287,6 +287,10 @@ export class SpecialPostService {
         await this.deps.write.checkOutgoingEntities(content.plan,patch.value,patch.spans,limits);
         expected={...expected,text:content.plan.expected.text,entities:content.plan.expected.entities};
       }
+      // A request that leaves the time, the repeat, the text and its formatting as they are would change nothing.
+      const sameText=!patch || (patch.value===(post.message??'') &&
+        JSON.stringify(patch.spans.map(span=>JSON.stringify(span)).sort())===JSON.stringify((post.entities??[]).map(entity=>JSON.stringify(describeEntity(entity))).sort()));
+      if (schedule.date===original.date && schedule.repeat===original.repeat && sameText) invalid('The scheduled post is as it is: its time, repeat, text and formatting stay, so nothing changes.');
       checked={plan:{...common,op,schedule,patch,expected},
         before:{schedule_date:original.date,schedule_repeat_period:original.repeat,...(patch?{value:post.message,entities:(post.entities??[]).map(describeEntity)}:{})},
         after:{schedule_date:schedule.date,schedule_repeat_period:schedule.repeat,...(patch?{value:patch.value,entities:patch.spans}:{})}};

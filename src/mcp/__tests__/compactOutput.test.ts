@@ -181,7 +181,8 @@ describe('structured-only post output', () => {
     const view = { link, view: 'content' };
     const defaultRead = await client.call('tg_get_message', view);
     const shortRead = await client.call('tg_get_message', { ...view, response_format: 'structured' });
-    expect(shortRead.structured).toEqual(defaultRead.structured);
+    // The default read is text alone; the fields are given to a caller that asks.
+    expect(defaultRead.structured).toBeUndefined();
     expect(shortRead.structured?.value).toBe(text);
     expect(shortRead.text).toContain('structuredContent');
     expect(shortRead.text).not.toContain('example.org/guide');
@@ -191,11 +192,13 @@ describe('structured-only post output', () => {
     const regular = await client.call('tg_edit_post', args);
     const compact = await client.call('tg_edit_post', { ...args, response_format: 'structured' });
     const { store } = gateway.services.writeGate;
-    expect(regular.structured).toMatchObject({ before: text, after: replacement, status: 'preview' });
+    expect(regular.structured).toBeUndefined();
+    expect(regular.text).toContain('status: preview');
     expect(typeof compact.structured?.approval_id).toBe('string');
-    const a = store.getApproval(String(regular.structured?.approval_id));
+    const a = store.getApproval(String(/approval_id: (ap_[0-9a-f]+)/.exec(regular.text)?.[1]));
     const b = store.getApproval(String(compact.structured?.approval_id));
-    expect(b?.payload).toEqual(a?.payload);
+    // The requests differ only in the form their confirmation answers in.
+    expect(b?.payload).toEqual({ ...a?.payload, structured: true });
     expect(compact.text).toContain('Show the entire proposed change to the owner.');
     expect(compact.text).toContain('request the default format');
     expect(compact.text).not.toContain('next_cursor: untrusted');
@@ -206,9 +209,12 @@ describe('structured-only post output', () => {
     expect(messages[0].message).toBe(replacement);
   });
 
-  it('leaves legacy callers on the original text contract and rejects mixed structured arguments', async () => {
+  it('leaves legacy callers on the original text contract, and answers the older plain edit in text alone', async () => {
     const before = gateway.services.writeGate.store.listApprovals('user_a', ['pending']).length;
-    expect((await client.call('tg_edit_post',{link, text:'Legacy wording', response_format:'structured'})).isError).toBe(true);
+    const asked = await client.call('tg_edit_post',{link, text:'Legacy wording', response_format:'structured'});
+    expect(asked.isError, asked.text).toBe(false);
+    expect(asked.structured).toBeUndefined();
+    gateway.services.writeGate.approvals.reject(String(/(ap_[0-9a-f]+)/.exec(asked.text)?.[1]), 'user_a');
     expect(gateway.services.writeGate.store.listApprovals('user_a', ['pending'])).toHaveLength(before);
     const extra = await client.call('tg_edit_post',{link,text:'Legacy wording',extra_client_metadata:true});
     expect(extra.isError).toBe(true);

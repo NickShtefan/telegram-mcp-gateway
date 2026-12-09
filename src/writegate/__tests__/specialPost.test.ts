@@ -20,11 +20,11 @@ function decoded<R extends Api.messages.EditMessage>(request:R) {
 }
 let gateway:TestGateway, client:TestClient, published:Record<string,unknown>, scheduled:Record<string,unknown>[];
 let bot:boolean, premium:boolean, now:number;
-const draft=(op:string,args={},target:Record<string,unknown>={link})=>client.call('tg_edit_post',{op,...target,...args});
+const draft=(op:string,args={},target:Record<string,unknown>={link})=>client.call('tg_edit_post',{ response_format: 'structured', op,...target,...args});
 const schedule=(args={})=>draft('edit_scheduled',args,{chat,id:42});
 const confirm=(approval_id:unknown,action='approve')=>client.call('tg_confirm',{approval_id,action});
 const options=(o:Record<string,unknown>)=>({special_options_json:JSON.stringify(o)});
-const queueRead=(id?:number)=>client.call('tg_get_message',{chat,view:'scheduled',...(id!==undefined?{id}:{})});
+const queueRead=(id?:number)=>client.call('tg_get_message',{ response_format: 'structured', chat,view:'scheduled',...(id!==undefined?{id}:{})});
 function applied(req:Api.messages.EditMessage) {
   const send=decoded(req);
   if (send.scheduleDate) {
@@ -86,6 +86,21 @@ describe('scheduled channel entries',()=>{
     expect((await schedule({...options({schedule_date:initial+7200}),request_json:JSON.stringify({special_options:{schedule_date:initial+9000}})})).text)
       .toContain('special_options_json is given both as an argument and in request_json');
     expect((await schedule({request_json:JSON.stringify({special_options:null})})).isError).toBe(true);
+  });
+
+  it('takes the whole new text of a scheduled post in Markdown, with the formatting it writes',async()=>{
+    const p=await client.call('tg_edit_post',{chat,id:42,op:'edit_scheduled',content:'**Edited** text',request_json:JSON.stringify({special_options:{schedule_date:initial+7200}})});
+    expect(p.isError,p.text).toBe(false);
+    expect(p.structured).toBeUndefined();
+    expect(p.text).toContain('Scheduled entry 42 of chat');
+    // The date is shown in UTC, the text with the formatting it gets.
+    expect(p.text).toMatch(/schedule_date: \d{4}-\d\d-\d\d \d\d:\d\d(:\d\d)? UTC \(\d+\)/);
+    expect(p.text).toContain('text, formatting as HTML tags: <b>Queued</b> text');
+    expect(p.text).toContain('text, formatting as HTML tags: <b>Edited</b> text');
+    const plan=gateway.services.writeGate.store.getApproval(/approval_id: (ap_[0-9a-f]+)/.exec(p.text)![1]!)!.payload as {patch?:unknown};
+    expect(plan.patch).toEqual({value:'Edited text',spans:[{type:'bold',offset:0,length:6}]});
+    expect((await client.call('tg_edit_post',{chat,id:42,op:'edit_scheduled',content:'x',request_json:JSON.stringify({replacement:'y'})})).text)
+      .toContain('"content" is the whole new text, and takes no "replacement".');
   });
 
   it('uses the queue for discovery, approval and read-back despite a colliding published ID',async()=>{
@@ -275,7 +290,7 @@ describe('keyboards and special messages',()=>{
   it('rejects paid, checklist and special polling operations with a distinct reason',async()=>{
     published.media=new Api.MessageMediaPaidMedia({starsAmount:bigInt(1),extendedMedia:[]});
     expect((await draft('close_poll')).isError).toBe(true);
-    expect((await client.call('tg_get_message',{link,view:'special'})).structured?.reason).toMatch(/Paid media/);
+    expect((await client.call('tg_get_message',{ response_format: 'structured', link,view:'special'})).structured?.reason).toMatch(/Paid media/);
     published.media=poll();
     expect((await draft('replace_range',{find:'Published',replacement:'Changed'})).text).toContain('Use close_poll');
     expect((await draft('close_poll',{text:'old'})).isError).toBe(true);
@@ -318,7 +333,7 @@ describe('a live location',()=>{
   beforeEach(()=>{published.date=initial-600;published.message='';published.media=live({accuracy:20,heading:90,proximity:100});});
 
   it('moves it, keeps the settings it does not name, clears the accuracy of the old place, and reads it back on the grid of Telegram',async()=>{
-    expect((await client.call('tg_get_message',{link,view:'special'})).structured).toMatchObject({op:'live_location',
+    expect((await client.call('tg_get_message',{ response_format: 'structured', link,view:'special'})).structured).toMatchObject({op:'live_location',
       live_location:{place:'52.520000,13.405000',accuracy_m:20,heading_degrees:90,proximity_alert_m:100,live_until:'2027-01-15 08:50 UTC'}});
     const p=await draft('live_location',options({lat:52.53,lon:13.41}));
     expect(p.structured,p.text).toMatchObject({status:'preview',before:{place:'52.520000,13.405000',accuracy_m:20},
@@ -381,7 +396,7 @@ describe('a live location',()=>{
     expect(p.structured,p.text).toMatchObject({after:{live_until:'2027-01-15 08:01 UTC'}});
     now+=120;
     const late=await confirm(p.structured?.approval_id);
-    expect(late.text).toContain('The approved end of this live location, 2027-01-15 08:01 UTC, has passed. Nothing was changed.');
+    expect(JSON.stringify(late.structured)).toContain('The approved end of this live location, 2027-01-15 08:01 UTC, has passed. Nothing was changed.');
     expect(gateway.tg.callsOf('messages.EditMessage')).toHaveLength(0);
   });
 

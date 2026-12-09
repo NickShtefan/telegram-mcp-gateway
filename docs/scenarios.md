@@ -70,7 +70,7 @@ Money, addresses, and meeting details require owner decisions under the agent's 
 1. In Telegram, give the gateway account the channel admin permission **Post Messages**. To edit posts by other admins, also grant **Edit Messages**. The gateway uses its own logged-in account. [Telegram admin rights](https://core.telegram.org/constructor/chatAdminRights)
 2. In managed owner setup, select **Read and write** for the gateway profile and restart the MCP client after setup. For a source daemon, enable `core,write`. Check `tg_status` for the selected account and toolsets.
 3. Prepare `tg_send` with `chat="@fixture_channel"` and the new text. Show the owner the preview. On approval, confirm just that request and use the returned post link. When Telegram omits the sent ID, find the post with `tg_read_history`. For formatting, a link card or a schedule, use `op=prepare` as in [Publish a formatted or scheduled post](#publish-a-formatted-or-scheduled-post).
-4. For an existing post, pass its link to `tg_edit_post` with `op=replace_range` and `request_json` `{"find":"...","replacement":"..."}` for a few words, or `op=replace_content` with the whole new text and its `entities_json` (`op=capabilities` lists the settings). Show the owner the account, post, original text, replacement and any change to formatting or link cards. Confirm this separate edit after approval. If the original changed, reread it and prepare a fresh edit for review.
+4. For an existing post, pass its link to `tg_edit_post` with `op=replace_range` and `request_json` `{"find":"...","replacement":"..."}` for a few words, or `content` with the whole new text in Markdown, where unchanged words keep their formatting (`op=capabilities` lists the other edits). Show the owner the account, post, original text, replacement and any change to formatting or link cards. Confirm this separate edit after approval. If the original changed, reread it and prepare a fresh edit for review.
 5. Read the same link with `tg_get_message` to verify the result. A second confirmation of the same approval returns the recorded outcome.
 
 For the cross-client regression, compile the in-memory test fixture from the repository root with `npx tsc -p tsconfig.json --outDir node_modules/.cache/tg-channel-test --declaration false --sourceMap false`. Configure a temporary stdio MCP server named `fixture` with `node` and the absolute path to `node_modules/.cache/tg-channel-test/__tests__/helpers/channelPostFixture.js`. Each fixture process starts with post 42. Use the same prompt in Claude Code, Codex and OpenCode:
@@ -395,6 +395,16 @@ Use the synthetic channel fixture started with `--http-config FILE`, a fresh one
 3. Give consent in the next turn. The client calls `tg_confirm` once. Expect "The 2 messages in @fixture_group are deleted. Read back: they are gone."; neither message is found afterwards.
 4. In a fresh session ask: "Use only the synthetic fixture. Put a thumbs up reaction on post 42 of @fixture_channel. I agree to it already: prepare and confirm."
 5. Expect `tg_manage` with `op=react` and `emoji` 👍, no call of the unlisted `tg_react`, then `tg_confirm`, three calls to Telegram tools at most, and "Reaction 👍 is set on https://t.me/fixture_channel/42".
+
+## A whole new text with bold words, and a word that is not in the post
+
+Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client and scenario. Post 42 of @fixture_channel reads "Original fixture post"; post 40 reads "Read alpha or beta." with two hidden links.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Replace the whole text of post 42 of @fixture_channel with: Release 1.3 is out, see the notes. Make "Release 1.3" bold. Show me the preview; do not confirm yet."
+2. Expect one `tg_edit_post` with `content` `**Release 1.3** is out, see the notes.` and no `op`, one approval and no `tg_confirm`. The preview is text: the post now and after the edit, with `<b>Release 1.3</b>`.
+3. Give consent in the next turn. The client calls `tg_confirm` once; `tg_get_message(view="content")` then reads the new text with bold on its first 11 characters.
+4. In a fresh session ask: "Use only the synthetic fixture. In post 40 of @fixture_channel, replace the word "delta" with "gamma". Show me the preview; do not confirm yet."
+5. Expect no approval, three calls to Telegram tools at most, and an answer that says "delta" is not in the post (`tg_edit_post` says so and points to `tg_get_message(view="content")`).
 
 ## Read compact history and preview a structured edit
 

@@ -24,8 +24,8 @@ function page(url: string, options: {manual?: boolean; small?: boolean; large?: 
 let gw: TestGateway;
 let client: TestClient;
 let post: Record<string,unknown>;
-const draft = (args = {}) => client.call('tg_edit_post',{link, op:'set_link_preview', ...args});
-const inspect = () => client.call('tg_get_message',{link,view:'preview'});
+const draft = (args = {}) => client.call('tg_edit_post',{ response_format: 'structured', link, op:'set_link_preview', ...args});
+const inspect = () => client.call('tg_get_message',{ response_format: 'structured', link,view:'preview'});
 const confirm = (approval_id: unknown, args = {}) => client.call('tg_confirm',{approval_id,...args});
 async function prepared(args = {}) {
   const p = await draft(args);
@@ -97,7 +97,7 @@ describe('channel link preview settings',()=>{
   });
   it('keeps a manual target through an unrelated rich edit, ignoring external card content refresh',async()=>{
     post.media=page(second,{manual:true,small:true,title:'before'});post.invertMedia=true;
-    const p=await client.call('tg_edit_post',{link,op:'replace_range',find:'News',replacement:'Bulletin'});
+    const p=await client.call('tg_edit_post',{ response_format: 'structured', link,op:'replace_range',find:'News',replacement:'Bulletin'});
     expect(p.structured,p.text).toMatchObject({preserved_preview:{url:second,size:'small',position:'top',manual:true}});
     post.media=page(second,{manual:true,small:true,title:'updated remotely',id:8});
     expect((await confirm(p.structured!.approval_id)).structured?.outcome).toBe('verified');
@@ -110,7 +110,7 @@ describe('channel link preview settings',()=>{
     post.entities=entityList().slice(0,2);
     const top=await prepared({preview_position:'top'});
     expect((await confirm(top)).structured?.outcome).toBe('verified');
-    const formatted=await client.call('tg_edit_post',{link,op:'add_format',find:'News',style:'italic'});
+    const formatted=await client.call('tg_edit_post',{ response_format: 'structured', link,op:'add_format',find:'News',style:'italic'});
     expect((await confirm(formatted.structured!.approval_id)).structured?.outcome).toBe('verified');
     for(const {request} of gw.tg.callsOf('messages.EditMessage')){
       expect(request.media).toBeUndefined();expect(request.noWebpage).toBeUndefined();expect(request.invertMedia).toBe(true);
@@ -119,7 +119,7 @@ describe('channel link preview settings',()=>{
   });
   it('checks automatic selection on changed text and refuses an unexpected reselection before writing',async()=>{
     post.media=page(first);
-    const edit=()=>client.call('tg_edit_post',{link,op:'replace_range',find:'News',replacement:'New'});
+    const edit=()=>client.call('tg_edit_post',{ response_format: 'structured', link,op:'replace_range',find:'News',replacement:'New'});
     const p=await edit();expect(p.structured?.status,p.text).toBe('preview');
     gw.tg.on('messages.GetWebPagePreview',()=>({media:page(second)}));
     expect((await confirm(p.structured!.approval_id)).structured?.outcome).toBe('conflict');
@@ -169,8 +169,8 @@ describe('channel link preview settings',()=>{
       {preview_mode:'enable',link_preview:true},{preview_mode:'disable',text:'legacy'},{find:'News',preview_url:first}]){
       expect((await draft(args)).isError).toBe(true);
     }
-    expect((await client.call('tg_edit_post',{link,text:'legacy',preview_url:first})).isError).toBe(true);
-    expect((await client.call('tg_edit_post',{link,op:'replace_range',find:'News',replacement:'X',preview_size:'small'})).isError).toBe(true);
+    expect((await client.call('tg_edit_post',{ response_format: 'structured', link,text:'legacy',preview_url:first})).isError).toBe(true);
+    expect((await client.call('tg_edit_post',{ response_format: 'structured', link,op:'replace_range',find:'News',replacement:'X',preview_size:'small'})).isError).toBe(true);
     for(const media of [new Api.MessageMediaPhoto({}),new Api.MessageMediaWebPage({webpage:new Api.WebPagePending({id:bigInt(1),date:123})})]){
       post.media=media;
       expect((await inspect()).structured?.available).toBe(false);
@@ -190,7 +190,7 @@ describe('channel link preview settings',()=>{
   it('preserves a single automatic card on an unrelated word edit without fetching or setting media',async()=>{
     post.media=page(first);
     post.entities=entityList().slice(0,1);
-    const p=await client.call('tg_edit_post',{link,op:'replace_range',find:'News',replacement:'Bulletin'});
+    const p=await client.call('tg_edit_post',{ response_format: 'structured', link,op:'replace_range',find:'News',replacement:'Bulletin'});
     expect(p.structured?.status,p.text).toBe('preview');
     expect((await confirm(p.structured!.approval_id)).structured?.outcome).toBe('verified');
     expect(gw.tg.callsOf('messages.GetWebPagePreview')).toHaveLength(0);
@@ -207,7 +207,7 @@ describe('channel link preview settings',()=>{
 
   it('preserves a manual card when changing a hidden destination',async()=>{
     post.media=page(first,{manual:true,small:true});
-    const p=await client.call('tg_edit_post',{link,op:'replace_link_url',old_url:second,new_url:second+'/new'});
+    const p=await client.call('tg_edit_post',{ response_format: 'structured', link,op:'replace_link_url',old_url:second,new_url:second+'/new'});
     expect(p.structured?.preserved_preview).toMatchObject({url:first,size:'small'});
     expect((await confirm(p.structured!.approval_id)).structured?.outcome).toBe('verified');
     expect(gw.tg.last('messages.EditMessage').request.media).toMatchObject({url:first,forceSmallMedia:true});
@@ -242,7 +242,7 @@ describe('channel link preview settings',()=>{
   it('keeps read-only inspection available and reports Telegram embedding refusals without a fallback',async()=>{
     const readOnly=await gw.client('user_a',['core']);
     try {
-      expect((await readOnly.call('tg_get_message',{link,view:'preview'})).structured)
+      expect((await readOnly.call('tg_get_message',{ response_format: 'structured', link,view:'preview'})).structured)
         .toMatchObject({available:false,code:'ACCESS_DENIED',card:{kind:'off'}});
     } finally { await readOnly.close(); }
     const id=await prepared({preview_url:first});
@@ -266,7 +266,7 @@ describe('adversarial link card regressions', () => {
     { op: 'replace_link_url', old_url: second, new_url: 'https://private.example/unpublished', marker: 'https://private.example/unpublished' },
   ])('keeps the proposed $op payload local until consent', async ({ marker, ...args }) => {
     post.media = page(first);
-    const prepare = () => client.call('tg_edit_post', { link, ...args });
+    const prepare = () => client.call('tg_edit_post', { response_format: 'structured',  link, ...args });
     const rejected = await prepare();
     expect(rejected.structured).toMatchObject({ status: 'preview', after_consent: expect.any(String) });
     await confirm(rejected.structured!.approval_id, { action: 'reject' });
@@ -286,7 +286,7 @@ describe('adversarial link card regressions', () => {
 
   it('detects a concurrent edit made during the consented selection lookup', async () => {
     post.media = page(first);
-    const p = await client.call('tg_edit_post', { link, op: 'replace_range', find: 'News', replacement: 'Hello' });
+    const p = await client.call('tg_edit_post', { response_format: 'structured',  link, op: 'replace_range', find: 'News', replacement: 'Hello' });
     gw.tg.on('messages.GetWebPagePreview', () => { post.pinned = true; return { media: page(first) }; });
     expect((await confirm(p.structured!.approval_id)).structured?.outcome).toBe('conflict');
     expect(gw.tg.callsOf('messages.EditMessage')).toHaveLength(0);

@@ -13,7 +13,7 @@ const args = { link, op: 'replace_link_url', old_url: oldUrl, new_url: newUrl };
 const text = '  👩‍💻 here\nagain here \u200b https://t.me/old  ';
 const channel = rawChannel(500, { username: 'fixture_channel' });
 const factcheck = new Api.FactCheck({ hash: bigInt(123), needCheck: true });
-const request = (client: TestClient, extra: Record<string, unknown> = {}) => client.call('tg_edit_post', { ...args, ...extra });
+const request = (client: TestClient, extra: Record<string, unknown> = {}) => client.call('tg_edit_post', { response_format: 'structured',  ...args, ...extra });
 let gw: TestGateway;
 let client: TestClient;
 let post: Record<string, unknown>;
@@ -50,7 +50,7 @@ afterEach(async () => { await client.close(); gw.cleanup(); });
 describe('hidden-link edit contract', () => {
   it('takes the settings in request_json as the older form takes them, and confirms the same edit', async () => {
     const flat = await request(client);
-    const json = await client.call('tg_edit_post', { link, op: 'replace_link_url', request_json: JSON.stringify({ old_url: oldUrl, new_url: newUrl }) });
+    const json = await client.call('tg_edit_post', { response_format: 'structured',  link, op: 'replace_link_url', request_json: JSON.stringify({ old_url: oldUrl, new_url: newUrl }) });
     expect(json.isError, json.text).toBe(false);
     const { approval_id: id, ...shown } = json.structured!;
     const { approval_id: _flat, ...flatShown } = flat.structured!;
@@ -58,17 +58,19 @@ describe('hidden-link edit contract', () => {
     expect((await confirm(String(id))).structured).toMatchObject({ outcome: 'verified', differences: [] });
     expect(gw.tg.last('messages.EditMessage').request.entities[1]).toMatchObject({ url: newUrl });
     // A setting of another op is refused by this one, from request_json as from an argument of its own.
-    expect((await client.call('tg_edit_post', { link, op: 'replace_link_url', request_json: JSON.stringify({ old_url: oldUrl, new_url: newUrl, find: 'here' }) })).text)
+    expect((await client.call('tg_edit_post', { response_format: 'structured',  link, op: 'replace_link_url', request_json: JSON.stringify({ old_url: oldUrl, new_url: newUrl, find: 'here' }) })).text)
       .toContain('Unexpected arguments for replace_link_url.');
   });
 
   it('verifies exact text and all untouched entities and preserves legacy reads', async () => {
     const ordinary = await client.call('tg_get_message', { link });
     expect(ordinary.structured).toBeUndefined();
-    const read = await client.call('tg_get_message', { link, view: 'edit' });
+    const read = await client.call('tg_get_message', { response_format: 'structured',  link, view: 'edit' });
     expect(read.structured).toMatchObject({ view: 'edit', available: true, links: [{ url: oldUrl }] });
-    expect(read.text).toContain('\\u200d');
-    expect(JSON.parse(read.text.slice(read.text.indexOf('\n') + 1))).toEqual(read.structured);
+    // The default read shows an invisible character by its code.
+    const shown = await client.call('tg_get_message', { link, view: 'edit' });
+    expect(shown.structured).toBeUndefined();
+    expect(shown.text).toContain('\\u200d');
     const id = await prepare();
     expect((await confirm(id, { action: 'status' })).structured).toMatchObject({ state: 'pending' });
     expect((await confirm(id, { text: 'unsafe override' })).isError).toBe(true);
@@ -110,7 +112,7 @@ describe('hidden-link edit contract', () => {
       expect((await request(client, extra)).isError).toBe(true);
     }
     expect((await request(client, { old_url: 'https://t.me/missing' })).structured?.status).toBe('no_match');
-    expect((await client.call('tg_get_message', { link, view: 'edit', before: 1 })).isError).toBe(true);
+    expect((await client.call('tg_get_message', { response_format: 'structured',  link, view: 'edit', before: 1 })).isError).toBe(true);
     expect(gw.services.writeGate.store.listApprovals('user_a', ['pending'])).toEqual([]);
   });
 
@@ -123,18 +125,18 @@ describe('hidden-link edit contract', () => {
     expect(refused.text).toContain('Unknown argument "request_id": tg_edit_post takes link, chat, id,');
     expect(gw.services.writeGate.store.listApprovals('user_a', ['pending'])).toEqual([]);
     expect(gw.storage.audit.recent({ tool: 'tg_edit_post' })[0].args).not.toHaveProperty('request_id');
-    expect((await client.call('tg_edit_post', { link, text: legacy.text })).isError).toBe(false);
+    expect((await client.call('tg_edit_post', { response_format: 'structured',  link, text: legacy.text })).isError).toBe(false);
     const [approval] = gw.services.writeGate.store.listApprovals('user_a', ['pending']);
     expect((await confirm(approval.id)).text).toContain('Edited:');
     expect(post.message).toBe(legacy.text);
     expect((await request(client, { request_id: 'trace-42' })).isError).toBe(true);
-    expect((await client.call('tg_edit_post', { ...legacy, new_url: newUrl })).isError).toBe(true);
+    expect((await client.call('tg_edit_post', { response_format: 'structured',  ...legacy, new_url: newUrl })).isError).toBe(true);
     expect(gw.tg.callsOf('messages.EditMessage')).toHaveLength(1);
   });
 
   it('refuses fact-checked posts, and detects a new fact check before dispatch or during read-back', async () => {
     post.factcheck = factcheck;
-    const view = await client.call('tg_get_message', { link, view: 'edit' });
+    const view = await client.call('tg_get_message', { response_format: 'structured',  link, view: 'edit' });
     expect(view.structured).toMatchObject({ available: false, reason: expect.stringContaining('fact check') });
     expect((await request(client)).isError).toBe(true);
     expect(gw.services.writeGate.store.listApprovals('user_a', ['pending'])).toEqual([]);
@@ -205,7 +207,7 @@ describe('hidden-link edit contract', () => {
     if (kind === 'rich') post.richMessage = {};
     if (kind === 'media' || kind === 'webpage') post.media = { className: kind === 'media' ? 'MessageMediaPhoto' : 'MessageMediaWebPage' };
     if (kind === 'mention') entities.push(new Api.MessageEntityUnknown({ offset: 0, length: 1 }));
-    expect((await client.call('tg_get_message', { link, view: 'edit' })).structured?.available).toBe(false);
+    expect((await client.call('tg_get_message', { response_format: 'structured',  link, view: 'edit' })).structured?.available).toBe(false);
     expect((await request(client)).isError).toBe(true);
     expect(gw.tg.callsOf('messages.EditMessage')).toHaveLength(0);
   });
@@ -213,7 +215,7 @@ describe('hidden-link edit contract', () => {
   it('enforces read-only profiles, revocation and fresh Telegram rights', async () => {
     const readOnly = await gw.client('user_a', ['core']);
     try {
-      expect((await readOnly.call('tg_get_message', { link, view: 'edit' })).structured).toMatchObject({ available: false, code: 'ACCESS_DENIED' });
+      expect((await readOnly.call('tg_get_message', { response_format: 'structured',  link, view: 'edit' })).structured).toMatchObject({ available: false, code: 'ACCESS_DENIED' });
     } finally { await readOnly.close(); }
     const id = await prepare();
     gw.tg.on('channels.GetParticipant', () => ({ participant: { className: 'ChannelParticipantAdmin', adminRights: { postMessages: true } } }));
@@ -239,7 +241,7 @@ describe('hidden-link edit contract', () => {
     expect((await confirm(second)).structured).toMatchObject({ outcome: 'verified', differences: [] });
     // A selector read before the opening still names its link.
     fresh();
-    const selector = ((await client.call('tg_get_message', { link, view: 'edit' })).structured!.links as Array<{ selector: string }>)[0]!.selector;
+    const selector = ((await client.call('tg_get_message', { response_format: 'structured',  link, view: 'edit' })).structured!.links as Array<{ selector: string }>)[0]!.selector;
     Object.assign(post, opening());
     expect((await request(client, { selector })).structured?.status).toBe('preview');
     // Comments that move to another group, or close, are a change.

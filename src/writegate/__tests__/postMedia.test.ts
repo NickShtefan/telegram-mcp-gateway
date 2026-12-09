@@ -23,7 +23,7 @@ function document(id: number, name: string, size: number, video = false) {
 }
 let gw: TestGateway, client: TestClient;
 let posts: Record<number,Record<string,unknown>>;
-const draft = (args = {}) => client.call('tg_edit_post',{link,op:'replace_media',...args});
+const draft = (args = {}) => client.call('tg_edit_post',{ response_format: 'structured', link,op:'replace_media',...args});
 const confirm = (approval_id: unknown, action = 'approve') => client.call('tg_confirm',{approval_id,action});
 async function preview(args = {}) {
   const r = await draft(args);
@@ -75,7 +75,7 @@ describe('conditional channel media edits',()=>{
 
   it('replaces one album item without resubmitting captions; verifies every item',async()=>{
     posts[42].groupedId=posts[43].groupedId=bigInt(99);
-    const view=await client.call('tg_get_message',{link,view:'media'});
+    const view=await client.call('tg_get_message',{ response_format: 'structured', link,view:'media'});
     expect(view.structured).toMatchObject({available:true,items:[42,43]});
     const id=await preview({media_source:source});
     expect(gw.tg.callsOf('messages.EditMessage')).toHaveLength(0);
@@ -174,7 +174,7 @@ describe('conditional channel media edits',()=>{
     posts[42].media=document(42,'clip.mp4',100,true);
     const id=await preview({media_options_json:JSON.stringify({cover:source,timestamp:3,spoiler:true})});
     expect((await confirm(id)).structured?.outcome).toBe('verified');
-    expect((await client.call('tg_get_message',{link,view:'media'})).structured?.media).toMatchObject({cover:'44',timestamp:3,spoiler:true});
+    expect((await client.call('tg_get_message',{ response_format: 'structured', link,view:'media'})).structured?.media).toMatchObject({cover:'44',timestamp:3,spoiler:true});
     expect((await confirm(await preview({media_options_json:'{"cover":"clear","timestamp":null,"spoiler":false}'}))).structured?.outcome).toBe('verified');
     posts[44].noforwards=true;
     expect((await draft({media_source:source})).isError).toBe(true);

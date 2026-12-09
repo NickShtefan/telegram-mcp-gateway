@@ -40,13 +40,13 @@ const JSON_SETTINGS: Record<string, keyof EditSettings> = {
 };
 
 /** Arguments of the tool itself, which a model may put into request_json. */
-const OWN_ARGUMENTS = new Set(['op', 'link', 'chat', 'id']);
+const OWN_ARGUMENTS = new Set(['op', 'link', 'chat', 'id', 'content']);
 
 /**
  * What op=edit_scheduled changes. A scheduled post shares its numbers with the published posts of the channel, so a model editing
  * one is never pointed to an op that edits a published post: with the same chat and id it would change another post.
  */
-export const SCHEDULED_SCOPE = 'op=edit_scheduled changes the text ("replacement" with "entities_json"), date and repeat of a scheduled post';
+export const SCHEDULED_SCOPE = 'op=edit_scheduled changes the text ("content" beside op), date and repeat of a scheduled post';
 
 /**
  * Where the words a model wrote as the older "text" go with its op. The older plain text replaces the whole text and removes its
@@ -54,7 +54,7 @@ export const SCHEDULED_SCOPE = 'op=edit_scheduled changes the text ("replacement
  */
 export function newWordsGo(op: string | undefined): string {
   switch (op) {
-    case 'edit_scheduled': return 'the new text of a scheduled post goes in request_json "replacement", with "entities_json" beside it ([] for none)';
+    case 'edit_scheduled': return 'the whole new text of a scheduled post goes in "content", beside op, in Markdown';
     case 'add_format': case 'remove_format': return 'the words to format go in request_json "find", with "style"';
     case 'replace_visible_url': case 'replace_link_url': return 'addresses go in request_json "old_url" and "new_url"';
     case 'edit_keyboard': return 'button labels go in request_json "special_options_json", as {"rows":[[{"text":"Read","url":"https://a.example"}]]}';
@@ -114,20 +114,21 @@ export function editSettings(json: string, given: EditSettings, op: string | und
 /** What op=capabilities returns: each operation with an example of its request_json. */
 export const EDIT_CAPABILITIES = [
   'tg_edit_post changes in place a channel post or an own message (group, comment, topic, private chat): pass link (or chat and id), op, and request_json, a JSON object written as a string. It returns a preview; nothing changes until tg_confirm, called after the owner agrees. Formatting and links outside the change stay.',
-  'To see a post as these edits do: tg_get_message with link and view=content (its text, entities and the operations it allows), view=edit (hidden links), view=preview (link card), view=media or view=special (keyboard or poll); view=scheduled with chat lists the queue.',
+  'A whole new text: "content" in Markdown, without op; unchanged words keep their formatting.',
+  'To see a post as these edits do: tg_get_message with link and view=content (text, entities and the operations it allows), view=edit (hidden links), view=preview (link card), view=media or view=special (keyboard or poll); view=scheduled with chat lists the queue.',
   '',
   'op and its request_json:',
   '- replace_range {"find":"teh","replacement":"the"}: an exact fragment; "" deletes it.',
   '- add_format, remove_format {"find":"word","style":"bold"}: style is bold, italic, underline, strike, spoiler, code, pre or blockquote.',
-  '- replace_content {"replacement":"All new text","entities_json":[{"type":"bold","offset":0,"length":3}]}: the whole text and its formatting; [] leaves none. Offsets and lengths count UTF-16 units, in the format view=content shows.',
+  '- replace_content {"replacement":"All new text","entities_json":[{"type":"bold","offset":0,"length":3}]}: exact text and formatting, offsets in UTF-16 units as view=content shows; [] leaves none.',
   '- clear_caption {}: empties the caption of a photo or document.',
   '- replace_visible_url {"old_url":"https://a.example","new_url":"https://b.example"}: an address written in the text; "all":true replaces every match in one preview.',
   '- replace_link_url {"old_url":"https://a.example","new_url":"https://b.example"}: the address of a link hidden under words.',
   '- set_link_preview {"preview_mode":"enable","preview_url":"https://a.example","preview_size":"large","preview_position":"top"}: preview_mode is preserve, enable, disable or automatic; preview_size small, large or auto.',
   '- replace_media {"media_source":"https://t.me/channel/7","media_options_json":{"spoiler":true}}: the photo, video or document of a channel post, or "upload:<file name>" from the inbox of the account. media_options_json also takes cover (a post link or "clear"), timestamp, and for an upload upload_as, width, height, duration and filename. Without media_source only the options change.',
-  '- edit_scheduled, with chat and the id of the queue {"special_options_json":{"schedule_date":<UTC Unix seconds>,"schedule_repeat_period":604800}}: a time at least a minute and at most a year ahead, and seconds; "replacement" and "entities_json" change its text.',
+  '- edit_scheduled, with chat and the id of the queue {"special_options_json":{"schedule_date":<UTC Unix seconds>,"schedule_repeat_period":604800}}: a time at least a minute and at most a year ahead, and seconds; "content" beside op is its whole new text.',
   '- edit_keyboard {"special_options_json":{"rows":[[{"text":"Read","url":"https://a.example"}]]}}: link buttons, bot accounts only; {"rows":[]} removes them.',
   '- close_poll {}: ends the voting.',
   '- live_location {"special_options_json":{"lat":52.52,"lon":13.405}}: moves an own live location while it is live; also accuracy, heading, proximity_radius (0 = off), live_for ("2h" or "forever"). {"stop":true} ends it.',
-  'A fragment or address found more than once returns its candidates and no preview: repeat with the "selector" returned, or in the text with "occurrence" (1 is the first, in reading order).',
+  'A fragment or address found more than once returns candidates and no preview: repeat with a "selector", or "occurrence" in the text (1 is the first).',
 ].join('\n');
