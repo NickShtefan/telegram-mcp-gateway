@@ -225,13 +225,17 @@ export class Approvals {
 
   private journal(approval: ApprovalRecord): void {
     try {
-      const { accountId, chatKey, messageId } = (approval.payload ?? {}) as { accountId?: unknown; chatKey?: unknown; messageId?: unknown };
+      const { accountId, chatKey, messageId, messages } = (approval.payload ?? {}) as { accountId?: unknown; chatKey?: unknown; messageId?: unknown; messages?: unknown };
       if (typeof accountId !== 'string' || typeof chatKey !== 'string') return;
       const kind = approval.kind as WriteRecord['kind'];
-      const postId = typeof messageId === 'number' ? messageId : null;
-      // An action sent and journaled before the restart cut off its read-back is not journaled twice.
-      if (this.store.wroteSince(accountId, kind, chatKey, postId, approval.createdAt)) return;
-      this.store.recordWrite({ ts: this.now(), userId: approval.userId, accountId, kind, chatKey, postId, sentMessageId: null });
+      // Several messages deleted together are journaled each.
+      const postIds = Array.isArray(messages) ? messages.map(m => (m as { id?: unknown }).id).filter((id): id is number => typeof id === 'number')
+        : [typeof messageId === 'number' ? messageId : null];
+      for (const postId of postIds) {
+        // An action sent and journaled before the restart cut off its read-back is not journaled twice.
+        if (this.store.wroteSince(accountId, kind, chatKey, postId, approval.createdAt)) continue;
+        this.store.recordWrite({ ts: this.now(), userId: approval.userId, accountId, kind, chatKey, postId, sentMessageId: null });
+      }
     } catch (err) {
       this.log.error('could not record an interrupted action', { kind: approval.kind, error: (err as Error).message });
     }

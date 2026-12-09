@@ -171,11 +171,11 @@ export class MessageActions {
    * Sends one write. An error after which Telegram may have acted is journaled as a write and passed on with its unknown outcome;
    * the gateway never sends it again. `retries` keeps teleproto's own retries, for a write that is the same at any repetition.
    */
-  private async send(userId: string, plan: Target, kind: WriteRecord['kind'], messageId: number | null, request: Api.AnyRequest, retries = false): Promise<unknown> {
+  private async send(userId: string, plan: Target, kind: WriteRecord['kind'], messageId: number | number[] | null, request: Api.AnyRequest, retries = false): Promise<unknown> {
     try {
       return await this.deps.tg.invoke(plan.accountId, request as never, this.bound(plan, { write: true, ...(retries ? {} : { singleAttempt: true }) }));
     } catch (err) {
-      if (isGatewayError(err) && err.outcomeUnknown) this.record(userId, plan, kind, messageId);
+      if (isGatewayError(err) && err.outcomeUnknown) for (const id of Array.isArray(messageId) ? messageId : [messageId]) this.record(userId, plan, kind, id);
       throw err;
     }
   }
@@ -227,7 +227,7 @@ export class MessageActions {
     const request = chat.kind === 'channel'
       ? new Api.channels.DeleteMessages({ channel: toInputChannel(chat), id: ids })
       : new Api.messages.DeleteMessages({ id: ids, revoke: true });
-    await this.send(userId, plan, 'delete', ids[0]!, request);
+    await this.send(userId, plan, 'delete', ids, request);
     for (const id of ids) this.record(userId, plan, 'delete', id);
     const left = await this.messages(plan.accountId, chat, ids, this.bound(plan)).then(list => list.map(m => m.id)).catch(() => undefined);
     const summary = left === undefined ? `The ${plan.where} are deleted. They were not read back.`

@@ -19,7 +19,7 @@ import { CARD_EDIT } from '../../services/cardEdit.js';
 import { LINK_EDIT } from '../../services/linkEdit.js';
 import { contentEdit, postApprovalResult, linkEdit, locatePost, mediaEdit, previewCard, specialEdit } from './postEdit.js';
 import { EDIT_CAPABILITIES, EDIT_SETTINGS, SCHEDULED_SCOPE, cardGoes, editSettings, newWordsGo } from './editRequest.js';
-import { defineTool, type ToolContext, type ToolDef, type ToolOutput } from '../tool.js';
+import { defineTool, formatToolError, type ToolContext, type ToolDef, type ToolOutput } from '../tool.js';
 import { MANAGE_KINDS, type ManageKind } from '../../services/messageActions.js';
 import { confirmNote } from './writeNote.js';
 import { prepareJoin, preparePress, prepareReact, tgManage } from './manage.js';
@@ -408,27 +408,67 @@ const tgPressButton = defineTool({
 
 interface ConfirmArgs { approval_id: string; action?: 'approve' | 'reject' | 'status' | undefined; account?: string | undefined; text?: string | undefined }
 
-/** Requests the owner agreed to together, confirmed in turn: the first that fails stops the rest, which are named as not tried. */
+/**
+ * Requests the owner agreed to together, in the order given. Approving stops at the first that is not done (an error, a failed or
+ * uncertain outcome, one done before or still running), and names the rest as not confirmed; rejecting and reading the status try
+ * every request, since neither acts in Telegram.
+ */
 async function confirmEach(ctx: ToolContext, ids: string[], args: Omit<ConfirmArgs, 'approval_id'>): Promise<ToolOutput> {
   if (new Set(ids).size !== ids.length) throw new GatewayError('INVALID_ARGUMENT', 'Name each request once in "approval_ids".');
   if (args.text !== undefined) throw new GatewayError('INVALID_ARGUMENT', '"text" rewords one request: pass it with "approval_id".');
+  const { approvals } = ctx.services.writeGate;
+  const userId = ctx.principal.userId;
+  // Every request is found, of this profile and of the account named, before any is acted upon.
+  const records = ids.map(id => approvals.status(id, userId));
+  const other = args.account ? records.find(record => record.accountId !== null && record.accountId !== args.account) : undefined;
+  if (other) throw new GatewayError('INVALID_ARGUMENT', `Request ${other.id} was prepared for account ${other.accountId}, not ${args.account}. Nothing was done.`);
+  // The audit names the account and the chat the requests share; the approval IDs in its arguments name each one.
+  const shared = (values: Array<string | null>): string | null => (new Set(values).size === 1 ? values[0]! : null);
+  const audit = { accountId: shared(records.map(record => record.accountId)),
+    peerKey: shared(records.map(record => (typeof record.payload.chatKey === 'string' ? record.payload.chatKey : null))) };
+  const approving = (args.action ?? 'approve') === 'approve';
   const lines: string[] = [];
-  // The audit names the account and chat of the requests, as each confirmation alone would.
-  let audit: Pick<ToolOutput, 'accountId' | 'peerKey'> = {};
+  const results: Array<Record<string, unknown>> = [];
+  let structured = false;
+  let first: GatewayError | undefined;
   for (const [index, id] of ids.entries()) {
+    if (approving && ctx.signal?.aborted) {
+      first ??= new GatewayError('UNAVAILABLE', 'The call was cancelled.');
+      lines.push(`The call was cancelled: ${ids.slice(index).join(', ')} not confirmed. Each still waits.`);
+      break;
+    }
+    let failure: GatewayError | undefined;
     try {
       const done = await confirmOne(ctx, { ...args, approval_id: id });
-      audit = { accountId: done.accountId ?? null, peerKey: done.peerKey ?? null };
       lines.push(`${id}: ${done.text}`);
+      results.push({ approval_id: id, text: done.text, ...(done.structuredContent ? { structured: done.structuredContent } : {}) });
+      structured ||= done.structuredContent !== undefined;
+      // A request approved is done only when it ran now or before: failed, rejected, expired or still running stops the rest.
+      const now = approvals.status(id, userId);
+      const stored = typeof now.result?.code === 'string' ? now.result.code as GatewayErrorCode : 'TELEGRAM_ERROR';
+      failure = done.error ?? (approving && now.state !== 'executed'
+        ? new GatewayError(now.state === 'executing' ? 'UNAVAILABLE' : now.state === 'failed' ? stored : 'INVALID_ARGUMENT', `Request ${id} is ${STATE_TEXT[now.state]}, not done.`,
+          { outcomeUnknown: now.state === 'executing' || now.result?.outcome_unknown === true }) : undefined);
     } catch (err) {
-      if (!isGatewayError(err)) throw err;
+      // A fault of the gateway before anything ran is reported as any other; after, the requests done are named first.
+      if (!isGatewayError(err) && lines.length === 0) throw err;
+      failure = isGatewayError(err) ? err : new GatewayError('UNAVAILABLE', `Internal gateway error: ${(err as Error)?.message ?? 'unknown'}. This is a bug in the gateway, not in your request.`,
+        { outcomeUnknown: approving });
+      const text = formatToolError(failure);
+      lines.push(`${id}: ${text}`);
+      results.push({ approval_id: id, text, error: failure.code });
+    }
+    if (failure) {
+      first ??= failure;
       const rest = ids.slice(index + 1);
-      lines.push(`${id}: Error ${err.code}: ${err.message}${err.retryAfter !== undefined ? ` (retry_after: ${err.retryAfter})` : ''}`);
-      if (rest.length) lines.push(`Not tried after this error: ${rest.join(', ')}. Each is still as it was; confirm them once the error is dealt with.`);
-      return { ...audit, text: lines.join('\n\n'), error: err };
+      if (approving && rest.length) {
+        lines.push(`Not confirmed after ${id}: ${rest.join(', ')}. Each still waits: confirm them without ${id} once it is dealt with`
+          + `${failure.outcomeUnknown ? ', after tg_confirm action=status has read what it did' : ''}.`);
+      }
+      if (approving) break;
     }
   }
-  return { ...audit, text: lines.join('\n\n') };
+  return { ...audit, text: lines.join('\n\n'), ...(structured ? { structuredContent: { results } } : {}), ...(first ? { error: first } : {}) };
 }
 
 async function confirmOne(ctx: ToolContext, args: ConfirmArgs): Promise<ToolOutput> {

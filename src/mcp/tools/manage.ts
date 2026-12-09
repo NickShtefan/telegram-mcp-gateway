@@ -121,7 +121,7 @@ async function prepareDeleteMany(ctx: ToolContext, args: Args, ids: number[]): P
   assertNoneWaiting(ctx, 'delete', p => p.accountId === accountId && p.chatKey === chat.peerKey && deleting(p).some(id => ids.includes(id)), 'Deleting some of these messages');
   const sorted = [...found].sort((a, b) => a.id - b.id);
   const where = `${ids.length} messages in ${chatLabel(chat)}`;
-  const albums = sorted.some(m => m.groupedId !== null) ? ' Items of an album that are not named stay.' : '';
+  const albums = sorted.some(m => m.groupedId !== null) ? ' Some are items of an album: its items not named here stay.' : '';
   const approval = ctx.services.writeGate.approvals.request({
     userId: ctx.principal.userId, accountId, kind: 'delete',
     payload: { accountId, chatKey: chat.peerKey, telegramUserId, messageId: sorted[0]!.id,
@@ -283,15 +283,16 @@ export async function prepareReact(ctx: ToolContext, args: { link?: string; chat
   const { writeGate } = ctx.services;
   if (remove && args.emoji !== undefined) ctx.note('op=unreact takes off the reaction of the account, whichever it is: "emoji" is not needed.');
   const emoji = remove ? null : normalizeReactionEmoji(args.emoji);
-  const where = await locateMessage(ctx, args);
+  const where = await locateMessage(ctx, args, 'write');
   if (emoji !== null) writeGate.write.assertCanReact(where.accountId);
+  const telegramUserId = await telegramUserOf(ctx, where.accountId);
   const waiting = writeGate.approvals.findPending(ctx.principal.userId, 'react',
     p => p.accountId === where.accountId && p.chatKey === where.chat.peerKey && p.messageId === where.messageId);
   if (waiting) throw new GatewayError('LIMIT_REACHED', `A reaction to this message is already prepared (${waiting.id}). Confirm or reject it with tg_confirm first.`);
   const target = messageTarget(where);
   const approval = writeGate.approvals.request({
     userId: ctx.principal.userId, accountId: where.accountId, kind: 'react',
-    payload: { accountId: where.accountId, chatKey: where.chat.peerKey, messageId: where.messageId, emoji, where: target },
+    payload: { accountId: where.accountId, chatKey: where.chat.peerKey, telegramUserId, messageId: where.messageId, emoji, where: target },
     title: emoji !== null ? `Set the reaction ${emoji} on ${target}` : `Remove the account's reaction from ${target}`,
   });
   return { accountId: where.accountId, peerKey: where.chat.peerKey, text: `The reaction is prepared.\n${confirmNote(approval, ctx)}` };
@@ -310,21 +311,26 @@ export async function prepareJoin(ctx: ToolContext, ref: string, account: string
     label = `the private chat "${unquotable(invite.title, 60) || 'untitled'}"${invite.members ? `, ${invite.members} members` : ''}${invite.requestNeeded ? ' (joining needs an admin to accept the request)' : ''}`;
     payload = { accountId, inviteHash: parsed.chat.hash, label };
   } else {
-    const { chat } = await ctx.openChat(ref, accountId);
+    const { chat } = await ctx.openChat(ref, accountId, 'write');
     if (chat.kind !== 'channel') invalid('Only channels and supergroups can be joined.');
     const card = await resolver.card(accountId, chat);
     if (card.isMember === true) return { accountId, peerKey: chat.peerKey, text: `The account is already a member of ${chatLabel(chat)}.` };
     label = `${chatLabel(chat)} (${card.type}${card.members !== null ? `, ${card.members} members` : ''})`;
     payload = { accountId, chatKey: chat.peerKey, label };
   }
-  const approval = writeGate.approvals.request({ userId: ctx.principal.userId, accountId, kind: 'join', payload, title: `Join ${label}` });
+  const telegramUserId = await telegramUserOf(ctx, accountId);
+  const same = (p: Record<string, unknown>) => p.accountId === accountId
+    && (payload.inviteHash !== undefined ? p.inviteHash === payload.inviteHash : p.chatKey === payload.chatKey);
+  const waiting = writeGate.approvals.findPending(ctx.principal.userId, 'join', same);
+  if (waiting) invalid(`Joining this chat is already prepared (${waiting.id}). Confirm or reject it with tg_confirm first.`);
+  const approval = writeGate.approvals.request({ userId: ctx.principal.userId, accountId, kind: 'join', payload: { ...payload, telegramUserId }, title: `Join ${label}` });
   return { accountId, text: `Joining is prepared.\n${confirmNote(approval, ctx)}` };
 }
 
 /** Pressing a callback button under a message, at the place tg_get_message prints: row 2, button 1 for 2.1. */
 export async function preparePress(ctx: ToolContext, args: { link?: string; chat?: string; id?: number; account?: string }, row: number, position: number): Promise<ToolOutput> {
   const { writeGate } = ctx.services;
-  const where = await locateMessage(ctx, args);
+  const where = await locateMessage(ctx, args, 'write');
   const { button, message } = await writeGate.write.findButton(where.accountId, where.chat, where.messageId, row, position);
   const waiting = writeGate.approvals.findPending(ctx.principal.userId, 'press',
     p => p.accountId === where.accountId && p.chatKey === where.chat.peerKey && p.messageId === where.messageId && p.row === row && p.position === position);
@@ -332,9 +338,10 @@ export async function preparePress(ctx: ToolContext, args: { link?: string; chat
   // Bot-written labels are flattened to one line without markup in the preview.
   const label = unquotable(button.text, 64) || 'no label';
   const target = messageTarget(where);
+  const telegramUserId = await telegramUserOf(ctx, where.accountId);
   const approval = writeGate.approvals.request({
     userId: ctx.principal.userId, accountId: where.accountId, kind: 'press',
-    payload: { accountId: where.accountId, chatKey: where.chat.peerKey, messageId: where.messageId, row, position, fingerprint: button.fingerprint, label, where: target },
+    payload: { accountId: where.accountId, chatKey: where.chat.peerKey, telegramUserId, messageId: where.messageId, row, position, fingerprint: button.fingerprint, label, where: target },
     title: `Press the callback button "${label}" (row ${row}, button ${position}) under ${target}, sent by ${formatAuthor(message.author, message.out)}`,
   });
   return { accountId: where.accountId, peerKey: where.chat.peerKey, text: `Pressing the button is prepared.\n${confirmNote(approval, ctx)}` };
@@ -391,7 +398,12 @@ export const tgManage = defineTool({
       if (named.length !== 1 || args.id !== undefined) invalid('op=join takes "chat" alone: an @username, a t.me link or an invite link.');
       return prepareJoin(ctx, named[0]!, args.account);
     }
-    if (args.op === 'delete' && args.ids !== undefined) return prepareDeleteMany(ctx, args, args.ids);
+    if (args.op === 'delete' && args.ids !== undefined) {
+      if (args.link !== undefined || args.id !== undefined || args.chat === undefined) invalid('"ids" takes "chat", the chat of the messages, without "link" or "id".');
+      // One message named in "ids" is deleted as one named by "id" is.
+      if (args.ids.length === 1) args = { ...args, id: args.ids[0]!, ids: undefined };
+      else return prepareDeleteMany(ctx, args, args.ids);
+    }
     if (args.op === 'press' && (args.row === undefined || args.button === undefined)) {
       invalid('op=press takes "row" and "button", the place tg_get_message prints for the button: 2.1 is row 2, button 1.');
     }

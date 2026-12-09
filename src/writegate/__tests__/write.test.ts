@@ -359,7 +359,9 @@ describe('two-step writes: preview and tg_confirm', () => {
     // "chat", as every tool names it; the older "ref" and "link" are taken, and one name at a time.
     const reply = await user_a.call('tg_join', { chat: '@fixture_channel' });
     expect(reply.text).toContain('Joining is prepared');
-    expect((await user_a.call('tg_join', { link: 'https://t.me/fixture_channel' })).text).toContain('Join @fixture_channel (channel, 900 members)');
+    // One request waits at a time for each chat to join, by either tool and either way of naming it.
+    expect((await user_a.call('tg_join', { link: 'https://t.me/fixture_channel' })).text).toContain(`Joining this chat is already prepared (${approvalIdOf(reply.text)})`);
+    expect((await user_a.call('tg_manage', { op: 'join', chat: '@fixture_channel' })).text).toContain('Joining this chat is already prepared');
     expect((await user_a.call('tg_join', { chat: '@fixture_channel', ref: '@fixture_channel' })).text).toContain('tg_join takes "chat" once');
     expect((await user_a.call('tg_join', {})).text).toContain('tg_join takes "chat" once');
     expect(reply.text).toContain('Join @fixture_channel (channel, 900 members)');
@@ -383,6 +385,8 @@ describe('two-step writes: preview and tg_confirm', () => {
     }
     expect(gw.tg.callsOf('channels.JoinChannel')).toHaveLength(0);
     expect((await confirm(approvalIdOf(reply.text))).text).toContain('Done: The account joined @fixture_channel');
+    // The join is sent only as the Telegram user the preview was made for.
+    expect(gw.tg.last('channels.JoinChannel').options).toMatchObject({ write: true, expectedTelegramUserId: gw.storage.accounts.get('agent')!.tgUserId });
   });
 });
 
@@ -426,10 +430,21 @@ describe('reactions', () => {
     expect(String(call.request.peer.channelId)).toBe(String(CHANNEL));
     expect(call.request.msgId).toBe(10);
     expect(call.request.reaction.map((r: { emoticon: string }) => r.emoticon)).toEqual(['👍']);
-    expect(call.options).toMatchObject({ write: true });
+    expect(call.options).toMatchObject({ write: true, expectedTelegramUserId: gw.storage.accounts.get('agent')!.tgUserId });
     // The request uses real teleproto classes and can be serialized.
     expect(() => call.request.getBytes()).not.toThrow();
     expect(store().writesSince('agent', 'react', 0)).toBe(1);
+  });
+
+  it('sets no reaction when the account is signed in as another Telegram user than at the preview', async () => {
+    const reply = await user_a.call('tg_manage', { op: 'react', chat: '@fixture_channel', id: 10, emoji: '👍' });
+    const whoami = gw.tg.whoami.bind(gw.tg);
+    gw.tg.whoami = async accountId => ({ ...(await whoami(accountId)), tgUserId: '2002' });
+    const done = await confirm(approvalIdOf(reply.text));
+    expect(done.isError, done.text).toBe(true);
+    expect(done.text).toContain('The active Telegram account changed.');
+    expect(gw.tg.callsOf('messages.SendReaction')).toHaveLength(0);
+    expect(store().writesSince('agent', 'react', 0)).toBe(0);
   });
 
   it('normalizes a keyboard heart to the form accepted by Telegram', async () => {

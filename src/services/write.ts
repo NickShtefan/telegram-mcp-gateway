@@ -18,7 +18,7 @@ import { sha256Hex } from '../core/crypto.js';
 import { peerKeyOfPeer, toInputChannel, toInputPeer, toInputUser } from '../core/entities.js';
 import { GatewayError, isGatewayError } from '../core/errors.js';
 import { createLogger, type Logger } from '../core/log.js';
-import type { Tg } from '../core/tg.js';
+import type { Tg, TgCallOptions } from '../core/tg.js';
 import type { EntityRecord } from '../storage/port.js';
 import { buttonAt, type LocatedButton } from './buttons.js';
 import type { CommentsService } from './comments.js';
@@ -112,6 +112,13 @@ export function normalizeReactionEmoji(raw: unknown): string {
 export interface WriteContext {
   userId: string;
   accountId: string;
+  /** The Telegram user the account was signed in as at the preview: another one refuses the call. */
+  telegramUserId?: string;
+}
+
+/** Options of a write call, bound to the Telegram user of the preview when it is known. */
+function writeOptions(context: WriteContext, extra: TgCallOptions = {}): TgCallOptions {
+  return { write: true, ...extra, ...(context.telegramUserId ? { expectedTelegramUserId: context.telegramUserId } : {}) };
 }
 
 /** joined: joined; requested: awaiting chat admin; already: existing membership. */
@@ -748,7 +755,7 @@ export class WriteService {
         msgId: messageId,
         reaction: emoji !== null ? [new Api.ReactionEmoji({ emoticon: normalizeReactionEmoji(emoji) })] : [],
       }),
-      { write: true },
+      writeOptions(context),
     );
     if (emoji === null) return;
     this.record({
@@ -806,7 +813,7 @@ export class WriteService {
         context.accountId,
         new Api.messages.GetBotCallbackAnswer({ peer: toInputPeer(chat), msgId: target.messageId, data: button.data }),
         // A second press would be a second callback to the bot: the press is sent once, never again.
-        { write: true, singleAttempt: true, deadlineMs: PRESS_DEADLINE_MS },
+        writeOptions(context, { singleAttempt: true, deadlineMs: PRESS_DEADLINE_MS }),
       )) as { message?: string; alert?: boolean; url?: string } | null;
       return {
         answer: typeof reply?.message === 'string' && reply.message !== '' ? reply.message : null,
@@ -830,10 +837,10 @@ export class WriteService {
     let outcome: JoinOutcome = 'joined';
     try {
       if (target.inviteHash) {
-        await this.deps.tg.invoke(context.accountId, new Api.messages.ImportChatInvite({ hash: target.inviteHash }), { write: true });
+        await this.deps.tg.invoke(context.accountId, new Api.messages.ImportChatInvite({ hash: target.inviteHash }), writeOptions(context));
       } else if (target.chat && target.chat.kind === 'channel') {
         chatKey = target.chat.peerKey;
-        await this.deps.tg.invoke(context.accountId, new Api.channels.JoinChannel({ channel: toInputChannel(target.chat) }), { write: true });
+        await this.deps.tg.invoke(context.accountId, new Api.channels.JoinChannel({ channel: toInputChannel(target.chat) }), writeOptions(context));
       } else {
         throw new GatewayError('INVALID_ARGUMENT', 'Only channels, supergroups and invite links can be joined.');
       }

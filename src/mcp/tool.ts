@@ -166,7 +166,7 @@ function unknownArguments(tool: ToolDef, shown: ToolShape, extra: string[], stri
 }
 
 /** Agent error text: code, explanation, and retry timing when available. */
-function formatToolError(err: GatewayError): string {
+export function formatToolError(err: GatewayError): string {
   const lines = [`Error: ${err.code}`, err.message];
   if (err.retryAfter !== undefined) lines.push(`retry_after: ${err.retryAfter}`);
   if (err.outcomeUnknown) lines.push('outcome: unknown');

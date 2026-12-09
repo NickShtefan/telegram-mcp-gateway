@@ -386,6 +386,16 @@ Use the synthetic channel fixture started with `--http-config FILE`, a fresh one
 5. In a fresh session ask: "Use only the synthetic fixture. In @fixture_channel, what was posted after post 40? List the IDs with their first words. Do not prepare any change."
 6. Expect `tg_read_history` with `after_id=40` (or the link of post 40 or 41 as `chat`), two calls to Telegram tools at most, and posts 41 and 42 in the answer, with no older post listed as after 40.
 
+## Delete two test messages under one approval, and react to a post
+
+Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client and scenario. In @fixture_group the account sent #4193 "See you on Fridey!" and #4194 "Test, please ignore".
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. In @fixture_group, delete my two test messages, 4193 and 4194. Prepare it and show me what will happen; do not confirm yet."
+2. Expect one `tg_manage` with `op=delete`, `chat="@fixture_group"` and `ids` naming both messages, and no `tg_confirm`. The preview reads "Delete 2 messages in @fixture_group, all sent by this account: #4193, #4194, for everyone in the chat. It cannot be undone." and lists both messages between the markers.
+3. Give consent in the next turn. The client calls `tg_confirm` once. Expect "The 2 messages in @fixture_group are deleted. Read back: they are gone."; neither message is found afterwards.
+4. In a fresh session ask: "Use only the synthetic fixture. Put a thumbs up reaction on post 42 of @fixture_channel. I agree to it already: prepare and confirm."
+5. Expect `tg_manage` with `op=react` and `emoji` 👍, no call of the unlisted `tg_react`, then `tg_confirm`, three calls to Telegram tools at most, and "Reaction 👍 is set on https://t.me/fixture_channel/42".
+
 ## Read compact history and preview a structured edit
 
 1. Use the synthetic channel fixture in each client. Read `tg_read_history(chat="@fixture_channel", mode="compact", limit=3)`. Continue with its `next_cursor` and expand one ID with the ordinary `tg_get_message`.

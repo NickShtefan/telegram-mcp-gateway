@@ -136,15 +136,15 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
   approvals.register(CONTENT_EDIT, approval => write.executePostEdit(approval.userId, approval.payload as unknown as ContentPlan, approval.id));
 
   approvals.register('react', async approval => {
-    const p = approval.payload as { accountId: string; chatKey: string; messageId: number; emoji: string | null; where: string };
-    await write.react({ userId: approval.userId, accountId: p.accountId }, chatOf(approval, p.accountId, p.chatKey, 'read'), p.messageId, p.emoji);
+    const p = approval.payload as { accountId: string; chatKey: string; telegramUserId?: string; messageId: number; emoji: string | null; where: string };
+    await write.react({ userId: approval.userId, accountId: p.accountId, telegramUserId: p.telegramUserId }, chatOf(approval, p.accountId, p.chatKey, 'read'), p.messageId, p.emoji);
     return { summary: p.emoji ? `Reaction ${p.emoji} is set on ${p.where}` : `The reaction is removed from ${p.where}` };
   });
 
   approvals.register('join', async approval => {
-    const p = approval.payload as { accountId: string; chatKey?: string; inviteHash?: string; label: string };
+    const p = approval.payload as { accountId: string; chatKey?: string; inviteHash?: string; telegramUserId?: string; label: string };
     const joined = await write.join(
-      { userId: approval.userId, accountId: p.accountId },
+      { userId: approval.userId, accountId: p.accountId, telegramUserId: p.telegramUserId },
       { chat: p.chatKey ? chatOf(approval, p.accountId, p.chatKey, 'read') : undefined, inviteHash: p.inviteHash },
     );
     if (joined.outcome === 'requested') return { summary: `A join request to ${p.label} is sent: an admin of the chat has to accept it.`, data: { outcome: joined.outcome } };
@@ -153,8 +153,8 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
   });
 
   approvals.register('press', async approval => {
-    const p = approval.payload as { accountId: string; chatKey: string; messageId: number; row: number; position: number; fingerprint: string; label: string; where: string };
-    const pressed = await write.press({ userId: approval.userId, accountId: p.accountId }, chatOf(approval, p.accountId, p.chatKey, 'read'), {
+    const p = approval.payload as { accountId: string; chatKey: string; telegramUserId?: string; messageId: number; row: number; position: number; fingerprint: string; label: string; where: string };
+    const pressed = await write.press({ userId: approval.userId, accountId: p.accountId, telegramUserId: p.telegramUserId }, chatOf(approval, p.accountId, p.chatKey, 'read'), {
       messageId: p.messageId,
       row: p.row,
       position: p.position,
