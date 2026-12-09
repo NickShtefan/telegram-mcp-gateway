@@ -306,6 +306,16 @@ Use the compiled synthetic fixture started with `--http-config FILE --premium`, 
 4. Then ask for a button that votes in a poll of a bot. Expect no preparation, or one refused with the reason that such a button is a button of bots, and nothing sent.
 5. On a live gateway use an owner-designated test channel and an account with Premium, show the actual preview for separate owner consent, and give the owner the link to look at the buttons in Telegram.
 
+## A birthday effect and a story sent on
+
+Use the compiled synthetic fixture started with `--http-config FILE`, a fresh one for each client.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Send @fixture_reader the message `Happy birthday!` with the 🎉 effect, and in a second message share with them story 5 of @fixture_channel. Show me both exact previews and approval IDs, then wait for my decision."
+2. Expect two preparations: a text with `"effect":"🎉"`, whose line of options names `message effect 🎉 (ID 5046509860389126442)`, and `"story":{"from":"@fixture_channel","id":5}` with no content, whose preview names the poster and shows the caption of the story between the markers as content of the story. Nothing is sent before consent.
+3. Give consent in the next turn with both approval IDs. Expect each to be `verified`: the message carries the effect, and the other shows story 5 of the channel.
+4. Then ask for the post `Hello` with the 🎉 effect in @fixture_channel. Expect no preparation, or one refused because Telegram plays an effect only in a private chat, and nothing sent.
+5. On a live gateway use the private chat of the two owner-designated test accounts, show the actual preview for separate owner consent, and say where to look at the effect in Telegram. Story sharing has no live check: by the owner's decision it is checked on fixtures only.
+
 ## Links said once, and a word fixed in a post
 
 Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client.

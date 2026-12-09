@@ -36,6 +36,7 @@ export type MediaKind =
   | 'geo'
   | 'contact'
   | 'dice'
+  | 'story'
   | 'other';
 
 export interface MediaDto {
@@ -58,6 +59,8 @@ export interface MediaDto {
   /** A location, a venue or a live location. */
   place?: PlaceDto;
   dice?: DiceDto;
+  /** The story a message shows: its poster and its ID there. */
+  story?: { peerKey: string; id: number };
 }
 
 /**
@@ -343,6 +346,9 @@ interface RawMedia {
   userId?: unknown;
   emoticon?: string;
   value?: number;
+  /** The poster and the ID of a story the message shows. */
+  peer?: unknown;
+  id?: number;
   todo?: { title?: { text?: string }; list?: Array<{ id?: number; title?: { text?: string } }>; othersCanAppend?: boolean; othersCanComplete?: boolean } | null;
   completions?: Array<{ id?: number; completedBy?: unknown; date?: number }> | null;
   photo?: { className?: string; sizes?: Array<{ w?: number; h?: number }> } | null;
@@ -497,6 +503,10 @@ export function normalizeMedia(media: unknown, index: EntityIndex = { users: new
     return { kind: 'contact', downloadable: false, contact: {
       firstName: m.firstName ?? '', lastName: m.lastName ?? '', phone: m.phoneNumber ?? '', vcard: m.vcard ?? '', userKey: peerKeyOfPeer({ userId: m.userId }),
     } };
+  }
+  if (m.className === 'MessageMediaStory') {
+    const poster = peerKeyOfPeer(m.peer);
+    return { kind: 'story', downloadable: false, ...(poster !== null && typeof m.id === 'number' ? { story: { peerKey: poster, id: m.id } } : {}) };
   }
   if (m.className === 'MessageMediaDice') return { kind: 'dice', downloadable: false, dice: { emoticon: m.emoticon ?? '', value: typeof m.value === 'number' ? m.value : 0 } };
   return { kind: 'other', downloadable: false };

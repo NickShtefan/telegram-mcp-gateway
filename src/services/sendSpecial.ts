@@ -6,6 +6,7 @@
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
 import { GatewayError } from '../core/errors.js';
+import { peerKeyOfPeer } from '../core/entities.js';
 import { hidingCharacters } from '../policy/envelope.js';
 import type { EntityRecord } from '../storage/port.js';
 import { coverageEntities, entityOf, type Span } from './postEntities.js';
@@ -14,7 +15,7 @@ import { GEO_TOLERANCE_METERS, metersBetween } from './geo.js';
 import { entityFingerprints } from './linkEdit.js';
 import { describeMedia, mediaDifferences, named } from './sendMedia.js';
 import { LIVE_FOREVER } from './specialPayload.js';
-import type { ChecklistSpec, LocationSpec, MediaSpec, PollPlace, PollSpec, SpecialPlan } from './sendPayload.js';
+import { WHEN_ONLINE, type ChecklistSpec, type LocationSpec, type MediaSpec, type PollPlace, type PollSpec, type SpecialPlan, type StorySpec } from './sendPayload.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
@@ -203,6 +204,14 @@ export function checkSpecial(plan: SpecialPlan, limits: SpecialLimits | null, ch
     if (blank(plan.contact.first_name)) invalid('request_json.contact.first_name has no visible character.');
     return;
   }
+  if (plan.kind === 'story') {
+    // A story that leaves its poster's stories before the message is published would be sent as an expired one.
+    const at = plan.schedule_at === null || plan.schedule_at === WHEN_ONLINE ? null : plan.schedule_at;
+    if (at !== null && plan.story.expires !== null && at >= plan.story.expires) {
+      invalid(`Story ${plan.story.id} expires at ${utcOf(plan.story.expires)} UTC, before the message is published. Schedule it earlier, or send it now.`);
+    }
+    return;
+  }
   for (const key of ['title', 'address'] as const) {
     if (plan.location[key] !== null && blank(plan.location[key])) invalid(`request_json.location.${key} has no visible character.`);
   }
@@ -242,6 +251,7 @@ export function specialTexts(plan: SpecialPlan): string[] {
   if (plan.kind === 'checklist') return [plan.checklist.title, ...plan.checklist.items];
   if (plan.kind === 'contact') return [plan.contact.first_name, plan.contact.last_name, plan.contact.vcard];
   if (plan.kind === 'location') return [plan.location.title ?? '', plan.location.address ?? ''];
+  if (plan.kind === 'story') return [plan.story.caption];
   return [];
 }
 
@@ -366,6 +376,7 @@ export function specialMedia(plan: SpecialPlan, solution: Api.TypeMessageEntity[
     return new Api.InputMediaContact({ phoneNumber: phone, firstName, lastName, vcard });
   }
   if (plan.kind === 'dice') return new Api.InputMediaDice({ emoticon: plan.dice });
+  if (plan.kind === 'story') throw new GatewayError('INVALID_ARGUMENT', 'A story is sent with the record of its poster.');
   const location = plan.location;
   if (location.live_period !== null) {
     return new Api.InputMediaGeoLive({ geoPoint: geoPoint(location), period: location.live_period, heading: location.heading ?? undefined,
@@ -503,6 +514,7 @@ export function describeSpecial(plan: SpecialPlan, utc: (unix: number) => string
     return [`Contact: first name ${quoted(first)}, ${last ? `last name ${quoted(last)}` : 'no last name'}, phone ${phone}. The message shares these details as written${vcard ? ', with the vCard shown below' : ''}.`];
   }
   if (plan.kind === 'dice') return [`Dice: ${plan.dice}. Telegram rolls the value when the message is sent; it is not known before.`];
+  if (plan.kind === 'story') return [describeStory(plan.story, utc)];
   const location = plan.location;
   const point = `${location.lat.toFixed(6)}, ${location.lon.toFixed(6)}${location.accuracy !== null ? ` (accuracy ${location.accuracy} m)` : ''}`;
   if (location.live_period !== null) {
@@ -619,6 +631,8 @@ export function specialDifferences(plan: SpecialPlan, media: Api.TypeMessageMedi
     if (media?.className !== 'MessageMediaDice') return ['dice'];
     return plain(media.emoticon) === plain(plan.dice) ? [] : ['dice'];
   }
+  // The message shows the story of its poster: the same story, by its poster and its ID there.
+  if (plan.kind === 'story') return media?.className === 'MessageMediaStory' && media.id === plan.story.id && peerKeyOfPeer(media.peer) === plan.story.peer ? [] : ['story'];
   const location = plan.location;
   const expected = location.live_period !== null ? 'MessageMediaGeoLive' : location.title !== null ? 'MessageMediaVenue' : 'MessageMediaGeo';
   if (media?.className !== expected) return ['location'];
@@ -650,8 +664,22 @@ const HINTS: Record<string, string> = {
   CHAT_SEND_POLL_FORBIDDEN: 'This chat does not let the account send polls.',
   ANONYMOUS_OPEN_INVALID: 'Voters cannot add answers to an anonymous poll. Omit open_answers.',
   EMOTICON_INVALID: 'Telegram does not roll this emoji.',
+  STORY_ID_INVALID: 'Telegram does not find the story: it expired or was deleted.',
+  MEDIA_EMPTY: 'Telegram does not find the story: it expired or was deleted.',
+  CHAT_FORWARDS_RESTRICTED: 'The story protects its content: Telegram lets it be neither forwarded nor shared.',
   PHONE_NUMBER_INVALID: 'Telegram does not accept this phone number for a contact.',
 };
+
+/** UTC date and time for a line the owner reads. */
+const utcOf = (unix: number): string => new Date(unix * 1000).toISOString().slice(0, 16).replace('T', ' ');
+
+/** A story as the preview names it; its caption follows between the markers, as content of the story. */
+export function describeStory(story: StorySpec, utc: (unix: number) => string): string {
+  const what = story.media === 'other' ? 'a story' : `a story with a ${story.media}`;
+  return `Story: ${what}, story ${story.id} of its poster, posted at ${utc(story.date)} UTC, ${story.expires === null ? 'kept on the profile' : `shown until ${utc(story.expires)} UTC`}`
+    + `; ${story.caption === '' ? 'no caption' : `its caption of ${[...story.caption].length} characters is shown below`}. The message shows the story itself, as its poster keeps it: `
+    + 'an edit of the story shows in the message, and the message shows that the story expired once it did. Nothing of it is written by the gateway.';
+}
 
 export function specialHint(telegramCode: string | undefined, kind: SpecialPlan['kind']): string | undefined {
   // Telegram answers this for any media a chat does not take: the kind of the request says what it was.

@@ -352,7 +352,7 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
         stagingFileBytes: assets.policy.fileMaxBytes, stagingQuotaBytes: assets.policy.quotaBytes },
       // A part can be a text as well as a file with a caption.
       ...(kind === 'parts' ? { textLimit: await send.textLimit(identity) } : {}) }
-        : kind === 'poll' || kind === 'checklist' || kind === 'contact' || kind === 'location' || kind === 'dice' || kind === 'forward' || kind === 'rich' ? {} : { textLimit: await send.textLimit(identity) }),
+        : kind === 'poll' || kind === 'checklist' || kind === 'contact' || kind === 'location' || kind === 'dice' || kind === 'story' || kind === 'forward' || kind === 'rich' ? {} : { textLimit: await send.textLimit(identity) }),
       ...(special && kind === 'poll' ? { poll: { answers: special.pollAnswers, closeSeconds: special.pollClosePeriod, countries: special.pollCountries,
         allowed: rights?.allowed ?? null, forbiddenFiles: rights?.forbidden ?? [] } } : {}),
       ...(special && kind === 'checklist' ? { checklist: { items: special.checklistItems, title: special.checklistTitle, item: special.checklistItem,
@@ -388,7 +388,11 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
     const chat = thread?.group ?? direct?.monoforum ?? (await ctx.openChat(destination, accountId, 'write')).chat;
     // The source of a forward is opened under the read rights of the profile, like any chat it reads.
     // Its handle is looked up afresh, as the destination's is: a name that moved to another chat must not point at the former one.
-    const source = request.kind === 'forward' ? await openSource(ctx, String(request.forward!.from), accountId) : undefined;
+    const source = request.kind === 'forward' ? await openSource(ctx, String(request.forward!.from), accountId)
+      // So is the poster of a story the message shows.
+      : request.kind === 'story' ? await openReadable(ctx, String(request.story!.from), accountId,
+        id => `request_json.story.from is the person or channel that posted the story, not a link to message ${id}. Give the poster there and the story ID as "id".`)
+        : undefined;
     // So is the chat of a message elsewhere that the reply answers. Named as the destination itself, it is an ordinary reply.
     const other = request.reply_chat === undefined ? undefined
       : await openReadable(ctx, String(request.reply_chat), accountId, id => `request_json.reply_to.chat is the chat of the answered message, not a link to it. Give the chat there and ${id} as "id".`, chat);

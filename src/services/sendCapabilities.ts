@@ -100,6 +100,13 @@ const KINDS: Record<SendKind, string> = {
     'Its author also edits it, one edit per request: {"message":ID,"title":"...","edit":{"2":"new words"},"remove":[3],"others_can_mark":true,"others_can_add":false}, any of them. Kept items keep their numbers and marks; a removed item goes with its mark.',
     'Example: {"op":"prepare","chat":"@group","content":"Before the release","request_json":"{\\"checklist\\":{\\"items\\":[\\"Freeze the branch\\",\\"Run the tests\\"],\\"others_can_mark\\":true}}"}',
   ].join('\n'),
+  story: [
+    'kind=story: one message that shows a story a person or channel posted; recipients open the story itself. No content. request_json key "story" is {"from":"@poster","id":N}:',
+    'from: the person or channel that posted it, an @username or a numeric ID; this profile must be allowed to read that chat. id: the story ID there, as a story link t.me/poster/s/N shows it.',
+    'The preview shows what the story holds now, its caption as content of the story. A story that protects its content, has expired or was deleted is refused; it is read again at confirmation, and one edited since the preview stops the request.',
+    'A scheduled story is refused when the story expires before that time. reply_to, quote, topic, silent, effect, schedule, verify, idempotency_key and send_as work as in kind=text.',
+    'Example: {"op":"prepare","chat":"@friend","request_json":"{\\"story\\":{\\"from\\":\\"@channel\\",\\"id\\":5}}"}',
+  ].join('\n'),
   forward: [
     'kind=forward: messages that exist in one chat, sent on to another. No content. request_json key "forward" is an object:',
     'from: the source chat, an @username or a numeric ID; this profile must be allowed to read it. ids: 1 to 100 message IDs of that chat. They arrive in the order they have there, each as a message of its own.',

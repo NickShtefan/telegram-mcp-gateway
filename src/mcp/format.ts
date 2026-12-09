@@ -168,6 +168,9 @@ function formatMediaTag(media: MediaDto | null, grouped: boolean, now: number): 
     case 'dice':
       // Only a die shows its value as a face: a slot machine, a ball or a dart codes what happened in it.
       return media.dice ? `[dice${safeLabel(media.dice.emoticon, 8) ? ` ${quotedLabel(media.dice.emoticon, 8)}` : ''} value ${media.dice.value}]` : '[dice]';
+    case 'story':
+      // The poster is named by its chat ID: tg_send kind=story takes it as "from", with the story ID as "id".
+      return media.story ? `[story ${media.story.id} of chat ${media.story.peerKey}]` : '[story]';
     default:
       return '[media]';
   }

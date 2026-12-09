@@ -31,7 +31,7 @@ import { discussionRoot } from './comments.js';
 import type { DirectService } from './direct.js';
 import { answeredDigest, protectedAnswer, sameChecklistItem, samePollOption } from './sendRoute.js';
 import { inputRichMessage, quoteRichText, readRich, RICH_VERSION, richDifferences, richHint, stableJson, richLimitProblem, richLimits, richStats, withFiles, type HeldRichFile, type RichFileKind, type RichLimits } from './richMessage.js';
-import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, WHEN_ONLINE, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, effectSpelling, type EffectSpec, type DirectRoute, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
+import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, WHEN_ONLINE, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, effectSpelling, type EffectSpec, type StoryPlan, type StorySpec, type DirectRoute, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
 import { assertOpens, checkSpecial, listedDice, pollFilePlaces, pollFileProblem, specialDifferences, specialHint, specialMedia, storedId, uploadTimeProblem, type PollFileIds, type PollFiles, type SpecialLimits } from './sendSpecial.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
 import type { WriteService } from './write.js';
@@ -577,6 +577,41 @@ export class SendService {
   }
 
   /** A story expires: it is looked up again at confirmation and after the upload of files, where the profile may read this chat. */
+  /** Read access of the profile to the poster of a story it sends: nothing of a story is shown or sent without it. */
+  posterOf(userId: string, plan: Pick<StoryPlan, 'account' | 'story'>): EntityRecord {
+    return this.deps.chat(userId, plan.account, plan.story.peer, 'read');
+  }
+
+  /**
+   * Story `id` of `poster` as it stands now, for a message that shows it. One that protects its content, has expired or was deleted, or
+   * is not shown to the account, is refused.
+   */
+  async storyOf(userId: string, plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, poster: EntityRecord, id: number): Promise<StorySpec> {
+    this.deps.chat(userId, plan.account, poster.peerKey, 'read');
+    const found = await this.deps.tg.invoke(plan.account, new Api.stories.GetStoriesByID({ peer: toInputPeer(poster), id: [id] }), { expectedTelegramUserId: plan.telegram_user_id });
+    // Access may have been revoked while the read was in flight: nothing of the story is used afterwards.
+    this.deps.chat(userId, plan.account, poster.peerKey, 'read');
+    const story = found.stories.find(item => item.id === id);
+    if (!story || story.className === 'StoryItemDeleted') throw new GatewayError('MESSAGE_NOT_FOUND', `Story ${id} of this poster is not there: it expired or was deleted.`);
+    if (story.className !== 'StoryItem') throw new GatewayError('ACCESS_DENIED', `Telegram does not show story ${id} of this poster to the account.`);
+    if (story.noforwards === true) throw new GatewayError('WRITE_FORBIDDEN', `Story ${id} protects its content: Telegram lets it be neither forwarded nor shared.`);
+    const now = Math.floor(this.deps.now() / 1000);
+    const kept = story.pinned === true;
+    if (!kept && story.expireDate <= now) throw new GatewayError('MESSAGE_NOT_FOUND', `Story ${id} of this poster expired at ${utc(story.expireDate)} UTC.`);
+    const media = story.media.className === 'MessageMediaPhoto' ? 'photo' : story.media.className === 'MessageMediaDocument' ? 'video' : 'other';
+    const caption = story.caption ?? '';
+    const entities = (story.entities ?? []).map(entity => ({ className: entity.className, offset: entity.offset, length: entity.length }));
+    const held = story.media as { photo?: { id?: unknown }; document?: { id?: unknown } };
+    return { peer: poster.peerKey, id, media, caption, date: story.date, expires: kept ? null : story.expireDate,
+      sha256: sha256Hex(canonicalJson({ media: story.media.className, file: String(held.photo?.id ?? held.document?.id ?? ''), caption, entities })) };
+  }
+
+  /** At confirmation the story is read again: one that is gone, protected or edited since the preview stops the request. */
+  private async assertSharedStory(userId: string, plan: StoryPlan): Promise<void> {
+    const now = await this.storyOf(userId, plan, this.posterOf(userId, plan), plan.story.id);
+    if (now.sha256 !== plan.story.sha256) throw new GatewayError('EDIT_CONFLICT', `Story ${plan.story.id} changed since the preview. Prepare the request again: the new preview shows it as it is now.`);
+  }
+
   private async assertStory(userId: string, plan: SendPlan, chat: EntityRecord): Promise<void> {
     const story = routeOf(plan).reply_story;
     if (story !== undefined && this.canVerify(userId, plan) && !await this.storyExists(plan, chat, story)) {
@@ -1013,6 +1048,7 @@ export class SendService {
     // At preparation the quote was taken from the message a moment ago; at confirmation the message is read again.
     if (phase === 'submit') await this.assertQuote(userId, plan, facts?.quoted);
     if (phase === 'submit') await this.assertStory(userId, plan, chat);
+    if (phase === 'submit' && plan.kind === 'story') await this.assertSharedStory(userId, plan);
     const messages = planMessages(plan);
     for (const message of messages) checkSpans(message.text, message.entities);
     await this.assertPosts(plan, chat, facts);
@@ -1232,7 +1268,7 @@ export class SendService {
 
   private request(userId: string, plan: SinglePlan, chat: EntityRecord, randomId: string, file?: Api.TypeInputFile, pollFiles?: PollFiles, companions?: HeldCompanions,
     richFiles: HeldRichFile[] = []): Api.messages.SendMessage | Api.messages.SendMedia {
-    if (!['text', 'rich', 'media', 'poll', 'checklist', 'contact', 'location', 'dice'].includes(plan.kind)) throw new GatewayError('INVALID_ARGUMENT', `A plan of kind ${plan.kind} is not sent as a message.`);
+    if (!['text', 'rich', 'media', 'poll', 'checklist', 'contact', 'location', 'dice', 'story'].includes(plan.kind)) throw new GatewayError('INVALID_ARGUMENT', `A plan of kind ${plan.kind} is not sent as a message.`);
     if (plan.kind === 'rich') {
       return new Api.messages.SendMessage({ peer: toInputPeer(chat), message: '', randomId: bigInt(randomId), silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined,
         effect: effectId(plan), replyTo: this.replyTo(plan, userId), scheduleDate: plan.schedule_at ?? undefined, scheduleRepeatPeriod: plan.repeat, richMessage: inputRichMessage(plan.rich, id => this.richUser(plan.account, id), richFiles) });
@@ -1246,6 +1282,8 @@ export class SendService {
     if (plan.kind === 'media') {
       return new Api.messages.SendMedia({ ...common, media: uploadedMedia(plan.media, file!, companions), invertMedia: plan.caption_above || undefined });
     }
+    // A story is named by its poster, read under the read rights of the profile, and its ID there.
+    if (plan.kind === 'story') return new Api.messages.SendMedia({ ...common, media: new Api.InputMediaStory({ peer: toInputPeer(this.posterOf(userId, plan)), id: plan.story.id }) });
     if (plan.kind !== 'text') {
       return new Api.messages.SendMedia({ ...common, media: specialMedia(plan, plan.kind === 'poll' ? this.entities(plan.account, plan.poll.solution_entities) : [], pollFiles) });
     }
@@ -1627,7 +1665,7 @@ export class SendService {
     if (!isGatewayError(err)) this.deps.log.error('a send failed before submission', { intent: intent.id, error: (err as Error)?.stack ?? String(err) });
     const raw = isGatewayError(err) ? err : new GatewayError('UNAVAILABLE', 'The gateway could not prepare the request (details are in its log). Nothing was sent.');
     // A refusal of a poll, checklist, contact, location or dice whose Telegram code says little is answered with what it means for the request.
-    const hint = effectHint(raw.telegramCode, plan) ?? scheduleHint(raw.telegramCode, plan) ?? (plan.kind === 'poll' || plan.kind === 'checklist' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' ? specialHint(raw.telegramCode, plan.kind)
+    const hint = effectHint(raw.telegramCode, plan) ?? scheduleHint(raw.telegramCode, plan) ?? (plan.kind === 'poll' || plan.kind === 'checklist' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' || plan.kind === 'story' ? specialHint(raw.telegramCode, plan.kind)
       : plan.kind === 'forward' ? forwardHint(raw.telegramCode) : plan.kind === 'rich' ? richHint(raw.telegramCode) : undefined) ?? (plan.quote ? quoteHint(raw.telegramCode) : undefined);
     const error = hint ? new GatewayError(raw.code, `${hint} (Telegram: ${raw.telegramCode})`, { telegramCode: raw.telegramCode, retryAfter: raw.retryAfter }) : raw;
     this.mark(intent, steps, { state: 'not_sent', evidence: { code: error.code, telegram_code: error.telegramCode ?? null, ...(error.retryAfter !== undefined ? { retry_after: error.retryAfter } : {}),
