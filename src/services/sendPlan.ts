@@ -17,11 +17,11 @@ import type { AssetService } from './assets.js';
 import { isAssetId } from './fileUrl.js';
 import type { HistoryService } from './history.js';
 import { entityOf, parseSpans, type Span } from './postEntities.js';
-import { awaitsPublication, journaledParts, journaledStop, partSettled, unsentRest, unwatched, type AccountFacts, type PartReport, type SendAsOption, type PartStop, type SendOutcome, type SendService } from './send.js';
+import { awaitsPublication, effectChat, journaledParts, journaledStop, partSettled, unsentRest, unwatched, type AccountFacts, type PartReport, type SendAsOption, type PartStop, type SendOutcome, type SendService } from './send.js';
 import { compileMarkup, MarkupError, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
 import { allowsCaption, checkMediaOptions, companionSpec, defaultPresentation, describeMedia, mediaSpec, named, NO_LENGTH, uploadMinutes } from './sendMedia.js';
 import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, liveFor, labelProblem, MAX_TEXT_CONTENT, partError, partsFingerprint, planAttachments, canonicalJson, planDigest, planMessages, requestFingerprint, resolveMoment, senderSpelling,
-  pollContent, repeatSeconds, resolveSchedule, richContent, retainedSince, SEND_CONTRACT, WHEN_ONLINE, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ChecklistSpec, type ContactSpec, type ForwardPlan, type PollAttachmentRequest, type PollPlace, type PollPlaces, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
+  pollContent, repeatSeconds, resolveSchedule, richContent, retainedSince, SEND_CONTRACT, WHEN_ONLINE, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ChecklistSpec, type ContactSpec, type EffectSpec, type ForwardPlan, type PollAttachmentRequest, type PollPlace, type PollPlaces, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
   type DraftPlan, type PartPlan, type PartsPlan, type PrepareRequest, type QuoteSpec, type RichPlan, type SendPlan, type SpecialPlan, type StagedFile, type TextPlan } from './sendPayload.js';
 import { LIVE_FOREVER } from './specialPayload.js';
 import { describeCancellation, type Cancellation } from './sendCancel.js';
@@ -201,6 +201,11 @@ function asWritten(spans: Span[] | undefined): string {
 
 /** The period of a live location as Telegram takes it. */
 const liveSeconds = (live: number | 'forever'): number => (live === 'forever' ? LIVE_FOREVER : live);
+
+/** The effect of a plan, for the line of options. */
+function effectOption(effect: EffectSpec): string {
+  return `message effect ${effect.emoji} (ID ${effect.id}${effect.premium ? ', needs Premium' : ''}), played when the message is opened`;
+}
 
 /** A private chat with another person: the only place a self-destruct timer applies, and the only one a reply to a story goes to. */
 function privateWith(chat: EntityRecord, telegramUserId: string): boolean {
@@ -571,7 +576,7 @@ export class SendPlans {
       ...(plan.kind === 'text' ? [plan.link_preview ? `link preview ${plan.link_preview.url} (${plan.link_preview.position}${plan.link_preview.size === 'auto' ? '' : ', ' + plan.link_preview.size})` : 'link preview off']
         : plan.kind === 'media' || plan.kind === 'album' ? [plan.caption_above ? 'caption above the attachment' : 'caption below the attachment'] : []),
       ...routeOptions(plan, input), ...(plan.topic !== null ? [`forum topic ${plan.topic}`] : []),
-      ...(plan.silent ? ['silent'] : []), ...(plan.clear_draft ? ['clears the chat draft'] : []),
+      ...(plan.silent ? ['silent'] : []), ...(plan.effect ? [effectOption(plan.effect)] : []), ...(plan.clear_draft ? ['clears the chat draft'] : []),
       ...(plan.verify === 'receipt_only' ? ['no read-back (receipt only)'] : []),
     ];
     const attached = planAttachments(plan);
@@ -744,7 +749,8 @@ export class SendPlans {
     const shown = (draft: { text: string; entities: Span[] }): string =>
       `${[...draft.text].length} characters, ${draft.entities.length ? `${draft.entities.length} formatted ranges shown as HTML tags` : 'no formatting'}`;
     const old = plan.replaces;
-    const options = [plan.no_webpage ? 'link preview off' : 'link preview chosen by Telegram when it is sent', ...(plan.reply_to !== null ? [`reply to message ${plan.reply_to}`] : [])];
+    const options = [plan.no_webpage ? 'link preview off' : 'link preview chosen by Telegram when it is sent', ...(plan.reply_to !== null ? [`reply to message ${plan.reply_to}`] : []),
+      ...(plan.effect ? [`${effectOption(plan.effect)}, kept with the draft`] : [])];
     const header = [
       `Prepared, nothing saved yet: tg_send v${plan.contract} kind=draft, intent ${intentId}, digest ${digest.slice(0, 12)}.`,
       `Chat: ${input.destination}. Account: ${this.deps.accountLabel(plan.account)}, Telegram ID ${plan.telegram_user_id}.`,
@@ -1275,6 +1281,10 @@ export class SendPlans {
     // A request of one message reads the senders once too: here and in the checks below.
     const known = facts ?? (request.send_as !== undefined ? {} : undefined);
     const sender = request.send_as === undefined ? undefined : await this.senderOf(input, telegramUserId, known!);
+    // The effect is looked up in the list Telegram gives the account now: an emoji names one of them, and the plan keeps its ID.
+    if (request.effect !== undefined) effectChat(chat);
+    if (request.effect !== undefined && request.kind === 'draft' && drafts[0]!.text === '') invalid('A draft that is removed takes no effect. Omit "effect", or give the draft a text.');
+    const effect = request.effect === undefined ? undefined : await send.effectOf({ account: input.accountId, telegram_user_id: telegramUserId }, request.effect);
     const common = {
       contract: SEND_CONTRACT, account: input.accountId, telegram_user_id: telegramUserId, chat: chat.peerKey, ...(sender ? { send_as: sender.peerKey } : {}),
       // A comment without reply_to answers the post. A part that answers an earlier part is sent as an answer to that one instead.
@@ -1283,7 +1293,7 @@ export class SendPlans {
       ...(request.reply_story !== undefined ? { reply_story: request.reply_story } : {}),
       ...(input.thread ? { thread: { channel: input.thread.channel.peerKey, post: input.thread.post, root: input.thread.root } } : {}),
       ...(input.direct ? { direct: { channel: input.direct.channel.peerKey, ...(input.direct.reader ? { reader: input.direct.reader.peerKey } : {}) } } : {}),
-      silent: request.silent === true, clear_draft: request.clear_draft === true,
+      silent: request.silent === true, ...(effect ? { effect } : {}), clear_draft: request.clear_draft === true,
       schedule_at: request.schedule ? resolveSchedule(request.schedule, this.deps.now()) : null,
       ...(request.schedule?.repeat !== undefined ? { repeat: repeatSeconds(request.schedule.repeat) } : {}),
       verify: request.verify ?? 'required', max_stars: 0,
@@ -1312,6 +1322,10 @@ export class SendPlans {
     if (plan.repeat !== undefined && plan.kind === 'album') invalid('Telegram repeats one message, not an album. Send the album without "repeat", or each file as a message of its own.');
     if (plan.repeat !== undefined && plan.kind === 'forward' && plan.items.length > 1) {
       invalid(`Telegram repeats a forward of one message only, and this one forwards ${plan.items.length}. Forward one message per request, or omit "repeat".`);
+    }
+    // Telegram drops the effect of a forward of several messages without a word, and keeps it on a forward of one.
+    if (plan.effect && plan.kind === 'forward' && plan.items.length > 1) {
+      invalid(`Telegram plays an effect on a forward of one message only, and drops it from a forward of ${plan.items.length}. Forward one message with the effect, or omit "effect".`);
     }
     // Every file the plan uploads: the attachments of a message or an album, and the files of a poll.
     const files = planAttachments(plan);

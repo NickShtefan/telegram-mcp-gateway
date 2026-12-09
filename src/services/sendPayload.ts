@@ -330,6 +330,9 @@ NESTED_KEYS.rich = Object.keys(richSchema.shape);
 NESTED_KEYS.contact = Object.keys(contactSchema.shape);
 NESTED_KEYS.location = Object.keys(locationSchema.shape);
 
+/** How an effect is written. */
+const EFFECT_SHAPE = 'an emoji such as "🎉", or the ID of an effect as a string of digits';
+
 const prepareSchema = z.strictObject({
   schema_version: z.literal(SEND_CONTRACT).optional(),
   kind: z.enum(sendKinds).optional(),
@@ -353,6 +356,8 @@ const prepareSchema = z.strictObject({
   direct: z.union([z.literal(true), z.string().trim().min(1, { error: DIRECT_SHAPES }).max(256, { error: DIRECT_SHAPES }), z.number().int().positive({ error: DIRECT_SHAPES })],
     { error: DIRECT_SHAPES }).optional(),
   silent: z.boolean().optional(),
+  // A message effect of a private chat: an emoji such as "🎉", or the ID of one effect Telegram lists, as a string.
+  effect: z.string({ error: EFFECT_SHAPE }).trim().min(1, { error: EFFECT_SHAPE }).max(32, { error: EFFECT_SHAPE }).optional(),
   clear_draft: z.boolean().optional(),
   // kind=draft: the text goes into the input field of the chat instead of being sent.
   draft: z.literal(true).optional(),
@@ -538,14 +543,14 @@ function checkSpecial(request: PrepareRequest, kind: SpecialKind): PrepareReques
 }
 
 /** Keys a draft takes: its text and formatting, what it answers, whether a link card is shown, and the client key. */
-const DRAFT_KEYS = new Set(['schema_version', 'kind', 'draft', 'format', 'entities', 'reply_to', 'link_preview', 'idempotency_key']);
+const DRAFT_KEYS = new Set(['schema_version', 'kind', 'draft', 'format', 'entities', 'reply_to', 'link_preview', 'effect', 'idempotency_key']);
 
 /** Rules of a draft that need no network. A draft is text in the input field of the chat: nothing of it reaches the chat. */
 function checkDraft(request: PrepareRequest): PrepareRequest {
   if (request.kind !== undefined && request.kind !== 'draft') invalid(`request_json.draft belongs to "kind":"draft", not "kind":"${request.kind}".`);
   if (request.reply_chat !== undefined || request.reply_story !== undefined || request.reply_link !== undefined) invalid('A draft answers a message of its own chat: its reply_to is the ID of that message.');
   const stray = Object.keys(request).find(key => !DRAFT_KEYS.has(key) && request[key as keyof PrepareRequest] !== undefined);
-  if (stray) invalid(`request_json.${stray} does not apply to a draft. A draft takes format, entities, reply_to and link_preview ("off" or "auto").`);
+  if (stray) invalid(`request_json.${stray} does not apply to a draft. A draft takes format, entities, reply_to, link_preview ("off" or "auto") and, in a private chat, effect.`);
   if (request.entities && request.format !== 'plain') invalid('request_json.entities needs "format":"plain". Markdown and HTML carry their own formatting.');
   if (request.link_preview !== undefined && request.link_preview !== 'off' && request.link_preview !== 'auto') {
     invalid('A draft takes link_preview "off" or "auto": the card is chosen by Telegram when the draft is sent.');
@@ -584,6 +589,9 @@ function checkForward(request: PrepareRequest): PrepareRequest {
   return request;
 }
 
+/** Said of an effect in a request of several parts. */
+const EFFECT_IN_PARTS = (where: string): string => `${where}: an effect plays on one message, and a request of several parts takes none. Send the message with the effect with a request of its own.`;
+
 /** Keys that hold for every part of a request of several parts: they stand next to "parts", not inside a part. */
 const SHARED_KEYS = ['silent', 'topic', 'comment_on', 'direct', 'clear_draft', 'verify', 'idempotency_key', 'send_as'] as const;
 /** Keys of one part, for the message about an unknown one. */
@@ -620,6 +628,7 @@ function readParts(request: PrepareRequest): PrepareRequest {
   if (alone) invalid(`request_json.${alone}: a ${alone} is ${alone === 'draft' ? 'saved' : 'sent'} with a request of its own, not next to "parts".`);
   const kept: string[] = ['schema_version', 'kind', 'parts', ...SHARED_KEYS];
   const stray = Object.keys(request).find(key => request[key as keyof PrepareRequest] !== undefined && !kept.includes(key));
+  if (request.effect !== undefined) invalid(EFFECT_IN_PARTS('request_json.effect'));
   if (stray) invalid(`request_json.${writtenKey(stray)} belongs to one part: write it inside the part it applies to.`);
   checkRoute(request);
   const parts = (request.parts as unknown as Array<Record<string, unknown>>).map((written, index): PartRequest => {
@@ -629,6 +638,7 @@ function readParts(request: PrepareRequest): PrepareRequest {
     const shared = [...SHARED_KEYS, 'schema_version'].find(key => rest[key] !== undefined);
     if (shared) invalid(`${where}.${shared} holds for the whole request: write it next to "parts".`);
     if (rest.schedule !== undefined) invalid(`${where}.schedule: a request of several parts is sent at once and takes no schedule.`);
+    if (rest.effect !== undefined) invalid(EFFECT_IN_PARTS(`${where}.effect`));
     const other = [...specialKinds, 'forward', 'rich', 'draft'].find(key => rest[key] !== undefined)
       ?? (typeof rest.kind === 'string' && (sendKinds as readonly string[]).includes(rest.kind) && !(partKinds as readonly string[]).includes(rest.kind) ? rest.kind : undefined);
     if (rest.parts !== undefined || other === 'parts') invalid(`${where}: a part holds no parts of its own. List every part in the one "parts" of the request.`);
@@ -1121,6 +1131,8 @@ export interface TextPlan {
   direct?: DirectRoute;
   topic: number | null;
   silent: boolean;
+  /** The message effect Telegram plays when the message is opened, in a private chat. Present only for a plan that has one. */
+  effect?: EffectSpec;
   clear_draft: boolean;
   /** Unix seconds, or null for immediate delivery. WHEN_ONLINE: when the recipient of a private chat is next online. */
   schedule_at: number | null;
@@ -1138,6 +1150,8 @@ export interface TextPlan {
   resumes?: { intent_id: string; part: number; answered: Array<{ intent_id: string; part: number }> };
 }
 export interface PollOptionTarget { position: number; option: string; text: string }
+/** One effect of the list Telegram gives: its ID as a decimal string, its emoji, and whether only an account with Premium sends it. */
+export interface EffectSpec { id: string; emoji: string; premium: boolean }
 export interface ChecklistItemTarget { position: number; id: number; title: string }
 export interface CommentThread { channel: string; post: number; root: number }
 export interface DirectRoute { channel: string; reader?: string }
@@ -1326,6 +1340,8 @@ export interface DraftView {
   no_webpage: boolean;
   /** What the draft holds besides its text and the formatting named in entities, said in words: a quote, a link card, an effect. */
   extras: string[];
+  /** The ID of the message effect the draft keeps, or null. Absent in a view read before this build. */
+  effect?: string | null;
   /** Ranges of formatting this build cannot name: they are not in entities. */
   unshown: number;
   /** SHA-256 of what Telegram returned for the draft, including formatting this build cannot name. */
@@ -1413,6 +1429,11 @@ export interface StagedFile { sha256: string; bytes: number; filename: string; c
  * the same fingerprint ask for the same thing even when their resolved plans differ, for example
  * because "in 2h" was read at different moments or Telegram now picks another link card.
  */
+/** An effect as a request names it, spelled the one way every spelling of it is read: an ID as its digits, an emoji without variation selectors. */
+export function effectSpelling(value: string): string {
+  return value.trim().replace(/\uFE0F/g, '');
+}
+
 /** The sender a request names, spelled the one way every spelling of it is read: without "@", in lower case, a bare channel ID as its key. */
 export function senderSpelling(value: string | number): string {
   const wanted = String(value).trim().replace(/^@/, '').toLowerCase();
@@ -1451,6 +1472,8 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
     // Present only for a request that names a sender, so the fingerprint of every other request is what it was. The spelling is
     // read the way the sender is looked up: without "@", in any case, and a bare channel ID as its canonical key.
     send_as: r.send_as === undefined ? undefined : senderSpelling(r.send_as),
+    // Present only for a request with an effect, for the same reason.
+    effect: r.effect === undefined ? undefined : effectSpelling(r.effect),
     schedule: !r.schedule ? null : { ...(r.schedule.in !== undefined ? { in: delaySeconds(r.schedule.in) } : r.schedule.when_online ? { when_online: true } : { at: resolveSchedule(r.schedule, 0) }),
       // Present only for a request that repeats, so the fingerprint of every other request is what it was.
       ...(r.schedule.repeat !== undefined ? { repeat: repeatSeconds(r.schedule.repeat) } : {}) },

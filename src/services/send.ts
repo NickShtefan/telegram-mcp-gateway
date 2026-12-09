@@ -31,7 +31,7 @@ import { discussionRoot } from './comments.js';
 import type { DirectService } from './direct.js';
 import { answeredDigest, protectedAnswer, sameChecklistItem, samePollOption } from './sendRoute.js';
 import { inputRichMessage, quoteRichText, readRich, RICH_VERSION, richDifferences, richHint, stableJson, richLimitProblem, richLimits, richStats, withFiles, type HeldRichFile, type RichFileKind, type RichLimits } from './richMessage.js';
-import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, WHEN_ONLINE, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, type DirectRoute, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
+import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, WHEN_ONLINE, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, effectSpelling, type EffectSpec, type DirectRoute, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
 import { assertOpens, checkSpecial, listedDice, pollFilePlaces, pollFileProblem, specialDifferences, specialHint, specialMedia, storedId, uploadTimeProblem, type PollFileIds, type PollFiles, type SpecialLimits } from './sendSpecial.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
 import type { WriteService } from './write.js';
@@ -157,7 +157,7 @@ function manualEntities(entities: Api.TypeMessageEntity[] | undefined): Api.Type
 }
 
 /** A message as Telegram returns it. `savedPeerId`, the reader of a thread of direct messages, is parsed but not in the types of teleproto. */
-type Delivered = Api.Message & { invertMedia?: boolean; silent?: boolean; savedPeerId?: Api.TypePeer; scheduleRepeatPeriod?: number };
+type Delivered = Api.Message & { invertMedia?: boolean; silent?: boolean; effect?: { toString(): string } | null; savedPeerId?: Api.TypePeer; scheduleRepeatPeriod?: number };
 /** Where a plan leads besides its chat. A plan of several parts carries only the comments its parts go to. */
 type RouteFields = Partial<Pick<TextPlan, 'reply_chat' | 'reply_source' | 'reply_story' | 'poll_option' | 'checklist_item' | 'thread' | 'direct'>>;
 /** The route fields of any plan. */
@@ -289,6 +289,9 @@ export function unsentRest(intentId: string, reports: PartReport[]): { from: num
   return { from };
 }
 
+/** What a draft with an effect holds besides its text, in words. */
+const EFFECT_EXTRA = 'a message effect';
+
 /**
  * The draft Telegram returned for a dialog, as the gateway shows and compares it, or null when the chat has none. Formatting this
  * build cannot name counts in the digest, so a draft that differs only in it is still another draft.
@@ -312,10 +315,11 @@ export function draftView(draft: unknown): DraftView | null {
     ...(reply?.quoteRich?.length ? [`it quotes ${richQuoteLength(readQuotePieces(reply.quoteRich))} characters of the rich message ${reply.replyToMsgId ?? 'unknown'}`]
       : reply?.quoteText != null ? [`it quotes ${[...reply.quoteText].length} characters of message ${reply.replyToMsgId ?? 'unknown'}`] : []),
     ...(found.media ? [card ? `a link card for ${card}${found.invertMedia ? ', shown above the text' : ''}` : `an attachment (${found.media.className ?? 'unknown'})`] : []),
-    ...(found.effect != null ? ['a message effect'] : []),
+    ...(found.effect != null ? [EFFECT_EXTRA] : []),
     ...(found.richMessage == null ? [] : [rich ? `a rich message of ${rich.doc.blocks.length} blocks` : 'a rich message this build cannot read']),
   ];
-  const view = { text: found.message ?? '', entities: known, reply_to: reply?.replyToMsgId ?? null, no_webpage: found.noWebpage === true, extras, unshown: unknown.length };
+  const view = { text: found.message ?? '', entities: known, reply_to: reply?.replyToMsgId ?? null, no_webpage: found.noWebpage === true, extras, unshown: unknown.length,
+    effect: found.effect == null ? null : String(found.effect) };
   // The kind of an attachment and the address of a card are in extras; the rest of what Telegram returned is added here.
   return { ...view, sha256: sha256Hex(canonicalJson({ ...view, unknown, quote: reply?.quoteText ?? null, quote_offset: reply?.quoteOffset ?? null,
     // Present only for a draft that quotes a rich message, so the digest of every other draft is what it was.
@@ -334,7 +338,8 @@ export function draftDifferences(plan: DraftPlan, read: DraftView | null): strin
     ...(read.text !== plan.text ? ['text'] : []),
     ...(!manual || JSON.stringify(fingerprints(manual)) !== JSON.stringify(fingerprints(plan.entities.map(entityOf))) ? ['entities'] : []),
     // A card Telegram attached itself is no difference where the draft lets Telegram choose one.
-    ...(read.extras.some(extra => !(extra.startsWith('a link card') && !plan.no_webpage)) ? ['extras'] : []),
+    ...(read.extras.some(extra => !(extra.startsWith('a link card') && !plan.no_webpage) && extra !== EFFECT_EXTRA) ? ['extras'] : []),
+    ...((read.effect ?? null) !== (plan.effect?.id ?? null) ? ['effect'] : []),
     ...(read.reply_to !== plan.reply_to ? ['reply_to'] : []),
     ...(read.no_webpage !== plan.no_webpage ? ['link_preview'] : []),
   ];
@@ -413,6 +418,25 @@ export function planDifferences(plan: SinglePlan, message: Delivered, namespace:
   return diff;
 }
 
+/** Telegram plays a message effect only in a private chat: with a person, a bot or the account's own Saved Messages. */
+export function effectChat(chat: Pick<EntityRecord, 'kind'>): void {
+  if (chat.kind !== 'user') {
+    throw new GatewayError('INVALID_ARGUMENT', 'Telegram plays a message effect only in a private chat: with a person, a bot or Saved Messages, not in a group or channel (EFFECT_CHAT_INVALID). Omit "effect".');
+  }
+}
+
+/** The effect of a plan as Telegram takes it, or nothing. */
+const effectId = (plan: Pick<SendPlan, 'effect'>): bigInt.BigInteger | undefined => (plan.effect ? bigInt(plan.effect.id) : undefined);
+
+/** What a refusal of Telegram means for a plan with a message effect. */
+function effectHint(telegramCode: string | undefined, plan: SendPlan): string | undefined {
+  if (!plan.effect) return undefined;
+  if (telegramCode === 'EFFECT_CHAT_INVALID') return 'Telegram plays a message effect only in a private chat.';
+  if (telegramCode === 'EFFECT_ID_INVALID') return `Telegram no longer lists effect ${plan.effect.id}. Prepare the request again: an emoji names one of the effects it lists now.`;
+  if (telegramCode === 'PREMIUM_ACCOUNT_REQUIRED' && plan.effect.premium && plan.repeat === undefined) return `Effect ${plan.effect.emoji} is sent only from an account with Telegram Premium.`;
+  return undefined;
+}
+
 /** What a refusal of Telegram means for a plan that waits for the recipient to be online, or repeats. */
 function scheduleHint(telegramCode: string | undefined, plan: SendPlan): string | undefined {
   if (telegramCode === 'SCHEDULE_STATUS_PRIVATE') return 'Telegram sends "when_online" only to a person whose exact last-seen time this account sees, and this one hides it now. Schedule it with "at" or "in" instead.';
@@ -423,7 +447,7 @@ function scheduleHint(telegramCode: string | undefined, plan: SendPlan): string 
 }
 
 /** Where and how a message arrived: its reply target, topic, sender, notification and date. The same for a message the gateway wrote and for a forward. */
-function deliveryDifferences(plan: Pick<SendPlan, 'chat' | 'reply_to' | 'quote' | 'topic' | 'telegram_user_id' | 'silent' | 'schedule_at' | 'repeat' | 'send_as'> & RouteFields, message: Delivered, namespace: 'published' | 'scheduled'): string[] {
+function deliveryDifferences(plan: Pick<SendPlan, 'chat' | 'reply_to' | 'quote' | 'topic' | 'telegram_user_id' | 'silent' | 'effect' | 'schedule_at' | 'repeat' | 'send_as'> & RouteFields, message: Delivered, namespace: 'published' | 'scheduled'): string[] {
   const diff: string[] = [];
   const reply = message.replyTo?.className === 'MessageReplyHeader' ? message.replyTo : undefined;
   if (plan.reply_story !== undefined) {
@@ -457,6 +481,7 @@ function deliveryDifferences(plan: Pick<SendPlan, 'chat' | 'reply_to' | 'quote' 
   const speaker = plan.direct?.reader !== undefined ? plan.direct.channel : plan.send_as;
   if (message.post !== true && (author !== null ? author !== (speaker ?? plan.telegram_user_id) : speaker !== undefined && speaker !== plan.chat)) diff.push('sender');
   if ((message.silent === true) !== plan.silent) diff.push('silent');
+  if ((message.effect == null ? null : String(message.effect)) !== (plan.effect?.id ?? null)) diff.push('effect');
   if (namespace === 'scheduled' && message.date !== plan.schedule_at) diff.push('schedule');
   // A message for when the recipient is next online is delivered at once to a recipient who is online then.
   if (namespace === 'published' && plan.schedule_at !== null && plan.schedule_at !== WHEN_ONLINE) diff.push('schedule');
@@ -467,6 +492,8 @@ function deliveryDifferences(plan: Pick<SendPlan, 'chat' | 'reply_to' | 'quote' 
 export class SendService {
   /** The last draft save of each account and chat: the next one waits for it. */
   private readonly draftTurns = new Map<string, Promise<void>>();
+  /** The effects Telegram listed for each account, with the hash it gave the list. */
+  private readonly effectLists = new Map<string, { hash: number; effects: EffectSpec[] }>();
 
   constructor(private readonly deps: SendDeps) {}
 
@@ -584,6 +611,51 @@ export class SendService {
     if (!await this.accountPremium(plan)) {
       throw new GatewayError('WRITE_FORBIDDEN', 'Only an account with Telegram Premium schedules a message that repeats, and this one has none now. Schedule it without "repeat", or from an account with Premium.');
     }
+  }
+
+  /** An effect plays in a private chat, and one that needs Premium is sent only from an account that has it, now as at preparation. */
+  private async assertEffect(plan: SendPlan, chat: EntityRecord, phase: 'prepare' | 'submit'): Promise<void> {
+    effectChat(chat);
+    if (plan.effect?.premium && !await this.accountPremium(plan)) {
+      throw new GatewayError('WRITE_FORBIDDEN', `Effect ${plan.effect.emoji} (ID ${plan.effect.id}) is sent only from an account with Telegram Premium, and this one has none${phase === 'submit' ? ' now' : ''}. `
+        + 'Choose an effect that needs no Premium, or omit "effect".');
+    }
+  }
+
+  /**
+   * The effects Telegram offers the account now, in the order it lists them. The list is kept by account with its hash, and Telegram
+   * is asked each time whether it changed.
+   */
+  async effects(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>): Promise<EffectSpec[]> {
+    const key = `${plan.account}\u0000${plan.telegram_user_id}`;
+    const kept = this.effectLists.get(key);
+    const found = await this.deps.tg.invoke(plan.account, new Api.messages.GetAvailableEffects({ hash: kept?.hash ?? 0 }), { expectedTelegramUserId: plan.telegram_user_id });
+    if (found.className !== 'messages.AvailableEffects') return kept?.effects ?? [];
+    const effects = found.effects.flatMap(effect => (effect.className === 'AvailableEffect' ? [{ id: effect.id.toString(), emoji: effect.emoticon, premium: effect.premiumRequired === true }] : []));
+    this.effectLists.set(key, { hash: found.hash, effects });
+    return effects;
+  }
+
+  /**
+   * The effect a request names: by its ID, or by its emoji, which names the first effect Telegram lists for it that needs no Premium,
+   * or else the first one. Variation selectors do not count: "❤️" and "❤" are one emoji.
+   */
+  async effectOf(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, written: string): Promise<EffectSpec> {
+    const effects = await this.effects(plan);
+    const wanted = effectSpelling(written);
+    if (/^\d+$/.test(wanted)) {
+      const found = effects.find(effect => effect.id === wanted);
+      if (!found) throw new GatewayError('INVALID_ARGUMENT', `Telegram lists no effect with ID ${wanted} now. Name an effect by its emoji, such as "🎉".`);
+      return found;
+    }
+    const named = effects.filter(effect => effectSpelling(effect.emoji) === wanted);
+    const found = named.find(effect => !effect.premium) ?? named[0];
+    if (found) return found;
+    const free = [...new Set(effects.filter(effect => !effect.premium).map(effect => effect.emoji))];
+    const premium = [...new Set(effects.filter(effect => effect.premium).map(effect => effect.emoji))].filter(emoji => !free.includes(emoji));
+    if (!effects.length) throw new GatewayError('UNAVAILABLE', 'Telegram lists no message effects for this account now. Omit "effect".');
+    throw new GatewayError('INVALID_ARGUMENT', `Telegram has no effect for ${JSON.stringify(written.trim().slice(0, 32))}. An effect is named by one emoji. `
+      + `Without Premium: ${free.join(' ')}.${premium.length ? ` With Premium also: ${premium.join(' ')}.` : ''}`);
   }
 
   /** A comment under a channel post counts toward the owner's daily limit of replies, as one written with tg_reply does. */
@@ -937,6 +1009,7 @@ export class SendService {
     this.checkSchedule(plan, phase);
     if (plan.schedule_at === WHEN_ONLINE) await this.assertOnlineKnown(plan, chat);
     if (plan.repeat !== undefined) await this.assertRepeat(plan);
+    if (plan.effect) await this.assertEffect(plan, chat, phase);
     // At preparation the quote was taken from the message a moment ago; at confirmation the message is read again.
     if (phase === 'submit') await this.assertQuote(userId, plan, facts?.quoted);
     if (phase === 'submit') await this.assertStory(userId, plan, chat);
@@ -1162,13 +1235,13 @@ export class SendService {
     if (!['text', 'rich', 'media', 'poll', 'checklist', 'contact', 'location', 'dice'].includes(plan.kind)) throw new GatewayError('INVALID_ARGUMENT', `A plan of kind ${plan.kind} is not sent as a message.`);
     if (plan.kind === 'rich') {
       return new Api.messages.SendMessage({ peer: toInputPeer(chat), message: '', randomId: bigInt(randomId), silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined,
-        replyTo: this.replyTo(plan, userId), scheduleDate: plan.schedule_at ?? undefined, scheduleRepeatPeriod: plan.repeat, richMessage: inputRichMessage(plan.rich, id => this.richUser(plan.account, id), richFiles) });
+        effect: effectId(plan), replyTo: this.replyTo(plan, userId), scheduleDate: plan.schedule_at ?? undefined, scheduleRepeatPeriod: plan.repeat, richMessage: inputRichMessage(plan.rich, id => this.richUser(plan.account, id), richFiles) });
     }
     const entities = this.entities(plan.account, plan.entities);
     const common = {
       peer: toInputPeer(chat), message: plan.text, randomId: bigInt(randomId), entities: entities.length ? entities : undefined,
       silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined, replyTo: this.replyTo(plan, userId), scheduleDate: plan.schedule_at ?? undefined,
-      scheduleRepeatPeriod: plan.repeat,
+      scheduleRepeatPeriod: plan.repeat, effect: effectId(plan),
     };
     if (plan.kind === 'media') {
       return new Api.messages.SendMedia({ ...common, media: uploadedMedia(plan.media, file!, companions), invertMedia: plan.caption_above || undefined });
@@ -1198,7 +1271,7 @@ export class SendService {
       const source = this.sourceOf(intent.userId, plan);
       return new Api.messages.ForwardMessages({
         fromPeer: toInputPeer(source), id: plan.items.map(item => item.id), randomId: steps.map(step => bigInt(step.randomId)), toPeer: toInputPeer(chat),
-        silent: plan.silent || undefined, dropAuthor: plan.copy || undefined, dropMediaCaptions: plan.drop_captions || undefined,
+        silent: plan.silent || undefined, dropAuthor: plan.copy || undefined, dropMediaCaptions: plan.drop_captions || undefined, effect: effectId(plan),
         topMsgId: plan.topic ?? undefined, scheduleDate: plan.schedule_at ?? undefined, scheduleRepeatPeriod: plan.repeat,
         // A forward into the thread of a reader names that thread.
         ...(plan.direct?.reader !== undefined ? { replyTo: new Api.InputReplyToMonoForum({ monoforumPeerId: this.directReader(plan, intent.userId)! }) } : {}),
@@ -1302,7 +1375,7 @@ export class SendService {
     }
     return new Api.messages.SendMultiMedia({
       peer: toInputPeer(chat), silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined, replyTo: this.replyTo(plan, intent.userId),
-      scheduleDate: plan.schedule_at ?? undefined, invertMedia: plan.caption_above || undefined,
+      scheduleDate: plan.schedule_at ?? undefined, invertMedia: plan.caption_above || undefined, effect: effectId(plan),
       multiMedia: plan.items.map((item, index) => {
         const entities = this.entities(plan.account, item.entities);
         return new Api.InputSingleMedia({ media: held[index]!, randomId: bigInt(steps[index]!.randomId), message: item.text, entities: entities.length ? entities : undefined });
@@ -1554,7 +1627,7 @@ export class SendService {
     if (!isGatewayError(err)) this.deps.log.error('a send failed before submission', { intent: intent.id, error: (err as Error)?.stack ?? String(err) });
     const raw = isGatewayError(err) ? err : new GatewayError('UNAVAILABLE', 'The gateway could not prepare the request (details are in its log). Nothing was sent.');
     // A refusal of a poll, checklist, contact, location or dice whose Telegram code says little is answered with what it means for the request.
-    const hint = scheduleHint(raw.telegramCode, plan) ?? (plan.kind === 'poll' || plan.kind === 'checklist' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' ? specialHint(raw.telegramCode, plan.kind)
+    const hint = effectHint(raw.telegramCode, plan) ?? scheduleHint(raw.telegramCode, plan) ?? (plan.kind === 'poll' || plan.kind === 'checklist' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' ? specialHint(raw.telegramCode, plan.kind)
       : plan.kind === 'forward' ? forwardHint(raw.telegramCode) : plan.kind === 'rich' ? richHint(raw.telegramCode) : undefined) ?? (plan.quote ? quoteHint(raw.telegramCode) : undefined);
     const error = hint ? new GatewayError(raw.code, `${hint} (Telegram: ${raw.telegramCode})`, { telegramCode: raw.telegramCode, retryAfter: raw.retryAfter }) : raw;
     this.mark(intent, steps, { state: 'not_sent', evidence: { code: error.code, telegram_code: error.telegramCode ?? null, ...(error.retryAfter !== undefined ? { retry_after: error.retryAfter } : {}),
@@ -1849,6 +1922,7 @@ export class SendService {
     const request = plan.text === '' ? new Api.messages.SaveDraft({ peer: toInputPeer(chat), message: '' }) : new Api.messages.SaveDraft({
       peer: toInputPeer(chat), message: plan.text, entities: plan.entities.length ? this.entities(plan.account, plan.entities) : undefined,
       replyTo: plan.reply_to === null ? undefined : new Api.InputReplyToMessage({ replyToMsgId: plan.reply_to }), noWebpage: plan.no_webpage || undefined,
+      effect: effectId(plan),
     });
     try {
       await this.deps.tg.invoke(intent.accountId, request, { write: true, singleAttempt: true, expectedTelegramUserId: plan.telegram_user_id,

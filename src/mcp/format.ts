@@ -375,6 +375,7 @@ function formatHeader(m: MessageDto, options: FormatOptions): string {
   // Brief mode only counts buttons; full mode and tg_get_message display them.
   if (options.mode === 'brief' && buttonCount(m) > 0) parts.push(`buttons ${buttonCount(m)}`);
   if (m.pinned) parts.push('pinned');
+  if (m.effect) parts.push(`effect ${m.effect}`);
   if (m.editDate !== null) parts.push('edited');
   if (m.service) parts.push(`service: ${m.service.replace(/^MessageAction/, '')}`);
   const link = options.linkFor?.(m);

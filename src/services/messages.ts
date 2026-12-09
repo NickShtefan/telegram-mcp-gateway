@@ -203,6 +203,8 @@ export interface MessageDto {
   buttons: ButtonDto[][];
   /** The document of a rich message. */
   rich?: RichDto;
+  /** The ID of the message effect Telegram plays when the message is opened, as tg_send takes it. */
+  effect?: string;
 }
 
 interface RawUser {
@@ -535,6 +537,7 @@ interface RawMessage {
   replies?: { replies?: number; comments?: boolean } | null;
   reactions?: unknown;
   groupedId?: unknown;
+  effect?: { toString(): string } | null;
   replyTo?: {
     replyToMsgId?: number; replyToTopId?: number; forumTopic?: boolean; replyToPeerId?: unknown;
     quote?: boolean; quoteText?: string | null; quoteRich?: unknown[] | null; pollOption?: unknown; todoItemId?: number | null;
@@ -628,6 +631,7 @@ export function normalizeMessage(raw: unknown, index: EntityIndex, chatKeyFallba
     out: m.out === true,
     buttons: normalizeButtons(m.replyMarkup),
     ...richOf((m as { richMessage?: unknown }).richMessage),
+    ...(m.effect != null ? { effect: m.effect.toString() } : {}),
   };
 }
 
