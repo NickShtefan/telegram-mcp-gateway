@@ -187,8 +187,9 @@ describe('rich Markdown', () => {
     const pieces = caption.t === 'paragraph' ? caption.text : [];
     const path = parseRichMarkdown('see src/c.ts**d**')[0]!;
     const unchecked: Pick<RichDoc, 'blocks'> = { blocks: [{ t: 'media', what: 'photo', caption: pieces, credit: path.t === 'paragraph' ? path.text : [] },
-      { t: 'buttons', labels: [boldItalic('Yes')] }, { t: 'paragraph', text: [...boldItalic('word'), words(' '), ...pieces, words(' '), { t: 'other', what: 'thing', c: [words('x')] }] }] };
-    const shown = '[photo: [**https://a.org\\/x**src\\/b`z`](https://u.org/) **~~a~~a\\/b** (see src/c.ts**d**)]\n\n[buttons: **_Yes_**]\n\n'
+      { t: 'buttons', align: null, buttons: [{ t: 'button', kind: 'other', value: 'callback', style: null, c: boldItalic('Yes') }] },
+      { t: 'paragraph', text: [...boldItalic('word'), words(' '), ...pieces, words(' '), { t: 'other', what: 'thing', c: [words('x')] }] }] };
+    const shown = '[photo: [**https://a.org\\/x**src\\/b`z`](https://u.org/) **~~a~~a\\/b** (see src/c.ts**d**)]\n\n::: buttons\n[callback button: **_Yes_**]\n:::\n\n'
       + '**_word_** [**https://a.org\\/x**src\\/b`z`](https://u.org/) **~~a~~a\\/b** [thing: x]';
     // A caption is written as a paragraph, so that its lines do not read as other blocks; with a credit, parentheses are escaped.
     const photo = (caption: Inline[], credit: Inline[] = []): Block => ({ t: 'media', what: 'photo', caption, credit });
@@ -229,7 +230,7 @@ describe('rich Markdown', () => {
   it('names the line and column of a mistake', () => {
     expect(problem(() => parseRichMarkdown('Intro\n\n```ts\ncode'))).toBe('Markup error at line 3, column 1: This code block is never closed. End it with a line containing only ```.');
     expect(problem(() => parseRichMarkdown('::: details\nx\n:::'))).toMatch(/^Markup error at line 1, column 1: ::: details needs a title after "\|"/);
-    expect(problem(() => parseRichMarkdown('::: nope\n:::'))).toBe('Markup error at line 1, column 1: Unknown directive ::: nope. Known: details, quote, pullquote, footer, table, collage, slideshow, json.');
+    expect(problem(() => parseRichMarkdown('::: nope\n:::'))).toBe('Markup error at line 1, column 1: Unknown directive ::: nope. Known: details, quote, pullquote, footer, table, collage, slideshow, buttons, json.');
     expect(problem(() => parseRichMarkdown('::: quote shut | X\ny\n:::'))).toContain('::: quote takes the flags collapsed before "|", not "shut".');
     expect(problem(() => parseRichMarkdown('| a |\n|---|\n| 1 | 2 |'))).toBe('Markup error at line 3, column 1: This row has 2 cells; the header of the table has 1.');
     expect(problem(() => parseRichMarkdown('Look ![x](https://example.org/a.png)'))).toBe('Markup error at line 1, column 6: A file of a rich message stands on a line of its own: ![caption](as_...) or ![caption](https://...), not inside other words.');

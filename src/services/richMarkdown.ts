@@ -7,17 +7,19 @@
  *   ::: details open | Title        ::: quote collapsed | Credit     ::: pullquote | Credit
  *   ::: footer                      ::: table bordered striped compact | Caption
  *   ::: collage | Caption           ::: slideshow | Caption          (files on lines of their own inside)
+ *   ::: buttons center              (a row of buttons, one per line; left, center, right or none for the whole width)
  *   ::: json                        (exact blocks as JSON, the same form as request_json rich.blocks; a map is written here)
  *
- * Each directive ends at a line holding only ":::". JSON: blocks with a "type", whose texts are inline Markdown strings.
+ * Each directive ends at a line holding only ":::". JSON: blocks with a "type", whose texts are inline Markdown strings. A button,
+ * in a row or inside a text, is [label](target){button} or {button primary}: the target an address, tg://user?id=... or copy:words.
  *
  * Both compile to one tree (richMessage.ts). The gateway renders that tree back to this Markdown for the preview and for reading,
  * and checks that each rendered block reads back as the same block: a block Markdown cannot express is shown as ::: json.
  */
 import { GatewayError } from '../core/errors.js';
 import { fileRefProblem } from './fileUrl.js';
-import { addressAt, ANCHOR_NAME, charBefore, fileLine, markdownInline, MarkupError, PATH_CHAR, PUNCTUATION, WORD, type AddressMemo } from './sendMarkup.js';
-import { ASSET_ID, canonicalText, comparable, inlineOf, listLabel, MAP_RATIO_MAX, MAP_SIDES_MAX, MAP_ZOOM_MAX, MAX_BLOCK_NESTING, MAX_ROMAN, plainText, RICH_FILE_KINDS, RICH_VERSION, richFiles, stableJson, type Align, type Block, type Cell, type FileBlock, type GalleryLayout, type Inline, type ListItem, type ListType, type RichDoc, type RichFileKind, type VAlign } from './richMessage.js';
+import { addressAt, ANCHOR_NAME, buttonNode, buttonStyle, buttonTarget, charBefore, fileLine, markdownInline, MarkupError, PATH_CHAR, PUNCTUATION, WORD, type AddressMemo } from './sendMarkup.js';
+import { ASSET_ID, canonicalText, comparable, inlineOf, listLabel, MAP_RATIO_MAX, MAP_SIDES_MAX, MAP_ZOOM_MAX, MAX_BLOCK_NESTING, MAX_ROMAN, plainText, RICH_FILE_KINDS, RICH_VERSION, richFiles, ROW_BUTTONS_MAX, stableJson, type Align, type Block, type ButtonPiece, type Cell, type FileBlock, type GalleryLayout, type Inline, type ListItem, type ListType, type RichDoc, type RichFileKind, type VAlign } from './richMessage.js';
 
 const invalid = (message: string): never => { throw new GatewayError('INVALID_ARGUMENT', message); };
 
@@ -205,6 +207,23 @@ class Parser {
         }
         return { blocks: [{ t: 'gallery', layout: name as GalleryLayout, items, caption: words(), credit: [] }], next };
       }
+      case 'buttons': {
+        // The side the row keeps to stands after the name, with or without "|": ::: buttons center.
+        const sides = (bar >= 0 ? [...flags, ...(text.text === '' ? [] : [text.text.toLowerCase()])] : text.text.toLowerCase().split(/\s+/).filter(Boolean));
+        if (sides.length > 1 || (sides.length === 1 && !ALIGNS.includes(sides[0]!))) this.fail('::: buttons takes left, center or right, or nothing for a row as wide as the message.', restAt);
+        // Buttons on lines of their own, blank lines between them or not.
+        const blocks = this.blocks(inner);
+        const pieces = blocks.every(block => block.t === 'paragraph') ? blocks.flatMap(block => (block as { text: Inline[] }).text) : null;
+        if (!pieces || pieces.some(piece => piece.t !== 'button' && !(piece.t === 'text' && piece.v.trim() === ''))) {
+          this.fail('::: buttons holds buttons only, each [label](https://...){button} on a line of its own.', line.at);
+        }
+        try {
+          return { blocks: [buttonRowOf(pieces.filter((piece): piece is ButtonPiece => piece.t === 'button'), (sides[0] as Align | undefined) ?? null, key => (key ? `::: buttons ${key}` : '::: buttons'))], next };
+        } catch (err) {
+          if (err instanceof GatewayError) this.fail(err.message, line.at);
+          throw err;
+        }
+      }
       case 'json': {
         allow([]);
         let value: unknown;
@@ -218,7 +237,7 @@ class Parser {
         }
       }
       default:
-        return this.fail(`Unknown directive ::: ${name}. Known: details, quote, pullquote, footer, table, collage, slideshow, json.`, line.at);
+        return this.fail(`Unknown directive ::: ${name}. Known: details, quote, pullquote, footer, table, collage, slideshow, buttons, json.`, line.at);
     }
   }
 
@@ -478,7 +497,32 @@ const BLOCK_KEYS: Record<string, string[]> = {
   list: ['ordered', 'start', 'items'], quote: ['blocks', 'credit', 'collapsed'], pullquote: ['text', 'credit'], details: ['title', 'open', 'blocks'],
   table: ['caption', 'bordered', 'striped', 'compact', 'rows'], media: ['media', 'as', 'caption', 'credit', 'spoiler'],
   collage: ['items', 'caption', 'credit'], slideshow: ['items', 'caption', 'credit'], map: ['lat', 'lon', 'zoom', 'width', 'height', 'caption', 'credit'],
+  buttons: ['align', 'buttons'],
 };
+const ALIGNS: readonly string[] = ['left', 'center', 'right'];
+
+/** A row of buttons, 1 to 8 as Telegram shows them. Shared by Markdown, JSON blocks and HTML. */
+export function buttonRowOf(buttons: ButtonPiece[], align: Align | null, name: Naming): Block {
+  if (buttons.length === 0 || buttons.length > ROW_BUTTONS_MAX) invalid(`${name('')} holds 1 to ${ROW_BUTTONS_MAX} buttons, as Telegram shows them in a row, not ${buttons.length}.`);
+  return { t: 'buttons', align, buttons };
+}
+
+/** A button of a JSON row: {"text":"Open","url":"https://..."}, {"text":"Copy","copy_text":"words"}, with a "style" if any. */
+function jsonButton(value: unknown, path: string): ButtonPiece {
+  const button = object(value, path);
+  keys(button, path, ['text', 'url', 'copy_text', 'style']);
+  if ((button.url === undefined) === (button.copy_text === undefined)) invalid(`${path} has "url" or "copy_text", one of them.`);
+  const label = string(button.text, `${path}.text`);
+  const copy = button.url === undefined;
+  const target = copy ? string(button.copy_text, `${path}.copy_text`) : string(button.url, `${path}.url`);
+  const style = button.style === undefined || button.style === null ? undefined : string(button.style, `${path}.style`);
+  try {
+    return inlineOf([buttonNode(buttonTarget(target, target, 0, copy ? 'copy' : 'address'), buttonStyle(style, label, 0), markdownInline(label, 0, label.length, true), label, 0)])[0] as ButtonPiece;
+  } catch (err) {
+    if (err instanceof MarkupError) invalid(`${path}: ${err.problem}`);
+    throw err;
+  }
+}
 
 /** Blocks of a JSON array. Inside a quote, details or a list item it may be empty, as `>` alone is in Markdown; elsewhere it is not. */
 function blockList(value: unknown, path: string, depth: number, empty = true): Block[] {
@@ -552,6 +596,12 @@ function jsonBlock(value: unknown, path: string, depth: number): Block {
     }
     case 'map':
       return mapOf(block, key => (key ? `${path}.${key}` : path), words(block.caption, `${path}.caption`, true), words(block.credit, `${path}.credit`, true));
+    case 'buttons': {
+      if (!Array.isArray(block.buttons)) invalid(`${path}.buttons is an array of buttons: {"text":"Open","url":"https://..."}.`);
+      const align = block.align === undefined || block.align === null ? null : typeof block.align === 'string' && ALIGNS.includes(block.align.toLowerCase()) ? block.align.toLowerCase() as Align
+        : invalid(`${path}.align is "left", "center" or "right"; without it the row is as wide as the message.`);
+      return buttonRowOf((block.buttons as unknown[]).map((item, index) => jsonButton(item, `${path}.buttons.${index}`)), align, key => (key ? `${path}.${key}` : path));
+    }
     default: {
       if (!Array.isArray(block.rows) || block.rows.length === 0) invalid(`${path}.rows is an array of at least one row.`);
       const rows = (block.rows as unknown[]).map((row, r) => {
@@ -690,13 +740,17 @@ function escapeText(value: string, before = '', after = ''): string {
     }
     const previous = i > 0 ? value[i - 1] : outBefore;
     const next = i + 1 < value.length ? value[i + 1] : outAfter;
-    const escape = SPECIAL.has(ch) || (ch === '=' && (next === '=' || previous === '=')) || (ch === '!' && next === '[') || (ch === '{' && next === '#')
-      || (parens && (ch === '(' || ch === ')'));
+    // A brace before # or "button" would make an anchor or a button of the link before it.
+    const escape = SPECIAL.has(ch) || (ch === '=' && (next === '=' || previous === '=')) || (ch === '!' && next === '[')
+      || (ch === '{' && (next === '#' || BUTTON_START.test(value.slice(i, i + 16)))) || (parens && (ch === '(' || ch === ')'));
     out += escape ? `\\${ch}` : ch;
     i++;
   }
   return out;
 }
+
+/** Words the parser takes for the start of a button: written in words, their brace is escaped. */
+const BUTTON_START = /^\{[ \t]*button(?![\p{L}\p{N}_-])/iu;
 
 function escapeUrl(url: string): string {
   return url.replace(/[\\()]/g, ch => `\\${ch}`);
@@ -767,6 +821,10 @@ function renderPiece(piece: Inline): string {
     case 'anchor': return piece.c.length ? `[${label(piece.c)}]{#${piece.name}}` : `{#${piece.name}}`;
     case 'auto': return renderInline(piece.c);
     case 'other': return piece.c.length ? `[${piece.what}: ${renderInline(piece.c, ' ', ']')}]` : `[${piece.what}]`;
+    case 'button':
+      // A button of a bot is shown by what it does: it cannot be written.
+      if (piece.kind === 'other') return `[${piece.value} button: ${renderInline(piece.c, ' ', ']')}]`;
+      return `[${label(piece.c)}](${buttonTargetOf(piece)}){button${piece.style ? ` ${piece.style}` : ''}}`;
     default: {
       const mark = WRAP_MARKS[piece.t]!;
       const inner = renderInline(piece.c, mark[0], mark.at(-1));
@@ -774,6 +832,11 @@ function renderPiece(piece: Inline): string {
       return `${mark}${piece.t === 'sub' || piece.t === 'sup' ? inner.replace(/(?!\n)\s/g, ws => `\\${ws}`) : inner}${mark}`;
     }
   }
+}
+
+/** Where a button leads, as it is written between its parentheses. */
+function buttonTargetOf(button: ButtonPiece): string {
+  return button.kind === 'user' ? `tg://user?id=${button.value}` : button.kind === 'copy' ? `copy:${escapeUrl(button.value)}` : escapeUrl(button.value);
 }
 
 /** The JSON form of a block, as request_json rich.blocks and ::: json take it. */
@@ -812,6 +875,8 @@ export function blockJson(block: Block): Json {
       ...(block.credit.length ? { credit: words(block.credit) } : {}) };
     case 'map': return { type: 'map', lat: block.lat, lon: block.lon, zoom: block.zoom, width: block.width, height: block.height,
       ...(block.caption.length ? { caption: words(block.caption) } : {}), ...(block.credit.length ? { credit: words(block.credit) } : {}) };
+    case 'buttons': return { type: 'buttons', ...(block.align ? { align: block.align } : {}), buttons: block.buttons.map(button => ({ text: words(button.c),
+      ...(button.kind === 'copy' ? { copy_text: button.value } : { url: button.kind === 'user' ? `tg://user?id=${button.value}` : button.value }), ...(button.style ? { style: button.style } : {}) })) };
     // What this build does not author is named by what it is: an embedded page is no file.
     case 'media': return { type: block.what.replace(/ /g, '_') };
     default: return { type: block.t };
@@ -957,13 +1022,14 @@ function markdownOf(block: Block, reading: boolean, check: Check = false, second
           : `${listLabel(block.start + index, block.ordered).slice(0, second ? -1 : undefined)}${second ? ')' : ''}`;
         const check = item.checked === undefined ? '' : item.checked ? '[x] ' : '[ ] ';
         let body = inner(item.blocks);
-        if (item.checked === undefined && /^\[( |x|X)\]/.test(body)) body = `\\${body}`;
+        // Only what the parser takes for a checkbox is escaped: [x] before a space or the end of the line, not [x](...) of a link or button.
+        if (item.checked === undefined && /^\[( |x|X)\](?:[ \t\n]|$)/.test(body)) body = `\\${body}`;
         return `${marker} ${check}${indent(body, marker.length + 1)}`.trimEnd();
       }).join('\n');
     case 'quote': {
       if (block.credit.length) return `::: quote${block.collapsed ? ' collapsed' : ''} | ${renderInline(block.credit)}\n${inner(block.blocks)}\n:::`;
       const body = inner(block.blocks);
-      const lines = [...(block.collapsed ? ['[!collapsed]'] : []), ...(/^\[!collapsed\]/i.test(body) ? [`\\${body}`] : [body]).join('\n').split('\n')];
+      const lines = [...(block.collapsed ? ['[!collapsed]'] : []), ...(/^\[!collapsed\][ \t]*(?:\n|$)/i.test(body) ? [`\\${body}`] : [body]).join('\n').split('\n')];
       return lines.map(line => (line === '' ? '>' : `> ${line}`)).join('\n');
     }
     case 'pullquote': return `::: pullquote${block.credit.length ? ` | ${renderInline(block.credit)}` : ''}\n${paragraphLines(block.text)}\n:::`;
@@ -1000,7 +1066,8 @@ function markdownOf(block: Block, reading: boolean, check: Check = false, second
       const credit = plain === '' ? '' : ` "${paired(plain) ? plain : withParens(() => renderInline(block.credit, '"', '"'))}"`;
       return `![${renderInline(block.caption, '[', ']')}](${block.media}${credit})`;
     }
-    case 'buttons': return `[buttons: ${block.labels.map(label => wordsOf(label)).join(' | ')}]`;
+    // A label is written as the words of a paragraph: a line in it that would start a block, or end the row, is escaped.
+    case 'buttons': return `::: buttons${block.align ? ` ${block.align}` : ''}\n${paragraphLines(block.buttons.flatMap((button, index): Inline[] => (index ? [{ t: 'text', v: '\n' }, button] : [button])))}\n:::`;
     case 'other': return [`[${block.what}]${block.text.length ? ` ${wordsOf(block.text)}` : ''}`, ...(block.blocks.length ? [inner(block.blocks)] : [])].join('\n');
   }
 }
@@ -1122,7 +1189,7 @@ function jsonForm(block: Block): string | null {
  */
 function renderBlock(block: Block, reading: boolean, check: Check = true): string {
   if (!check) return markdownOf(block, reading);
-  if (block.t === 'media' || block.t === 'buttons' || block.t === 'other' || (reading && containsReadOnly(block))) return markdownOf(block, reading, true);
+  if (block.t === 'media' || block.t === 'other' || (reading && containsReadOnly(block))) return markdownOf(block, reading, true);
   const container = CONTAINERS.has(block.t) && statable(block);
   if (typeof check === 'object') return container ? markdownOf(block, reading, check) : leafOf(block, reading, check);
   if (!statable(block)) return jsonOf(block, reading);
@@ -1155,7 +1222,17 @@ const readOnly = new WeakMap<Block, boolean>();
 
 /** Whether words hold what a reading shows but Markdown cannot state. */
 function holdsReadOnly(text: Inline[]): boolean {
-  return text.some(piece => piece.t === 'auto' || piece.t === 'other' || ('c' in piece && holdsReadOnly(piece.c)));
+  return text.some(piece => piece.t === 'auto' || piece.t === 'other' || (piece.t === 'button' && !authorable(piece)) || ('c' in piece && holdsReadOnly(piece.c)));
+}
+
+/**
+ * Whether this build writes a button as it was read: not one of a bot, one styled as a link, an address that names a profile (which
+ * this build sends as a profile, another kind), or words to copy on several lines.
+ */
+function authorable(button: ButtonPiece): boolean {
+  if (button.kind === 'other' || button.style === 'link') return false;
+  if (button.kind === 'url') return !/^tg:\/\/user(?![\p{L}\p{N}._-])/iu.test(button.value);
+  return button.kind !== 'copy' || !/[\n\r]/.test(button.value);
 }
 
 /** Whether a block holds what a reading shows but Markdown cannot state. Each block is looked at once. */
@@ -1174,7 +1251,8 @@ function containsReadOnly(block: Block): boolean {
     case 'file': found = !ASSET_ID.test(block.media) || text(block.caption) || text(block.credit); break;
     case 'gallery': found = text(block.caption) || text(block.credit) || block.items.some(containsReadOnly); break;
     case 'map': found = text(block.caption) || text(block.credit); break;
-    default: found = block.t === 'media' || block.t === 'buttons' || block.t === 'other';
+    case 'buttons': found = text(block.buttons); break;
+    default: found = block.t === 'media' || block.t === 'other';
   }
   readOnly.set(block, found);
   return found;

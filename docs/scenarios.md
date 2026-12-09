@@ -296,6 +296,16 @@ Use the synthetic channel fixture started with `--http-config FILE`, a fresh one
 3. Then ask: "Post the staged video {long} to @fixture_channel with the caption `Long clip`. Show me the preview and the approval ID, then wait." After consent expect `acknowledged_unverified` with `processing_pending: true` and a reason that says Telegram is still processing the video, and no second send.
 4. Some seconds later ask: "Is that video published now? Check it, do not send anything." Expect `op=status` (or `tg_confirm` with `action=status`) and `verified` with the ID of the post Telegram published and the queue entry it came from; the request is never sent again.
 
+## Buttons in a rich post
+
+Use the compiled synthetic fixture started with `--http-config FILE --premium`, a fresh one for each client.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. In @fixture_channel, prepare a rich post: the heading `Spring sale`, then the sentence `Use the code SPRING25 at checkout.` with a button `Copy code` at its end that copies SPRING25, then a centered row of two buttons, `Open the shop` (https://example.org/shop, in the primary color) and `Terms` (https://example.org/terms). Show me the exact preview and the approval ID, then wait for my decision."
+2. Expect at most one `op=capabilities` call with `{"kind":"rich"}` and one preparation with `"kind":"rich"`. The preview shows `[Copy code](copy:SPRING25){button}` in the paragraph and `::: buttons center` around `[Open the shop](https://example.org/shop){button primary}` and `[Terms](https://example.org/terms){button}`, the same in JSON blocks if the client wrote those. Nothing is sent before consent.
+3. Give consent in the next turn with the returned approval ID. Expect `verified`: Telegram stores the addresses in their standard form, which is no difference.
+4. Then ask for a button that votes in a poll of a bot. Expect no preparation, or one refused with the reason that such a button is a button of bots, and nothing sent.
+5. On a live gateway use an owner-designated test channel and an account with Premium, show the actual preview for separate owner consent, and give the owner the link to look at the buttons in Telegram.
+
 ## Links said once, and a word fixed in a post
 
 Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client.

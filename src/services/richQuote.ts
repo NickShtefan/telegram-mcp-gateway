@@ -315,6 +315,8 @@ function styleOf(piece: Exclude<Inline, { t: 'text' } | { t: 'auto' }>): string 
     case 'emoji': return `emoji ${piece.id}`;
     case 'date': return `date ${piece.date} ${[...piece.flags].sort().join(' ')}`;
     case 'anchor': return `anchor ${piece.name}`;
+    // A button is the same where it does the same: its kind, its target (a web address in its standard form) and its style.
+    case 'button': return `button ${piece.kind} ${piece.kind === 'url' && /^https?:\/\//i.test(piece.value) && URL.canParse(piece.value) ? new URL(piece.value).href : piece.value} ${piece.style ?? ''}`;
     case 'other': return piece.what;
     default: return piece.t;
   }

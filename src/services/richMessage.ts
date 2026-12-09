@@ -12,7 +12,7 @@ import bigInt from 'big-integer';
 import { Api } from 'teleproto';
 import { GatewayError } from '../core/errors.js';
 import { GEO_TOLERANCE_METERS, metersBetween } from './geo.js';
-import { MAX_INLINE_NESTING, type Node } from './sendMarkup.js';
+import { BUTTON_INSIDE, MAX_INLINE_NESTING, type ButtonStyle, type ButtonTarget, type Node } from './sendMarkup.js';
 import type { Span } from './postEntities.js';
 
 /** Version of the tree a plan stores. A plan of another version is prepared again. */
@@ -52,8 +52,19 @@ export type Inline =
   | { t: 'anchor'; name: string; c: Inline[] }
   /** Read only: something Telegram detected in the text. */
   | { t: 'auto'; kind: AutoKind; c: Inline[] }
+  /** A button with its label, inside a text or in a row of buttons. */
+  | ButtonPiece
   /** Read only: a part of a text this build does not author (an image, a button, a correction). */
   | { t: 'other'; what: string; c: Inline[] };
+
+/**
+ * A button of a rich message, `c` its label. `kind` and `value` say what it does: opens the address (url), opens the profile of the
+ * user of that ID (user), or copies the text (copy). Read only: "other", a button of a bot, `value` naming what it is (callback, web
+ * app...), and the style "link", which Telegram gives callback buttons only.
+ */
+export type ButtonPiece = { t: 'button'; kind: ButtonTarget['kind'] | 'other'; value: string; style: ButtonStyle | 'link' | null; c: Inline[] };
+/** The most buttons Telegram shows in one row. */
+export const ROW_BUTTONS_MAX = 8;
 
 export type ListType = '1' | 'a' | 'A' | 'i' | 'I';
 /** What a file of a rich message is shown as. */
@@ -129,8 +140,8 @@ export type Block =
   | { t: 'map'; lat: number; lon: number; zoom: number; width: number; height: number; caption: Inline[]; credit: Inline[] }
   /** Read only: an embedded page, an embedded post and the like, with its caption. */
   | { t: 'media'; what: string; caption: Inline[]; credit: Inline[]; items?: Block[] }
-  /** Read only: a row of buttons, by their labels. */
-  | { t: 'buttons'; labels: Inline[][] }
+  /** A row of 1 to 8 buttons, aligned to one side or, with null, as wide as the message. */
+  | { t: 'buttons'; align: Align | null; buttons: ButtonPiece[] }
   /** Read only: a block this build does not author. */
   | { t: 'other'; what: string; text: Inline[]; blocks: Block[] };
 
@@ -169,6 +180,7 @@ export function inlineOf(nodes: Node[]): Inline[] {
   for (const node of nodes) {
     if (node.type === 'text') { out.push({ t: 'text', v: (node as { value: string }).value }); continue; }
     const { attrs = {}, children } = node as Exclude<Node, { type: 'text' }>;
+    if (node.type !== 'button' && children.some(child => child.type === 'button')) invalid(`Markup error: ${BUTTON_INSIDE}`);
     const c = inlineOf(children);
     const wrap = NODE_WRAPS[node.type];
     if (wrap) { out.push({ t: wrap, c }); continue; }
@@ -187,6 +199,7 @@ export function inlineOf(nodes: Node[]): Inline[] {
       case 'formatted_date': out.push({ t: 'date', date: attrs.date!, flags: [...attrs.flags ?? []], c }); break;
       case 'math': out.push({ t: 'math', src: attrs.source! }); break;
       case 'anchor': out.push({ t: 'anchor', name: attrs.name!, c }); break;
+      case 'button': out.push({ t: 'button', kind: attrs.button!.kind, value: attrs.button!.value, style: attrs.button!.style, c }); break;
       default: invalid(`Markup error: ${node.type} is not part of a rich message.`);
     }
   }
@@ -240,7 +253,13 @@ function standardUrl(url: string): string {
 function comparableText(text: Inline[]): Inline[] {
   return canonicalText(text.flatMap(piece => (piece.t === 'auto' ? comparableText(piece.c)
     : piece.t === 'link' ? [{ ...piece, url: standardUrl(piece.url), c: comparableText(piece.c) }]
-      : 'c' in piece ? [{ ...piece, c: comparableText(piece.c) } as Inline] : [piece])));
+      : piece.t === 'button' ? [comparableButton(piece)]
+        : 'c' in piece ? [{ ...piece, c: comparableText(piece.c) } as Inline] : [piece])));
+}
+
+/** A button as it is compared: its label canonical, its web address in its standard form. */
+function comparableButton(button: ButtonPiece): ButtonPiece {
+  return { ...button, value: button.kind === 'url' ? standardUrl(button.value) : button.value, c: comparableText(button.c) };
 }
 
 function mapBlockTexts(block: Block, map: (text: Inline[]) => Inline[]): Block {
@@ -255,7 +274,7 @@ function mapBlockTexts(block: Block, map: (text: Inline[]) => Inline[]): Block {
     case 'file': case 'map': return { ...block, caption: map(block.caption), credit: map(block.credit) };
     case 'gallery': return { ...block, items: blocks(block.items), caption: map(block.caption), credit: map(block.credit) };
     case 'media': return { ...block, caption: map(block.caption), credit: map(block.credit), ...(block.items ? { items: blocks(block.items) } : {}) };
-    case 'buttons': return { ...block, labels: block.labels.map(map) };
+    case 'buttons': return { ...block, buttons: block.buttons.map(button => ({ ...button, ...(map([button])[0] as ButtonPiece) })) };
     case 'other': return { ...block, text: map(block.text), blocks: blocks(block.blocks) };
     default: return block;
   }
@@ -331,6 +350,7 @@ export function richTexts(blocks: Block[]): string[] {
       else if (piece.t === 'email') out.push(piece.email);
       else if (piece.t === 'phone') out.push(piece.phone);
       else if (piece.t === 'anchor') out.push(piece.name);
+      else if (piece.t === 'button') out.push(piece.value);
       if ('c' in piece) text(piece.c);
     }
   };
@@ -348,6 +368,7 @@ export function richTexts(blocks: Block[]): string[] {
         case 'table': text(block.caption); for (const row of block.rows) for (const cell of row) if (cell.text) text(cell.text); break;
         case 'file': case 'map': text(block.caption); text(block.credit); break;
         case 'gallery': walk(block.items); text(block.caption); text(block.credit); break;
+        case 'buttons': text(block.buttons); break;
         default: break;
       }
     }
@@ -424,6 +445,7 @@ export function richStats(blocks: Block[]): RichStats {
       else if (piece.t === 'emoji') { stats.length += piece.alt.length; emoji.set(`${piece.id}:${piece.alt}`, { id: piece.id, alt: piece.alt }); }
       else if (piece.t === 'math') stats.length += piece.src.length;
       if (piece.t === 'user') users.add(piece.id);
+      if (piece.t === 'button' && piece.kind === 'user') users.add(piece.value);
       if ('c' in piece) text(piece.c, depth + 1);
     }
   };
@@ -452,6 +474,7 @@ export function richStats(blocks: Block[]): RichStats {
         case 'file': stats.media++; text(block.caption, depth); text(block.credit, depth); break;
         case 'gallery': walk(block.items, depth + 1); text(block.caption, depth); text(block.credit, depth); break;
         case 'map': text(block.caption, depth); text(block.credit, depth); break;
+        case 'buttons': text(block.buttons, depth); break;
         default: break;
       }
     }
@@ -537,7 +560,28 @@ function wirePiece(piece: Inline, users: InputUserOf): Api.TypeRichText {
     case 'date': return new Api.TextDate({ text: inner(), date: piece.date, ...Object.fromEntries(piece.flags.map(flag => [flag, true])) });
     case 'math': return new Api.TextMath({ source: piece.src });
     case 'anchor': return new Api.TextAnchor({ text: inner(), name: piece.name });
+    case 'button': return new Api.TextButton({ text: inner(), type: wireButtonType(piece, users), style: wireButtonStyle(piece) });
     default: return invalid(`A rich message of this build does not send ${piece.t}.`);
+  }
+}
+
+/** What a button does, as Telegram takes it from a user account. The profile of a user is named by the user as the account knows them. */
+function wireButtonType(button: ButtonPiece, users: InputUserOf): Api.TypeInlineButtonType {
+  switch (button.kind) {
+    case 'url': return new Api.InlineButtonTypeUrl({ url: button.value });
+    case 'user': return new Api.InputInlineButtonTypeUserProfile({ userId: users(button.value) });
+    case 'copy': return new Api.InlineButtonTypeCopy({ copyText: button.value });
+    default: return invalid(`A rich message of this build does not send a ${button.value} button.`);
+  }
+}
+
+function wireButtonStyle(button: ButtonPiece): Api.RichButtonStyle | undefined {
+  switch (button.style) {
+    case 'primary': return new Api.RichButtonStyle({ bgPrimary: true });
+    case 'danger': return new Api.RichButtonStyle({ bgDanger: true });
+    case 'success': return new Api.RichButtonStyle({ bgSuccess: true });
+    case null: return undefined;
+    default: return invalid('A rich message of this build does not send a button in the style "link".');
   }
 }
 
@@ -689,6 +733,9 @@ function wireBlock(block: Block, wire: Wire): Api.TypePageBlock {
       const Gallery = block.layout === 'collage' ? Api.PageBlockCollage : Api.PageBlockSlideshow;
       return new Gallery({ items: wireBlocks(block.items, wire), caption: new Api.PageCaption({ text: text(block.caption), credit: text(block.credit) }) });
     }
+    case 'buttons':
+      return new Api.PageBlockButtonRow({ alignLeft: block.align === 'left' || undefined, alignCenter: block.align === 'center' || undefined, alignRight: block.align === 'right' || undefined,
+        buttons: block.buttons.map(button => new Api.PageButton({ text: text(button.c), type: wireButtonType(button, users), style: wireButtonStyle(button) })) });
     case 'map':
       return new Api.InputPageBlockMap({ geo: new Api.InputGeoPoint({ lat: block.lat, long: block.lon }), zoom: block.zoom, w: block.width, h: block.height,
         caption: new Api.PageCaption({ text: text(block.caption), credit: text(block.credit) }) });
@@ -837,8 +884,29 @@ export function readText(raw: unknown, level = 0): Inline[] {
     case 'TextAnchor': return [{ t: 'anchor', name: String(node.name ?? ''), c: inner() }];
     case 'TextImage': return [{ t: 'other', what: 'image', c: [] }];
     case 'TextDiff': return [{ t: 'other', what: 'correction', c: inner() }];
-    case 'TextButton': return [{ t: 'other', what: 'button', c: inner() }];
+    case 'TextButton': return [readButton(node, inner())];
     default: return [{ t: 'other', what: cls, c: [] }];
+  }
+}
+
+/** What the buttons of bots do, by the class Telegram returns: shown, never pressed. */
+const BOT_BUTTONS: Record<string, string> = {
+  InlineButtonTypeCallback: 'callback', InlineButtonTypeUrlAuth: 'login', InputInlineButtonTypeUrlAuth: 'login', InlineButtonTypeWebView: 'web app',
+  InlineButtonTypeGame: 'game', InlineButtonTypeBuy: 'payment', InlineButtonTypeSwitchInline: 'inline query', InlineButtonTypeDisabled: 'disabled',
+};
+
+/** A button Telegram returned, with its label read already. What a bot's button carries for its bot (callback data, queries) is not read. */
+function readButton(node: Raw, label: Inline[]): ButtonPiece {
+  const type = (node.type ?? {}) as Raw;
+  const style = (node.style ?? {}) as Raw;
+  const shown: ButtonPiece['style'] = style.bgPrimary === true ? 'primary' : style.bgDanger === true ? 'danger' : style.bgSuccess === true ? 'success' : style.link === true ? 'link' : null;
+  const user = type.userId as Raw | string | number | undefined;
+  switch (type.className) {
+    case 'InlineButtonTypeUrl': return { t: 'button', kind: 'url', value: String(type.url ?? ''), style: shown, c: label };
+    case 'InlineButtonTypeUserProfile': return { t: 'button', kind: 'user', value: String(user ?? ''), style: shown, c: label };
+    case 'InputInlineButtonTypeUserProfile': return { t: 'button', kind: 'user', value: String((user as Raw | undefined)?.userId ?? ''), style: shown, c: label };
+    case 'InlineButtonTypeCopy': return { t: 'button', kind: 'copy', value: String(type.copyText ?? ''), style: shown, c: label };
+    default: return { t: 'button', kind: 'other', value: BOT_BUTTONS[String(type.className)] ?? 'unknown', style: shown, c: label };
   }
 }
 
@@ -954,7 +1022,8 @@ function readBlock(raw: unknown, depth: number, voices: Voices): Block {
           valign: cell.valignBottom === true ? 'bottom' : cell.valignMiddle === true ? 'middle' : 'top',
           colspan: typeof cell.colspan === 'number' && cell.colspan > 0 ? cell.colspan : 1, rowspan: typeof cell.rowspan === 'number' && cell.rowspan > 0 ? cell.rowspan : 1,
         } satisfies Cell))) };
-    case 'PageBlockButtonRow': return { t: 'buttons', labels: (node.buttons as Raw[] ?? []).map(button => readText(button.text)) };
+    case 'PageBlockButtonRow': return { t: 'buttons', align: node.alignLeft === true ? 'left' : node.alignCenter === true ? 'center' : node.alignRight === true ? 'right' : null,
+      buttons: (Array.isArray(node.buttons) ? node.buttons as Raw[] : []).map(button => readButton(button ?? {}, readText(button?.text))) };
     case 'PageBlockTitle': case 'PageBlockSubtitle': case 'PageBlockHeader': case 'PageBlockSubheader': case 'PageBlockKicker': case 'PageBlockThinking':
       return { t: 'other', what: cls.replace(/^PageBlock/, '').toLowerCase(), text: readText(node.text), blocks: [] };
     // The author of a post and the title of its related articles are shown by their words.
