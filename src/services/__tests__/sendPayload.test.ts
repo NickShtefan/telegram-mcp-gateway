@@ -100,6 +100,12 @@ describe('prepare request', () => {
     expect(failure(() => parsePrepareRequest('{"schedule":{"in":"2h","repeat":"weekly"}}'))).toContain('Add "acknowledge_unbounded":true');
     expect(failure(() => parsePrepareRequest('{"schedule":{"in":"2h","repeat":"1w","acknowledge_unbounded":false}}'))).toContain('request_json.schedule.acknowledge_unbounded');
     expect(failure(() => parsePrepareRequest('{"schedule":{"in":"2h","repeat":"6h","acknowledge_unbounded":true}}'))).toContain('schedule.repeat is a period Telegram repeats by');
+    // Written next to the schedule, the period and its acknowledgement are read as part of it.
+    expect(parsePrepareRequest('{"schedule":{"at":"2030-01-15T09:00:00Z"},"repeat":"1w","acknowledge_unbounded":true}').schedule).toEqual({ at: '2030-01-15T09:00:00Z', repeat: '1w', acknowledge_unbounded: true });
+    expect(parsePrepareRequest('{"schedule":"2h","repeat":"1w","acknowledge_unbounded":true}').schedule).toEqual({ in: '2h', repeat: '1w', acknowledge_unbounded: true });
+    expect(parsePrepareRequest('{"schedule":{"in":"2h","repeat":"1w"},"acknowledge_unbounded":true}').schedule).toEqual({ in: '2h', repeat: '1w', acknowledge_unbounded: true });
+    expect(failure(() => parsePrepareRequest('{"repeat":"1w","acknowledge_unbounded":true}'))).toContain('request_json.repeat belongs to "schedule", next to "at" or "in"');
+    expect(failure(() => parsePrepareRequest('{"schedule":{"in":"2h","repeat":"1d"},"repeat":"1w","acknowledge_unbounded":true}'))).toContain('request_json.repeat is given twice');
   });
 
   it('validates intent lookups', () => {

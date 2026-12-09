@@ -774,6 +774,18 @@ function commonForms(raw: Record<string, unknown>): string | undefined {
     if (delay !== null && /^\d{7}/.test(delay)) invalid(`request_json.schedule.in "${written.trim().slice(0, 20)}" is longer than a delay may be: at most 6 digits, such as "48h" or "2w".`);
     if (delay !== null) raw.schedule = { ...schedule, in: delay };
   }
+  // The period and its acknowledgement belong to the schedule: written next to it, they are moved into it.
+  for (const key of ['repeat', 'acknowledge_unbounded'] as const) {
+    if (raw[key] === undefined) continue;
+    const inner = raw.schedule;
+    if (inner === null || typeof inner !== 'object' || Array.isArray(inner)) {
+      invalid(`request_json.${key} belongs to "schedule", next to "at" or "in", such as {"schedule":{"in":"2h","repeat":"1w","acknowledge_unbounded":true}}.`);
+    }
+    const written = (inner as Record<string, unknown>)[key];
+    if (written !== undefined && written !== raw[key]) invalid(`request_json.${key} is given twice, next to "schedule" and in it, with two values.`);
+    raw.schedule = { ...(inner as Record<string, unknown>), [key]: raw[key] };
+    delete raw[key];
+  }
   return link;
 }
 
