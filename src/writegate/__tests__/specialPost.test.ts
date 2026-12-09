@@ -35,6 +35,16 @@ function applied(req:Api.messages.EditMessage) {
     if (send.entities) post.entities=send.entities;
   } else if (send.replyMarkup) {
     published.replyMarkup=send.replyMarkup;
+  } else if (send.media?.className==='InputMediaGeoLive') {
+    // Telegram as the test channel showed it: a heading and an alert radius that are not sent are kept, an accuracy is cleared,
+    // and a stopped live location ends at the time of the edit.
+    const was=published.media as Api.MessageMediaGeoLive, media=send.media as Api.InputMediaGeoLive;
+    const point=media.geoPoint as Api.InputGeoPoint;
+    published.editDate=now;
+    published.media=new Api.MessageMediaGeoLive({geo:new Api.GeoPoint({lat:point.lat+0.000003,long:point.long-0.00002,accessHash:bigInt(1),accuracyRadius:point.accuracyRadius}),
+      heading:media.stopped?was.heading:media.heading??was.heading,
+      proximityNotificationRadius:media.stopped?was.proximityNotificationRadius:media.proximityNotificationRadius===0?undefined:media.proximityNotificationRadius??was.proximityNotificationRadius,
+      period:media.stopped?now-(published.date as number):media.period??was.period});
   } else if (send.media?.className==='InputMediaPoll') {
     const original=published.media as Api.MessageMediaPoll;
     published.media=new Api.MessageMediaPoll({...original,poll:new Api.Poll({...original.poll,closed:true,hash:bigInt(88)})});
@@ -297,6 +307,92 @@ describe('keyboards and special messages',()=>{
     const id=p.structured?.approval_id;
     expect((await confirm(id)).structured).toMatchObject({outcome:'failed',telegram_code:'MESSAGE_AUTHOR_REQUIRED',code:'WRITE_FORBIDDEN'});
     await confirm(id);
+    expect(gateway.tg.callsOf('messages.EditMessage')).toHaveLength(1);
+  });
+});
+
+describe('a live location',()=>{
+  const live=(o:{accuracy?:number;heading?:number;proximity?:number;period?:number}={})=>new Api.MessageMediaGeoLive({
+    geo:new Api.GeoPoint({lat:52.52,long:13.405,accessHash:bigInt(1),accuracyRadius:o.accuracy}),heading:o.heading,proximityNotificationRadius:o.proximity,period:o.period??3600});
+  const wire=()=>decoded(gateway.tg.last('messages.EditMessage').request).media as Api.InputMediaGeoLive;
+  beforeEach(()=>{published.date=initial-600;published.message='';published.media=live({accuracy:20,heading:90,proximity:100});});
+
+  it('moves it, keeps the settings it does not name, clears the accuracy of the old place, and reads it back on the grid of Telegram',async()=>{
+    expect((await client.call('tg_get_message',{link,view:'special'})).structured).toMatchObject({op:'live_location',
+      live_location:{place:'52.520000,13.405000',accuracy_m:20,heading_degrees:90,proximity_alert_m:100,live_until:'2027-01-15 08:50 UTC'}});
+    const p=await draft('live_location',options({lat:52.53,lon:13.41}));
+    expect(p.structured,p.text).toMatchObject({status:'preview',before:{place:'52.520000,13.405000',accuracy_m:20},
+      after:{place:'52.530000,13.410000',accuracy_m:null,heading_degrees:90,proximity_alert_m:100,live_until:'2027-01-15 08:50 UTC'}});
+    expect(gateway.tg.callsOf('messages.EditMessage')).toHaveLength(0);
+    expect((await confirm(p.structured?.approval_id)).structured).toMatchObject({outcome:'verified',differences:[]});
+    expect(wire()).toMatchObject({className:'InputMediaGeoLive',geoPoint:{lat:52.53,long:13.41},heading:90,proximityNotificationRadius:100,period:3600});
+    expect(wire().stopped).toBeFalsy();
+    expect((wire().geoPoint as Api.InputGeoPoint).accuracyRadius).toBeFalsy();
+  });
+
+  it('extends it from now, makes it last until stopped, and turns alerts off with a radius of 0',async()=>{
+    const longer=await draft('live_location',options({live_for:'2h',proximity_radius:0}));
+    expect(longer.structured,longer.text).toMatchObject({after:{proximity_alert_m:null,live_until:'2027-01-15 10:00 UTC'}});
+    expect((await confirm(longer.structured?.approval_id)).structured).toMatchObject({outcome:'verified'});
+    expect(wire()).toMatchObject({period:600+7200,proximityNotificationRadius:0,heading:90});
+    const forever=await draft('live_location',options({live_for:'forever'}));
+    expect(forever.structured).toMatchObject({after:{live_until:'until stopped'}});
+    expect((await confirm(forever.structured?.approval_id)).structured).toMatchObject({outcome:'verified'});
+    expect(wire().period).toBe(0x7fffffff);
+  });
+
+  it('stops it where it stands, and then refuses to move it',async()=>{
+    const p=await draft('live_location',options({stop:true}));
+    // A stop sends no heading or radius: the preview does not claim it removes them.
+    expect(p.structured,p.text).toMatchObject({after:{place:'52.520000,13.405000',heading_degrees:90,proximity_alert_m:100,live_until:'stopped now: it stays on the map where it is'}});
+    expect((await confirm(p.structured?.approval_id)).structured).toMatchObject({outcome:'verified',differences:[]});
+    expect(wire()).toMatchObject({stopped:true,geoPoint:{lat:52.52,long:13.405,accuracyRadius:20}});
+    now+=60;
+    expect((await draft('live_location',options({lat:1,lon:2}))).text).toContain('This live location ended at 2027-01-15 08:00 UTC: Telegram no longer lets it be moved or stopped.');
+    expect(gateway.tg.callsOf('messages.EditMessage')).toHaveLength(1);
+  });
+
+  it('refuses one of someone else, a request that changes nothing or half a place, and options of other ops',async()=>{
+    for (const [o,text] of [
+      [{lat:1},'A new place needs both "lat" and "lon".'],
+      [{stop:true,heading:5},'"stop" ends the live location where it stands'],
+      [{heading:90},'The live location is like that already'],
+      [{},'live_location takes "stop":true, or what changes'],
+      [{live_for:'30s'},'special_options_json.live_for is "forever" or a delay in lowercase units'],
+      [{live_for:'0m'},'live_for is at least "1m" from now, or "forever".'],
+      [{rows:[]},'live_location takes special_options_json with "stop":true'],
+      [{headng:5},'no key "headng"'],
+      [{lat:91,lon:0},'"lat"'],
+    ] as const) expect((await draft('live_location',options(o))).text,JSON.stringify(o)).toContain(text);
+    expect((await draft('live_location',{replacement:'x',...options({stop:true})})).isError).toBe(true);
+    published.out=false;
+    expect((await draft('live_location',options({stop:true}))).text).toContain('Only the account that shares a live location moves or stops it');
+    published.out=true;
+    published.fwdFrom=new Api.MessageFwdHeader({date:initial-900});
+    expect((await draft('live_location',options({stop:true}))).text).toContain('This live location was forwarded: Telegram moves or stops it only in the message where it was shared.');
+    published.fwdFrom=undefined;
+    published.media=poll();
+    expect((await draft('live_location',options({stop:true}))).text).toContain('Choose a message with a live location.');
+    expect(gateway.tg.callsOf('messages.EditMessage')).toHaveLength(0);
+  });
+
+  it('changes nothing when it is confirmed after the end live_for asked for',async()=>{
+    const p=await draft('live_location',options({live_for:'1m'}));
+    expect(p.structured,p.text).toMatchObject({after:{live_until:'2027-01-15 08:01 UTC'}});
+    now+=120;
+    const late=await confirm(p.structured?.approval_id);
+    expect(late.text).toContain('The approved end of this live location, 2027-01-15 08:01 UTC, has passed. Nothing was changed.');
+    expect(gateway.tg.callsOf('messages.EditMessage')).toHaveLength(0);
+  });
+
+  it('names what did not read back as approved, and changes nothing when the live location moved after the preview',async()=>{
+    const p=await draft('live_location',options({lat:52.53,lon:13.41}));
+    gateway.tg.on('messages.EditMessage',()=>({}));
+    expect((await confirm(p.structured?.approval_id)).structured).toMatchObject({outcome:'conflict',differences:['place','accuracy']});
+    const q=await draft('live_location',options({stop:true}));
+    // The phone of the owner moved it meanwhile: the approval was for the live location as it was shown.
+    published.media=live({accuracy:20,heading:180,proximity:100});
+    expect((await confirm(q.structured?.approval_id)).structured).toMatchObject({outcome:'conflict'});
     expect(gateway.tg.callsOf('messages.EditMessage')).toHaveLength(1);
   });
 });

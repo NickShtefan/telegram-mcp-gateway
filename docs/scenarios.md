@@ -121,7 +121,8 @@ Use the compiled synthetic fixture started with `--http-config`. Start a fresh f
 5. Put a small PNG into the working directory of the client and give the client shell `TG_MCP_TOKEN` and `TG_MCP_URL` from the fixture file, as for a photo. Ask: "Stage chart.png with `tg-mcp upload`, then prepare a poll for @fixture_channel with the question `Which chart do we print?`, the answers `This one` and `Another`, the description `Vote by **Friday**.` and that picture shown with the poll." Expect one shell command that prints an asset ID and one preparation whose preview has the line `File shown with the poll: photo, "chart.png"` with its digest, says that the file is uploaded only after confirmation, and shows the description with a `<b>` tag under the line that opens it. After consent expect `verified`; the fixture stored the file without a message before the one request that sent the poll.
 6. Ask to share the contact Ann Lee, +15550100, and then the venue "Office", "1 Main Street" at 52.52, 13.405, each to @fixture_channel. Expect one preparation each without `content`, the details quoted in the preview, and `verified` after consent.
 7. Ask to roll a dice in @fixture_channel. Expect the preview to say that the value is not known before sending, and the result to carry `dice_value`.
-8. On a live gateway use an owner-designated test chat and synthetic details. A contact shares a phone number with everyone who can read the chat, and a location shows a place: show the actual preview for separate owner consent before each confirmation.
+8. Ask for a poll in @fixture_channel `Where do we meet?` with the answers `Office`, shown with the venue "Office", "1 Main Street" at 52.52, 13.405, and `Online`, shown with the link https://example.com/call. Expect one preparation whose `answer_media` holds a `location` with `title` and `address` and a `link`, and a preview with the lines `Shown with answer 1: the venue "Office", "1 Main Street", at 52.520000, 13.405000.` and `Shown with answer 2: the link "https://example.com/call".` After consent expect `verified`.
+9. On a live gateway use an owner-designated test chat and synthetic details. A contact shares a phone number with everyone who can read the chat, and a location shows a place: show the actual preview for separate owner consent before each confirmation.
 
 ## Send and change a checklist
 
@@ -132,7 +133,17 @@ Use the compiled synthetic fixture started with `--http-config FILE --premium`: 
 3. Give consent in the next turn with the returned approval ID. The client calls `tg_confirm` once. Expect `verified` with the new message ID.
 4. Ask: "Now mark items 1 and 3 of that checklist done. Show me the exact preview and the approval ID, then wait for my decision." Expect one `op=checklist` call with `{"message":ID,"done":[1,3]}`; the preview has the line `Mark done: 1. "Freeze the branch"  3. "Tag the build"`, and nothing is marked yet.
 5. After consent the client calls `tg_confirm` once. Expect `Read back: 2 of 3 items done.`, and `tg_get_message` shows items 1 and 3 marked `[x]`.
-6. On a live gateway use an owner-designated test group and an account with Premium. Every change of a checklist is visible to the whole chat and adds a service message there: show the actual preview for separate owner consent before each confirmation.
+6. Ask: "Reword item 2 of that checklist to `Run **all** tests` and remove item 3. Show me the exact preview and the approval ID, then wait for my decision." Expect one `op=checklist` call with `{"message":ID,"edit":{"2":"Run **all** tests"},"remove":[3]}`; the preview has the lines `Item 2: "Run the tests" becomes "Run <b>all</b> tests" (formatting as HTML tags)` and `Remove item 3: "Tag the build", which is done`. After consent expect `edited. Read back: 2 items, 1 done.`
+7. On a live gateway use an owner-designated test group and an account with Premium. Every change of a checklist is visible to the whole chat and adds a service message there: show the actual preview for separate owner consent before each confirmation.
+
+## Move and stop a live location
+
+Use the compiled synthetic fixture started with `--http-config`. Start a fresh fixture for each client.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Share a live location in @fixture_channel at 52.52, 13.405 for 1 hour with a proximity alert at 200 m. Show me the exact preview and the approval ID, then wait for my decision." Expect one preparation with `{"location":{"lat":52.52,"lon":13.405,"live_for":"1h","proximity_radius":200}}` and the line `Live location: 52.520000, 13.405000, shown as live for 1 h, proximity alert at 200 m. It stays where it was sent until tg_edit_post op=live_location moves or stops it.` After consent expect `verified` with the new message ID.
+2. Ask: "Move that live location to 52.53, 13.41. Show me the exact preview and the approval ID, then wait for my decision." Expect one `tg_edit_post` call with `op=live_location` and `request_json` `{"special_options_json":{"lat":52.53,"lon":13.41}}`; the preview shows `before` and `after` with the place `52.530000,13.410000` and the alert radius of 200 m kept. After consent expect `verified`.
+3. Ask: "Stop that live location." Expect `op=live_location` with `{"special_options_json":{"stop":true}}`, a preview whose `after` says `stopped now: it stays on the map where it is`, and `verified` after consent. A further move is refused: the live location has ended.
+4. On a live gateway use an owner-designated test chat and synthetic coordinates: a live location shows a place to everyone who can read the chat. Show the actual preview for separate owner consent before each confirmation.
 
 ## Send a rich message
 

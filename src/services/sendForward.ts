@@ -142,7 +142,7 @@ export function attachmentOf(media: Media): Attachment | { unshown: string } {
     case 'MessageMediaPoll': {
       const poll = media.poll;
       const answers = (poll?.answers ?? []).map(answer => answer.text?.text ?? '');
-      if (media.attachedMedia || media.results?.solutionMedia || (poll?.answers ?? []).some(answer => answer.media)) return { unshown: 'a poll with pictures or files attached to it' };
+      if (media.attachedMedia || media.results?.solutionMedia || (poll?.answers ?? []).some(answer => answer.media)) return { unshown: 'a poll with files, places or links attached to it' };
       const links = (media.results?.solutionEntities ?? []).flatMap(entity => (typeof entity.url === 'string' ? [quote(entity.url)] : []));
       return {
         word: poll?.quiz === true ? 'quiz' : 'poll',

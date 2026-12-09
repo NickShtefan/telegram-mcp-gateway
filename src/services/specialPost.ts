@@ -9,8 +9,10 @@ import type { WriteStore } from '../writegate/store.js';
 import { prepareContent } from './contentEdit.js';
 import { differences, entityFingerprints, isCaption, postEditState, semanticFields, unsupported, type PostEditState, type PostTarget, type PublishedPost } from './linkEdit.js';
 import { coverageEntities, describeEntity, type Span } from './postEntities.js';
-import { closeMedia, invalid, keyboardRows, markupFor, pollOn, specialFields, specialRefusal, stale,
-  type ButtonRows, type Options, type SpecialFields, type SpecialOp } from './specialPayload.js';
+import { GEO_TOLERANCE_METERS, metersBetween } from './geo.js';
+import { liveFor, utc } from './sendPayload.js';
+import { closeMedia, invalid, keyboardRows, LIVE_FOREVER, liveMedia, liveOn, liveState, liveUntil, markupFor, pollOn, specialFields, specialRefusal, stale,
+  type ButtonRows, type LiveTarget, type Options, type SpecialFields, type SpecialOp } from './specialPayload.js';
 import { isBroadcast, lockScope, type WriteService } from './write.js';
 
 // Telegram may send immediately inside 10 seconds. Leave time for the account deadline and transport.
@@ -23,7 +25,8 @@ export type SpecialPlan = PostTarget & {
 } & (
   { op:'edit_scheduled'; schedule:Schedule; patch?:Patch } |
   { op:'edit_keyboard'; rows:ButtonRows } |
-  { op:'close_poll' }
+  { op:'close_poll' } |
+  { op:'live_location'; live:LiveTarget }
 );
 interface Request { op:SpecialOp; options:Options; replacement?:string; entities_json?:string }
 interface Dependencies {
@@ -54,6 +57,69 @@ function botAuthored(post: PublishedPost, actor: string) {
   // still identifies the sender. An explicit different sender blocks editing.
   const sender = post.fromId;
   return post.out === true && (sender == null || (sender.className === 'PeerUser' && String(sender.userId) === actor));
+}
+
+type Live = ReturnType<typeof liveState>;
+
+/** A live location as the preview shows it: the place, its accuracy, heading and alert radius, and until when it is live. */
+function liveShown(date:number, live:Pick<Live,'lat'|'lon'|'accuracy'|'heading'|'proximity'|'period'>, stopped=false) {
+  return {place:live.lat===null||live.lon===null?null:`${live.lat.toFixed(6)},${live.lon.toFixed(6)}`,accuracy_m:live.accuracy,
+    heading_degrees:live.heading,proximity_alert_m:live.proximity||null,
+    live_until:stopped?'stopped now: it stays on the map where it is':live.period>=LIVE_FOREVER?'until stopped':`${utc(date+live.period)} UTC`};
+}
+
+/** The live location after the change. Unnamed settings keep their values; a new place without "accuracy" has none, as Telegram does. */
+function liveTarget(media:Api.MessageMediaGeoLive, post:PublishedPost, o:Options, now:number): LiveTarget {
+  if ((o.lat===undefined)!==(o.lon===undefined)) invalid('A new place needs both "lat" and "lon".');
+  const moving=o.lat!==undefined;
+  const changes=moving||o.accuracy!==undefined||o.heading!==undefined||o.proximity_radius!==undefined||o.live_for!==undefined;
+  if (o.stop && changes) invalid('"stop" ends the live location where it stands: it takes no new place, heading, radius or time.');
+  if (!o.stop && !changes) invalid('live_location takes "stop":true, or what changes: "lat" and "lon", "accuracy", "heading", "proximity_radius" (0 turns alerts off) or "live_for".');
+  const was=liveState(media);
+  // A stop sends no heading or radius: those it has stay as they are.
+  if (o.stop) return {stop:true,lat:was.lat!,lon:was.lon!,accuracy:was.accuracy,heading:was.heading,proximity:was.proximity,period:null};
+  let period=media.period;
+  if (o.live_for!==undefined) {
+    const delay=liveFor(o.live_for,'special_options_json.live_for');
+    if (delay==='forever') period=LIVE_FOREVER;
+    else {
+      if (delay<60) invalid('live_for is at least "1m" from now, or "forever".');
+      period=now+delay-post.date;
+      if (period>=LIVE_FOREVER) invalid('live_for reaches beyond what Telegram counts. Use "forever" for a live location without an end.');
+    }
+  }
+  const target={stop:false,lat:o.lat??was.lat!,lon:o.lon??was.lon!,accuracy:o.accuracy??(moving?null:was.accuracy),
+    heading:o.heading??was.heading,proximity:o.proximity_radius??was.proximity,period};
+  if (!liveDifferences(target,was,null,post).length) invalid('The live location is like that already: nothing would change.');
+  return target;
+}
+
+/**
+ * What differs between the approved live location and the message. Telegram keeps a point on a grid of its own, so a point within
+ * 5 meters is the approved one. A stopped live location ends at the moment of the change: Telegram sets its period to the time
+ * since the message was sent, which is the time of its last edit.
+ */
+function liveDifferences(target:LiveTarget, got:Live, media:Api.MessageMediaGeoLive|null, post:PublishedPost): string[] {
+  const diff:string[]=[];
+  if (got.lat===null || got.lon===null || metersBetween({lat:got.lat,lon:got.lon},{lat:target.lat,lon:target.lon})>GEO_TOLERANCE_METERS) diff.push('place');
+  if (target.stop) {
+    const end=post.editDate ?? post.date;
+    if (!media || got.period>=LIVE_FOREVER || post.date+got.period>end) diff.push('stopped');
+    return diff;
+  }
+  if (got.accuracy!==target.accuracy) diff.push('accuracy');
+  if (got.heading!==target.heading) diff.push('heading');
+  // Telegram reads a radius of 0 as no alerts and returns none.
+  if ((got.proximity||null)!==(target.proximity||null)) diff.push('proximity_radius');
+  if (target.period!==null && got.period!==target.period) diff.push('live_for');
+  return diff;
+}
+
+/** The live location of the message as it reads now, against the approved one. */
+function liveCheck(plan:{live:LiveTarget}, post:PublishedPost): string[] {
+  const media=post.media?.className==='MessageMediaGeoLive' ? post.media : null;
+  if (!media) return ['media'];
+  return liveDifferences(plan.live,liveState(media),media,post);
 }
 
 function scheduledContentDenial(state:PostEditState) {
@@ -127,6 +193,14 @@ export class SpecialPostService {
     } else if (op==='close_poll') {
       const poll=pollOn(post);
       if (!poll.creator && !post.out) throw new GatewayError('WRITE_FORBIDDEN','Close a poll or quiz that this account created.');
+    } else if (op==='live_location') {
+      const media=liveOn(post);
+      if (!post.out) throw new GatewayError('WRITE_FORBIDDEN','Only the account that shares a live location moves or stops it, and this one was shared by someone else.');
+      if (post.fwdFrom) throw new GatewayError('WRITE_FORBIDDEN','This live location was forwarded: Telegram moves or stops it only in the message where it was shared.');
+      const until=liveUntil(post,media);
+      if (until!==null && until<=Math.floor(this.deps.now()/1000)) {
+        throw new GatewayError('WRITE_FORBIDDEN',`This live location ended at ${utc(until)} UTC: Telegram no longer lets it be moved or stopped.`);
+      }
     } else this.ordinaryMedia(state);
     this.deps.write.requirePostWriteAccess(user,state.target);
   }
@@ -141,7 +215,8 @@ export class SpecialPostService {
   async inspect(user:string,target:PostTarget,writes:boolean,scheduled:boolean) {
     const state=await this.state(user,target,scheduled);
     const {post}=state;
-    const op:SpecialOp=scheduled?'edit_scheduled':post.media?.className==='MessageMediaPoll'?'close_poll':'edit_keyboard';
+    const op:SpecialOp=scheduled?'edit_scheduled':post.media?.className==='MessageMediaPoll'?'close_poll'
+      :post.media?.className==='MessageMediaGeoLive'?'live_location':'edit_keyboard';
     let denied;
     try {
       await this.rights(user,state,writes,op);
@@ -158,7 +233,8 @@ export class SpecialPostService {
         value:post.message, content_available:!denied&&!contentDenial,
         ...(contentDenial?{content_reason:contentDenial}:{entities:(post.entities??[]).map(describeEntity)})}:{}),
       ...(post.replyMarkup?{keyboard:keyboardRows(post.replyMarkup)??{kind:post.replyMarkup.className}}:{}),
-      ...(poll?{poll:{id:String(poll.id),question:poll.question.text,closed:!!poll.closed,quiz:!!poll.quiz}}:{})};
+      ...(poll?{poll:{id:String(poll.id),question:poll.question.text,closed:!!poll.closed,quiz:!!poll.quiz}}:{}),
+      ...(post.media?.className==='MessageMediaGeoLive'?{live_location:liveShown(post.date,liveState(post.media))}:{})};
   }
 
   async prepare(user:string,target:PostTarget,writes:boolean,request:Request) {
@@ -175,6 +251,12 @@ export class SpecialPostService {
       const definition={id:String(poll.id),question:poll.question.text,quiz:!!poll.quiz};
       checked={plan:{...common,op,expected:{...common.expected,poll_closed:true}},
         before:{...definition,closed:!!poll.closed},after:{...definition,closed:true}};
+    } else if (op==='live_location') {
+      if (options.rows!==undefined || options.schedule_date!==undefined || options.schedule_repeat_period!==undefined ||
+          replacement!==undefined || entities_json!==undefined) invalid('live_location takes special_options_json with "stop":true, or a new place and settings of the live location.');
+      const media=liveOn(post);
+      const live=liveTarget(media,post,options,Math.floor(this.deps.now()/1000));
+      checked={plan:{...common,op,live},before:liveShown(post.date,liveState(media)),after:liveShown(post.date,{...live,period:live.period??media.period},live.stop)};
     } else if (op==='edit_keyboard') {
       if (!options.rows || options.schedule_date!==undefined || options.schedule_repeat_period!==undefined ||
           replacement!==undefined || entities_json!==undefined) invalid('Use rows alone to set a URL keyboard. Use [] to clear it.');
@@ -249,6 +331,9 @@ export class SpecialPostService {
       };
       const peer=toInputPeer(access());
       const original=state.post;
+      if (plan.op==='live_location' && !plan.live.stop && plan.live.period!==null && plan.live.period<LIVE_FOREVER && original.date+plan.live.period<=Math.floor(this.deps.now()/1000)) {
+        stale(`The approved end of this live location, ${utc(original.date+plan.live.period)} UTC, has passed. Nothing was changed. Prepare the change again with a new live_for.`);
+      }
       const change=plan.op==='edit_scheduled'
         ? {scheduleDate:plan.schedule.date,scheduleRepeatPeriod:plan.schedule.repeat??undefined,
           ...(plan.patch ? {message:plan.patch.value,entities:this.deps.write.contentEntities(user,{...plan,spans:plan.patch.spans},state),
@@ -258,11 +343,13 @@ export class SpecialPostService {
           // when the field is absent. It rejects an empty ReplyInlineMarkup.
           replyMarkup:plan.rows.length ? markupFor(plan.rows) : undefined,
           invertMedia:original.invertMedia || undefined,
-        } : {media:closeMedia(pollOn(original))};
+        } : plan.op==='live_location' ? {media:liveMedia(plan.live)} : {media:closeMedia(pollOn(original))};
       const actual=snapshot(state,plan.op==='edit_scheduled' && !!plan.patch);
       let evidence:Evidence='already_matched';
-      if (differences(plan.expected,actual,true).length || plan.expected.markup_bytes!==actual.markup_bytes ||
-          plan.expected.poll_closed!==actual.poll_closed) {
+      // The bound live location is the one before the change: whether it still has to change is read from the approved target.
+      const pending=plan.op==='live_location' ? liveCheck(plan,original).length>0 : differences(plan.expected,actual,true).length>0 ||
+        plan.expected.markup_bytes!==actual.markup_bytes || plan.expected.poll_closed!==actual.poll_closed;
+      if (pending) {
         this.deps.store.updateApproval(approvalId,{result:{rpc_evidence:'unknown'}});
         // Kept longer than needed when the edit fails, which costs nothing; nothing says when a repeating entry ends.
         if (plan.op==='edit_scheduled') this.deps.queueEntryMoves(isBroadcast(this.chat(user,plan))?null:plan.actor,plan.chatKey,plan.postId,plan.schedule.repeat!==null?2_147_483_647_000:plan.schedule.date*1000);
@@ -296,6 +383,7 @@ export class SpecialPostService {
       const actual=snapshot(state,plan.op==='edit_scheduled' && !!plan.patch);
       const diff=differences(plan.expected,actual,true);
       if (plan.op==='edit_scheduled' && state.post.date!==plan.schedule.date) diff.push('schedule_date');
+      if (plan.op==='live_location') diff.splice(0,diff.length,...diff.filter(key=>key!=='live'),...liveCheck(plan,state.post));
       const outcome=diff.length ? evidence==='unknown'?'outcome_unknown':'conflict' :
         evidence==='not_modified'||evidence==='already_matched'?'no-op':'verified';
       return {summary:'Observed '+data.namespace+' '+word+': '+outcome,data:{...data,outcome,differences:diff}};

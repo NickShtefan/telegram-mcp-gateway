@@ -9,6 +9,7 @@ import { sha256Hex } from '../core/crypto.js';
 import { GatewayError } from '../core/errors.js';
 import { fileRefProblem, isAssetId } from './fileUrl.js';
 import { cardPositions, type Position, type Size } from './webPreview.js';
+import { validateUrl } from './linkEdit.js';
 import { parseRef } from './links.js';
 import type { Span } from './postEntities.js';
 import { withFiles, type Inline, type RichDoc } from './richMessage.js';
@@ -239,16 +240,28 @@ const albumItemSchema = z.strictObject({
 export type AlbumItemRequest = z.infer<typeof albumItemSchema>;
 ALBUM_ITEM_KEYS.push(...Object.keys(albumItemSchema.shape));
 
-/** A staged file attached to a poll: to its description, to the explanation of a quiz or to an answer. */
-/** A file of a poll takes the options of an attachment except the spoiler: Telegram shows the files of a poll openly and drops one that is asked for. */
+/** A place shown with a poll, with the explanation of a quiz or with an answer: a point on the map, with a title and an address a venue. */
+const pollPlaceSchema = z.strictObject({
+  lat: z.number().min(-90).max(90),
+  lon: z.number().min(-180).max(180),
+  title: z.string().min(1).max(128).optional(),
+  address: z.string().min(1).max(256).optional(),
+});
+/**
+ * What is attached to a poll, to the explanation of a quiz or to an answer: a staged file ("media"), a place ("location") or, on an
+ * answer, a link ("link"). A file takes the options of an attachment except the spoiler: Telegram shows the files of a poll openly
+ * and drops one that is asked for.
+ */
 const { spoiler: _noSpoiler, cover: _noCover, motion: _noMotion, start_at: _noStart, ...pollFileOptions } = mediaOptions;
-const pollAttachmentSchema = z.strictObject({ media: assetId, as: z.enum(pollPresentations).optional(), ...pollFileOptions });
+const pollAttachmentSchema = z.strictObject({ media: assetId.optional(), location: pollPlaceSchema.optional(), link: z.string().min(1).max(2048).optional(),
+  as: z.enum(pollPresentations).optional(), ...pollFileOptions });
 export type PollAttachmentRequest = z.infer<typeof pollAttachmentSchema>;
 const POLL_ATTACHMENT_KEYS = Object.keys(pollAttachmentSchema.shape);
 const moment = z.union([z.string().min(1).max(40), z.number().int().positive()]);
 /** A poll or a quiz. The question is the content of the request. */
 const pollSchema = z.strictObject({
-  answers: z.array(z.string().min(1).max(100)).min(2, 'a poll has at least 2 answers').max(32),
+  // An answer is up to 100 characters as it is shown; a custom emoji is written longer than it shows.
+  answers: z.array(z.string().min(1).max(1024)).min(2, 'a poll has at least 2 answers').max(32),
   multiple: z.boolean().optional(),
   public_voters: z.boolean().optional(),
   correct: z.array(z.number().int().min(1).max(32)).min(1).max(32).optional(),
@@ -415,6 +428,29 @@ function assetsOf(file: { media?: string; cover?: string; motion?: string }): st
   return [file.media, file.cover, file.motion].filter((asset): asset is string => asset !== undefined);
 }
 
+/** One attachment of a poll: a file, a place or, on an answer, a link, with the options that apply to it. */
+function checkPollAttachment(what: string, entry: PollAttachmentRequest, answer: boolean): void {
+  const named = (['media', 'location', 'link'] as const).filter(key => entry[key] !== undefined);
+  if (named.length !== 1) {
+    invalid(`${what} names ${named.length ? named.map(key => `"${key}"`).join(' and ') : 'nothing'}: an attachment of a poll is one of a staged file ("media"), a place ("location"${answer ? '' : ', {"lat":52.52,"lon":13.405}'}) or${answer ? '' : ', on an answer,'} a link ("link").`);
+  }
+  if (entry.media !== undefined) { checkNames(what, entry); return; }
+  const option = Object.keys(entry).find(key => key !== named[0] && entry[key as keyof PollAttachmentRequest] !== undefined);
+  if (option) invalid(`${what}.${option} applies to a file; a ${named[0] === 'link' ? 'link' : 'place'} takes no options.`);
+  if (entry.link !== undefined) {
+    if (!answer) invalid(`${what}: Telegram shows a link on an answer only. The poll and the explanation take a file or a place.`);
+    try { validateUrl(entry.link); } catch { invalid(`${what}.link is an absolute HTTP or HTTPS address, such as "https://example.com/page".`); }
+    if (!/^https?:/i.test(entry.link)) invalid(`${what}.link is an absolute HTTP or HTTPS address, such as "https://example.com/page".`);
+    return;
+  }
+  const place = entry.location!;
+  if ((place.title === undefined) !== (place.address === undefined)) invalid(`${what}.location: a venue needs both "title" and "address".`);
+  for (const key of ['title', 'address'] as const) {
+    const problem = place[key] === undefined ? null : labelProblem(place[key]);
+    if (place[key] !== undefined && (place[key].trim() === '' || problem)) invalid(`${what}.location.${key} is ${problem ?? 'a text, not blank space'}.`);
+  }
+}
+
 function checkNames(what: string, value: { filename?: string; title?: string; performer?: string }): void {
   const name = value.filename === undefined ? null : fileNameProblem(value.filename);
   if (name) invalid(`${what}.filename is ${name}.`);
@@ -464,11 +500,11 @@ function checkSpecial(request: PrepareRequest, kind: SpecialKind): PrepareReques
     if (poll.solution_media !== undefined && !poll.correct) invalid('request_json.poll.solution_media is shown with the explanation of a quiz: add "correct", for example [1].');
     if (poll.answer_media !== undefined) {
       if (poll.answer_media.length !== poll.answers.length) invalid(`request_json.poll.answer_media lists one entry per answer, null for an answer without a file: the poll has ${poll.answers.length} answers and the list ${poll.answer_media.length} entries.`);
-      if (poll.answer_media.every(entry => entry === null)) invalid('request_json.poll.answer_media names no file. Omit it.');
+      if (poll.answer_media.every(entry => entry === null)) invalid('request_json.poll.answer_media names no file, place or link. Omit it.');
     }
     const files = [['media', poll.media], ['solution_media', poll.solution_media], ...(poll.answer_media ?? []).map((entry, index) => [`answer_media.${index}`, entry] as const)] as Array<[string, PollAttachmentRequest | null | undefined]>;
-    for (const [where, file] of files) if (file) checkNames(`request_json.poll.${where}`, file);
-    const assets = files.flatMap(([, file]) => (file ? [file.media] : []));
+    for (const [where, file] of files) if (file) checkPollAttachment(`request_json.poll.${where}`, file, where.startsWith('answer_media'));
+    const assets = files.flatMap(([, file]) => (file?.media !== undefined ? [file.media] : []));
     const twice = assets.find((asset, index) => assets.indexOf(asset) !== index);
     if (twice) invalid(`request_json.poll names ${fileNamed(twice)} twice. A staged file is attached once; for the same picture in two places, stage a copy of it under another name.`);
 
@@ -868,12 +904,20 @@ export function parseQueueCancelRequest(json: string | undefined): QueueCancelRe
 
 /** Places of items of a checklist, counted from 1 as tg_get_message numbers them. */
 const itemPlaces = z.array(z.number().int().min(1).max(1000)).min(1).max(100);
-/** What op=checklist does to a checklist that exists: marks items done or not done, or adds items at its end. */
+/**
+ * What op=checklist does to a checklist that exists: marks items done or not done, adds items at its end, or, for its author,
+ * edits it: another title, other words of items named by their places, items removed, and what others may do.
+ */
 const checklistOpSchema = z.strictObject({
   message: messageId,
   done: itemPlaces.optional(),
   undone: itemPlaces.optional(),
   add: z.array(z.string().min(1).max(1024)).min(1).max(100).optional(),
+  title: z.string().min(1).max(1024).optional(),
+  edit: z.record(z.string().regex(/^[1-9]\d{0,2}$/, 'expected the place of an item, such as "2"'), z.string().min(1).max(1024)).optional(),
+  remove: itemPlaces.optional(),
+  others_can_mark: z.boolean().optional(),
+  others_can_add: z.boolean().optional(),
 });
 export type ChecklistOpRequest = z.infer<typeof checklistOpSchema>;
 
@@ -881,8 +925,21 @@ export type ChecklistOpRequest = z.infer<typeof checklistOpSchema>;
 export function parseChecklistRequest(json: string | undefined): ChecklistOpRequest {
   const request = check(checklistOpSchema, parseObject(json), 'request_json');
   const marks = request.done !== undefined || request.undone !== undefined;
-  if (marks && request.add !== undefined) invalid('request_json marks items and adds items: one request does one of them. Send two requests.');
-  if (!marks && request.add === undefined) invalid('op=checklist needs "done", "undone" or "add", for example {"message":211,"done":[1,3]} or {"message":211,"add":["Call Ann"]}.');
+  const edits = request.title !== undefined || request.edit !== undefined || request.remove !== undefined || request.others_can_mark !== undefined || request.others_can_add !== undefined;
+  if ([marks, request.add !== undefined, edits].filter(Boolean).length > 1) {
+    invalid('request_json does more than one of marking items, adding items and editing the checklist (title, edit, remove, others_can_mark, others_can_add): one request does one of them. Send them one after another.');
+  }
+  if (!marks && !edits && request.add === undefined) {
+    invalid('op=checklist needs "done", "undone", "add", or an edit: "title", "edit" ({"2":"new words"}), "remove", "others_can_mark" or "others_can_add". For example {"message":211,"done":[1,3]}.');
+  }
+  const named = [...Object.keys(request.edit ?? {}).map(Number), ...request.remove ?? []];
+  const again = named.find((place, index) => named.indexOf(place) !== index);
+  if (again !== undefined) invalid(`request_json names item ${again} twice. An item is edited or removed, once.`);
+  for (const [place, item] of Object.entries(request.edit ?? {})) {
+    const problem = labelProblem(item);
+    if (item.trim() === '' || problem) invalid(`request_json.edit.${place} is ${problem ?? 'one line of text'}.`);
+  }
+  if (request.title !== undefined && (request.title.trim() === '' || /[\r\n]/.test(request.title))) invalid('request_json.title is one line of text.');
   const places = [...request.done ?? [], ...request.undone ?? []];
   const twice = places.find((place, index) => places.indexOf(place) !== index);
   if (twice !== undefined) invalid(`request_json names item ${twice} twice. Each item is named once, in "done" or in "undone".`);
@@ -933,6 +990,13 @@ export function delaySeconds(value: string, what = 'schedule.in'): number {
   if (!delay && /^\d{7,}\s*(m|min|h|d|w)$/.test(value.trim())) invalid(`${what} "${value.trim().slice(0, 20)}" is longer than a delay may be: at most 6 digits, such as "48h" or "2w".`);
   if (!delay) invalid(`${what} is a delay in lowercase units: "30m", "2h", "3d" or "1w".`);
   return Number(delay[1]) * DELAY_SECONDS[delay[2]!]!;
+}
+
+/** How long a live location stays live: "forever", until it is stopped, or a delay in seconds. */
+export function liveFor(value: string, what: string): number | 'forever' {
+  if (value.trim() === 'forever') return 'forever';
+  if (!DELAY.exec(value.trim())) invalid(`${what} is "forever" or a delay in lowercase units: "30m", "2h" or "1d".`);
+  return delaySeconds(value, what);
 }
 
 /** Resolve the requested moment to Unix seconds once, at preparation, so the approved time is fixed. */
@@ -1108,9 +1172,25 @@ export interface PollSpec {
   solution_media?: MediaSpec;
   /** One entry per answer: its file, or null. */
   answer_media?: Array<MediaSpec | null>;
+  /** Places and links attached in place of a file. Present only when the poll has one. */
+  places?: PollPlaces;
+  /** Custom emoji in the question and in the answers. Present only when the poll has one. */
+  question_spans?: Span[];
+  answer_spans?: Span[][];
 }
-/** A checklist as it is sent: its title and items as written, and what others may do with it. Telegram numbers the items 1 to n. */
-export interface ChecklistSpec { title: string; items: string[]; others_can_add: boolean; others_can_mark: boolean }
+/** A place or a link attached to a poll, to its explanation or to an answer in place of a file. A place with a title is a venue. */
+export type PollPlace = { kind: 'location'; lat: number; lon: number; title: string | null; address: string | null } | { kind: 'link'; url: string };
+/** The places and links of a poll, by where they are attached. An answer without one is null. */
+export interface PollPlaces { media?: PollPlace; solution?: PollPlace; answers?: Array<PollPlace | null> }
+/**
+ * A checklist as it is sent: its title and items with the Markdown read, and what others may do with it. Telegram numbers the items
+ * 1 to n. The ranges of formatting are present only when some text has any, so a plain checklist reads as it always did.
+ */
+export interface ChecklistSpec {
+  title: string; items: string[]; others_can_add: boolean; others_can_mark: boolean;
+  title_spans?: Span[];
+  item_spans?: Span[][];
+}
 export interface ContactSpec { phone: string; first_name: string; last_name: string; vcard: string }
 export interface LocationSpec {
   lat: number;

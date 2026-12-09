@@ -70,11 +70,11 @@ describe('context cost of connecting to the gateway', () => {
     const writer = await gw.client('user_a', ['core', 'write']);
     const edit = (await writer.tools()).find(tool => tool.name === 'tg_edit_post')!;
     expect(Object.keys((edit.inputSchema as { properties: object }).properties)).toEqual(['link', 'chat', 'id', 'op', 'request_json', 'account']);
-    expect(bytes(edit)).toBeLessThanOrEqual(1_510);
+    expect(bytes(edit)).toBeLessThanOrEqual(1_520);
     const reference = await writer.call('tg_edit_post', { op: 'capabilities' });
     expect(reference.isError).toBe(false);
     expect(reference.text).toContain('- replace_range {"find":"teh","replacement":"the"}');
-    expect(bytes(reference.text)).toBeLessThanOrEqual(2_700);
+    expect(bytes(reference.text)).toBeLessThanOrEqual(2_900);
     await writer.close();
   });
 
@@ -117,7 +117,7 @@ describe('context cost of connecting to the gateway', () => {
     expect(index.text).not.toContain('kind=album: 2 to 10');
     expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"album"}' })).text)).toBeLessThanOrEqual(1_680);
     // A poll, a contact, a location and a dice add their names to the index and nothing to the catalog.
-    for (const [kind, ceiling] of [['poll', 2_080], ['contact', 560], ['location', 780], ['dice', 520], ['parts', 1_680]] as const) {
+    for (const [kind, ceiling] of [['poll', 2_250], ['contact', 560], ['location', 780], ['dice', 520], ['parts', 1_680]] as const) {
       expect(index.text, kind).not.toContain(`kind=${kind}:`);
       expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: JSON.stringify({ kind }) })).text), kind).toBeLessThanOrEqual(ceiling);
     }

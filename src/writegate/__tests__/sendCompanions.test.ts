@@ -268,7 +268,7 @@ describe('the cover and the starting second of a video', () => {
     expect(await refusal({ media: video, cover: 'as_000000000000' })).toMatch(/NOT_FOUND|not found/i);
     // Neither belongs to a text or to a file of a poll.
     expect(await refusal({ cover }, 'Only text')).toContain('request_json.cover belongs to "kind":"media".');
-    expect(await refusal({ poll: { answers: ['Yes', 'No'], media: { media: video, cover } } }, 'Poll?')).toContain('request_json.poll.media: unknown key "cover". Keys: media, as, filename, mime, title, performer, width, height, duration.');
+    expect(await refusal({ poll: { answers: ['Yes', 'No'], media: { media: video, cover } } }, 'Poll?')).toContain('request_json.poll.media: unknown key "cover". Keys: media, location, link, as, filename, mime, title, performer, width, height, duration.');
     expect(sends()).toBe(0);
     expect(callsOf('upload.')).toHaveLength(0);
   });

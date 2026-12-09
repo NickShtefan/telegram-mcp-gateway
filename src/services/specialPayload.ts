@@ -4,9 +4,10 @@ import { z } from 'zod';
 import { sha256Hex } from '../core/crypto.js';
 import { GatewayError } from '../core/errors.js';
 import type { PublishedPost, semanticFields } from './linkEdit.js';
+import { LIVE_FOREVER } from './messages.js';
 import { httpUrl } from './webPreview.js';
 
-export const specialOps = ['edit_scheduled', 'edit_keyboard', 'close_poll'] as const;
+export const specialOps = ['edit_scheduled', 'edit_keyboard', 'close_poll', 'live_location'] as const;
 export type SpecialOp = typeof specialOps[number];
 export const SPECIAL_EDIT = 'edit_special_post';
 const periods = [86400, 604800, 1209600, 2592000, 7862400, 15724800, 31536000];
@@ -19,6 +20,14 @@ const schema = z.object({
   rows: rows.optional(),
   schedule_date: z.number().int().positive().max(2147483646).optional(),
   schedule_repeat_period: z.number().int().refine(n => periods.includes(n)).nullable().optional(),
+  // A live location: stopped, or moved, turned, given another alert radius or another end.
+  stop: z.literal(true).optional(),
+  lat: z.number().min(-90).max(90).optional(),
+  lon: z.number().min(-180).max(180).optional(),
+  accuracy: z.number().int().min(1).max(1500).optional(),
+  heading: z.number().int().min(1).max(360).optional(),
+  proximity_radius: z.number().int().min(0).max(100_000).optional(),
+  live_for: z.string().min(2).max(12).optional(),
 }).strict();
 
 export type Options = z.infer<typeof schema>;
@@ -28,8 +37,13 @@ export function invalid(message: string): never { throw new GatewayError('INVALI
 export function stale(message: string): never { throw new GatewayError('EDIT_CONFLICT',message); }
 
 export function parseOptions(raw?: string): Options {
-  try { return schema.parse(JSON.parse(raw ?? '{}')); }
-  catch { return invalid('Invalid special_options_json. See the options for scheduled posts and keyboards.'); }
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw ?? '{}'); } catch { return invalid('special_options_json is not valid JSON.'); }
+  const checked = schema.safeParse(parsed);
+  if (checked.success) return checked.data;
+  // The key and the rule it breaks, so that the call can be mended without another round.
+  return invalid(`special_options_json: ${checked.error.issues.slice(0, 3).map(issue => issue.code === 'unrecognized_keys'
+    ? `no key ${issue.keys.map(key => JSON.stringify(key.slice(0, 40))).join(', ')}` : `"${issue.path.join('.')}" ${issue.message}`).join('; ')}. op=capabilities shows the options of each op.`);
 }
 
 export function keyboardRows(markup: Api.TypeReplyMarkup | undefined): ButtonRows | undefined {
@@ -62,6 +76,45 @@ export function pollOn(post: PublishedPost) {
   return media.poll;
 }
 
+/** A live location shared without an end: Telegram's period for "until stopped". */
+export { LIVE_FOREVER };
+
+/** The live location of a message, or a refusal for a message that holds none. */
+export function liveOn(post: PublishedPost): Api.MessageMediaGeoLive {
+  const media = post.media;
+  if (media?.className !== 'MessageMediaGeoLive' || media.geo?.className !== 'GeoPoint') invalid('Choose a message with a live location.');
+  return media;
+}
+
+/** Whether a live location still updates at `now` (Unix seconds): Telegram lets its sender change it only until then. */
+export function liveUntil(post: PublishedPost, media: Api.MessageMediaGeoLive): number | null {
+  return media.period >= LIVE_FOREVER ? null : post.date + media.period;
+}
+
+/** A live location as it is to stand after the change. `period` counts from the sending of the message, as Telegram's does. */
+export interface LiveTarget {
+  stop: boolean;
+  lat: number;
+  lon: number;
+  accuracy: number | null;
+  heading: number | null;
+  proximity: number | null;
+  /** The new period, or null to keep the one the message has. */
+  period: number | null;
+}
+
+/** What Telegram is asked for. Telegram keeps the heading and the alert radius it is not sent; the accuracy it is not sent is cleared. */
+export function liveMedia(target: LiveTarget): Api.InputMediaGeoLive {
+  return new Api.InputMediaGeoLive({
+    geoPoint: new Api.InputGeoPoint({ lat: target.lat, long: target.lon, ...(target.accuracy !== null ? { accuracyRadius: target.accuracy } : {}) }),
+    ...(target.stop ? { stopped: true } : {
+      ...(target.heading !== null ? { heading: target.heading } : {}),
+      ...(target.proximity !== null ? { proximityNotificationRadius: target.proximity } : {}),
+      ...(target.period !== null ? { period: target.period } : {}),
+    }),
+  });
+}
+
 export function closeMedia(poll: Api.Poll) {
   // Telegram's close-only request uses the original poll ID and an empty definition.
   return new Api.InputMediaPoll({poll:new Api.Poll({ id:poll.id, closed:true,
@@ -82,11 +135,20 @@ export function specialFields(post: PublishedPost, fields: ReturnType<typeof sem
       .getBytes().toString('hex')) : null,
     poll_closed: !!poll?.closed,
     poll_media: !!(media?.attachedMedia || results?.solutionMedia),
+    // A live location is bound exactly: one moved or stopped since the preview is another one. Only a message with one has the key.
+    ...(post.media?.className === 'MessageMediaGeoLive' ? { live: JSON.stringify(liveState(post.media)) } : {}),
     ...(typeof results?.solution === 'string' ? { poll_solution:sha256Hex(JSON.stringify([results.solution,
       results.solutionEntities?.map(e=>e.getBytes().toString('hex'))??[]])) } : {}),
   };
 }
 export type SpecialFields = ReturnType<typeof specialFields>;
+
+/** The parts of a live location a change sets, as Telegram returns them. */
+export function liveState(media: Api.MessageMediaGeoLive) {
+  const geo = media.geo?.className === 'GeoPoint' ? media.geo : undefined;
+  return { lat: geo?.lat ?? null, lon: geo?.long ?? null, accuracy: geo?.accuracyRadius ?? null, heading: media.heading ?? null,
+    proximity: media.proximityNotificationRadius ?? null, period: media.period };
+}
 
 export function specialRefusal(post: PublishedPost) {
   if (post.replyMarkup) return 'This edit cannot preserve the existing keyboard. Keyboard changes require edit_keyboard and its own preview.';

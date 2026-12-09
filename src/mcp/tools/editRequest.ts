@@ -59,6 +59,7 @@ export function newWordsGo(op: string | undefined): string {
     case 'replace_visible_url': case 'replace_link_url': return 'addresses go in request_json "old_url" and "new_url"';
     case 'edit_keyboard': return 'button labels go in request_json "special_options_json", as {"rows":[[{"text":"Read","url":"https://a.example"}]]}';
     case 'close_poll': return 'op=close_poll takes no text';
+    case 'live_location': return 'op=live_location takes no text: the new place and settings go in request_json "special_options_json"';
     default: return 'new words go in request_json "replacement", with op=replace_range for a fragment or op=replace_content for the whole text';
   }
 }
@@ -127,5 +128,6 @@ export const EDIT_CAPABILITIES = [
   '- edit_scheduled, with chat and the id of the queue {"special_options_json":{"schedule_date":<UTC Unix seconds>,"schedule_repeat_period":604800}}: a time at least a minute and at most a year ahead, and seconds; "replacement" and "entities_json" change its text.',
   '- edit_keyboard {"special_options_json":{"rows":[[{"text":"Read","url":"https://a.example"}]]}}: link buttons, bot accounts only; {"rows":[]} removes them.',
   '- close_poll {}: ends the voting.',
+  '- live_location {"special_options_json":{"lat":52.52,"lon":13.405}}: moves an own live location while it is live; also accuracy, heading, proximity_radius (0 = off), live_for ("2h" or "forever"). {"stop":true} ends it.',
   'A fragment or address found more than once returns its candidates and no preview: repeat with the "selector" returned, or in the text with "occurrence" (1 is the first, in reading order).',
 ].join('\n');
