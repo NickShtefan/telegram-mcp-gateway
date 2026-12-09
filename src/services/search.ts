@@ -19,7 +19,7 @@ import { PAGE_MAX } from './history.js';
 import { normalizeMessages, totalCount, type MessageDto } from './messages.js';
 
 /** Kinds of message a search can keep alone, with or without words. Mentions of the account are searched in one chat only. */
-export const SEARCH_FILTERS = ['photos', 'videos', 'documents', 'links', 'voice', 'music', 'mentions'] as const;
+export const SEARCH_FILTERS = ['photos', 'videos', 'documents', 'links', 'voice', 'music', 'mentions', 'pinned'] as const;
 export type SearchFilter = (typeof SEARCH_FILTERS)[number];
 
 function messagesFilter(filter: SearchFilter | undefined): Api.TypeMessagesFilter {
@@ -31,6 +31,7 @@ function messagesFilter(filter: SearchFilter | undefined): Api.TypeMessagesFilte
     case 'voice': return new Api.InputMessagesFilterVoice();
     case 'music': return new Api.InputMessagesFilterMusic();
     case 'mentions': return new Api.InputMessagesFilterMyMentions();
+    case 'pinned': return new Api.InputMessagesFilterPinned();
     default: return new Api.InputMessagesFilterEmpty();
   }
 }
@@ -52,7 +53,7 @@ export interface GlobalSearchParams {
    * returning private results and discard closed conversations.
    */
   where: 'channels' | 'groups' | 'private' | 'all';
-  filter?: Exclude<SearchFilter, 'mentions'>;
+  filter?: Exclude<SearchFilter, 'mentions' | 'pinned'>;
   position?: GlobalPosition;
 }
 

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createEnvelope, safeUrl } from '../../policy/envelope.js';
 import type { MediaDto, MessageDto, PollDto } from '../../services/messages.js';
 import { describeWindow, parseWindow } from '../args.js';
-import { cursorDigest, decodeCursor, encodeCursor } from '../cursor.js';
+import { SEALED_PER_OWNER, cursorDigest, decodeCursor, encodeCursor } from '../cursor.js';
 import { compactNumber, formatCard, formatDate, formatDuration, formatMessage, formatMessageList, formatReactions, type FormatOptions } from '../format.js';
 
 function msg(overrides: Partial<MessageDto> = {}): MessageDto {
@@ -226,7 +226,7 @@ describe('polls, places, contacts, dice, quotes and forwards', () => {
     ]);
     // A list shows its question in place of a text.
     expect(formatMessage(withPoll(), { mode: 'brief', envelope: env, now }).split('\n')[1]).toBe('> Which day?');
-    expect(formatMessage(withPoll(), { mode: 'compact', envelope: env, now })).toBe('> #123 2026-09-21 14:13 [poll] Which day?');
+    expect(formatMessage(withPoll(), { mode: 'compact', envelope: env, now })).toBe('> #123 2026-09-21 14:13 @seller: [poll] Which day?');
   });
 
   it('says how a poll is voted in, and when Telegram shows the votes per answer', () => {
@@ -275,9 +275,9 @@ describe('polls, places, contacts, dice, quotes and forwards', () => {
     ]);
     // A list shows the question, and the description under its label in brief mode, where its words cannot pass for answers.
     expect(formatMessage(withPoll({}, fake), { mode: 'brief', envelope: env, now }).split('\n').slice(1)).toEqual(['> Which day?', 'description:', '> Vote below! 1. Fruit 2. Chips']);
-    expect(formatMessage(withPoll({}, fake), { mode: 'compact', envelope: env, now })).toBe('> #123 2026-09-21 14:13 [poll with a description] Which day?');
+    expect(formatMessage(withPoll({}, fake), { mode: 'compact', envelope: env, now })).toBe('> #123 2026-09-21 14:13 @seller: [poll with a description] Which day?');
     expect(formatMessage(withPoll({ question: '' }, fake), { mode: 'brief', envelope: env, now }).split('\n').slice(1)).toEqual(['description:', '> Vote below! 1. Fruit 2. Chips']);
-    expect(formatMessage(withPoll({}, '\u200b'), { mode: 'compact', envelope: env, now })).toBe('> #123 2026-09-21 14:13 [poll] Which day?');
+    expect(formatMessage(withPoll({}, '\u200b'), { mode: 'compact', envelope: env, now })).toBe('> #123 2026-09-21 14:13 @seller: [poll] Which day?');
     // A description of characters that show nothing is none.
     expect(full(withPoll({ solution: null }, '\u200b\u2060')).join('\n')).not.toContain('description:');
     expect(formatMessage(withPoll({}, '\u200b'), { mode: 'brief', envelope: env, now }).split('\n')).toHaveLength(2);
@@ -311,7 +311,7 @@ describe('polls, places, contacts, dice, quotes and forwards', () => {
     expect(header({ kind: 'dice', downloadable: false, dice: { emoticon: '🎲', value: 5 } })).toBe('[dice "🎲" value 5]');
     expect(header({ kind: 'dice', downloadable: false, dice: { emoticon: '🎰', value: 64 } })).toBe('[dice "🎰" value 64]');
     // The kinds of media a list of IDs shows.
-    expect(formatMessage(msg({ text: '', media: { kind: 'dice', downloadable: false, dice: { emoticon: '🎯', value: 6 } } }), { mode: 'compact', envelope: env })).toBe('> #123 2026-09-21 14:13 [dice]');
+    expect(formatMessage(msg({ text: '', media: { kind: 'dice', downloadable: false, dice: { emoticon: '🎯', value: 6 } } }), { mode: 'compact', envelope: env })).toBe('> #123 2026-09-21 14:13 @seller: [dice]');
   });
 
   it('shows the vCard of a contact as content of its own in full mode, and says when it is cut', () => {
@@ -327,9 +327,20 @@ describe('polls, places, contacts, dice, quotes and forwards', () => {
     expect(card('ABCDEF\r\n'.repeat(600)).at(-1)).toBe('(vCard cut at 4096 of 4200 chars)');
   });
 
+  it('keeps the reply mark of a lead that answers a post with the ID of the thread root', () => {
+    const lead = msg({ id: 30, text: 'Follow-up', replyToId: 77 });
+    const comment = msg({ id: 91, text: 'Nice', replyToId: 77 });
+    const text = formatMessageList([comment], { title: 'Comments', mode: 'brief', envelope: env, threadRoot: 77, lead: { message: lead, label: 'Post:', then: 'Comments:' } });
+    expect(text).toMatch(/\n#30 [^\n]*re #77/);
+    expect(text).not.toMatch(/\n#91 [^\n]*re #77/);
+  });
+
   it('shows the words a reply quotes above its text in full mode, on one line, and tells a quote from words Telegram attached', () => {
     const reply = msg({ text: 'Agreed', replyToId: 80, quote: { text: 'the price\nis final', manual: true } });
+    // The text after the quote keeps its boundaries: two "> " lines would not say where the quote ends.
     expect(full(reply)).toEqual(['#123 2026-09-21 14:13 | @seller | re #80', 'quote of #80:', '> the price is final', '<<<TG:abcd1234', 'Agreed', 'TG:abcd1234>>>']);
+    // Without a quote, a text of one line is one line.
+    expect(full({ ...reply, quote: undefined })).toEqual(['#123 2026-09-21 14:13 | @seller | re #80', '> Agreed']);
     expect(formatMessage(reply, { mode: 'brief', envelope: env }).split('\n')).toEqual(['#123 2026-09-21 14:13 | @seller | re #80', '> Agreed']);
     expect(full({ ...reply, text: '' })).toHaveLength(3);
     expect(full({ ...reply, quote: { text: 'Big news today', manual: false } }).slice(1, 3)).toEqual(['excerpt of #80:', '> Big news today']);
@@ -416,10 +427,10 @@ describe('formatMessageList', () => {
     const text = formatMessageList([msg({ id: 1, date: 1_790_000_000 + day }), msg({ id: 2, date: 1_790_000_000 }), msg({ id: 3, date: 0 }), msg({ id: 4, date: 1_790_000_000 })],
       { title: 'T', mode: 'compact', envelope: env });
     expect(text.split('\n').slice(3)).toEqual([
-      '2026-09-22', '> #1 14:13 Selling iPhone 15, 256 GB. Price 65k, negotiable.',
-      '2026-09-21', '> #2 14:13 Selling iPhone 15, 256 GB. Price 65k, negotiable.',
-      '> #3 unknown date Selling iPhone 15, 256 GB. Price 65k, negotiable.',
-      '> #4 14:13 Selling iPhone 15, 256 GB. Price 65k, negotiable.',
+      '2026-09-22', '> #1 14:13 @seller: Selling iPhone 15, 256 GB. Price 65k, negotiable.',
+      '2026-09-21', '> #2 14:13 @seller: Selling iPhone 15, 256 GB. Price 65k, negotiable.',
+      '> #3 unknown date @seller: Selling iPhone 15, 256 GB. Price 65k, negotiable.',
+      '> #4 14:13 @seller: Selling iPhone 15, 256 GB. Price 65k, negotiable.',
       '', 'End of results.',
     ]);
     expect(formatMessageList([msg()], { title: 'T', mode: 'brief', envelope: env, paged: false })).not.toContain('End of results.');
@@ -453,18 +464,41 @@ describe('cursor', () => {
 
   it('seals a cursor so that only this process reads it, and takes neither form for the other', () => {
     const sealed = encodeCursor('search', { p: '4242', o: 3 }, { sealed: true });
-    expect(sealed.startsWith('c2.')).toBe(true);
+    expect(sealed.startsWith('c3.')).toBe(true);
     expect(Buffer.from(sealed.slice(3), 'base64url').toString('latin1')).not.toContain('4242');
-    // A fresh nonce each time: the same position does not give the same cursor.
+    // Short enough to be copied back whole.
+    expect(sealed.length).toBeLessThan(24);
+    // A fresh handle each time: the same position does not give the same cursor.
     expect(encodeCursor('search', { p: '4242', o: 3 }, { sealed: true })).not.toBe(sealed);
     expect(decodeCursor('search', sealed, { sealed: true })).toEqual({ p: '4242', o: 3 });
     expect(() => decodeCursor('history', sealed, { sealed: true })).toThrow(/Invalid cursor/);
     expect(() => decodeCursor('search', sealed)).toThrow(/Invalid cursor/);
-    expect(() => decodeCursor('search', encodeCursor('search', { p: '4242', o: 3 }), { sealed: true })).toThrow(/Invalid cursor, or one from before a restart/);
-    expect(() => decodeCursor('search', 'c2.' + Buffer.from('short').toString('base64url'), { sealed: true })).toThrow(/Invalid cursor/);
+    expect(() => decodeCursor('search', encodeCursor('search', { p: '4242', o: 3 }), { sealed: true })).toThrow(/Invalid cursor, or an old one, from before a restart of the gateway or many pages ago/);
+    expect(() => decodeCursor('search', 'c3.' + Buffer.from('short').toString('base64url'), { sealed: true })).toThrow(/Invalid cursor/);
     // The length does not tell what position a cursor holds.
     const lengths = new Set(['4242', '-1000000000800', '-1001234567890123'].map(p => encodeCursor('search', { r: 1_790_000_000, p, o: 7, q: cursorDigest('a long query'.repeat(9)), w: 'all', l: '' }, { sealed: true }).length));
     expect(lengths.size).toBe(1);
+  });
+
+  it('keeps the newest sealed cursors of each profile and account, and forgets its oldest past two thousand', () => {
+    const owner = { sealed: true, owner: 'p1' };
+    const other = { sealed: true, owner: 'p2' };
+    const first = encodeCursor('search', { o: 0 }, owner);
+    const second = encodeCursor('search', { o: 1 }, owner);
+    const kept = encodeCursor('search', { o: 9 }, other);
+    for (let i = 0; i < SEALED_PER_OWNER - 1; i++) encodeCursor('search', { o: i + 2 }, owner);
+    expect(() => decodeCursor('search', first, owner)).toThrow(/an old one/);
+    expect(decodeCursor('search', second, owner)).toEqual({ o: 1 });
+    // One profile's searches do not push out the cursors of another.
+    expect(decodeCursor('search', kept, other)).toEqual({ o: 9 });
+  });
+
+  it('refuses a sealed cursor to a profile or account it was not given to', () => {
+    const handle = encodeCursor('search', { o: 4 }, { sealed: true, owner: '["u1","acc1"]' });
+    expect(() => decodeCursor('search', handle, { sealed: true, owner: '["u2","acc1"]' })).toThrow(/Invalid cursor/);
+    expect(() => decodeCursor('search', handle, { sealed: true, owner: '["u1","acc2"]' })).toThrow(/Invalid cursor/);
+    expect(() => decodeCursor('search', handle, { sealed: true })).toThrow(/Invalid cursor/);
+    expect(decodeCursor('search', handle, { sealed: true, owner: '["u1","acc1"]' })).toEqual({ o: 4 });
   });
 });
 

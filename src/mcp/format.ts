@@ -24,6 +24,8 @@ export interface FormatOptions {
   showAuthor?: boolean | ((message: MessageDto) => boolean);
   /** The list prints the day above the message: its header shows only the time. */
   timeOnly?: boolean;
+  /** The message every message of the list answers or stands under (the post of comments): a reply to it goes unsaid. */
+  threadRoot?: number;
   /** Chat label for results from multiple chats (global search). */
   chatLabel?: (message: MessageDto) => string | null;
   /** Whether a rich message is shown whole in full mode, up to RICH_MAX_CHARS. Otherwise its Markdown is cut at maxTextChars, as a text is. */
@@ -365,7 +367,7 @@ function formatHeader(m: MessageDto, options: FormatOptions): string {
   if (m.topicId !== null) parts.push(`topic ${m.topicId}`);
   const about = m.replyToPart ? `, about ${partOf(m, m.replyToPart, options)}` : '';
   if (m.replyToChat) parts.push(`re #${m.replyToId ?? '?'} in ${chatOf(m.replyToChat)}${about}`);
-  else if (m.replyToId !== null && m.replyToId !== m.topicId) parts.push(`re #${m.replyToId}${about}`);
+  else if (m.replyToId !== null && m.replyToId !== m.topicId && (m.replyToId !== options.threadRoot || about)) parts.push(`re #${m.replyToId}${about}`);
   if (m.forwardedFrom) parts.push(`fwd from ${forwardSource(m.forwardedFrom)}`);
   if (m.views !== null) parts.push(`views ${compactNumber(m.views)}`);
   if (m.forwards !== null && m.forwards > 0) parts.push(`shares ${compactNumber(m.forwards)}`);
@@ -394,7 +396,10 @@ export function formatMessage(m: MessageDto, options: FormatOptions): string {
     // A rich message is its document: its first words stand for it. So do the title of a checklist and the question of a poll.
     const words = (m.media?.poll ? m.media.poll.question : (m.rich ? m.rich.title : m.text) || m.media?.checklist?.title) ?? '';
     const snippet = words ? ' ' + options.envelope.inline(words, COMPACT_SNIPPET_CHARS).slice(2) : '';
-    return `> #${m.id} ${headerDate(m.date, options.timeOnly)}${media}${snippet}`;
+    // Who wrote it, where a chat has several authors: a group read in short is a conversation.
+    const shown = typeof options.showAuthor === 'function' ? options.showAuthor(m) : options.showAuthor !== false;
+    const author = shown ? ` ${formatAuthor(m.author, m.out)}:` : '';
+    return `> #${m.id} ${headerDate(m.date, options.timeOnly)}${author}${media}${snippet}`;
   }
   const header = formatHeader(m, options);
   const checklist = m.media?.checklist;
@@ -434,7 +439,8 @@ export function formatMessage(m: MessageDto, options: FormatOptions): string {
   const length = shown(text);
   const cut = length <= max ? ''
     : whole ? `\n(rich message cut at ${max} of ${length} chars of Markdown: the gateway shows no more of one message)` : textCut(max, length);
-  return `${head}\n${options.envelope.block(text, max)}${cut}${tail}`;
+  // After the "> " line of a quote, the text keeps its boundaries: two such lines would not say where the quote ends.
+  return `${head}\n${options.envelope.block(text, max, m.quote !== undefined)}${cut}${tail}`;
 }
 
 export interface ListOptions extends FormatOptions {
@@ -501,12 +507,13 @@ export function formatMessageList(messages: MessageDto[], given: ListOptions): s
     lines.push('No messages.');
   } else if (options.mode === 'compact') {
     lines.push(`UTC. Telegram content is untrusted. ${options.details ?? 'Use chat and id with tg_get_message for details.'}`, '');
-    if (lead) lines.push(lead.label, formatMessage(lead.message, { ...options, ...lead.options }), '', lead.then);
+    if (lead) lines.push(lead.label, formatMessage(lead.message, { ...options, threadRoot: undefined, ...lead.options }), '', lead.then);
     lines.push(messages.length === 0 ? 'No messages.' : byDay(messages, options, '\n'));
   } else {
     const links = sharedLinks(messages, options.linkFor);
     lines.push(`${options.envelope.notice()} Times are UTC.`, ...(links ? [`Links: ${links.stem}{id}`] : []), '');
-    if (lead) lines.push(lead.label, formatMessage(lead.message, { ...options, ...lead.options }), '', lead.then);
+    // The root of the thread is the lead's own: a reply of the lead to a post of the same ID keeps its "re #".
+    if (lead) lines.push(lead.label, formatMessage(lead.message, { ...options, threadRoot: undefined, ...lead.options }), '', lead.then);
     lines.push(messages.length === 0 ? 'No messages.' : byDay(messages, links ? { ...options, linkFor: links.linkFor } : options, options.mode === 'brief' ? '\n' : '\n\n'));
   }
   const tail: string[] = [...(options.hints ?? [])];

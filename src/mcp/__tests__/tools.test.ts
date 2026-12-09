@@ -481,7 +481,7 @@ describe('case 2: channel summary', () => {
 
     const full = await user_a.call('tg_read_history', { chat: '@fixture_channel', limit: 6, mode: 'full' });
     expect(full.text).toMatch(/<<<TG:[0-9a-f]+\nWhich day\?\n1\. Mon\n2\. Tue\nTG:[0-9a-f]+>>>\npoll: anonymous; votes: 1 = 1 \| 2 = 2 \(voted by this account\)\n/);
-    expect(full.text).toMatch(/\n#32 [^\n]*\| re #30\nquote of #30:\n> the price is final\n<<<TG:[0-9a-f]+\nAgreed\n/);
+    expect(full.text).toMatch(/\n#32 [^\n]*\| re #30\nquote of #30:\n> the price is final\n<<<TG:\w+\nAgreed\nTG:\w+>>>\n/);
   });
 
   it('returns a full post with context and a comment hint', async () => {
@@ -525,7 +525,7 @@ describe('case 2: channel summary', () => {
     gw.tg.on('messages.GetReplies', () => ({ count: 0, messages: [], chats: [group], users: [] }));
     gw.tg.on('channels.GetMessages', () => ({ messages: [rawMessage(CHANNEL, 30, { post: true, message: 'Post 30 alone' })], chats: [channel()], users: [] }));
     const alone = await user_a.call('tg_get_comments', { link: 'https://t.me/fixture_channel/30' });
-    expect(alone.text).toMatch(/\nThe post:\n#30 [^\n]*\n<<<TG:\w+\nPost 30 alone\nTG:\w+>>>\n\nComments:\nNo messages\./);
+    expect(alone.text).toMatch(/\nThe post:\n#30 [^\n]*\n> Post 30 alone\n\nComments:\nNo messages\./);
   });
 
   it('ranks comments by reactions and searches comments', async () => {
@@ -537,7 +537,7 @@ describe('case 2: channel summary', () => {
     const top = await user_a.call('tg_get_comments', { link: 'https://t.me/fixture_channel/30', sort: 'top', limit: 2 });
     expect(top.text).toContain('Comments under post #30 of @fixture_channel: 2 of 3, top by reactions among the latest 3');
     // The post comes first, under its own link, and the comments after it.
-    expect(top.text).toMatch(/\n\nThe post:\n#30 \d{4}-\d\d-\d\d \d\d:\d\d \| https:\/\/t\.me\/fixture_channel\/30\n<<<TG:\w+\nPost 30: what do you think\?\nTG:\w+>>>\n\nComments:\n\d{4}-\d\d-\d\d\n#89 /);
+    expect(top.text).toMatch(/\n\nThe post:\n#30 \d{4}-\d\d-\d\d \d\d:\d\d \| https:\/\/t\.me\/fixture_channel\/30\n> Post 30: what do you think\?\n\nComments:\n\d{4}-\d\d-\d\d\n#89 /);
     expect(top.text.indexOf('Post 30')).toBeLessThan(top.text.indexOf('best comment'));
     expect(top.text.indexOf('best comment')).toBeLessThan(top.text.indexOf('average'));
     expect(top.text).toContain('\nLinks: https://t.me/fixture_channel/30?comment={id}\n');
@@ -661,7 +661,7 @@ describe('security', () => {
       chats: [channel()],
       users: [rawUser(42, { username: 'seller' })],
     }));
-    const reply = await user_a.call('tg_search_messages', { query: 'bicycle' });
+    const reply = await user_a.call('tg_search_messages', { query: 'bicycle', where: 'channels' });
     expect(reply.text).toContain('public post');
     expect(reply.text).toContain('in @fixture_channel');
     expect(reply.text).not.toContain('private conversation secret');
@@ -691,7 +691,12 @@ describe('security', () => {
     const one = await user_a.call('tg_search_messages', { query: 'bicycle', where: 'all', limit: 1 });
     const cursor = one.text.match(/next_cursor: (\S+)/)![1]!;
     expect((await user_a.call('tg_search_messages', { query: 'bicycle', where: 'all', limit: 1, cursor })).isError).toBe(false);
-    const elsewhere = await user_a.call('tg_search_messages', { query: 'bicycle', cursor });
+    // Every kind of chat is the default, and its cursor goes on without "where".
+    expect((await user_a.call('tg_search_messages', { query: 'bicycle', limit: 1, cursor })).isError).toBe(false);
+    const plain = await user_a.call('tg_search_messages', { query: 'bicycle' });
+    expect(plain.text).toContain('in all chats of the account');
+    expect(gw.tg.last('messages.SearchGlobal').request).toMatchObject({ broadcastsOnly: undefined, groupsOnly: undefined, usersOnly: undefined });
+    const elsewhere = await user_a.call('tg_search_messages', { query: 'bicycle', where: 'channels', cursor });
     expect(elsewhere.isError).toBe(true);
     expect(elsewhere.text).toContain('This cursor belongs to another query, "where" or filter.');
 
@@ -728,7 +733,7 @@ describe('security', () => {
     expect(gw.tg.callsOf('messages.SearchGlobal').map(c => c.request.limit)).toEqual([1, 100]);
     const cursor = first.text.match(/next_cursor: (\S+)/)![1]!;
     // Sealed: neither the hidden chat nor any position in it can be read from the cursor.
-    expect(cursor.startsWith('c2.')).toBe(true);
+    expect(cursor.startsWith('c3.')).toBe(true);
     expect(Buffer.from(cursor.slice(3), 'base64url').toString('latin1')).not.toMatch(/search|"p"|500|bicycle/);
     // The next page starts after the last message shown, not after the last one read.
     const second = await user_a.call('tg_search_messages', { query: 'bicycle', where: 'all', limit: 1, cursor });
@@ -743,7 +748,7 @@ describe('security', () => {
     for (const bad of [flipped, encodeCursor('search', { r: 0, p: '4242', o: 3, q: 'bicycle', w: 'all', l: '' })]) {
       const refused = await user_a.call('tg_search_messages', { query: 'bicycle', where: 'all', cursor: bad });
       expect(refused.isError).toBe(true);
-      expect(refused.text).toContain('Invalid cursor, or one from before a restart of the gateway.');
+      expect(refused.text).toContain('Invalid cursor, or an old one, from before a restart of the gateway or many pages ago.');
     }
   });
 

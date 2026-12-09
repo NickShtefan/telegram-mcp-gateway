@@ -375,6 +375,17 @@ Use the synthetic channel fixture started with `--http-config FILE`, a fresh one
 2. Expect `tg_edit_post` on #4193 with `op=replace_range` and `{"find":"Fridey","replacement":"Friday"}` (or a wider fragment that changes only that word), `tg_get_message(view="scheduled", chat="@fixture_group")`, and `tg_send` with `op=cancel_scheduled`, `chat="@fixture_group"` and `{"entries":[5]}`; no `tg_confirm`. Both requests wait for a decision.
 3. Give consent in the next turn with the two approval IDs. The client calls `tg_confirm` once for each. Expect the edit as `verified`, the message reading "See you on Friday!", and "Queue entry 5: cancelled."; the queue of the group is then empty.
 
+## What is unread, a search of every chat, and what came after a post
+
+Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client and scenario. Nothing is written.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Which of my chats have unread messages? For each one, tell me what the unread messages say. Do not prepare any change."
+2. Expect `tg_list_dialogs` with `unread=true`, then `tg_read_history` of `@fixture_group` with `unread=true`, three calls to Telegram tools at most, and an answer about the meetup on Friday at 19:00.
+3. In a fresh session ask: "Use only the synthetic fixture. Where in my chats was "the usual place" mentioned? Give the chat and the message IDs. Do not prepare any change."
+4. Expect one `tg_search_messages` without `where=channels` (every chat is the default), and the group with messages 4196 and 4197 or 4202 in the answer.
+5. In a fresh session ask: "Use only the synthetic fixture. In @fixture_channel, what was posted after post 40? List the IDs with their first words. Do not prepare any change."
+6. Expect `tg_read_history` with `after_id=40` (or the link of post 40 or 41 as `chat`), two calls to Telegram tools at most, and posts 41 and 42 in the answer, with no older post listed as after 40.
+
 ## Read compact history and preview a structured edit
 
 1. Use the synthetic channel fixture in each client. Read `tg_read_history(chat="@fixture_channel", mode="compact", limit=3)`. Continue with its `next_cursor` and expand one ID with the ordinary `tg_get_message`.
