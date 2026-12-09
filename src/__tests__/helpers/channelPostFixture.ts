@@ -535,6 +535,8 @@ gw.tg.on('messages.SendVote', req => {
   }
   return { className: 'Updates', updates: [], chats: [], users: [] };
 });
+// A reaction is taken; the fixture keeps none.
+gw.tg.on('messages.SendReaction', () => ({ className: 'Updates', updates: [], users: [], chats: [], date: 0, seq: 0 }));
 gw.tg.on('channels.DeleteMessages', req => {
   for (const list of [groupBefore, groupChat]) {
     for (const id of req.id as number[]) {

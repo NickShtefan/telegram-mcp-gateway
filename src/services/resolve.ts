@@ -120,7 +120,7 @@ export class Resolver {
         if (!invite.chat) {
           throw new GatewayError(
             'JOIN_REQUIRED',
-            `This is a private chat "${unquotable(invite.title, 60) || 'unknown'}" and the account is not a member. Joining goes through tg_join with the owner's confirmation.`,
+            `This is a private chat "${unquotable(invite.title, 60) || 'unknown'}" and the account is not a member. Joining goes through tg_manage op=join with the owner's confirmation.`,
           );
         }
         return invite.chat;

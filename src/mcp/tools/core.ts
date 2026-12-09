@@ -139,7 +139,7 @@ const tgResolve = defineTool({
             ['members', invite.members],
             ['about', invite.about ? env.inline(invite.about, 300) : null],
             ['join', invite.requestNeeded ? 'by request, a chat admin has to approve it' : 'open by this link'],
-            ['note', 'Reading needs membership. Joining goes through tg_join and needs the owner\'s confirmation.'],
+            ['note', 'Reading needs membership. Joining goes through tg_manage op=join and needs the owner\'s confirmation.'],
           ]),
         };
       }

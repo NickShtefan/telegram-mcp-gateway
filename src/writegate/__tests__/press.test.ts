@@ -240,13 +240,29 @@ describe('unsupported button types', () => {
   });
 
   it('belongs only to write; the owner chooses buttons, not the tool description', async () => {
-    const tool = (await user_a.tools()).find(t => t.name === 'tg_press_button')!;
-    expect(tool.description).toContain('pressed only after tg_confirm');
+    const listed = await user_a.tools();
+    // Pressing is an op of tg_manage; the older tool still answers, unlisted.
+    expect(listed.map(t => t.name)).not.toContain('tg_press_button');
+    const tool = listed.find(t => t.name === 'tg_manage')!;
+    expect(tool.description).toContain('press: a callback button');
+    expect(tool.description).toContain('nothing happens until tg_confirm');
     expect(tool.description).not.toMatch(/captcha|anti-bot|not a bot/i);
     expect(user_a.instructions()).toContain("never joins chats or presses buttons without the owner's confirmation");
     expect(tool.annotations?.readOnlyHint).toBe(false);
     const core = await gw.client('user_a', ['core']);
-    expect((await core.tools()).map(t => t.name)).not.toContain('tg_press_button');
+    expect((await core.tools()).map(t => t.name)).not.toContain('tg_manage');
     await core.close();
+  });
+
+  it('is pressed through tg_manage op=press as through the older tool', async () => {
+    botMessage(VOTE);
+    const prepared = await user_a.call('tg_manage', { op: 'press', link: LINK, row: 1, button: 1 });
+    expect(prepared.isError, prepared.text).toBe(false);
+    expect(prepared.text).toContain('Pressing the button is prepared.');
+    const missing = await user_a.call('tg_manage', { op: 'press', link: LINK, row: 1 });
+    expect(missing.isError).toBe(true);
+    expect(missing.text).toContain('op=press takes "row" and "button"');
+    const stray = await user_a.call('tg_manage', { op: 'pin', link: LINK, row: 1 });
+    expect(stray.text).toContain('"row" belongs to op=press, not op=pin.');
   });
 });

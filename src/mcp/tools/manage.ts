@@ -1,39 +1,48 @@
 /**
- * `tg_manage`: delete a message this account sent, cancel an entry of the schedule queue, pin or unpin a message, vote in a poll,
- * mark a chat read, leave a group or channel. Like every write, it prepares a request and returns a preview with `approval_id`; the gateway acts after `tg_confirm`,
+ * `tg_manage`: delete messages this account sent, cancel an entry of the schedule queue, pin or unpin a message, react, vote in a
+ * poll, press a callback button, join or leave a chat, mark a chat read. Like every write, it prepares a request and returns a preview with `approval_id`; the gateway acts after `tg_confirm`,
  * called by the agent once the owner has consented.
  */
 import { z } from 'zod';
 import { GatewayError, isGatewayError } from '../../core/errors.js';
-import { createEnvelope } from '../../policy/envelope.js';
+import { createEnvelope, unquotable } from '../../policy/envelope.js';
 import type { EntityRecord } from '../../storage/port.js';
 import { chatTitleOf, parseRef } from '../../services/links.js';
 import { chosenPlaces, messageRevision, pollClosed, pollRevision, type ManageKind } from '../../services/messageActions.js';
 import type { MessageDto } from '../../services/messages.js';
 import { chatTypeOf } from '../../services/resolve.js';
-import { formatDate, formatMessage } from '../format.js';
+import { normalizeReactionEmoji } from '../../services/write.js';
+import { formatAuthor, formatDate, formatMessage } from '../format.js';
 import { defineTool, type ToolContext, type ToolOutput } from '../tool.js';
 import { accountArg, chatLabel, locateMessage, type MessageLocation } from './shared.js';
 import { confirmNote, messageTarget } from './writeNote.js';
 import { structuredSend } from './send.js';
 
-const OPS = ['delete', 'cancel_scheduled', 'pin', 'unpin', 'vote', 'mark_read', 'leave', 'capabilities'] as const;
+const OPS = ['delete', 'cancel_scheduled', 'pin', 'unpin', 'react', 'unreact', 'vote', 'press', 'join', 'mark_read', 'leave', 'capabilities'] as const;
 type Op = (typeof OPS)[number];
-interface Args { op: Op; link?: string; chat?: string; id?: number; topic?: number; answers?: number[]; notify?: boolean; account?: string }
+interface Args {
+  op: Op; link?: string; chat?: string; id?: number; ids?: number[]; topic?: number; answers?: number[]; notify?: boolean; emoji?: string;
+  row?: number; button?: number; account?: string;
+}
 
 /** What each op takes, for a model that asks: the description names them, this says how. */
 const MANAGE_CAPABILITIES = [
   'tg_manage prepares one action and returns a preview; nothing happens until tg_confirm, called after the owner agrees. A message is named by "link", or by "chat" and "id".',
-  '- delete: a message this account sent, for everyone. It cannot be undone.',
+  '- delete: a message this account sent, for everyone. It cannot be undone. "chat" and "ids" delete up to 100 messages of that chat under one approval.',
   '- cancel_scheduled: "chat" and "id", the ID of an entry of its schedule queue (tg_get_message view=scheduled lists them). A message already published is never deleted by it.',
   '- pin, unpin: any message the account may pin; "notify":true notifies the members.',
+  '- react: "emoji", one standard emoji (custom and paid reactions are not supported); unreact takes the reaction of the account off.',
   '- vote: "answers", the numbers of the answers as tg_get_message shows them, such as [2]; [] takes the vote back.',
+  '- press: a callback button, by "row" and "button" as tg_get_message prints its place (2.1 is row 2, button 1). Links, web apps, logins, payments and games are refused, and links are never opened. The answer of the bot comes back with the confirmation.',
+  '- join: "chat" alone, a public channel or supergroup, or an invite link. Joining does not pass the check of a gatekeeper bot: if the chat has one, tell the owner what it asks.',
   '- mark_read: "chat" (a topic link, or "topic", in a forum) and optional "id", the last message to mark read.',
   '- leave: "chat" alone, a group or channel.',
 ].join('\n');
 
 /** Arguments that belong to some ops only: any other op refuses them rather than ignoring them. */
-const OWN: Record<'answers' | 'notify' | 'topic', Op[]> = { answers: ['vote'], notify: ['pin'], topic: ['mark_read'] };
+const OWN: Record<'answers' | 'notify' | 'topic' | 'emoji' | 'row' | 'button' | 'ids', Op[]> = {
+  answers: ['vote'], notify: ['pin'], topic: ['mark_read'], emoji: ['react', 'unreact'], row: ['press'], button: ['press'], ids: ['delete'],
+};
 
 function invalid(message: string): never {
   throw new GatewayError('INVALID_ARGUMENT', message);
@@ -87,11 +96,50 @@ async function messageOf(ctx: ToolContext, where: MessageLocation, deleting = fa
   return message;
 }
 
+/** The messages a waiting deletion names: one, or several of one chat. */
+function deleting(payload: Record<string, unknown>): number[] {
+  return Array.isArray(payload.messages) ? (payload.messages as Array<{ id: number }>).map(m => m.id) : [payload.messageId as number];
+}
+
+/** Messages of one chat that this account sent, deleted together under one approval. */
+async function prepareDeleteMany(ctx: ToolContext, args: Args, ids: number[]): Promise<ToolOutput> {
+  if (args.link !== undefined || args.id !== undefined || args.chat === undefined) invalid('"ids" takes "chat", the chat of the messages, without "link" or "id".');
+  if (new Set(ids).size !== ids.length) invalid('Name each message once in "ids".');
+  const accountId = ctx.account(args.account);
+  const { chat, parsed } = await openTarget(ctx, args.chat, accountId);
+  if (parsed.messageId !== undefined) invalid('With "ids", "chat" is the chat of the messages, not a link to one of them.');
+  ctx.services.scopes.assertAllowed(ctx.principal.userId, accountId, chat, 'write');
+  const found = await ctx.services.writeGate.actions.messages(accountId, chat, ids);
+  const missing = ids.filter(id => !found.some(m => m.id === id));
+  if (missing.length) {
+    throw new GatewayError('MESSAGE_NOT_FOUND', `${missing.length === 1 ? `Message #${missing[0]} was` : `Messages #${missing.join(', #')} were`} not found in ${chatLabel(chat)}: deleted, or the ID is wrong. `
+      + 'An entry of the schedule queue is no message yet: op=cancel_scheduled removes it by its queue ID. Nothing was prepared.');
+  }
+  const others = found.filter(m => !m.out).map(m => m.id);
+  if (others.length) invalid(`${others.length === 1 ? `Message #${others[0]} was` : `Messages #${others.join(', #')} were`} not sent by this account: tg_manage deletes only messages this account sent. Nothing was prepared.`);
+  const telegramUserId = await telegramUserOf(ctx, accountId);
+  assertNoneWaiting(ctx, 'delete', p => p.accountId === accountId && p.chatKey === chat.peerKey && deleting(p).some(id => ids.includes(id)), 'Deleting some of these messages');
+  const sorted = [...found].sort((a, b) => a.id - b.id);
+  const where = `${ids.length} messages in ${chatLabel(chat)}`;
+  const albums = sorted.some(m => m.groupedId !== null) ? ' Items of an album that are not named stay.' : '';
+  const approval = ctx.services.writeGate.approvals.request({
+    userId: ctx.principal.userId, accountId, kind: 'delete',
+    payload: { accountId, chatKey: chat.peerKey, telegramUserId, messageId: sorted[0]!.id,
+      messages: sorted.map(m => ({ id: m.id, revision: messageRevision(m) })), where },
+    title: `Delete ${where}, all sent by this account: #${sorted.map(m => m.id).join(', #')}, ${deletedFrom(chat)}. It cannot be undone.${albums}`,
+  });
+  const envelope = createEnvelope();
+  const now = Math.floor(ctx.now() / 1000);
+  const lines = ['Deleting the messages is prepared.', confirmNote(approval, ctx), '', envelope.notice(), 'The messages as they are now:',
+    ...sorted.map(m => formatMessage(m, { mode: 'brief', envelope, now, showAuthor: false }))];
+  return { accountId, peerKey: chat.peerKey, text: lines.join('\n') };
+}
+
 async function prepareDelete(ctx: ToolContext, where: MessageLocation): Promise<ToolOutput> {
   const message = await messageOf(ctx, where, true);
   if (!message.out) invalid(`Message #${where.messageId} was not sent by this account: tg_manage deletes only messages this account sent.`);
   const telegramUserId = await telegramUserOf(ctx, where.accountId);
-  assertNoneWaiting(ctx, 'delete', p => p.accountId === where.accountId && p.chatKey === where.chat.peerKey && p.messageId === where.messageId, 'Deleting this message');
+  assertNoneWaiting(ctx, 'delete', p => p.accountId === where.accountId && p.chatKey === where.chat.peerKey && deleting(p).includes(where.messageId), 'Deleting this message');
   const target = messageTarget(where);
   const approval = ctx.services.writeGate.approvals.request({
     userId: ctx.principal.userId, accountId: where.accountId, kind: 'delete',
@@ -230,20 +278,86 @@ async function prepareLeave(ctx: ToolContext, args: Args): Promise<ToolOutput> {
   return prepared(ctx, 'Leaving', approval, null);
 }
 
+/** A reaction to a message, or taking the reaction of the account off it. */
+export async function prepareReact(ctx: ToolContext, args: { link?: string; chat?: string; id?: number; emoji?: string; account?: string }, remove: boolean): Promise<ToolOutput> {
+  const { writeGate } = ctx.services;
+  if (remove && args.emoji !== undefined) ctx.note('op=unreact takes off the reaction of the account, whichever it is: "emoji" is not needed.');
+  const emoji = remove ? null : normalizeReactionEmoji(args.emoji);
+  const where = await locateMessage(ctx, args);
+  if (emoji !== null) writeGate.write.assertCanReact(where.accountId);
+  const waiting = writeGate.approvals.findPending(ctx.principal.userId, 'react',
+    p => p.accountId === where.accountId && p.chatKey === where.chat.peerKey && p.messageId === where.messageId);
+  if (waiting) throw new GatewayError('LIMIT_REACHED', `A reaction to this message is already prepared (${waiting.id}). Confirm or reject it with tg_confirm first.`);
+  const target = messageTarget(where);
+  const approval = writeGate.approvals.request({
+    userId: ctx.principal.userId, accountId: where.accountId, kind: 'react',
+    payload: { accountId: where.accountId, chatKey: where.chat.peerKey, messageId: where.messageId, emoji, where: target },
+    title: emoji !== null ? `Set the reaction ${emoji} on ${target}` : `Remove the account's reaction from ${target}`,
+  });
+  return { accountId: where.accountId, peerKey: where.chat.peerKey, text: `The reaction is prepared.\n${confirmNote(approval, ctx)}` };
+}
+
+/** Joining a public channel or supergroup, or a chat by its invite link. */
+export async function prepareJoin(ctx: ToolContext, ref: string, account: string | undefined): Promise<ToolOutput> {
+  const { writeGate, resolver } = ctx.services;
+  const accountId = ctx.account(account);
+  const parsed = parseRef(ref);
+  let payload: Record<string, unknown>;
+  let label: string;
+  if (parsed.chat.type === 'invite') {
+    const invite = await resolver.invite(accountId, parsed.chat.hash);
+    if (invite.member) return { accountId, text: 'The account is already a member of this chat.' };
+    label = `the private chat "${unquotable(invite.title, 60) || 'untitled'}"${invite.members ? `, ${invite.members} members` : ''}${invite.requestNeeded ? ' (joining needs an admin to accept the request)' : ''}`;
+    payload = { accountId, inviteHash: parsed.chat.hash, label };
+  } else {
+    const { chat } = await ctx.openChat(ref, accountId);
+    if (chat.kind !== 'channel') invalid('Only channels and supergroups can be joined.');
+    const card = await resolver.card(accountId, chat);
+    if (card.isMember === true) return { accountId, peerKey: chat.peerKey, text: `The account is already a member of ${chatLabel(chat)}.` };
+    label = `${chatLabel(chat)} (${card.type}${card.members !== null ? `, ${card.members} members` : ''})`;
+    payload = { accountId, chatKey: chat.peerKey, label };
+  }
+  const approval = writeGate.approvals.request({ userId: ctx.principal.userId, accountId, kind: 'join', payload, title: `Join ${label}` });
+  return { accountId, text: `Joining is prepared.\n${confirmNote(approval, ctx)}` };
+}
+
+/** Pressing a callback button under a message, at the place tg_get_message prints: row 2, button 1 for 2.1. */
+export async function preparePress(ctx: ToolContext, args: { link?: string; chat?: string; id?: number; account?: string }, row: number, position: number): Promise<ToolOutput> {
+  const { writeGate } = ctx.services;
+  const where = await locateMessage(ctx, args);
+  const { button, message } = await writeGate.write.findButton(where.accountId, where.chat, where.messageId, row, position);
+  const waiting = writeGate.approvals.findPending(ctx.principal.userId, 'press',
+    p => p.accountId === where.accountId && p.chatKey === where.chat.peerKey && p.messageId === where.messageId && p.row === row && p.position === position);
+  if (waiting) throw new GatewayError('LIMIT_REACHED', `Pressing this button is already prepared (${waiting.id}). Confirm or reject it with tg_confirm first.`);
+  // Bot-written labels are flattened to one line without markup in the preview.
+  const label = unquotable(button.text, 64) || 'no label';
+  const target = messageTarget(where);
+  const approval = writeGate.approvals.request({
+    userId: ctx.principal.userId, accountId: where.accountId, kind: 'press',
+    payload: { accountId: where.accountId, chatKey: where.chat.peerKey, messageId: where.messageId, row, position, fingerprint: button.fingerprint, label, where: target },
+    title: `Press the callback button "${label}" (row ${row}, button ${position}) under ${target}, sent by ${formatAuthor(message.author, message.out)}`,
+  });
+  return { accountId: where.accountId, peerKey: where.chat.peerKey, text: `Pressing the button is prepared.\n${confirmNote(approval, ctx)}` };
+}
+
 export const tgManage = defineTool({
   name: 'tg_manage',
   toolset: 'write',
-  title: 'Delete, cancel a scheduled entry, pin, vote, mark read or leave',
+  title: 'Delete, pin, react, vote, press a button, join, leave or mark read',
   description:
-    'Prepares an action and returns a preview; nothing happens until tg_confirm, after the owner agrees. delete: a message this account sent, for everyone. cancel_scheduled: a schedule queue entry, its ID as "id". pin, unpin. vote: "answers" as tg_get_message numbers them. mark_read: a chat or topic. leave: a group or channel. op=capabilities: what each takes.',
+    'Prepares an action and returns a preview; nothing happens until tg_confirm, after the owner agrees. delete: messages this account sent, for everyone. cancel_scheduled: a schedule queue entry, its ID as "id". pin, unpin. react, unreact. vote. press: a callback button. join: a chat, also by invite link. leave. mark_read: a chat or topic. op=capabilities: what each takes.',
   input: {
     op: z.enum(OPS).describe('The action.'),
     link: z.string().optional().describe('t.me link to the message (a comment link works too).'),
     chat: z.string().optional().describe('Chat, when "link" is not given; the chat itself for mark_read and leave.'),
     id: z.number().int().positive().max(2_147_483_647).optional().describe('Message ID, when "link" is not given; for mark_read the last one to mark, for cancel_scheduled the queue ID.'),
+    ids: z.array(z.number().int().positive().max(2_147_483_647)).min(1).max(100).optional().describe('For delete: several messages of "chat", under one approval.'),
     topic: z.number().int().positive().max(2_147_483_647).optional().describe('For mark_read in a forum: the topic, as tg_list_topics shows it.'),
     answers: z.array(z.number().int().min(1).max(100)).max(100).optional().describe('For vote: numbers of the answers, from 1; [] takes the vote back.'),
     notify: z.boolean().optional().describe('For pin: true notifies the members. Default false.'),
+    emoji: z.string().optional().describe('For react: one standard emoji.'),
+    row: z.number().int().min(1).max(100).optional().describe('For press: the row of the button, from 1 (2.1 is row 2, button 1).'),
+    button: z.number().int().min(1).max(100).optional().describe('For press: the button in its row, from 1.'),
     account: accountArg,
   },
   readOnly: false,
@@ -271,6 +385,16 @@ export const tgManage = defineTool({
       if (args.link !== undefined || args.id !== undefined) invalid('op=leave takes "chat" alone.');
       return prepareLeave(ctx, args);
     }
+    if (args.op === 'join') {
+      // An invite link is a chat as well: either argument names it, once.
+      const named = [args.chat, args.link].filter(value => value !== undefined);
+      if (named.length !== 1 || args.id !== undefined) invalid('op=join takes "chat" alone: an @username, a t.me link or an invite link.');
+      return prepareJoin(ctx, named[0]!, args.account);
+    }
+    if (args.op === 'delete' && args.ids !== undefined) return prepareDeleteMany(ctx, args, args.ids);
+    if (args.op === 'press' && (args.row === undefined || args.button === undefined)) {
+      invalid('op=press takes "row" and "button", the place tg_get_message prints for the button: 2.1 is row 2, button 1.');
+    }
     // One message, named one way: a link, or a chat and an ID. A chat given as a link to a message is that link.
     if (args.link !== undefined && (args.chat !== undefined || args.id !== undefined)) invalid('Pass "link", or "chat" and "id", not both.');
     // A chat named by its title carries no message: only a reference is parsed.
@@ -279,6 +403,9 @@ export const tgManage = defineTool({
     const linked = ref?.commentId ?? ref?.messageId;
     if (linked !== undefined && args.id !== undefined && linked !== args.id) invalid(`"chat" links to message ${linked}, and "id" is ${args.id}: pass one.`);
     const address = linked !== undefined ? { link: args.chat, account: args.account } : args;
+    // A reaction and a button press find their message as tg_react and tg_press_button did.
+    if (args.op === 'react' || args.op === 'unreact') return prepareReact(ctx, { ...address, emoji: args.emoji }, args.op === 'unreact');
+    if (args.op === 'press') return preparePress(ctx, address, args.row!, args.button!);
     const where = await locateMessage(ctx, address, 'write');
     // Each action reads the message, and changes the chat as others see it.
     ctx.services.scopes.assertAllowed(ctx.principal.userId, where.accountId, where.chat, 'read');

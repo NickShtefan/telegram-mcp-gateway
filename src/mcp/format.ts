@@ -216,7 +216,7 @@ function contactTag(contact: ContactDto): string {
   return `[contact${facts.length ? ` ${facts.join(', ')}` : ''}]`;
 }
 
-/** Button kind labels for agents. Only callback buttons can be pressed (tg_press_button). */
+/** Button kind labels for agents. Only callback buttons can be pressed (tg_manage op=press). */
 const BUTTON_KIND: Record<ButtonDto['kind'], string> = {
   callback: 'callback',
   url: 'link',

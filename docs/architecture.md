@@ -45,7 +45,7 @@ Writes follow the same path twice: preparation stores the request and returns a 
 
 ## MCP layer
 
-- **Tools** (`mcp/tools/`): 24 listed tools, and `tg_reply`, answered but not listed, in `core`, `discover`, `analytics`, `index`, `write`. Select toolsets with `TG_MCP_TOOLSETS`; `tg_status` is always available. Managed services use `--owner-toolsets` to choose core or core plus write from the authenticated user record for each request. A test verifies flat schemas (strings, numbers, booleans, enums, arrays).
+- **Tools** (`mcp/tools/`): 21 listed tools, and `tg_reply`, `tg_react`, `tg_join` and `tg_press_button`, answered but not listed, in `core`, `discover`, `analytics`, `index`, `write`. Select toolsets with `TG_MCP_TOOLSETS`; `tg_status` is always available. Managed services use `--owner-toolsets` to choose core or core plus write from the authenticated user record for each request. A test verifies flat schemas (strings, numbers, booleans, enums, arrays).
 - **Framework** (`mcp/tool.ts`): shared audit/error wrapper returning `isError`, code, explanation, and `retry_after`. It names an argument a tool does not take (a write refuses it), and checks the arguments a tool takes without advertising them (`hiddenInput`: older call forms and `response_format` for programs) by their own schemas, with their types, bounds and defaults; a wrong one is refused by the tool with `INVALID_ARGUMENT`, where the SDK answers a wrong advertised one before the tool runs, with `isError` and `MCP error -32602: Input validation error`. An argument is never both advertised and hidden: `defineTool` refuses such a tool. `account` is advertised only to a profile with more than one account; the catalog is built for each request, so a grant shows on the next `tools/list`.
 - **Formatter** (`mcp/format.ts`): compact text rather than JSON, with one message header and body. `brief` and `full` modes.
 - **Cursors** (`mcp/cursor.ts`): Telegram position encoded as opaque `next_cursor`; a position of a search across chats or of the list of chats stays in the process, held for the profile and account it was given to (two thousand each, the oldest going first), and the cursor is a short random handle of it.
@@ -64,7 +64,7 @@ Compact history and ID batches bound each snippet and retain the existing pagina
 
 Code: `src/writegate/` and `services/write.ts`.
 
-1. `tg_send`, `tg_edit_post`, `tg_react`, `tg_join`, `tg_press_button`, `tg_manage` or the unlisted `tg_reply` checks scopes/limits, stores the request, and returns a preview with `approval_id`.
+1. `tg_send`, `tg_edit_post`, `tg_manage` or an unlisted older tool (`tg_reply`, `tg_react`, `tg_join`, `tg_press_button`) checks scopes/limits, stores the request, and returns a preview with `approval_id`.
 2. The agent shows the preview to the owner.
 3. `tg_confirm` rechecks scopes/limits, sends the action to Telegram, and journals its outcome.
 

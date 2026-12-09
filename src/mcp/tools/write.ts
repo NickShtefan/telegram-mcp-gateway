@@ -9,9 +9,9 @@ import { SPECIAL_EDIT, specialOps } from '../../services/specialPayload.js';
  */
 import { z } from 'zod';
 import { GatewayError, isGatewayError, type GatewayErrorCode } from '../../core/errors.js';
-import { createEnvelope, unquotable } from '../../policy/envelope.js';
-import { messageLink, parseRef } from '../../services/links.js';
-import { assertMessageText, isBroadcast, normalizeReactionEmoji } from '../../services/write.js';
+import { createEnvelope } from '../../policy/envelope.js';
+import { messageLink } from '../../services/links.js';
+import { assertMessageText, isBroadcast } from '../../services/write.js';
 import type { ApprovalRecord } from '../../writegate/store.js';
 import { CONTENT_EDIT, contentOps, editLeaves, formattedTextEdit } from '../../services/contentEdit.js';
 import { MEDIA_EDIT } from '../../services/mediaPayload.js';
@@ -19,11 +19,10 @@ import { CARD_EDIT } from '../../services/cardEdit.js';
 import { LINK_EDIT } from '../../services/linkEdit.js';
 import { contentEdit, postApprovalResult, linkEdit, locatePost, mediaEdit, previewCard, specialEdit } from './postEdit.js';
 import { EDIT_CAPABILITIES, EDIT_SETTINGS, SCHEDULED_SCOPE, cardGoes, editSettings, newWordsGo } from './editRequest.js';
-import { formatAuthor } from '../format.js';
-import { defineTool, type ToolContext, type ToolDef } from '../tool.js';
+import { defineTool, type ToolContext, type ToolDef, type ToolOutput } from '../tool.js';
 import { MANAGE_KINDS, type ManageKind } from '../../services/messageActions.js';
-import { confirmNote, messageTarget } from './writeNote.js';
-import { tgManage } from './manage.js';
+import { confirmNote } from './writeNote.js';
+import { prepareJoin, preparePress, prepareReact, tgManage } from './manage.js';
 import { accountArg, chatArg, chatLabel, locateMessage } from './shared.js';
 import { botApiHint, REQUEST_KEYS, SCHEDULE_KEYS, SEND_CANCEL, SEND_CHECKLIST, SEND_CONTRACT, SEND_INTENT, sendOps } from '../../services/sendPayload.js';
 import { cancelApprovalResult, sendApprovalResult, structuredSend, withSettings } from './send.js';
@@ -354,206 +353,161 @@ const tgEditPost = defineTool({
   },
 });
 
+// Reacting, joining and pressing a button are ops of tg_manage; these older calls are still answered, unlisted.
 const tgReact = defineTool({
   name: 'tg_react',
   toolset: 'write',
+  unlisted: true,
   title: 'React to a message',
-  description:
-    'Prepares an emoji reaction to a post, a message or a comment and returns a preview with an approval_id; the reaction is set only after tg_confirm, which you call after the owner agrees. remove=true takes the account\'s reaction off. Only standard emoji: custom and paid reactions are not supported.',
+  description: 'Older form of tg_manage op=react and op=unreact.',
   input: {
-    link: z.string().optional().describe('t.me link to the message (a comment link works too).'),
-    chat: z.string().optional().describe('Chat, when "link" is not given.'),
-    id: z.number().int().positive().max(2_147_483_647).optional().describe('Message id, when "link" is not given.'),
-    emoji: z.string().optional().describe('One emoji. Required unless remove=true.'),
-    remove: z.boolean().optional().describe('true removes the reaction of the account from this message.'),
+    link: z.string().optional(),
+    chat: z.string().optional(),
+    id: z.number().int().positive().max(2_147_483_647).optional(),
+    emoji: z.string().optional(),
+    remove: z.boolean().optional(),
     account: accountArg,
   },
   readOnly: false,
-  handler: async (args, ctx) => {
-    const { writeGate } = ctx.services;
-    const emoji = args.remove === true ? null : normalizeReactionEmoji(args.emoji);
-    const where = await locateMessage(ctx, args);
-    if (emoji !== null) writeGate.write.assertCanReact(where.accountId);
-
-    const waiting = writeGate.approvals.findPending(
-      ctx.principal.userId,
-      'react',
-      p => p.accountId === where.accountId && p.chatKey === where.chat.peerKey && p.messageId === where.messageId,
-    );
-    if (waiting) {
-      throw new GatewayError('LIMIT_REACHED', `A reaction to this message is already prepared (${waiting.id}). Confirm or reject it with tg_confirm first.`);
-    }
-
-    const target = messageTarget(where);
-    const approval = writeGate.approvals.request({
-      userId: ctx.principal.userId,
-      accountId: where.accountId,
-      kind: 'react',
-      payload: { accountId: where.accountId, chatKey: where.chat.peerKey, messageId: where.messageId, emoji, where: target },
-      title: emoji !== null ? `Set the reaction ${emoji} on ${target}` : `Remove the account's reaction from ${target}`,
-    });
-    return { accountId: where.accountId, peerKey: where.chat.peerKey, text: `The reaction is prepared.\n${confirmNote(approval, ctx)}` };
-  },
+  // The older form takes the reaction off with remove=true, whatever emoji is given with it.
+  handler: async (args, ctx) => prepareReact(ctx, { ...args, emoji: args.remove === true ? undefined : args.emoji }, args.remove === true),
 });
 
 const tgJoin = defineTool({
   name: 'tg_join',
   toolset: 'write',
+  unlisted: true,
   title: 'Join a chat',
-  description:
-    'Prepares joining a channel or group (public or by invite link) and returns a preview with an approval_id; the account joins only after tg_confirm, which you call after the owner agrees. Joining does not pass the check of a gatekeeper bot: if the chat has one, tell the owner what it asks.',
-  // "chat", as every other tool names it; "ref" and "link" are its older names.
-  input: { chat: chatArg.optional(), account: accountArg },
-  hiddenInput: { ref: z.string().optional(), link: z.string().optional() },
+  description: 'Older form of tg_manage op=join.',
+  input: { chat: chatArg.optional(), ref: z.string().optional(), link: z.string().optional(), account: accountArg },
   readOnly: false,
   handler: async (args, ctx) => {
-    const { writeGate, resolver } = ctx.services;
     const named = [args.chat, args.ref, args.link].filter(value => value !== undefined);
     if (named.length !== 1) throw new GatewayError('INVALID_ARGUMENT', 'tg_join takes "chat" once: an @username, a t.me link or an invite link.');
-    const ref = named[0]!;
-    const accountId = ctx.account(args.account);
-    const parsed = parseRef(ref);
-
-    let payload: Record<string, unknown>;
-    let label: string;
-    if (parsed.chat.type === 'invite') {
-      const invite = await resolver.invite(accountId, parsed.chat.hash);
-      if (invite.member) return { accountId, text: 'The account is already a member of this chat.' };
-      label = `the private chat "${unquotable(invite.title, 60) || 'untitled'}"${invite.members ? `, ${invite.members} members` : ''}${invite.requestNeeded ? ' (joining needs an admin to accept the request)' : ''}`;
-      payload = { accountId, inviteHash: parsed.chat.hash, label };
-    } else {
-      const { chat } = await ctx.openChat(ref, accountId);
-      if (chat.kind !== 'channel') throw new GatewayError('INVALID_ARGUMENT', 'Only channels and supergroups can be joined.');
-      const card = await resolver.card(accountId, chat);
-      if (card.isMember === true) return { accountId, peerKey: chat.peerKey, text: `The account is already a member of ${chatLabel(chat)}.` };
-      label = `${chatLabel(chat)} (${card.type}${card.members !== null ? `, ${card.members} members` : ''})`;
-      payload = { accountId, chatKey: chat.peerKey, label };
-    }
-
-    const approval = writeGate.approvals.request({ userId: ctx.principal.userId, accountId, kind: 'join', payload, title: `Join ${label}` });
-    return { accountId, text: `Joining is prepared.\n${confirmNote(approval, ctx)}` };
+    return prepareJoin(ctx, named[0]!, args.account);
   },
 });
 
 const tgPressButton = defineTool({
   name: 'tg_press_button',
   toolset: 'write',
+  unlisted: true,
   title: 'Press an inline button',
-  description:
-    'Prepares pressing an inline button under a message and returns a preview with an approval_id; it is pressed only after tg_confirm, which you call after the owner agrees. "row" and "button" are the place printed by tg_get_message: 2.1 is row 2, button 1. Only callback buttons work: links, web apps, logins, payments and games are refused, and links are never opened. The answer of the bot comes back with the confirmation.',
+  description: 'Older form of tg_manage op=press.',
   input: {
-    link: z.string().optional().describe('t.me link to the message with the button.'),
-    chat: z.string().optional().describe('Chat, when "link" is not given.'),
-    id: z.number().int().positive().max(2_147_483_647).optional().describe('Message id, when "link" is not given.'),
-    row: z.number().int().min(1).max(100).describe('Row of the button, counted from 1.'),
-    button: z.number().int().min(1).max(100).describe('Position of the button in its row, counted from 1.'),
+    link: z.string().optional(),
+    chat: z.string().optional(),
+    id: z.number().int().positive().max(2_147_483_647).optional(),
+    row: z.number().int().min(1).max(100),
+    button: z.number().int().min(1).max(100),
     account: accountArg,
   },
   readOnly: false,
-  handler: async (args, ctx) => {
-    const { writeGate } = ctx.services;
-    const where = await locateMessage(ctx, args);
-    const { button, message } = await writeGate.write.findButton(where.accountId, where.chat, where.messageId, args.row, args.button);
-
-    const waiting = writeGate.approvals.findPending(
-      ctx.principal.userId,
-      'press',
-      p => p.accountId === where.accountId && p.chatKey === where.chat.peerKey && p.messageId === where.messageId && p.row === args.row && p.position === args.button,
-    );
-    if (waiting) {
-      throw new GatewayError('LIMIT_REACHED', `Pressing this button is already prepared (${waiting.id}). Confirm or reject it with tg_confirm first.`);
-    }
-
-    // Bot-written labels are flattened to one line without markup in the preview.
-    const label = unquotable(button.text, 64) || 'no label';
-    const target = messageTarget(where);
-    const approval = writeGate.approvals.request({
-      userId: ctx.principal.userId,
-      accountId: where.accountId,
-      kind: 'press',
-      payload: {
-        accountId: where.accountId,
-        chatKey: where.chat.peerKey,
-        messageId: where.messageId,
-        row: args.row,
-        position: args.button,
-        fingerprint: button.fingerprint,
-        label,
-        where: target,
-      },
-      title: `Press the callback button "${label}" (row ${args.row}, button ${args.button}) under ${target}, sent by ${formatAuthor(message.author, message.out)}`,
-    });
-    return { accountId: where.accountId, peerKey: where.chat.peerKey, text: `Pressing the button is prepared.\n${confirmNote(approval, ctx)}` };
-  },
+  handler: async (args, ctx) => preparePress(ctx, args, args.row, args.button),
 });
+
+interface ConfirmArgs { approval_id: string; action?: 'approve' | 'reject' | 'status' | undefined; account?: string | undefined; text?: string | undefined }
+
+/** Requests the owner agreed to together, confirmed in turn: the first that fails stops the rest, which are named as not tried. */
+async function confirmEach(ctx: ToolContext, ids: string[], args: Omit<ConfirmArgs, 'approval_id'>): Promise<ToolOutput> {
+  if (new Set(ids).size !== ids.length) throw new GatewayError('INVALID_ARGUMENT', 'Name each request once in "approval_ids".');
+  if (args.text !== undefined) throw new GatewayError('INVALID_ARGUMENT', '"text" rewords one request: pass it with "approval_id".');
+  const lines: string[] = [];
+  // The audit names the account and chat of the requests, as each confirmation alone would.
+  let audit: Pick<ToolOutput, 'accountId' | 'peerKey'> = {};
+  for (const [index, id] of ids.entries()) {
+    try {
+      const done = await confirmOne(ctx, { ...args, approval_id: id });
+      audit = { accountId: done.accountId ?? null, peerKey: done.peerKey ?? null };
+      lines.push(`${id}: ${done.text}`);
+    } catch (err) {
+      if (!isGatewayError(err)) throw err;
+      const rest = ids.slice(index + 1);
+      lines.push(`${id}: Error ${err.code}: ${err.message}${err.retryAfter !== undefined ? ` (retry_after: ${err.retryAfter})` : ''}`);
+      if (rest.length) lines.push(`Not tried after this error: ${rest.join(', ')}. Each is still as it was; confirm them once the error is dealt with.`);
+      return { ...audit, text: lines.join('\n\n'), error: err };
+    }
+  }
+  return { ...audit, text: lines.join('\n\n') };
+}
+
+async function confirmOne(ctx: ToolContext, args: ConfirmArgs): Promise<ToolOutput> {
+  const { approvals } = ctx.services.writeGate;
+  const userId = ctx.principal.userId;
+  const before = approvals.status(args.approval_id, userId);
+  const audit = { accountId: before.accountId, peerKey: typeof before.payload.chatKey === 'string' ? before.payload.chatKey : null };
+  // Other tools take an account, so a model passes one here too: the one of the request is accepted, another is not acted upon.
+  if (args.account && before.accountId !== null && args.account !== before.accountId) {
+    throw new GatewayError('INVALID_ARGUMENT', `Request ${before.id} was prepared for account ${before.accountId}, not ${args.account}. Nothing was done.`);
+  }
+
+  // An owner can discard their own pending request even after losing the account grant.
+  if (args.action === 'reject' && before.state === 'pending') {
+    if (args.text !== undefined) throw new GatewayError('INVALID_ARGUMENT', '"text" makes sense only with action=approve.');
+    const rejected = approvals.reject(before.id, userId);
+    if (before.kind === SEND_INTENT) ctx.services.writeGate.sendPlans.rejected(before.id);
+    return { ...audit, text: `Request ${rejected.id} is ${STATE_TEXT[rejected.state]}. Nothing was done in Telegram.` };
+  }
+
+  if (before.accountId && !ctx.services.runtime.storage.accounts.hasAccess(userId, before.accountId)) {
+    throw new GatewayError('ACCESS_DENIED', 'This account is no longer granted to your profile.');
+  }
+  if (args.action === 'status' && args.text !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Status never changes the request.');
+  if (before.kind === SEND_INTENT) return { ...audit, ...await sendApprovalResult(ctx, before, args) };
+  if (before.kind === SEND_CANCEL) return { ...audit, ...await cancelApprovalResult(ctx, before, args) };
+  if (before.kind === LINK_EDIT || before.kind === CONTENT_EDIT || before.kind === CARD_EDIT || before.kind === MEDIA_EDIT || before.kind === SPECIAL_EDIT) return { ...audit, ...await postApprovalResult(ctx, before, args) };
+  if (args.action === 'status') {
+    const current = approvals.readStatus(before.id, userId);
+    // A finished request repeats its outcome, as a repeated approval does.
+    const detail = current.state === 'pending' ? '' : outcomeOf(current);
+    return { ...audit, text: `Request ${current.id} is ${STATE_TEXT[current.state]}${detail ? `: ${detail}` : '.'}${await uncertainNote(ctx, current, detail)}` };
+  }
+  if (before.state !== 'pending') {
+    // Repeated calls return the stored outcome without executing the action again.
+    const detail = outcomeOf(before);
+    return { ...audit, ...checklistFields(before, before),
+      text: `Request ${before.id} is already ${STATE_TEXT[before.state]}${detail ? `: ${detail}` : '.'}${await uncertainNote(ctx, before, detail)}\nNothing was done by this call.` };
+  }
+
+  const after = await approvals.confirm(before.id, userId, args.text);
+  if (after.state === 'executed') return { ...audit, ...checklistFields(before, after), text: `Done: ${outcomeOf(after)}` };
+  if (after.state === 'failed') {
+    const result = after.result ?? {};
+    const code = (typeof result.code === 'string' ? result.code : 'TELEGRAM_ERROR') as GatewayErrorCode;
+    throw new GatewayError(code, `The action was confirmed but failed: ${typeof result.message === 'string' ? result.message : outcomeOf(after)}`, {
+      retryAfter: typeof result.retry_after === 'number' ? result.retry_after : undefined,
+      outcomeUnknown: result.outcome_unknown === true,
+    });
+  }
+  // A concurrent confirmation has already claimed execution.
+  return { ...audit, text: `Request ${after.id} is ${STATE_TEXT[after.state]}. Call tg_confirm with this id again to read the outcome.` };
+}
 
 const tgConfirm = defineTool({
   name: 'tg_confirm',
   toolset: 'write',
   title: 'Confirm or reject a write request',
   description:
-    'Second step of every write tool (tg_send, tg_edit_post, tg_react, tg_join, tg_press_button, tg_manage): those only prepare a request and return a preview with an approval_id, and nothing happens in Telegram until tg_confirm approves it. Call it only after the owner has seen the preview and clearly agreed. A request lives for 30 minutes.',
+    'Second step of every write tool (tg_send, tg_edit_post, tg_manage): those only prepare a request and return a preview with an approval_id, and nothing happens in Telegram until tg_confirm approves it. Call it only after the owner has seen the preview and clearly agreed. A request lives for 30 minutes.',
   input: {
-    approval_id: z.string().describe('Request id like ap_1a2b3c4d5e, returned by the write tool.'),
+    approval_id: z.string().optional().describe('Request id like ap_1a2b3c4d5e, returned by the write tool.'),
+    approval_ids: z.array(z.string()).min(1).max(20).optional().describe('Several requests the owner agreed to together, confirmed in turn.'),
     action: z.enum(['approve', 'reject', 'status']).optional().describe('approve (default), reject, or status (read only).'),
-    account: z.string().optional().describe('Not needed: the request knows its account. Another account is refused.'),
   },
   hiddenInput: {
+    // The request knows its account; another one is refused.
+    account: z.string().optional(),
     // The owner's own wording for a request of the older reply and edit forms. A message prepared by tg_send is sent as it was
     // shown, so the argument is not advertised.
     text: z.string().optional(),
   },
   readOnly: false,
   handler: async (args, ctx) => {
-    const { approvals } = ctx.services.writeGate;
-    const userId = ctx.principal.userId;
-    const before = approvals.status(args.approval_id, userId);
-    const audit = { accountId: before.accountId, peerKey: typeof before.payload.chatKey === 'string' ? before.payload.chatKey : null };
-    // Other tools take an account, so a model passes one here too: the one of the request is accepted, another is not acted upon.
-    if (args.account && before.accountId !== null && args.account !== before.accountId) {
-      throw new GatewayError('INVALID_ARGUMENT', `Request ${before.id} was prepared for account ${before.accountId}, not ${args.account}. Nothing was done.`);
+    const { approval_id, approval_ids, ...rest } = args;
+    if ((approval_id === undefined) === (approval_ids === undefined)) {
+      throw new GatewayError('INVALID_ARGUMENT', 'Pass "approval_id", or "approval_ids" for several requests the owner agreed to together.');
     }
-
-    // An owner can discard their own pending request even after losing the account grant.
-    if (args.action === 'reject' && before.state === 'pending') {
-      if (args.text !== undefined) throw new GatewayError('INVALID_ARGUMENT', '"text" makes sense only with action=approve.');
-      const rejected = approvals.reject(before.id, userId);
-      if (before.kind === SEND_INTENT) ctx.services.writeGate.sendPlans.rejected(before.id);
-      return { ...audit, text: `Request ${rejected.id} is ${STATE_TEXT[rejected.state]}. Nothing was done in Telegram.` };
-    }
-
-    if (before.accountId && !ctx.services.runtime.storage.accounts.hasAccess(userId, before.accountId)) {
-      throw new GatewayError('ACCESS_DENIED', 'This account is no longer granted to your profile.');
-    }
-    if (args.action === 'status' && args.text !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Status never changes the request.');
-    if (before.kind === SEND_INTENT) return { ...audit, ...await sendApprovalResult(ctx, before, args) };
-    if (before.kind === SEND_CANCEL) return { ...audit, ...await cancelApprovalResult(ctx, before, args) };
-    if (before.kind === LINK_EDIT || before.kind === CONTENT_EDIT || before.kind === CARD_EDIT || before.kind === MEDIA_EDIT || before.kind === SPECIAL_EDIT) return { ...audit, ...await postApprovalResult(ctx, before, args) };
-    if (args.action === 'status') {
-      const current = approvals.readStatus(before.id, userId);
-      // A finished request repeats its outcome, as a repeated approval does.
-      const detail = current.state === 'pending' ? '' : outcomeOf(current);
-      return { ...audit, text: `Request ${current.id} is ${STATE_TEXT[current.state]}${detail ? `: ${detail}` : '.'}${await uncertainNote(ctx, current, detail)}` };
-    }
-    if (before.state !== 'pending') {
-      // Repeated calls return the stored outcome without executing the action again.
-      const detail = outcomeOf(before);
-      return { ...audit, ...checklistFields(before, before),
-        text: `Request ${before.id} is already ${STATE_TEXT[before.state]}${detail ? `: ${detail}` : '.'}${await uncertainNote(ctx, before, detail)}\nNothing was done by this call.` };
-    }
-
-    const after = await approvals.confirm(before.id, userId, args.text);
-    if (after.state === 'executed') return { ...audit, ...checklistFields(before, after), text: `Done: ${outcomeOf(after)}` };
-    if (after.state === 'failed') {
-      const result = after.result ?? {};
-      const code = (typeof result.code === 'string' ? result.code : 'TELEGRAM_ERROR') as GatewayErrorCode;
-      throw new GatewayError(code, `The action was confirmed but failed: ${typeof result.message === 'string' ? result.message : outcomeOf(after)}`, {
-        retryAfter: typeof result.retry_after === 'number' ? result.retry_after : undefined,
-        outcomeUnknown: result.outcome_unknown === true,
-      });
-    }
-    // A concurrent confirmation has already claimed execution.
-    return { ...audit, text: `Request ${after.id} is ${STATE_TEXT[after.state]}. Call tg_confirm with this id again to read the outcome.` };
+    return approval_ids !== undefined ? confirmEach(ctx, approval_ids, rest) : confirmOne(ctx, { ...rest, approval_id: approval_id! });
   },
 });
 

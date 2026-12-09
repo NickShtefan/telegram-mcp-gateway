@@ -105,7 +105,7 @@ describe('Resolver', () => {
 
     tg.on('messages.CheckChatInvite', () => ({ className: 'ChatInvite', title: 'Private marketplace', participantsCount: 300, megagroup: true, requestNeeded: true }));
     await expect(resolver.invite(ACC, 'XyZ')).resolves.toMatchObject({ member: false, chat: null, title: 'Private marketplace', members: 300, type: 'supergroup', requestNeeded: true });
-    await expect(resolver.resolve(ACC, 't.me/+XyZ')).rejects.toMatchObject({ code: 'JOIN_REQUIRED', message: expect.stringContaining('tg_join') });
+    await expect(resolver.resolve(ACC, 't.me/+XyZ')).rejects.toMatchObject({ code: 'JOIN_REQUIRED', message: expect.stringContaining('tg_manage op=join') });
   });
 
   it('forgets stale cache entries after CHAT_NOT_FOUND', async () => {

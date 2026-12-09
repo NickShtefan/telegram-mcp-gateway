@@ -16,8 +16,8 @@ import { WRITE_TOOLS } from '../tools/write.js';
  */
 const PROFILES: Array<{ name: string; toolsets: string[]; tools: number; catalogBytes: number; instructionBytes: number }> = [
   { name: 'core', toolsets: ['core'], tools: 11, catalogBytes: 14_900, instructionBytes: 260 },
-  { name: 'core and write', toolsets: ['core', 'write'], tools: 18, catalogBytes: 24_400, instructionBytes: 500 },
-  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 24, catalogBytes: 31_100, instructionBytes: 500 },
+  { name: 'core and write', toolsets: ['core', 'write'], tools: 15, catalogBytes: 22_000, instructionBytes: 500 },
+  { name: 'every toolset', toolsets: ['core', 'discover', 'analytics', 'index', 'write'], tools: 21, catalogBytes: 28_700, instructionBytes: 500 },
 ];
 
 let gw: TestGateway;
@@ -60,10 +60,10 @@ describe('context cost of connecting to the gateway', () => {
     expect(JSON.stringify(send)).not.toMatch(/tg-spoiler|formatted_date|idempotency/);
     // File bytes never travel through MCP: the catalog offers no operation that hands out an upload route.
     expect(JSON.stringify(send)).not.toMatch(/upload_prepare|\/upload/);
-    // Confirmation takes no argument of structured sends: the approval ID itself is only issued after the full preview. It takes the
-    // account that every other Telegram tool takes, only to refuse another one than the request's. The owner's own wording for the
-    // older reply and edit forms is taken, not advertised.
-    expect(Object.keys((tools.find(tool => tool.name === 'tg_confirm')!.inputSchema as { properties: object }).properties)).toEqual(['approval_id', 'action', 'account']);
+    // Confirmation takes no argument of structured sends: the approval ID itself is only issued after the full preview. The account
+    // that other tools take is taken only to refuse another one than the request's, and the owner's own wording for the older reply
+    // and edit forms: neither is advertised.
+    expect(Object.keys((tools.find(tool => tool.name === 'tg_confirm')!.inputSchema as { properties: object }).properties)).toEqual(['approval_id', 'approval_ids', 'action']);
     await writer.close();
   });
 
@@ -83,7 +83,7 @@ describe('context cost of connecting to the gateway', () => {
     gw.storage.accounts.revoke('user_b', 'user_b');
     const single = await gw.client('user_b', ['core', 'discover', 'analytics', 'index', 'write']);
     const tools = await single.tools();
-    expect(bytes({ tools })).toBeLessThanOrEqual(28_700);
+    expect(bytes({ tools })).toBeLessThanOrEqual(26_700);
     expect(tools.filter(tool => Object.hasOwn((tool.inputSchema as { properties?: object }).properties ?? {}, 'account')).map(tool => tool.name)).toEqual([]);
     const status = await single.call('tg_status', {});
     expect(status.isError).toBe(false);

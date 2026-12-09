@@ -371,6 +371,19 @@ describe('two-step writes: preview and tg_confirm', () => {
     gw.tg.on('channels.GetFullChannel', () => ({ fullChat: {}, chats: [channel({ left: false })] }));
     expect((await user_a.call('tg_join', { ref: '@fixture_channel' })).text).toContain('already a member');
   });
+
+  it('tg_manage op=join joins as tg_join did, by "chat" or "link" once', async () => {
+    gw.tg.on('channels.GetFullChannel', () => ({ fullChat: { participantsCount: 900 }, chats: [channel({ left: true })] }));
+    gw.tg.on('channels.JoinChannel', () => ({ className: 'Updates', updates: [] }));
+    const reply = await user_a.call('tg_manage', { op: 'join', chat: '@fixture_channel' });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('Join @fixture_channel (channel, 900 members)');
+    for (const args of [{ chat: '@fixture_channel', link: 'https://t.me/fixture_channel' }, {}, { chat: '@fixture_channel', id: 3 }]) {
+      expect((await user_a.call('tg_manage', { op: 'join', ...args })).text).toContain('op=join takes "chat" alone');
+    }
+    expect(gw.tg.callsOf('channels.JoinChannel')).toHaveLength(0);
+    expect((await confirm(approvalIdOf(reply.text))).text).toContain('Done: The account joined @fixture_channel');
+  });
 });
 
 describe('reactions', () => {
@@ -379,6 +392,21 @@ describe('reactions', () => {
 
   beforeEach(() => {
     gw.tg.on('messages.SendReaction', () => ({ className: 'Updates', updates: [] }));
+  });
+
+  it('reacts and takes the reaction off through tg_manage', async () => {
+    const reply = await user_a.call('tg_manage', { op: 'react', link: 'https://t.me/fixture_channel/10', emoji: '👍' });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('Set the reaction 👍 on https://t.me/fixture_channel/10');
+    expect((await confirm(approvalIdOf(reply.text))).text).toBe('Done: Reaction 👍 is set on https://t.me/fixture_channel/10');
+    const off = await user_a.call('tg_manage', { op: 'unreact', chat: '@fixture_channel', id: 10, emoji: '👍' });
+    expect(off.text).toContain('Note: op=unreact takes off the reaction of the account, whichever it is: "emoji" is not needed.');
+    expect(off.text).toContain("Remove the account's reaction from https://t.me/fixture_channel/10");
+    // A message link as "chat" names the message, as for the other ops.
+    const linked = await user_a.call('tg_manage', { op: 'react', chat: 'https://t.me/fixture_channel/11', emoji: '👎' });
+    expect(linked.text).toContain('Set the reaction 👎 on https://t.me/fixture_channel/11');
+    expect((await user_a.call('tg_manage', { op: 'vote', link: 'https://t.me/fixture_channel/10', emoji: '👍', answers: [1] })).text)
+      .toContain('"emoji" belongs to op=react, op=unreact, not op=vote.');
   });
 
   it('adds a reaction only after confirmation', async () => {
