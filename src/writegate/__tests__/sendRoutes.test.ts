@@ -195,7 +195,8 @@ describe('request keys of the routes', () => {
     const routes = await agent.call('tg_send', { op: 'capabilities', request_json: json({ kind: 'routes' }) });
     expect(routes.text).toContain('comment_on: a post ID of the channel in chat.');
     expect(routes.text).toContain('{"story":7} answers a story of the person of a private chat.');
-    expect((await agent.call('tg_send', { op: 'capabilities' })).text).toContain('Comments, other chats, stories, poll answers, checklist items: {"kind":"routes"}.');
+    expect((await agent.call('tg_send', { op: 'capabilities' })).text).toContain('Comments, direct messages and other reply targets: {"kind":"routes"}.');
+    expect((await agent.call('tg_send', { op: 'capabilities', request_json: '{"kind":"text"}' })).text).toContain('Comments, other chats, stories, poll answers, checklist items: {"kind":"routes"}.');
     expect((await agent.call('tg_send', { op: 'capabilities', request_json: json({ kind: 'nope' }) })).text).toContain('reply targets and routes: "routes"');
     // The kind may be an argument of its own, as the settings of a message may.
     expect((await agent.call('tg_send', { op: 'capabilities', kind: 'routes' })).text).toBe(routes.text);

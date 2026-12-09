@@ -112,14 +112,18 @@ describe('context cost of connecting to the gateway', () => {
     await writer.close();
   });
 
-  it('a first structured post needs one reference call, one preparation and one confirmation', async () => {
+  it('a first post of any kind needs one reference call, one preparation and one confirmation', async () => {
     const writer = await gw.client('user_a', ['core', 'write']);
-    // The reference of the common kind comes with the index; nothing in it needs Telegram.
+    // The index gives a call of each kind and the settings every kind takes; nothing in it needs Telegram.
     const index = await writer.call('tg_send', { op: 'capabilities' });
     const kind = await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"text"}' });
-    expect(index.text).toContain('kind=text: one message.');
+    expect(index.text).toContain('- media: {"media":"https://a.example/chart.png"}');
+    expect(index.text).toContain('schedule: "2h", "2030-01-15T09:00:00Z" or {"in":"2h","repeat":"1w"}');
+    expect(index.text).toContain('link_preview: "auto" for a link card (off by default)');
+    // The grammar of Markdown, HTML and entities is fetched only by a session that needs more than the content description gives.
+    expect(index.text).not.toContain('kind=text: one message.');
     // Each ceiling sits a few percent above the measured size, so a reference that grows is noticed.
-    expect(bytes(index.text)).toBeLessThanOrEqual(4_250);
+    expect(bytes(index.text)).toBeLessThanOrEqual(2_800);
     expect(bytes(kind.text)).toBeLessThanOrEqual(2_700);
     // The media reference is fetched only by a session that sends a file.
     expect(index.text).not.toContain('kind=media: one message');
@@ -142,9 +146,15 @@ describe('context cost of connecting to the gateway', () => {
     // Reply targets beyond a message of the chat have a reference of their own, fetched only by a session that needs one.
     expect(index.text).not.toContain('comment_on: a post ID');
     expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"routes"}' })).text)).toBeLessThanOrEqual(2_500);
-    // A rich message has a reference of its own, its Markdown and its HTML together, fetched only by a session that sends one.
+    // A rich message has a reference of its own in Markdown, fetched only by a session that sends one; its JSON blocks and its HTML
+    // are fetched apart, by a session that writes it that way.
     expect(index.text).not.toContain('kind=rich:');
-    expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"rich"}' })).text)).toBeLessThanOrEqual(5_800);
+    const rich = (await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"rich"}' })).text;
+    expect(bytes(rich)).toBeLessThanOrEqual(3_800);
+    expect(rich).toContain('{"kind":"rich_json"}');
+    expect(rich).not.toContain('JSON blocks: {"type":...}');
+    expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"rich_json"}' })).text)).toBeLessThanOrEqual(1_350);
+    expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"rich_html"}' })).text)).toBeLessThanOrEqual(1_450);
     expect(gw.tg.calls).toHaveLength(0);
     await writer.close();
   });

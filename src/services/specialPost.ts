@@ -10,7 +10,7 @@ import { prepareContent } from './contentEdit.js';
 import { differences, entityFingerprints, isCaption, postEditState, semanticFields, unsupported, type PostEditState, type PostTarget, type PublishedPost } from './linkEdit.js';
 import { coverageEntities, describeEntity, type Span } from './postEntities.js';
 import { GEO_TOLERANCE_METERS, metersBetween } from './geo.js';
-import { liveFor, utc } from './sendPayload.js';
+import { liveFor, repeatSeconds, SCHEDULE_HORIZON_SECONDS, scheduleMoment, utc } from './sendPayload.js';
 import { closeMedia, invalid, keyboardRows, LIVE_FOREVER, liveMedia, liveOn, liveState, liveUntil, markupFor, pollOn, specialFields, specialRefusal, stale,
   type ButtonRows, type LiveTarget, type Options, type SpecialFields, type SpecialOp } from './specialPayload.js';
 import { isBroadcast, lockScope, type WriteService } from './write.js';
@@ -28,6 +28,8 @@ export type SpecialPlan = PostTarget & {
   { op:'close_poll' } |
   { op:'live_location'; live:LiveTarget }
 );
+/** How far ahead a time written as "schedule" must be at preparation: the owner reads the preview and agrees before Telegram's lead runs out. */
+const CONSENT_LEAD_SECONDS=5*60;
 interface Request { op:SpecialOp; options:Options; replacement?:string; entities_json?:string }
 interface Dependencies {
   write:WriteService; tg:Tg; store:WriteStore; now:()=>number;
@@ -80,7 +82,7 @@ function liveTarget(media:Api.MessageMediaGeoLive, post:PublishedPost, o:Options
   if (o.stop) return {stop:true,lat:was.lat!,lon:was.lon!,accuracy:was.accuracy,heading:was.heading,proximity:was.proximity,period:null};
   let period=media.period;
   if (o.live_for!==undefined) {
-    const delay=liveFor(o.live_for,'special_options_json.live_for');
+    const delay=liveFor(o.live_for,'live_for');
     if (delay==='forever') period=LIVE_FOREVER;
     else {
       if (delay<60) invalid('live_for is at least "1m" from now, or "forever".');
@@ -238,7 +240,8 @@ export class SpecialPostService {
   }
 
   async prepare(user:string,target:PostTarget,writes:boolean,request:Request) {
-    const {op,options,replacement,entities_json}=request;
+    const {op,replacement,entities_json}=request;
+    const options=this.timing(op,request.options);
     const scheduled=op==='edit_scheduled';
     const state=await this.state(user,target,scheduled);
     await this.rights(user,state,writes,op);
@@ -253,7 +256,7 @@ export class SpecialPostService {
         before:{...definition,closed:!!poll.closed},after:{...definition,closed:true}};
     } else if (op==='live_location') {
       if (options.rows!==undefined || options.schedule_date!==undefined || options.schedule_repeat_period!==undefined ||
-          replacement!==undefined || entities_json!==undefined) invalid('live_location takes special_options_json with "stop":true, or a new place and settings of the live location.');
+          replacement!==undefined || entities_json!==undefined) invalid('live_location takes request_json {"stop":true}, or a new place and settings of the live location, as {"lat":52.52,"lon":13.405}.');
       const media=liveOn(post);
       const live=liveTarget(media,post,options,Math.floor(this.deps.now()/1000));
       checked={plan:{...common,op,live},before:liveShown(post.date,liveState(media)),after:liveShown(post.date,{...live,period:live.period??media.period},live.stop)};
@@ -265,12 +268,20 @@ export class SpecialPostService {
     } else {
       if (options.rows!==undefined || (replacement===undefined)!==(entities_json===undefined) ||
           (replacement===undefined && options.schedule_date===undefined && options.schedule_repeat_period===undefined)) {
-        invalid('Pass a schedule date, repeat interval or replacement with explicit entities_json.');
+        invalid('op=edit_scheduled takes request_json "schedule" or "repeat", as {"schedule":"2h","repeat":"1w"}, or the whole new text in "content", beside op.');
       }
       const original={date:post.date,repeat:post.scheduleRepeatPeriod??null};
+      // The test channel showed it: an edit that leaves the repeat out, or sends 0, is acknowledged and the entry repeats on.
+      if (original.repeat!==null && options.schedule_repeat_period===null) {
+        invalid(`Entry ${post.id} repeats every ${original.repeat} seconds, and Telegram keeps the repeat of a queue entry through an edit. `
+          + 'To send it once, cancel the series (tg_send op=cancel_scheduled with chat and {"entries":[id]}), then schedule the post again without "repeat".');
+      }
       const schedule={date:options.schedule_date??original.date,repeat:options.schedule_repeat_period===undefined?original.repeat:options.schedule_repeat_period};
       this.lead(original.date);
       this.lead(schedule.date);
+      if (options.schedule_date!==undefined && options.schedule_date-Math.floor(this.deps.now()/1000)>SCHEDULE_HORIZON_SECONDS) {
+        invalid(`schedule_date is more than ${Math.round(SCHEDULE_HORIZON_SECONDS/86_400)} days ahead; Telegram schedules up to that far.`);
+      }
       if (schedule.repeat!==null && !(await this.self(state)).premium) invalid('Telegram Premium is required for a repeating schedule.');
       let patch:Patch|undefined;
       let expected={...common.expected,repeat:schedule.repeat,
@@ -297,6 +308,34 @@ export class SpecialPostService {
     }
     this.deps.write.requirePostWriteAccess(user,target);
     return checked;
+  }
+
+  /**
+   * The time and repeat written as tg_send writes them, as Unix seconds and a period in seconds, fixed now, at preparation: a delay
+   * counts from now. Each is given one way only.
+   */
+  private timing(op:SpecialOp,options:Options):Options {
+    const {schedule,repeat,...rest}=options;
+    if (schedule===undefined && repeat===undefined) return options;
+    if (op!=='edit_scheduled') invalid('"schedule" and "repeat" move an entry of the queue: op=edit_scheduled, with chat and the id of the queue.');
+    const inner=typeof schedule==='object' ? schedule.repeat : undefined;
+    if (inner!==undefined && repeat!==undefined) invalid('"repeat" is given twice, next to "schedule" and in it.');
+    // A null repeat inside "schedule" is a value, as one beside it is, not an absent key.
+    const period=inner!==undefined ? inner : repeat;
+    if (schedule!==undefined && rest.schedule_date!==undefined) invalid('"schedule" and "schedule_date" both give the time: pass one.');
+    if (period!==undefined && rest.schedule_repeat_period!==undefined) invalid('"repeat" and "schedule_repeat_period" both give the repeat: pass one.');
+    const moment=typeof schedule==='object' ? {...(schedule.at!==undefined?{at:schedule.at}:{}),...(schedule.in!==undefined?{in:schedule.in}:{})} : schedule;
+    let date:number|undefined;
+    if (moment!==undefined) {
+      const now=Math.floor(this.deps.now()/1000);
+      date=scheduleMoment(moment,this.deps.now(),'schedule');
+      // The approval waits for the owner: a time that close would pass the lead Telegram needs before anyone could agree.
+      if (date-now<CONSENT_LEAD_SECONDS) invalid(`schedule is ${Math.max(0,date-now)} seconds from now: a queue entry moves to at least ${CONSENT_LEAD_SECONDS/60} minutes ahead, so that the owner can agree before it is due.`);
+      if (date-now>SCHEDULE_HORIZON_SECONDS) invalid(`schedule is more than ${Math.round(SCHEDULE_HORIZON_SECONDS/86_400)} days ahead; Telegram schedules up to that far.`);
+    }
+    return {...rest,
+      ...(date!==undefined?{schedule_date:date}:{}),
+      ...(period!==undefined?{schedule_repeat_period:period===null?null:repeatSeconds(period,inner!==undefined?'schedule.repeat':'repeat')}:{})};
   }
 
   async execute(user:string,plan:SpecialPlan,approvalId:string) {

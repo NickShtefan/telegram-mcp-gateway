@@ -465,7 +465,8 @@ gw.tg.on('messages.ForwardMessages', req => {
 gw.tg.on('messages.EditMessage', req => {
   if (req.scheduleDate && req.id===32) {
     queue.date=req.scheduleDate;
-    queue.scheduleRepeatPeriod=req.scheduleRepeatPeriod;
+    // As the test channel showed: an entry keeps its repeat when the edit leaves it out or sends 0.
+    if (req.scheduleRepeatPeriod) queue.scheduleRepeatPeriod=req.scheduleRepeatPeriod;
     if (req.message!==undefined) queue.message=req.message;
     if (req.entities!==undefined) queue.entities=req.entities;
     return {className:'Updates',updates:[]};
@@ -507,7 +508,10 @@ gw.tg.on('messages.EditMessage', req => {
   const post = posts.get(req.id);
   if (!post) throw new Error('Unknown fixture post');
   if (req.media?.className === 'InputMediaPhoto') {
-    post.media = fixturePhoto(req.media.id.id.toJSNumber(),!!req.media.spoiler);
+    // A photo uploaded for the edit is stored as Telegram returned it from the upload; another is a photo of the fixture.
+    const uploaded = held.get(String(req.media.id.id));
+    post.media = uploaded?.className === 'MessageMediaPhoto' ? new Api.MessageMediaPhoto({ photo: uploaded.photo, spoiler: !!req.media.spoiler })
+      : fixturePhoto(req.media.id.id.toJSNumber(),!!req.media.spoiler);
     return {className:'Updates',updates:[]};
   }
   post.message = req.message;

@@ -29,6 +29,14 @@ export interface AssetRecord {
 
 /** Plan states in which the staged bytes may still be read by an executor. */
 const HOLDING = "('prepared', 'executing')";
+/**
+ * Approvals of an edit that replaces an attachment with a staged file: waiting for the owner and not lapsed, or being carried out.
+ * They hold the file as a plan does; the approval names it in its payload, as the upload handle "asset:<id>". `?` is the asset ID,
+ * then the time now.
+ */
+const EDITS = `SELECT a.id AS id, a.id AS approval, CASE a.state WHEN 'pending' THEN 'prepared' ELSE a.state END AS state, a.created_at AS created_at
+  FROM approvals a WHERE a.kind = 'replace_media' AND json_extract(a.payload, '$.upload.name') = 'asset:' || ?
+  AND (a.state = 'executing' OR (a.state = 'pending' AND a.expires_at > ?))`;
 
 export class AssetStore {
   constructor(private readonly db: SqliteStorage, private readonly now: () => number = () => Date.now()) {}
@@ -124,9 +132,9 @@ export class AssetStore {
   /** The same plans with what the owner needs to release them: the approval of a waiting plan, the state of a running one. */
   holding(assetId: string): Array<{ intentId: string; approvalId: string | null; state: string }> {
     return (this.db.prepare(
-      `SELECT r.intent_id AS id, i.approval_id AS approval, i.state AS state FROM send_asset_refs r JOIN send_intents i ON i.id = r.intent_id
-       WHERE r.asset_id = ? AND i.state IN ${HOLDING} ORDER BY i.created_at`,
-    ).all(assetId) as Row[]).map(r => ({ intentId: str(r.id), approvalId: r.approval === null || r.approval === undefined ? null : str(r.approval), state: str(r.state) }));
+      `SELECT r.intent_id AS id, i.approval_id AS approval, i.state AS state, i.created_at AS created_at FROM send_asset_refs r JOIN send_intents i ON i.id = r.intent_id
+       WHERE r.asset_id = ? AND i.state IN ${HOLDING} UNION ALL ${EDITS} ORDER BY created_at`,
+    ).all(assetId, assetId, this.now()) as Row[]).map(r => ({ intentId: str(r.id), approvalId: r.approval === null || r.approval === undefined ? null : str(r.approval), state: str(r.state) }));
   }
 
   /** A finalized, unexpired file of this profile and account with exactly these bytes: the one named by `asset`, else one under the same name, else the newest. */
@@ -143,9 +151,7 @@ export class AssetStore {
 
   /** Whether a running plan is reading the asset right now. */
   inUse(assetId: string): boolean {
-    return this.db.prepare(
-      "SELECT 1 AS ok FROM send_asset_refs r JOIN send_intents i ON i.id = r.intent_id WHERE r.asset_id = ? AND i.state = 'executing' LIMIT 1",
-    ).get(assetId) !== undefined;
+    return this.holding(assetId).some(holder => holder.state === 'executing');
   }
 
   /** Assets past their lifetime that no plan can still execute with. */
@@ -153,6 +159,6 @@ export class AssetStore {
     return (this.db.prepare(
       `SELECT a.* FROM send_assets a WHERE a.expires_at <= ? AND NOT EXISTS (
          SELECT 1 FROM send_asset_refs r JOIN send_intents i ON i.id = r.intent_id WHERE r.asset_id = a.id AND i.state IN ${HOLDING})`,
-    ).all(this.now()) as Row[]).map(r => this.map(r));
+    ).all(this.now()) as Row[]).map(r => this.map(r)).filter(record => this.holding(record.id).length === 0);
   }
 }

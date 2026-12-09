@@ -394,7 +394,7 @@ describe('a draft of a chat', () => {
 
   it('serves its reference on demand and keeps the catalog as it was', async () => {
     const index = await agent.call('tg_send', { op: 'capabilities' });
-    expect(index.text).toContain('draft: into the input field, not sent');
+    expect(index.text).toContain('- draft: {"draft":true}: content goes into the input field of the chat, not sent');
     expect(index.text).not.toContain('kind=draft:');
     const reference = await agent.call('tg_send', { op: 'capabilities', chat: '@fixture_channel', request_json: json({ kind: 'draft' }) });
     expect(reference.text).toContain('kind=draft: content becomes the draft of the chat');

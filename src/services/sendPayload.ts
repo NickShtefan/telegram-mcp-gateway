@@ -1119,12 +1119,12 @@ const REPEAT_WORDS: Record<string, number> = { daily: 86_400, weekly: 604_800, b
   quarterly: 7_862_400, 'half-yearly': 15_724_800, semiannually: 15_724_800, yearly: 31_536_000, annually: 31_536_000 };
 
 /** Seconds of a repeat period written as seconds, a delay such as "1w" or a word such as "weekly". Only the periods Telegram takes. */
-export function repeatSeconds(value: string | number): number {
+export function repeatSeconds(value: string | number, what = 'schedule.repeat'): number {
   const text = String(value).trim().toLowerCase();
   const delay = delayOf(text);
-  const seconds = typeof value === 'number' || /^\d+$/.test(text) ? Number(text) : REPEAT_WORDS[text] ?? (delay !== null && DELAY.test(delay) ? delaySeconds(delay, 'schedule.repeat') : NaN);
+  const seconds = typeof value === 'number' || /^\d+$/.test(text) ? Number(text) : REPEAT_WORDS[text] ?? (delay !== null && DELAY.test(delay) ? delaySeconds(delay, what) : NaN);
   if (!REPEAT_PERIODS.includes(seconds)) {
-    invalid(`schedule.repeat is a period Telegram repeats by: "1d" (86400 seconds), "1w" (604800), "2w" (1209600), "30d" (2592000), "91d" (7862400), "182d" (15724800) or "365d" (31536000). `
+    invalid(`${what} is a period Telegram repeats by: "1d" (86400 seconds), "1w" (604800), "2w" (1209600), "30d" (2592000), "91d" (7862400), "182d" (15724800) or "365d" (31536000). `
       + 'Words work too: daily, weekly, biweekly, monthly (30 days), quarterly (91 days), half-yearly (182 days), yearly (365 days).');
   }
   return seconds;
@@ -1147,6 +1147,23 @@ export function resolveSchedule(schedule: NonNullable<PrepareRequest['schedule']
   // The last dates Telegram can name stand for "when online", not for a time.
   if (at >= WHEN_ONLINE) invalid('Telegram schedules messages at most 367 days ahead.');
   return at;
+}
+
+/**
+ * The time of a schedule written as tg_send writes it: a delay ("2h", "2 hours"), a date-time, Unix seconds, or {"in"} or {"at"}.
+ * `what` names the key in a refusal.
+ */
+export function scheduleMoment(value: string | number | { at?: string | number; in?: string }, nowMs: number, what: string): number {
+  const now = Math.floor(nowMs / 1000);
+  if (typeof value === 'number') return resolveMoment(value, what);
+  if (typeof value === 'string') {
+    if (/^when[ _-]?online$/i.test(value.trim())) invalid(`${what}: an entry of the queue moves to a time, such as "2h" or "2030-01-15T09:00:00Z".`);
+    const delay = delayOf(value);
+    if (delay === null && /^\d+\s*\p{L}+$/u.test(value.trim())) invalid(`${what} "${value.trim().slice(0, 20)}": a delay takes the units m, h, d and w, such as "2h" or "30m".`);
+    return delay !== null ? now + delaySeconds(delay, what) : resolveMoment(value, what);
+  }
+  if ((value.at === undefined) === (value.in === undefined)) invalid(`${what} takes one of "at" (a date-time) or "in" (a delay such as "2h").`);
+  return value.in !== undefined ? scheduleMoment(value.in, nowMs, `${what}.in`) : resolveMoment(value.at!, `${what}.at`);
 }
 
 /** A date-time or Unix seconds as Unix seconds. `what` names the key in a refusal. */

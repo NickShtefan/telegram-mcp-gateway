@@ -8,8 +8,14 @@ import { readBoundedFile } from '../core/safeFs.js';
 import { GatewayError, isGatewayError } from '../core/errors.js';
 import type { Tg, TgCallOptions } from '../core/tg.js';
 import { assetOf, conflict, invalid, safeName, type MediaOptions, type MediaKind } from './mediaPayload.js';
+import type { AssetService } from './assets.js';
+import type { Sniffed } from './mediaSniff.js';
 
 const maximum = 32 * 1024 * 1024;
+/** The largest photo Telegram takes, as tg_send checks it. */
+const PHOTO_MAX_BYTES = 10 * 1024 * 1024;
+/** The largest file an attachment is replaced with in place. */
+export const MEDIA_EDIT_MAX_BYTES = maximum;
 const partSize = 512 * 1024;
 export interface UploadHandle { name: string; filename: string; kind: MediaKind; sha256: string; bytes: number; mime: string;
   width?: number; height?: number; duration?: number }
@@ -41,6 +47,81 @@ export async function openUpload(home: string, user: string, account: string, na
     if (isGatewayError(err)) throw err;
     return invalid('The account upload is missing or unreadable.');
   }
+  return { handle: handleOf(name, name, bytes, opt), bytes };
+}
+
+/** What a staged asset is, by its bytes, when the request does not say: a JPEG or PNG a photo, an MP4 with a picture a video. */
+function kindOf(sniffed: Sniffed | null): MediaKind {
+  if (sniffed?.type === 'jpeg' || sniffed?.type === 'png') return 'photo';
+  if (sniffed?.type === 'mp4' && sniffed.hasVideo) return 'video';
+  return 'document';
+}
+
+/**
+ * The bytes of a file staged with tg-mcp upload or downloaded by its URL, for an edit of an attachment: at most as large as a file
+ * of the inbox, checked against the staged size and SHA-256 as they are read. The size and length of a video come from its bytes
+ * where the request does not give them.
+ */
+export async function openAsset(assets: Pick<AssetService, 'resolve' | 'openForSend'>, user: string, account: string, id: string, opt: MediaOptions) {
+  const record = assetFile(assets, user, account, id, opt);
+  const file = await assets.openForSend(record);
+  const parts: Buffer[] = [];
+  let bytes: Buffer;
+  try {
+    // In order, each byte once, as the digest of the staged file is taken.
+    for (let at = 0; at < record.bytes;) {
+      const part = await file.read(at, Math.min(partSize * 8, record.bytes - at));
+      if (!part.length) break;
+      parts.push(part);
+      at += part.length;
+    }
+    bytes = Buffer.concat(parts);
+    file.verify();
+  } finally {
+    await file.close();
+  }
+  return { handle: handleOf(`${ASSET_HANDLE}${id}`, record.filename, bytes, { ...opt, ...record.options }), bytes };
+}
+
+/** The name of an upload handle that stands for a staged asset rather than a file of the inbox: an inbox name never holds ":". */
+export const ASSET_HANDLE = 'asset:';
+
+/**
+ * A staged file as the new attachment, judged by what its bytes state before any is read, as tg_send judges a file: its kind, a photo
+ * within the limits Telegram takes, and a video with its size and length. Values the file states are not overridden.
+ */
+export function assetFile(assets: Pick<AssetService, 'resolve'>, user: string, account: string, id: string, opt: MediaOptions) {
+  const [record] = assets.resolve(user, account, [id]);
+  const { bytes, sniffed } = record!;
+  if (bytes > maximum) invalid(`Asset ${id} is ${bytes} bytes; an attachment replaced in place is at most 32 MiB.`);
+  const kind = opt.upload_as ?? kindOf(sniffed);
+  // A length of 0 is a length the file does not state.
+  const stated = { width: sniffed?.width || undefined, height: sniffed?.height || undefined, duration: sniffed?.duration || undefined };
+  let probed: Pick<MediaOptions, 'width' | 'height' | 'duration'> = {};
+  if (kind === 'video') {
+    const value = (name: 'width' | 'height' | 'duration') => {
+      if (opt[name] !== undefined && stated[name] !== undefined && opt[name] !== stated[name]) {
+        invalid(`Asset ${id} states its ${name} as ${stated[name]}. Omit "${name}" in media_options_json: it is set only for a file that does not state it.`);
+      }
+      return opt[name] ?? stated[name];
+    };
+    probed = { width: value('width'), height: value('height'), duration: value('duration') };
+    const missing = (['width', 'height', 'duration'] as const).filter(name => !probed[name]);
+    if (missing.length) invalid(`Asset ${id} does not state its ${missing.join(', ')}. Add ${missing.map(name => `"${name}"`).join(', ')} to media_options_json, or "upload_as":"document".`);
+  }
+  if (kind === 'photo') {
+    const { width, height } = stated;
+    if (!width || !height) invalid(`Asset ${id} does not state a valid image size, so it cannot be a photo. Add "upload_as":"document" to media_options_json.`);
+    if (bytes > PHOTO_MAX_BYTES) invalid(`A photo is at most ${PHOTO_MAX_BYTES} bytes; asset ${id} has ${bytes}. Add "upload_as":"document" to media_options_json to keep the original.`);
+    if (width + height > 10_000 || Math.max(width, height) / Math.min(width, height) > 20) {
+      invalid(`Telegram does not take asset ${id} as a photo (sides sum above 10000 or ratio above 20). Add "upload_as":"document" to media_options_json.`);
+    }
+  }
+  return { ...record!, options: { upload_as: kind, ...probed } };
+}
+
+/** The handle of the bytes of an upload: its kind, checked against its bytes, and what Telegram is told of it. */
+function handleOf(name: string, filename: string, bytes: Buffer, opt: MediaOptions): UploadHandle {
   if (!bytes.length) invalid('The upload is empty.');
   const kind = opt.upload_as ?? 'document';
   const jpeg = bytes.subarray(0,3).equals(Buffer.from([255,216,255]));
@@ -48,11 +129,11 @@ export async function openUpload(home: string, user: string, account: string, na
   if (kind === 'photo' && !jpeg && !png) invalid('Photo uploads require JPEG or PNG content.');
   if (kind === 'video' && (bytes.toString('ascii',4,8) !== 'ftyp' || !opt.width || !opt.height || !opt.duration)) invalid('Video uploads require MP4 content, width, height and duration.');
   if (kind !== 'video' && [opt.width,opt.height,opt.duration].some(x => x !== undefined)) invalid('Only a video upload accepts dimensions and duration.');
-  const handle: UploadHandle = { name, filename: opt.filename ?? name, kind, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
+  const handle: UploadHandle = { name, filename: opt.filename ?? filename, kind, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
     mime: kind === 'video' ? 'video/mp4' : kind === 'photo' ? (jpeg ? 'image/jpeg' : 'image/png') : 'application/octet-stream',
     ...(kind === 'video' ? { width:opt.width, height:opt.height, duration:opt.duration } : {}) };
   if (kind === 'photo' && opt.filename !== undefined) invalid('Telegram photos do not retain a filename. Use a document to keep it.');
-  return { handle, bytes };
+  return handle;
 }
 
 export async function uploadAsset(tg: Tg, account: string, peer: Api.TypeInputPeer, handle: UploadHandle, data: Buffer, options: TgCallOptions) {
