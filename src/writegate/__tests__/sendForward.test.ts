@@ -518,7 +518,7 @@ describe('a forward', () => {
     // What cannot be shown on a line of the preview is not forwarded: a poll with a picture, and a field of a length no file name has.
     gw.tg.on('messages.ForwardMessages', req => forward(req));
     put(SOURCE, 225, { message: '', media: new Api.MessageMediaPoll({ poll: (quiz.poll as Api.Poll), results: new Api.PollResults({}), attachedMedia: photo(5) }) });
-    expect(await refusal({ ids: [225] })).toContain('Message 225 of the source chat holds a poll with pictures or files attached to it, which this build cannot show for approval, so it does not forward it.');
+    expect(await refusal({ ids: [225] })).toContain('Message 225 of the source chat holds a poll with files, places or links attached to it, which this build cannot show for approval, so it does not forward it.');
     put(SOURCE, 226, { message: 'Report', media: new Api.MessageMediaDocument({ document: new Api.Document({ id: bigInt(90), accessHash: bigInt(1), fileReference: Buffer.from('r'), date: 1,
       mimeType: 'application/' + 'x'.repeat(13_000), size: bigInt(1), dcId: 2, attributes: [] }) }) });
     expect(await refusal({ ids: [226] })).toMatch(/Message 226 of the source chat carries names or fields too long to show on one line of the preview \(\d+ bytes\), so this build does not forward it\./);

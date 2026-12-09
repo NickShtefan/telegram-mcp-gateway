@@ -400,7 +400,7 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
 
   if (args.op === 'checklist') {
     if (!args.chat) invalid('op=checklist needs "chat": the chat of the checklist, and request_json with "message", for example {"message":211,"done":[1]}.');
-    if (args.content !== undefined) invalid('op=checklist takes no content: new items stand in request_json "add".');
+    if (args.content !== undefined) invalid('op=checklist takes no content: new items stand in request_json "add", a new title in "title".');
     const request = parseChecklistRequest(args.request_json);
     const accountId = ctx.account(args.account);
     const { chat, parsed } = await ctx.openChat(args.chat, accountId, 'write');

@@ -277,7 +277,7 @@ const tgEditPost = defineTool({
     const { response_format, special_options_json, media_source, media_options_json, preview_mode, preview_url, preview_size, preview_position, ...rest } = args;
     if (response_format !== undefined && op === undefined) throw new GatewayError('INVALID_ARGUMENT','Structured output requires op.');
 
-    const special = op==='edit_scheduled'||op==='edit_keyboard'||op==='close_poll';
+    const special = op==='edit_scheduled'||op==='edit_keyboard'||op==='close_poll'||op==='live_location';
     if (!special && special_options_json !== undefined) throw new GatewayError('INVALID_ARGUMENT','Use special_options_json with a special post operation.');
     const cardArgs = { preview_mode, preview_url, preview_size, preview_position };
     if (op === 'edit_scheduled' && [media_source, media_options_json, ...Object.values(cardArgs)].some(v => v !== undefined)) {

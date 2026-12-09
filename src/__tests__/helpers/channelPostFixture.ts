@@ -335,12 +335,15 @@ gw.tg.on('messages.SendMedia', req => {
       date: 1, mimeType: req.media.mimeType, size: bigInt(size), dcId: 1, attributes: req.media.attributes }),
       ...(storedFile(req.media.videoCover)?.className === 'MessageMediaPhoto' ? { videoCover: (storedFile(req.media.videoCover) as Api.MessageMediaPhoto).photo } : {}), videoTimestamp: req.media.videoTimestamp }));
   if (media.className === 'MessageMediaPoll') {
-    // The files of a poll stand where the request attached them.
-    (media as { attachedMedia?: Api.TypeMessageMedia }).attachedMedia = shownFile(req.media.attachedMedia);
-    (media.results as { solutionMedia?: Api.TypeMessageMedia }).solutionMedia = shownFile(req.media.solutionMedia);
-    media.poll.answers.forEach((answer, index) => { (answer as { media?: Api.TypeMessageMedia }).media = shownFile(req.media.poll.answers[index].media); });
+    // The files of a poll stand where the request attached them; a place or a link is stored as Telegram stores it.
+    const shown = (input: { id?: { id: unknown } } | undefined, place: Api.TypeMessageMedia | undefined | null) => (input?.id ? shownFile(input as never) : place ?? undefined);
+    (media as { attachedMedia?: Api.TypeMessageMedia }).attachedMedia = shown(req.media.attachedMedia, media.attachedMedia);
+    (media.results as { solutionMedia?: Api.TypeMessageMedia }).solutionMedia = shown(req.media.solutionMedia, media.results.solutionMedia);
+    media.poll.answers.forEach((answer, index) => { (answer as { media?: Api.TypeMessageMedia }).media = shown(req.media.poll.answers[index].media, (answer as { media?: Api.TypeMessageMedia | null }).media); });
   }
-  posts.set(id, rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities ?? [], silent: req.silent, media, invertMedia: req.invertMedia, ...replyHeader(req.replyTo, String(req.peer?.channelId)) }));
+  // A live location runs from the moment it is sent.
+  posts.set(id, rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities ?? [], silent: req.silent, media, invertMedia: req.invertMedia, ...replyHeader(req.replyTo, String(req.peer?.channelId)),
+    ...(media.className === 'MessageMediaGeoLive' ? { date: Math.floor(Date.now() / 1000) } : {}) }));
   return { className: 'UpdateShortSentMessage', id };
 });
 /** The checklist of a message of the group, which Telegram changes in place when items are marked or added. */
@@ -357,7 +360,7 @@ gw.tg.on('messages.ToggleTodoCompleted', req => {
 });
 gw.tg.on('messages.AppendTodoList', req => {
   const media = todoIn(req.msgId);
-  media.todo.list.push(...req.list.map((item: Api.TodoItem) => new Api.TodoItem({ id: item.id, title: new Api.TextWithEntities({ text: item.title.text, entities: [] }) })));
+  media.todo.list.push(...req.list.map((item: Api.TodoItem) => new Api.TodoItem({ id: item.id, title: item.title })));
   return { className: 'Updates', updates: [], chats: [], users: [] };
 });
 // A forward within the fixture channel: each source post becomes a new post that names its origin, unless it is a copy.
@@ -385,6 +388,28 @@ gw.tg.on('messages.EditMessage', req => {
     if (req.message!==undefined) queue.message=req.message;
     if (req.entities!==undefined) queue.entities=req.entities;
     return {className:'Updates',updates:[]};
+  }
+  if (req.media?.className === 'InputMediaTodo') {
+    // The author edits a checklist of the group: Telegram keeps the marks of the items that stay.
+    const before = todoIn(req.id);
+    const edited = storedSpecial(req.media, Math.floor(Date.now() / 1000)) as Api.MessageMediaToDo;
+    const kept = new Set(edited.todo.list.map(item => item.id));
+    groupPosts.get(req.id)!.media = new Api.MessageMediaToDo({ todo: edited.todo, completions: (before.completions ?? []).filter(done => kept.has(done.id)) });
+    groupPosts.get(req.id)!.editDate = Math.floor(Date.now() / 1000);
+    return { className: 'Updates', updates: [], chats: [], users: [] };
+  }
+  if (req.media?.className === 'InputMediaGeoLive') {
+    // A live location of the channel, as the test channel showed: unsent settings are kept, an unsent accuracy is cleared, a stop ends it now.
+    const post = posts.get(req.id)!;
+    const was = post.media as Api.MessageMediaGeoLive;
+    const now = Math.floor(Date.now() / 1000);
+    const point = req.media.geoPoint as Api.InputGeoPoint;
+    post.editDate = now;
+    post.media = new Api.MessageMediaGeoLive({ geo: new Api.GeoPoint({ lat: point.lat, long: point.long, accessHash: bigInt(1), accuracyRadius: point.accuracyRadius }),
+      heading: req.media.stopped ? was.heading : req.media.heading ?? was.heading,
+      proximityNotificationRadius: req.media.stopped ? was.proximityNotificationRadius : req.media.proximityNotificationRadius === 0 ? undefined : req.media.proximityNotificationRadius ?? was.proximityNotificationRadius,
+      period: req.media.stopped ? now - (post.date as number) : req.media.period ?? was.period });
+    return { className: 'Updates', updates: [] };
   }
   if (String(req.peer?.channelId) === '700') {
     // A message of the account in the group: its text and formatting change.

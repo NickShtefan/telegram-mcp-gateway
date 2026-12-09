@@ -92,7 +92,7 @@ beforeEach(async () => {
   gw.tg.on('messages.AppendTodoList', (req: { msgId: number; list: Api.TodoItem[] }) => {
     const media = todoOf(req.msgId);
     for (const item of req.list) if (media.todo.list.some(held => held.id === item.id)) throw new GatewayError('INVALID_ARGUMENT', 'TODO_ITEM_DUPLICATE', { telegramCode: 'TODO_ITEM_DUPLICATE' });
-    media.todo.list.push(...req.list.map(item => new Api.TodoItem({ id: item.id, title: text(item.title.text) })));
+    media.todo.list.push(...req.list.map(item => new Api.TodoItem({ id: item.id, title: item.title })));
     return { className: 'Updates', updates: [], chats: [], users: [] };
   });
 });
@@ -196,10 +196,25 @@ describe('a new checklist', () => {
     expect(done.text).not.toContain('items');
   });
 
-  it('notes markup that stays literal in the title and items', async () => {
-    const reply = await prepare({ checklist: { items: ['**Bold**', 'plain'] } }, 'A *title*');
-    expect(reply.text).toContain('Note: Markup in the title is not applied: a checklist is sent as written.');
-    expect(reply.text).toContain('Note: Markup in item 1 is not applied: an item is sent as written.');
+  it('sends the styles a checklist keeps, shows them as HTML tags, verifies them, and refuses the ones Telegram drops', async () => {
+    const reply = await prepare({ checklist: { items: ['**Bold** step', 'plain', '![👍](tg://emoji?id=5368324170671202286) done'] } }, 'A _title_');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('Items, 3: 1. "<b>Bold</b> step" (formatting as HTML tags)  2. "plain"  3. "<tg-emoji emoji-id=\\\"5368324170671202286\\\">👍</tg-emoji> done" (formatting as HTML tags)');
+    expect(reply.text).toMatch(/Title, 7 characters, with its formatting as HTML tags\. It is everything between the lines <<<([0-9a-f]{6}) and \1>>>:\n<<<\1\nA <i>title<\/i>\n\1>>>/);
+    expect(reply.text).not.toContain('is not applied');
+    const done = await confirm(reply);
+    expect(done.text).toContain('verified.');
+    const todo = (sent().media as Api.InputMediaTodo).todo;
+    expect(todo.title).toMatchObject({ text: 'A title', entities: [{ className: 'MessageEntityItalic', offset: 2, length: 5 }] });
+    expect(todo.list.map(item => item.title.entities.map(entity => entity.className))).toEqual([['MessageEntityBold'], [], ['MessageEntityCustomEmoji']]);
+
+    // Telegram drops a link and code in a checklist without a word: they are refused before anyone approves them.
+    expect(await refused(prepare({ checklist: { items: ['[site](https://example.com)'] } }, 'List'))).toContain('request_json.checklist.items.0: a checklist keeps bold, italic, underline, strikethrough, spoiler, custom emoji and dates, not a link.');
+    expect(await refused(prepare({ checklist: { items: ['A'] } }, 'Run `make`'))).toContain('The title: a checklist keeps bold');
+    // A style Telegram dropped on the way is no approved checklist.
+    const lost = await prepare({ checklist: { items: ['**B**'] } }, 'Lost');
+    gw.tg.on('messages.SendMedia', req => { const reply = deliver(req); todoOf(nextId - 1).todo.list[0]!.title = text('B'); return reply; });
+    expect((await confirm(lost)).text).toMatch(/acknowledged_unverified[\s\S]*items/);
   });
 
   it('is refused before approval in a channel, in its direct messages, in parts, and without content', async () => {
@@ -313,7 +328,7 @@ describe('op=checklist marks items', () => {
     expect(await refused(change({ message: 52, done: [1] }))).toContain('Message 52 is no checklist.');
     expect(await refused(change({ message: 50, done: [2], undone: [2] }))).toContain('request_json names item 2 twice.');
     expect(await refused(change({ message: 50, done: [2], add: ['C'] }))).toContain('one request does one of them');
-    expect(await refused(change({ message: 50 }))).toContain('op=checklist needs "done", "undone" or "add"');
+    expect(await refused(change({ message: 50 }))).toContain('op=checklist needs "done", "undone", "add", or an edit');
     expect(await refused(agent.call('tg_send', { op: 'checklist', request_json: json({ message: 50, done: [2] }) }))).toContain('op=checklist needs "chat"');
     premium = false;
     expect(await refused(change({ message: 50, done: [2] }))).toContain('Only an account with Telegram Premium marks items of a checklist, and this one has none now.');
@@ -400,7 +415,7 @@ describe('op=checklist marks items', () => {
 
     gw.tg.on('messages.ToggleTodoCompleted', () => { throw new GatewayError('WRITE_FORBIDDEN', 'PREMIUM_ACCOUNT_REQUIRED', { telegramCode: 'PREMIUM_ACCOUNT_REQUIRED' }); });
     expect(await refused(confirm(await change({ message: 50, done: [2] }))))
-      .toContain('Only an account with Telegram Premium marks items of a checklist or adds to it. (Telegram: PREMIUM_ACCOUNT_REQUIRED)');
+      .toContain('Only an account with Telegram Premium marks items of a checklist, adds to it or edits it. (Telegram: PREMIUM_ACCOUNT_REQUIRED)');
   });
 
   it('takes no content', async () => {
@@ -472,7 +487,7 @@ describe('op=checklist adds items', () => {
     const reply = await change({ message: 50, add: ['C', ' D '] });
     expect(reply.isError, reply.text).toBe(false);
     expect(reply.text).toContain('Add items to the checklist "Before the release" in message 50');
-    expect(reply.text).toContain('New items, as they are written, numbered as they will stand: 3. "C"  4. "D"');
+    expect(reply.text).toContain('New items, numbered as they will stand: 3. "C"  4. "D"');
     expect(callsOf('messages.AppendTodoList')).toHaveLength(0);
     const done = await confirm(reply);
     expect(done.isError, done.text).toBe(false);
@@ -509,11 +524,12 @@ describe('op=checklist adds items', () => {
     expect(callsOf('messages.AppendTodoList')).toHaveLength(0);
   });
 
-  it('says what the preview of new items does not show: invisible characters, markup, edge whitespace and items the checklist holds', async () => {
+  it('says what the preview of new items does not show: invisible characters, formatting, edge whitespace and items the checklist holds', async () => {
     checklist(50, ['Buy milk']);
-    const reply = await change({ message: 50, add: ['Pay\u200B Bob\u{E0041}', '**Call** Ann', ' buy MILK ', 'Call Ann'] });
+    expect(await refused(change({ message: 50, add: ['`code`'] }))).toContain('request_json.add.0: a checklist keeps bold');
+    const reply = await change({ message: 50, add: ['Pay\u200B Bob\u{E0041}', '**Call** Ann', ' buy MILK ', 'Call Bob'] });
     expect(reply.text).toContain('Note: In new item 2: Invisible characters are kept as written: U+200B x1, U+E0041 x1.');
-    expect(reply.text).toContain('Note: Markup in new item 3 is not applied: an item is sent as written.');
+    expect(reply.text).toContain('3. "<b>Call</b> Ann" (formatting as HTML tags)');
     expect(reply.text).toContain('Note: Whitespace at the start or end of new item 4 was dropped.');
     expect(reply.text).toContain('Note: New item 4 is written like item 1, which the checklist holds already.');
     expect(reply.text).not.toContain('New item 5 is written like');
@@ -533,6 +549,117 @@ describe('op=checklist adds items', () => {
     });
     const done = await confirm(await change({ message: 50, add: ['B'] }));
     expect(done.text).toContain('but 1 of the new items do not read back as approved. Read the checklist with tg_get_message; do not repeat the request blindly.');
+  });
+});
+
+describe('op=checklist edits a checklist of its author', () => {
+  beforeEach(() => {
+    // Telegram takes the whole checklist in place of the old one, as the test group showed: items kept keep their marks.
+    gw.tg.on('messages.EditMessage', (req: { id: number; media: Api.InputMediaTodo }) => {
+      const post = posts.get(req.id)!;
+      const media = storedSpecial(req.media, Math.floor(clock / 1000)) as Api.MessageMediaToDo;
+      const kept = new Set(media.todo.list.map(item => item.id));
+      post.media = new Api.MessageMediaToDo({ todo: media.todo, completions: ((post.media as Api.MessageMediaToDo).completions ?? []).filter(done => kept.has(done.id)) });
+      post.editDate = Math.floor(clock / 1000);
+      return { className: 'Updates', updates: [], chats: [], users: [] };
+    });
+  });
+  const edited = () => gw.tg.last('messages.EditMessage').request as { id: number; media: Api.InputMediaTodo };
+
+  it('changes the title, the words of items and the rights, removes items, and keeps the IDs and marks of the rest', async () => {
+    checklist(50, ['A', 'B', 'C', 'D'], { done: [1, 3] });
+    const reply = await change({ message: 50, title: 'New **plan**', edit: { 2: 'B, _later_' }, remove: [3], others_can_mark: true });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('Edit the checklist "Before the release" in message 50');
+    expect(reply.text).toContain('Title: "Before the release" becomes "New <b>plan</b>" (formatting as HTML tags)');
+    expect(reply.text).toContain('Item 2: "B" becomes "B, <i>later</i>" (formatting as HTML tags)');
+    expect(reply.text).toContain('Remove item 3: "C", which is done');
+    expect(reply.text).toContain('Others may mark items from now on.');
+    expect(callsOf('messages.EditMessage')).toHaveLength(0);
+    const done = await confirm(reply);
+    expect(done.structured, done.text).toMatchObject({ operation: 'checklist', state: 'executed', verified: true, done: 1, items: 3 });
+    expect(done.text).toContain('edited. Read back: 3 items, 1 done.');
+    const todo = edited().media.todo;
+    expect(edited().id).toBe(50);
+    expect(todo.list.map(item => [item.id, item.title.text])).toEqual([[1, 'A'], [2, 'B, later'], [4, 'D']]);
+    expect(todo.title).toMatchObject({ text: 'New plan', entities: [{ className: 'MessageEntityBold', offset: 4, length: 4 }] });
+    expect(todo.list[1]!.title.entities.map(entity => entity.className)).toEqual(['MessageEntityItalic']);
+    expect(todo.othersCanComplete).toBe(true);
+    expect(todo.othersCanAppend).toBeUndefined();
+    expect(gw.tg.last('messages.EditMessage').options).toMatchObject({ write: true, singleAttempt: true });
+  });
+
+  it('refuses before approval an edit of someone else, of a place that is not there, of nothing, or of every item', async () => {
+    checklist(50, ['A', 'B'], { othersCanAdd: true, othersCanMark: true });
+    for (const [request, text] of [
+      [{ message: 50, edit: { 3: 'C' } }, 'request_json.edit.3 names item 3; the checklist of message 50 has 2 items, numbered from 1.'],
+      [{ message: 50, remove: [1, 2] }, 'A checklist keeps at least one item.'],
+      [{ message: 50, title: 'Before the release' }, 'The title reads like that already.'],
+      [{ message: 50, edit: { 1: 'A' } }, 'Item 1 reads like that already.'],
+      [{ message: 50, others_can_add: true }, 'Others may add items already.'],
+      [{ message: 50, edit: { 1: 'X' }, remove: [1] }, 'request_json names item 1 twice.'],
+      [{ message: 50, title: 'T', done: [1] }, 'request_json does more than one of marking items, adding items and editing the checklist'],
+      [{ message: 50, title: 'See [this](https://example.com)' }, 'request_json.title: a checklist keeps bold'],
+      [{ message: 50, edit: { 1: 'x'.repeat(21) } }, 'request_json.edit.1 is 21 characters; an item of a checklist is up to 20.'],
+      [{ message: 50, title: 'T'.repeat(41) }, 'The title of a checklist is 1 to 40 characters'],
+      [{ message: 50, edit: { 0: 'X' } }, 'request_json.edit'],
+    ] as Array<[Record<string, unknown>, string]>) expect(await refused(change(request)), JSON.stringify(request)).toContain(text);
+    checklist(51, ['A'], { out: false, othersCanAdd: true, othersCanMark: true });
+    expect(await refused(change({ message: 51, title: 'Mine now' }))).toContain('This checklist was sent by someone else: only its author edits its title, items and rights.');
+    expect(callsOf('messages.EditMessage')).toHaveLength(0);
+  });
+
+  it('leaves ranges Telegram finds on its own out, shows hidden characters as escapes, refuses a forward, and checks the formatting of added items', async () => {
+    // Telegram marks an address in an item on its own: that is no formatting the edit sends or compares.
+    checklist(50, ['see example.com', 'B']);
+    todoOf(50).todo.list[0]!.title = new Api.TextWithEntities({ text: 'see example.com', entities: [new Api.MessageEntityUrl({ offset: 4, length: 11 })] });
+    expect(await refused(change({ message: 50, edit: { 1: 'see example.com' } }))).toContain('Item 1 reads like that already.');
+    const reworded = await change({ message: 50, edit: { 2: 'C' } });
+    const done = await confirm(reworded);
+    expect(done.structured, done.text).toMatchObject({ verified: true });
+    expect(edited().media.todo.list[0]!.title.entities).toEqual([]);
+
+    // A member who may add items wrote one that turns text around: the preview shows it as an escape, as JSON reads it.
+    checklist(52, ['A\u202Eb', 'B'], { othersCanAdd: true });
+    expect((await change({ message: 52, remove: [1] })).text).toContain('Remove item 1: "A\\u202eb"');
+
+    checklist(53, ['A', 'B']);
+    posts.get(53)!.fwdFrom = new Api.MessageFwdHeader({ date: 1 });
+    expect(await refused(change({ message: 53, title: 'Mine' }))).toContain('This checklist was forwarded: Telegram edits a checklist only in the message its author sent.');
+
+    // An added item that loses its formatting on the way is not the approved one.
+    checklist(54, ['A'], { othersCanAdd: true });
+    gw.tg.on('messages.AppendTodoList', (req: { msgId: number; list: Api.TodoItem[] }) => {
+      todoOf(req.msgId).todo.list.push(...req.list.map(item => new Api.TodoItem({ id: item.id, title: text(item.title.text) })));
+      return { className: 'Updates', updates: [], chats: [], users: [] };
+    });
+    const added = await confirm(await change({ message: 54, add: ['**Bold** step'] }));
+    expect(added.structured, added.text).toMatchObject({ verified: false });
+    expect(callsOf('messages.EditMessage')).toHaveLength(1);
+  });
+
+  it('changes nothing when the checklist changed after the preview, and names an edit that does not read back', async () => {
+    checklist(50, ['A', 'B'], { othersCanAdd: true });
+    const reply = await change({ message: 50, remove: [2] });
+    todoOf(50).todo.list.push(new Api.TodoItem({ id: 3, title: text('by Ann') }));
+    expect(await refused(confirm(reply))).toContain('The checklist of message 50 was changed since the preview');
+    expect(callsOf('messages.EditMessage')).toHaveLength(0);
+
+    // Telegram finds the checklist edited as approved already, from a request it took before an answer was lost: that is the approved edit.
+    checklist(55, ['A', 'B']);
+    const twice = await change({ message: 55, edit: { 2: 'C' } });
+    gw.tg.on('messages.EditMessage', (req: { id: number; media: Api.InputMediaTodo }) => {
+      todoOf(req.id).todo = (storedSpecial(req.media, 0) as Api.MessageMediaToDo).todo;
+      throw new GatewayError('INVALID_ARGUMENT', 'MESSAGE_NOT_MODIFIED', { telegramCode: 'MESSAGE_NOT_MODIFIED' });
+    });
+    expect((await confirm(twice)).structured).toMatchObject({ verified: true, items: 2 });
+
+    checklist(60, ['A', 'B']);
+    const lost = await change({ message: 60, edit: { 2: 'C' } });
+    gw.tg.on('messages.EditMessage', () => ({ className: 'Updates', updates: [], chats: [], users: [] }));
+    const done = await confirm(lost);
+    expect(done.structured, done.text).toMatchObject({ verified: false });
+    expect(done.text).toContain('does not read back as approved');
   });
 });
 

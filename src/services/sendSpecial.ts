@@ -8,11 +8,13 @@ import { Api } from 'teleproto';
 import { GatewayError } from '../core/errors.js';
 import { hidingCharacters } from '../policy/envelope.js';
 import type { EntityRecord } from '../storage/port.js';
-import { coverageEntities } from './postEntities.js';
+import { coverageEntities, entityOf, type Span } from './postEntities.js';
+import { compileMarkup, renderHtml } from './sendMarkup.js';
 import { GEO_TOLERANCE_METERS, metersBetween } from './geo.js';
 import { entityFingerprints } from './linkEdit.js';
 import { describeMedia, mediaDifferences, named } from './sendMedia.js';
-import type { ChecklistSpec, LocationSpec, MediaSpec, PollSpec, SpecialPlan } from './sendPayload.js';
+import { LIVE_FOREVER } from './specialPayload.js';
+import type { ChecklistSpec, LocationSpec, MediaSpec, PollPlace, PollSpec, SpecialPlan } from './sendPayload.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
@@ -39,6 +41,7 @@ function known(limit: number | null, key: string): number {
 
 /** A user account writes a poll question of up to 255 characters and answers of up to 100 (TDLib `inputMessagePoll`). */
 export const POLL_QUESTION_MAX = 255;
+export const POLL_ANSWER_MAX = 100;
 export const POLL_SOLUTION_MAX = 200;
 /** Shortest timer Telegram accepts for a poll. */
 export const POLL_CLOSE_MIN = 5;
@@ -132,6 +135,8 @@ export function checkPollWriting(poll: Pick<PollSpec, 'question' | 'answers' | '
   if (blank(poll.question)) invalid('The question of a poll has no visible character.');
   const empty = poll.answers.findIndex(blank);
   if (empty >= 0) invalid(`request_json.poll.answers.${empty} has no visible character.`);
+  const long = poll.answers.findIndex(answer => [...answer].length > POLL_ANSWER_MAX);
+  if (long >= 0) invalid(`request_json.poll.answers.${long} is ${[...poll.answers[long]!].length} characters as it is shown; an answer is up to ${POLL_ANSWER_MAX}.`);
   const unknown = poll.countries.find(code => country(code) === null);
   if (unknown) invalid(`request_json.poll.countries: "${unknown}" is not a country code of ISO 3166-1, such as "DE"${unknown === 'UK' ? ' (the United Kingdom is "GB")' : ''}.`);
   // A poll in a channel is anonymous, and only there can voting be limited to subscribers or to countries (Bot API: members_only, country_codes).
@@ -201,8 +206,9 @@ export function checkSpecial(plan: SpecialPlan, limits: SpecialLimits | null, ch
   for (const key of ['title', 'address'] as const) {
     if (plan.location[key] !== null && blank(plan.location[key])) invalid(`request_json.location.${key} has no visible character.`);
   }
-  if (plan.location.live_period !== null && (plan.location.live_period < LIVE_MIN || plan.location.live_period > LIVE_MAX)) {
-    invalid(`A live location is shown for ${span(LIVE_MIN)} to ${span(LIVE_MAX)}; live_for asks for ${span(plan.location.live_period)}.`);
+  const live = plan.location.live_period;
+  if (live !== null && live !== LIVE_FOREVER && (live < LIVE_MIN || live > LIVE_MAX)) {
+    invalid(`A live location is shown for ${span(LIVE_MIN)} to ${span(LIVE_MAX)}, or "forever" until it is stopped; live_for asks for ${span(live)}.`);
   }
 }
 
@@ -229,7 +235,10 @@ export function pollFileProblem(poll: PollSpec): string | null {
 
 /** Texts of the author in a special message, for the note about invisible characters. */
 export function specialTexts(plan: SpecialPlan): string[] {
-  if (plan.kind === 'poll') return [plan.poll.question, ...plan.poll.answers, plan.poll.solution ?? ''];
+  if (plan.kind === 'poll') {
+    const places = [plan.poll.places?.media, plan.poll.places?.solution, ...plan.poll.places?.answers ?? []];
+    return [plan.poll.question, ...plan.poll.answers, plan.poll.solution ?? '', ...places.flatMap(place => (place?.kind === 'location' ? [place.title ?? '', place.address ?? ''] : []))];
+  }
   if (plan.kind === 'checklist') return [plan.checklist.title, ...plan.checklist.items];
   if (plan.kind === 'contact') return [plan.contact.first_name, plan.contact.last_name, plan.contact.vcard];
   if (plan.kind === 'location') return [plan.location.title ?? '', plan.location.address ?? ''];
@@ -238,6 +247,39 @@ export function specialTexts(plan: SpecialPlan): string[] {
 
 function geoPoint(location: LocationSpec): Api.InputGeoPoint {
   return new Api.InputGeoPoint({ lat: location.lat, long: location.lon, accuracyRadius: location.accuracy ?? undefined });
+}
+
+/** A place or a link attached to a poll as Telegram takes it, or undefined for none. */
+function placeMedia(place: PollPlace | null | undefined): Api.TypeInputMedia | undefined {
+  if (!place) return undefined;
+  // A link without a card Telegram can build is still attached: the answer shows the address.
+  if (place.kind === 'link') return new Api.InputMediaWebPage({ url: place.url, optional: true });
+  const geoPoint = new Api.InputGeoPoint({ lat: place.lat, long: place.lon });
+  if (place.title === null) return new Api.InputMediaGeoPoint({ geoPoint });
+  return new Api.InputMediaVenue({ geoPoint, title: place.title, address: place.address ?? '', provider: '', venueId: '', venueType: '' });
+}
+
+/** A place or a link of a poll in words for the preview. */
+function describePlace(place: PollPlace): string {
+  if (place.kind === 'link') return `the link ${quoted(place.url)}`;
+  const point = `${place.lat.toFixed(6)}, ${place.lon.toFixed(6)}`;
+  return place.title === null ? `the location ${point}` : `the venue ${quoted(place.title)}, ${quoted(place.address ?? '')}, at ${point}`;
+}
+
+/** Why the delivered attachment is not the approved place or link, or null. Telegram may hold a link as a card of another address form. */
+function placeDifference(place: PollPlace, shown: Api.TypeMessageMedia | undefined): string | null {
+  if (shown === undefined) return 'missing';
+  if (place.kind === 'link') {
+    if (shown.className !== 'MessageMediaWebPage') return 'another kind';
+    const url = (shown.webpage as { url?: string }).url;
+    const form = (value: string): string => { try { const parsed = new URL(value); return `${parsed.host.toLowerCase()}${parsed.pathname.replace(/\/$/, '')}${parsed.search}`; } catch { return value; } };
+    return url !== undefined && url !== '' && form(url) !== form(place.url) ? 'another link' : null;
+  }
+  if (shown.className !== (place.title === null ? 'MessageMediaGeo' : 'MessageMediaVenue')) return 'another kind';
+  const geo = shown.geo;
+  if (geo.className !== 'GeoPoint' || !(metersBetween(place, { lat: geo.lat, lon: geo.long }) <= GEO_TOLERANCE_METERS)) return 'another place';
+  if (shown.className === 'MessageMediaVenue' && (shown.title !== place.title || shown.address !== place.address)) return 'another title or address';
+  return null;
 }
 
 /** The files of a poll as Telegram holds them after their upload, in the places they are attached to. */
@@ -303,19 +345,19 @@ export function pollFilePlaces(poll: PollSpec): Array<{ file: MediaSpec; where: 
 export function specialMedia(plan: SpecialPlan, solution: Api.TypeMessageEntity[] = [], files: PollFiles = { answers: [] }): Api.TypeInputMedia {
   if (plan.kind === 'poll') {
     const poll = plan.poll;
-    const text = (value: string) => new Api.TextWithEntities({ text: value, entities: [] });
     return new Api.InputMediaPoll({
       // Telegram assigns the poll its ID and hash and every answer its identifier. An answer of a new poll is named by its position.
       poll: new Api.Poll({
-        id: bigInt.zero, hash: bigInt.zero, question: text(poll.question),
-        answers: poll.answers.map((answer, index) => new Api.InputPollAnswer({ text: text(answer), media: files.answers[index] })),
+        id: bigInt.zero, hash: bigInt.zero, question: styledText(poll.question, poll.question_spans),
+        answers: poll.answers.map((answer, index) => new Api.InputPollAnswer({ text: styledText(answer, poll.answer_spans?.[index]),
+          media: files.answers[index] ?? placeMedia(poll.places?.answers?.[index]) })),
         publicVoters: poll.public_voters || undefined, multipleChoice: poll.multiple || undefined, quiz: poll.quiz || undefined,
         openAnswers: poll.open_answers || undefined, revotingDisabled: poll.revoting_disabled || undefined, shuffleAnswers: poll.shuffle || undefined,
         hideResultsUntilClose: poll.hide_results || undefined, subscribersOnly: poll.subscribers_only || undefined,
         countriesIso2: poll.countries.length ? poll.countries : undefined, closePeriod: poll.close_period ?? undefined, closeDate: poll.close_date ?? undefined,
       }),
-      correctAnswers: poll.quiz ? poll.correct : undefined, attachedMedia: files.media,
-      solution: poll.solution ?? undefined, solutionEntities: poll.solution !== null ? solution : undefined, solutionMedia: files.solution,
+      correctAnswers: poll.quiz ? poll.correct : undefined, attachedMedia: files.media ?? placeMedia(poll.places?.media),
+      solution: poll.solution ?? undefined, solutionEntities: poll.solution !== null ? solution : undefined, solutionMedia: files.solution ?? placeMedia(poll.places?.solution),
     });
   }
   if (plan.kind === 'checklist') return new Api.InputMediaTodo({ todo: checklistOf(plan.checklist) });
@@ -335,16 +377,74 @@ export function specialMedia(plan: SpecialPlan, solution: Api.TypeMessageEntity[
   return new Api.InputMediaGeoPoint({ geoPoint: geoPoint(location) });
 }
 
-/** A text of a checklist as Telegram takes it: as written, without formatting. */
-const plainText = (value: string): Api.TextWithEntities => new Api.TextWithEntities({ text: value, entities: [] });
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
+/**
+ * A question or an answer of a poll with its custom emoji, written as in Markdown: ![👍](tg://emoji?id=5368324170671202286). Telegram
+ * keeps no other formatting there, so other markup stays as it is written. `where` names the text in a refusal.
+ */
+export function emojiText(source: string, where: string): { text: string; spans: Span[] } {
+  let text = '';
+  let last = 0;
+  const spans: Span[] = [];
+  for (const match of source.matchAll(/!\[([^\]\n]+)\]\(tg:\/\/emoji\?id=([^)\s]*)\)/g)) {
+    const [whole, glyph, id] = match as unknown as [string, string, string];
+    if (blank(glyph) || [...GRAPHEMES.segment(glyph)].length !== 1) {
+      invalid(`${where}: a custom emoji is written ![glyph](tg://emoji?id=...) with one visible character as its glyph, the emoji shown where it cannot be; "${glyph}" is not one.`);
+    }
+    if (!/^-?[1-9]\d{0,18}$/.test(id)) invalid(`${where}: a custom emoji is written ![glyph](tg://emoji?id=...) with the decimal ID of its document; "${id}" is no such ID.`);
+    text += source.slice(last, match.index);
+    const span: Span = { offset: text.length, length: glyph.length, type: 'custom_emoji', document_id: id };
+    try { entityOf(span); } catch { invalid(`${where}: "${id}" is no ID of a custom emoji.`); }
+    spans.push(span);
+    text += glyph;
+    last = match.index + whole.length;
+  }
+  return { text: text + source.slice(last), spans };
+}
+
+/** A text with its ranges of formatting as Telegram takes it. */
+export const styledText = (value: string, spans: Span[] = []): Api.TextWithEntities => new Api.TextWithEntities({ text: value, entities: spans.map(entityOf) });
+
+/** Styles Telegram keeps in the title and the items of a checklist. It drops a link and code there without a word; the others are not sent. */
+const CHECKLIST_STYLES = new Set(['bold', 'italic', 'underline', 'strike', 'spoiler', 'custom_emoji', 'formatted_date']);
+const STYLE_NAMES: Record<string, string> = { text_url: 'a link', url: 'a link', code: 'code', pre: 'a code block', blockquote: 'a quote', mention_name: 'a mention' };
+
+/** A title or an item of a checklist written in Markdown, with the styles Telegram keeps there. `where` names it in a refusal. */
+export function checklistText(source: string, where: string): { text: string; spans: Span[] } {
+  let compiled: ReturnType<typeof compileMarkup>;
+  try {
+    compiled = compileMarkup(source, 'markdown');
+  } catch (err) {
+    if (err instanceof GatewayError && err.code === 'INVALID_ARGUMENT') invalid(`${where}: ${err.message}`);
+    throw err;
+  }
+  const other = compiled.spans.find(span => !CHECKLIST_STYLES.has(span.type));
+  if (other) {
+    invalid(`${where}: a checklist keeps bold, italic, underline, strikethrough, spoiler, custom emoji and dates, not ${STYLE_NAMES[other.type] ?? other.type}. `
+      + 'Write it without that markup, or put a backslash before a character that is meant literally.');
+  }
+  return { text: compiled.text, spans: compiled.spans };
+}
+
+/** A text of a checklist for the preview: with its formatting as HTML tags when it has any, in quotes. */
+export function checklistShown(text: string, spans: Span[] | undefined): string {
+  return spans?.length ? `${visible(renderHtml(text, spans))} (formatting as HTML tags)` : visible(text);
+}
+
+/** A text in quotes as JSON writes it, with characters that hide or turn text around written as escapes: it reads as it is. */
+function visible(value: string): string {
+  return quoted(value).replace(HIDDEN, character => Array.from({ length: character.length }, (_unit, index) => `\\u${character.charCodeAt(index).toString(16).padStart(4, '0')}`).join(''));
+}
+const HIDDEN = /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u180E\u200B\u200C\u200E\u200F\u2028\u2029\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB]|\uDB40[\uDC00-\uDC7F]/g;
 
 /** Items as Telegram takes them. The IDs are chosen by the sender: a new checklist numbers its items from `first`, which is 1. */
-export function checklistItems(items: string[], first = 1): Api.TodoItem[] {
-  return items.map((item, index) => new Api.TodoItem({ id: first + index, title: plainText(item) }));
+export function checklistItems(items: string[], first = 1, spans?: Span[][]): Api.TodoItem[] {
+  return items.map((item, index) => new Api.TodoItem({ id: first + index, title: styledText(item, spans?.[index]) }));
 }
 
 function checklistOf(checklist: ChecklistSpec): Api.TodoList {
-  return new Api.TodoList({ title: plainText(checklist.title), list: checklistItems(checklist.items),
+  return new Api.TodoList({ title: styledText(checklist.title, checklist.title_spans), list: checklistItems(checklist.items, 1, checklist.item_spans),
     othersCanAppend: checklist.others_can_add || undefined, othersCanComplete: checklist.others_can_mark || undefined });
 }
 
@@ -377,7 +477,7 @@ export function describeSpecial(plan: SpecialPlan, utc: (unix: number) => string
     const poll = plan.poll;
     return [
       `Poll: ${pollOptions(poll, utc)}.`,
-      `Answers, ${poll.answers.length}: ${poll.answers.map((answer, index) => `${index + 1}. ${quoted(answer)}`).join('  ')}`,
+      `Answers, ${poll.answers.length}: ${poll.answers.map((answer, index) => `${index + 1}. ${poll.answer_spans?.[index]?.length ? quoted(renderHtml(answer, poll.answer_spans[index]!)) : quoted(answer)}`).join('  ')}`,
       ...(poll.quiz ? [`Correct: answer ${poll.correct.map(index => index + 1).join(' and ')}.`] : []),
       ...(poll.solution !== null && solution ? [`Explanation shown after an answer, ${[...poll.solution].length} characters, ${
         solution.ranges ? `${solution.ranges} formatted ranges shown as HTML tags` : 'no formatting'}: ${quoted(solution.shown)}`] : []),
@@ -385,12 +485,17 @@ export function describeSpecial(plan: SpecialPlan, utc: (unix: number) => string
       ...(poll.media ? [`File shown with the poll: ${describeMedia(poll.media)}.`] : []),
       ...(poll.solution_media ? [`File shown with the explanation: ${describeMedia(poll.solution_media)}.`] : []),
       ...(poll.answer_media ?? []).flatMap((file, index) => (file ? [`File of answer ${index + 1}: ${describeMedia(file)}.`] : [])),
+      ...(poll.places?.media ? [`Shown with the poll: ${describePlace(poll.places.media)}.`] : []),
+      ...(poll.places?.solution ? [`Shown with the explanation: ${describePlace(poll.places.solution)}.`] : []),
+      ...(poll.places?.answers ?? []).flatMap((place, index) => (place ? [`Shown with answer ${index + 1}: ${describePlace(place)}.`] : [])),
+      ...(poll.question_spans?.length || poll.answer_spans?.some(spans => spans.length)
+        ? ['Custom emoji show as HTML tags here; only an account with Telegram Premium sends them.'] : []),
     ];
   }
   if (plan.kind === 'checklist') {
     const { items } = plan.checklist;
     return [`Checklist: ${checklistRights(plan.checklist)}. Only an account with Telegram Premium creates one, marks its items or adds to it.`,
-      `Items, ${items.length}: ${items.map((item, index) => `${index + 1}. ${quoted(item)}`).join('  ')}`];
+      `Items, ${items.length}: ${items.map((item, index) => `${index + 1}. ${checklistShown(item, plan.checklist.item_spans?.[index])}`).join('  ')}`];
   }
   if (plan.kind === 'contact') {
     const { phone, first_name: first, last_name: last, vcard } = plan.contact;
@@ -401,8 +506,8 @@ export function describeSpecial(plan: SpecialPlan, utc: (unix: number) => string
   const location = plan.location;
   const point = `${location.lat.toFixed(6)}, ${location.lon.toFixed(6)}${location.accuracy !== null ? ` (accuracy ${location.accuracy} m)` : ''}`;
   if (location.live_period !== null) {
-    return [`Live location: ${point}, shown as live for ${span(location.live_period)}${location.heading !== null ? `, heading ${location.heading} degrees` : ''}`
-      + `${location.proximity_radius !== null ? `, proximity alert at ${location.proximity_radius} m` : ''}. The gateway does not move it: the point stays where it was sent.`];
+    return [`Live location: ${point}, shown as live ${location.live_period === LIVE_FOREVER ? 'until it is stopped' : `for ${span(location.live_period)}`}${location.heading !== null ? `, heading ${location.heading} degrees` : ''}`
+      + `${location.proximity_radius !== null ? `, proximity alert at ${location.proximity_radius} m` : ''}. It stays where it was sent until tg_edit_post op=live_location moves or stops it.`];
   }
   if (location.title !== null) return [`Venue: ${quoted(location.title)}, ${quoted(location.address ?? '')}, at ${point}.`];
   return [`Location: ${point}.`];
@@ -424,11 +529,16 @@ export function specialDifferences(plan: SpecialPlan, media: Api.TypeMessageMedi
     if (media?.className !== 'MessageMediaPoll') return ['poll'];
     const poll = plan.poll;
     const sent = media.poll;
-    if (sent.question.text !== poll.question) diff.push('question');
+    // Custom emoji are compared as approved; Telegram keeps no other formatting there.
+    const emoji = (text: Api.TextWithEntities | undefined, spans: Span[] | undefined): boolean => {
+      const delivered = manual(text?.entities);
+      return delivered !== null && ranges(delivered) === ranges((spans ?? []).map(entityOf));
+    };
+    if (sent.question.text !== poll.question || !emoji(sent.question, poll.question_spans)) diff.push('question');
     // Voters may have added answers to a poll that allows it: the approved ones still come first, in order.
     const answers = sent.answers.map(answer => answer.text.text);
     const same = poll.open_answers ? answers.length >= poll.answers.length : answers.length === poll.answers.length;
-    if (!same || poll.answers.some((answer, index) => answers[index] !== answer)) diff.push('answers');
+    if (!same || poll.answers.some((answer, index) => answers[index] !== answer || !emoji(sent.answers[index]!.text, poll.answer_spans?.[index]))) diff.push('answers');
     const flags: Array<[string, boolean, boolean | undefined]> = [['public_voters', poll.public_voters, sent.publicVoters], ['multiple', poll.multiple, sent.multipleChoice],
       ['quiz', poll.quiz, sent.quiz], ['open_answers', poll.open_answers, sent.openAnswers], ['revoting_disabled', poll.revoting_disabled, sent.revotingDisabled],
       ['shuffle', poll.shuffle, sent.shuffleAnswers], ['hide_results', poll.hide_results, sent.hideResultsUntilClose], ['subscribers_only', poll.subscribers_only, sent.subscribersOnly]];
@@ -452,22 +562,24 @@ export function specialDifferences(plan: SpecialPlan, media: Api.TypeMessageMedi
     // by that very photo or document: two pictures of one shape that changed places are not the approved poll.
     const present = (file: Api.TypeMessageMedia | null | undefined): Api.TypeMessageMedia | undefined => (file && file.className !== 'MessageMediaEmpty' ? file : undefined);
     // A difference names its place and says what differs there: "media (spoiler)", "answer 2 media (another file)".
-    const place = (name: string, file: MediaSpec | null | undefined, shown: Api.TypeMessageMedia | undefined, kept: string | null | undefined): void => {
+    const place = (name: string, file: MediaSpec | null | undefined, shown: Api.TypeMessageMedia | undefined, kept: string | null | undefined, spot?: PollPlace | null): void => {
+      if (spot) { const reason = placeDifference(spot, shown); if (reason) diff.push(`${name} (${reason})`); return; }
       if (!file) { if (shown !== undefined) diff.push(`${name} (not approved)`); return; }
       if (shown === undefined) { diff.push(`${name} (missing)`); return; }
       const reasons = mediaDifferences(file, shown).map(reason => (reason === 'media' ? 'another kind' : reason));
       if (reasons.length === 0 && kept != null && storedId(shown) !== kept) reasons.push('another file');
       if (reasons.length) diff.push(`${name} (${reasons.join(', ')})`);
     };
-    place('media', poll.media, present((media as { attachedMedia?: Api.TypeMessageMedia | null }).attachedMedia), stored?.media);
+    place('media', poll.media, present((media as { attachedMedia?: Api.TypeMessageMedia | null }).attachedMedia), stored?.media, poll.places?.media);
     poll.answers.forEach((_answer, index) => {
-      place(`answer ${index + 1} media`, poll.answer_media?.[index], present((sent.answers[index] as { media?: Api.TypeMessageMedia | null } | undefined)?.media), stored?.answers[index]);
+      place(`answer ${index + 1} media`, poll.answer_media?.[index], present((sent.answers[index] as { media?: Api.TypeMessageMedia | null } | undefined)?.media), stored?.answers[index],
+        poll.places?.answers?.[index]);
     });
     // The author of a quiz is shown the file of the explanation with the key and the explanation: when those came back, so must the file.
     // A reader who is shown neither is not shown the file either: that is "not returned", not "missing".
     const explained = present((results as { solutionMedia?: Api.TypeMessageMedia | null }).solutionMedia);
     const authorView = (results.results ?? []).some(voters => voters.correct) || results.solution != null;
-    if (!poll.solution_media || explained !== undefined || authorView) place('solution_media', poll.solution_media, explained, stored?.solution);
+    if ((!poll.solution_media && !poll.places?.solution) || explained !== undefined || authorView) place('solution_media', poll.solution_media, explained, stored?.solution, poll.places?.solution);
     if (poll.solution !== null && results.solution != null) {
       // A link or a mention that Telegram marks by itself in the explanation is not formatting of the author.
       const delivered = manual(results.solutionEntities ?? undefined);
@@ -480,13 +592,16 @@ export function specialDifferences(plan: SpecialPlan, media: Api.TypeMessageMedi
     if (media?.className !== 'MessageMediaToDo') return ['checklist'];
     const checklist = plan.checklist;
     const sent = media.todo;
-    // The texts go out without formatting: a range an author can write is not the approved text. A link or mention Telegram marks by itself is no such range.
-    const formatted = (text: Api.TextWithEntities | undefined): boolean => { const ranges = manual(text?.entities); return ranges === null || ranges.length > 0; };
-    if (sent.title.text !== checklist.title || formatted(sent.title)) diff.push('title');
+    // The formatting is compared as approved. A link or mention Telegram marks by itself is no range of the author.
+    const formatted = (text: Api.TextWithEntities | undefined, spans: Span[] | undefined): boolean => {
+      const delivered = manual(text?.entities);
+      return delivered === null || ranges(delivered) !== ranges((spans ?? []).map(entityOf));
+    };
+    if (sent.title.text !== checklist.title || formatted(sent.title, checklist.title_spans)) diff.push('title');
     // Others may have added items to a checklist that allows it: the approved ones still come first, in order, numbered from 1.
     const items = sent.list;
     const same = checklist.others_can_add ? items.length >= checklist.items.length : items.length === checklist.items.length;
-    if (!same || checklist.items.some((item, index) => items[index]?.id !== index + 1 || items[index]?.title.text !== item || formatted(items[index]?.title))) diff.push('items');
+    if (!same || checklist.items.some((item, index) => items[index]?.id !== index + 1 || items[index]?.title.text !== item || formatted(items[index]?.title, checklist.item_spans?.[index]))) diff.push('items');
     if ((sent.othersCanAppend === true) !== checklist.others_can_add) diff.push('others_can_add');
     if ((sent.othersCanComplete === true) !== checklist.others_can_mark) diff.push('others_can_mark');
     return diff;
@@ -544,5 +659,8 @@ export function specialHint(telegramCode: string | undefined, kind: SpecialPlan[
   if (telegramCode === 'PREMIUM_ACCOUNT_REQUIRED') {
     return kind === 'checklist' ? 'Only an account with Telegram Premium creates a checklist, marks its items or adds to it.' : `Telegram sends this ${kind} only from an account with Telegram Premium.`;
   }
+  // A custom emoji Telegram does not know, or does not let this account use, refuses the whole poll or checklist.
+  if (telegramCode === 'DOCUMENT_INVALID' && (kind === 'poll' || kind === 'checklist')) return `A custom emoji of the ${kind} is unknown to Telegram or not available to this account.`;
+  if (telegramCode === 'ATTACH_MEDIA_TYPE_INVALID' && kind === 'poll') return 'Telegram does not take one of these attachments at that place of the poll.';
   return telegramCode ? HINTS[telegramCode] : undefined;
 }

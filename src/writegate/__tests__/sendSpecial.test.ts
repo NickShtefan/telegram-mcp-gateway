@@ -192,7 +192,7 @@ describe('a poll', () => {
       [{ poll: { answers } }, 'q'.repeat(256), 'The question of a poll is 1 to 255 characters; this one has 256.'],
       [{ poll: { answers: ['Only'] } }, 'Q?', 'request_json.poll.answers: a poll has at least 2 answers.'],
       [{ poll: { answers: Array.from({ length: 13 }, (_, i) => `a${i}`) } }, 'Q?', 'This account may give a poll up to 12 answers; the request has 13.'],
-      [{ poll: { answers: ['Yes', 'x'.repeat(101)] } }, 'Q?', 'request_json.poll.answers.1:'],
+      [{ poll: { answers: ['Yes', 'x'.repeat(101)] } }, 'Q?', 'request_json.poll.answers.1 is 101 characters as it is shown; an answer is up to 100.'],
       [{ poll: { answers: ['Yes', ' Yes '] } }, 'Q?', 'request_json.poll.answers.1 repeats an earlier answer.'],
       [{ poll: { answers: ['Yes', 'two\nlines'] } }, 'Q?', 'request_json.poll.answers.1 is one line without control characters, line breaks or directional marks.'],
       [{ poll: { answers: ['Yes', '  '] } }, 'Q?', 'request_json.poll.answers.1 is one line of text.'],
@@ -289,6 +289,65 @@ describe('a poll', () => {
     expect((await confirm(quiz)).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['correct', 'solution'] });
     gw.tg.on('messages.SendMedia', req => deliver(req, message => { message.media = undefined; }));
     expect((await confirm(await prepare({ poll: { answers: ['Yes', 'No'] } }, 'Third?'))).structured).toMatchObject({ differences: ['poll'] });
+  });
+
+  it('sends custom emoji in the question and answers from a Premium account, and a place or a link where Telegram shows one', async () => {
+    gw.tg.on('users.GetUsers', () => [{ className: 'User', id: bigInt(1001), premium: true }]);
+    const reply = await prepare({ poll: { answers: ['![👍](tg://emoji?id=5368324170671202286) Yes', 'No', 'Maybe'], media: { location: { lat: 52.52, lon: 13.405 } },
+      answer_media: [{ link: 'https://example.com/a' }, { location: { lat: 48.8584, lon: 2.2945, title: 'Tower', address: '5 Avenue' } }, null] } }, 'Best ![⭐](tg://emoji?id=5368324170671202287)?');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('Answers, 3: 1. "<tg-emoji emoji-id=BS"5368324170671202286BS">👍</tg-emoji> Yes"  2. "No"  3. "Maybe"'.replaceAll('BS', String.fromCharCode(92)));
+    expect(reply.text).toContain('Shown with the poll: the location 52.520000, 13.405000.');
+    expect(reply.text).toContain('Shown with answer 1: the link "https://example.com/a".');
+    expect(reply.text).toContain('Shown with answer 2: the venue "Tower", "5 Avenue", at 48.858400, 2.294500.');
+    expect(reply.text).toContain('Custom emoji show as HTML tags here; only an account with Telegram Premium sends them.');
+    expect(reply.text).toMatch(/Question, 7 characters, with its custom emoji as HTML tags\. It is everything between the lines <<<([0-9a-f]{6}) and \1>>>:\n<<<\1\nBest <tg-emoji emoji-id="5368324170671202287">⭐<\/tg-emoji>\?\n\1>>>/);
+    expect(reply.text).not.toContain('is not applied');
+    expect((await confirm(reply)).structured).toMatchObject({ state: 'verified', differences: [] });
+    const media = sent().media as Api.InputMediaPoll;
+    expect(media.poll.question).toMatchObject({ text: 'Best ⭐?', entities: [{ className: 'MessageEntityCustomEmoji', offset: 5, length: 1 }] });
+    expect(media.poll.answers.map(answer => [answer.text.text, answer.text.entities.length, (answer as Api.InputPollAnswer).media?.className])).toEqual([
+      ['👍 Yes', 1, 'InputMediaWebPage'], ['No', 0, 'InputMediaVenue'], ['Maybe', 0, undefined]]);
+    expect(media.attachedMedia).toMatchObject({ className: 'InputMediaGeoPoint', geoPoint: { lat: 52.52, long: 13.405 } });
+
+    // What did not arrive as approved is named.
+    gw.tg.on('messages.SendMedia', req => deliver(req, message => {
+      const poll = message.media as Api.MessageMediaPoll;
+      poll.poll.question.entities = [];
+      (poll.poll.answers[1] as { media?: unknown }).media = new Api.MessageMediaGeo({ geo: new Api.GeoPoint({ lat: 10, long: 10, accessHash: bigInt(1) }) });
+    }));
+    const again = await prepare({ poll: { answers: ['A', 'B'], answer_media: [null, { location: { lat: 48.8584, lon: 2.2945, title: 'Tower', address: '5 Avenue' } }] } }, 'Where ![⭐](tg://emoji?id=5368324170671202287)?');
+    expect((await confirm(again)).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['question', 'answer 2 media (another kind)'] });
+  });
+
+  it('counts custom emoji of several code units in UTF-16, and shows a venue with the explanation of a quiz', async () => {
+    gw.tg.on('users.GetUsers', () => [{ className: 'User', id: bigInt(1001), premium: true }]);
+    const reply = await prepare({ poll: { answers: ['Paris', 'Rome'], correct: [1], solution: 'It stands in **Paris**.',
+      solution_media: { location: { lat: 48.8584, lon: 2.2945, title: 'Tower\u200B', address: '5 Avenue' } } } }, 'Q ![❤️](tg://emoji?id=5368324170671202286)![👍🏽](tg://emoji?id=5368324170671202287)?');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('Shown with the explanation: the venue "Tower\u200B", "5 Avenue", at 48.858400, 2.294500.');
+    expect(reply.text).toContain('U+200B');
+    expect((await confirm(reply)).structured).toMatchObject({ state: 'verified', differences: [] });
+    const media = sent().media as Api.InputMediaPoll;
+    expect(media.poll.question.entities.map(entity => [entity.offset, entity.length])).toEqual([[2, 2], [4, 4]]);
+    expect(media.solutionMedia).toMatchObject({ className: 'InputMediaVenue', title: 'Tower\u200B', address: '5 Avenue' });
+  });
+
+  it('refuses custom emoji without Premium, and an attachment of a poll that is neither one file, one place nor a link on an answer', async () => {
+    expect(await refusal({ poll: { answers: ['![👍](tg://emoji?id=5368324170671202286)', 'No'] } }, 'Q?')).toContain('Only an account with Telegram Premium puts custom emoji in a poll');
+    for (const [request, message] of [
+      [{ poll: { answers: ['![x](tg://emoji?id=abc)', 'b'] } }, 'request_json.poll.answers.0: a custom emoji is written ![glyph](tg://emoji?id=...) with the decimal ID of its document'],
+      [{ poll: { answers: ['![hello world](tg://emoji?id=5368324170671202286)', 'b'] } }, 'with one visible character as its glyph, the emoji shown where it cannot be; "hello world" is not one.'],
+      [{ poll: { answers: ['![ ](tg://emoji?id=5368324170671202286)', 'b'] } }, '" " is not one.'],
+      [{ poll: { answers: ['a', 'b'], media: { link: 'https://example.com' } } }, 'request_json.poll.media: Telegram shows a link on an answer only.'],
+      [{ poll: { answers: ['a', 'b'], answer_media: [{ link: 'ftp://example.com' }, null] } }, 'request_json.poll.answer_media.0.link is an absolute HTTP or HTTPS address'],
+      [{ poll: { answers: ['a', 'b'], media: { location: { lat: 1, lon: 1 }, as: 'photo' } } }, 'request_json.poll.media.as applies to a file; a place takes no options.'],
+      [{ poll: { answers: ['a', 'b'], media: { media: 'as_0123456789ab', location: { lat: 1, lon: 1 } } } }, 'request_json.poll.media names "media" and "location"'],
+      [{ poll: { answers: ['a', 'b'], media: {} } }, 'request_json.poll.media names nothing'],
+      [{ poll: { answers: ['a', 'b'], media: { location: { lat: 1, lon: 1, title: 'T' } } } }, 'request_json.poll.media.location: a venue needs both "title" and "address".'],
+      [{ poll: { answers: ['a', 'b'], answer_media: [{ location: { lat: 1, lon: 1, accuracy: 5 } }, null] } }, 'unknown key "accuracy"'],
+    ] as Array<[Record<string, unknown>, string]>) expect(await refusal(request, 'Q?')).toContain(message);
+    expect(callsOf('messages.SendMedia')).toHaveLength(0);
   });
 
   it('sends a description with a poll: the text of its message, shown and compared like any text', async () => {
@@ -554,16 +613,22 @@ describe('a contact, a location and a dice', () => {
     expect(sent().media).toMatchObject({ className: 'InputMediaVenue', title: 'Office "North"', address: '1 Main Street' });
 
     const live = await prepare({ location: { lat: 48.8584, lon: 2.2945, live_for: '8h', heading: 90, proximity_radius: 200 } });
-    expect(live.text).toContain('Live location: 48.858400, 2.294500, shown as live for 8 h, heading 90 degrees, proximity alert at 200 m. The gateway does not move it: the point stays where it was sent.');
+    expect(live.text).toContain('Live location: 48.858400, 2.294500, shown as live for 8 h, heading 90 degrees, proximity alert at 200 m. It stays where it was sent until tg_edit_post op=live_location moves or stops it.');
     expect((await confirm(live)).structured).toMatchObject({ state: 'verified' });
     expect(sent().media).toMatchObject({ className: 'InputMediaGeoLive', period: 28_800, heading: 90, proximityNotificationRadius: 200 });
 
+    const forever = await prepare({ location: { lat: 48.8584, lon: 2.2945, live_for: 'forever' } });
+    expect(forever.text).toContain('Live location: 48.858400, 2.294500, shown as live until it is stopped.');
+    expect((await confirm(forever)).structured).toMatchObject({ state: 'verified' });
+    expect(sent().media).toMatchObject({ className: 'InputMediaGeoLive', period: 0x7fffffff });
+
     for (const [request, message] of [
+      [{ location: { lat: 1, lon: 1, live_for: 'always' } }, 'request_json.location.live_for is "forever" or a delay in lowercase units'],
       [{ location: { lat: 91, lon: 0 } }, 'request_json.location.lat:'], [{ location: { lat: 0, lon: 181 } }, 'request_json.location.lon:'],
       [{ location: { lat: 1, lon: 1, title: 'Office' } }, 'request_json.location: a venue needs both "title" and "address".'],
       [{ location: { lat: 1, lon: 1, title: 'Office', address: 'Street', live_for: '1h' } }, 'request_json.location: a live location has no title or address.'],
       [{ location: { lat: 1, lon: 1, heading: 90 } }, 'heading and proximity_radius apply to a live location; add "live_for", for example "1h".'],
-      [{ location: { lat: 1, lon: 1, live_for: '2d' } }, 'A live location is shown for 1 min to 1 d; live_for asks for 2 d.'],
+      [{ location: { lat: 1, lon: 1, live_for: '2d' } }, 'A live location is shown for 1 min to 1 d, or "forever" until it is stopped; live_for asks for 2 d.'],
       [{ location: { lat: 1, lon: 1, live_for: '1h' }, schedule: { in: '3h' } }, 'A live location cannot be scheduled.'],
       [{ location: { lat: 1, lon: 1, altitude: 5 } }, 'request_json.location: unknown key "altitude".'],
     ] as Array<[Record<string, unknown>, string]>) expect(await refusal(request)).toContain(message);
@@ -639,8 +704,8 @@ describe('a contact, a location and a dice', () => {
     expect(changed.text).toContain('Note: Whitespace at the start or end of the question was dropped.');
     expect(changed.text).toContain('Note: Whitespace at the start or end of answer 1 was dropped.');
     expect(changed.text).toContain('Note: Whitespace at the start or end of the explanation was dropped.');
-    expect(changed.text).toContain('Note: Markup in the question is not applied: a poll question is sent as written.');
-    expect(changed.text).toContain('Note: Markup in answer 2, 3 is not applied: an answer is sent as written.');
+    expect(changed.text).toContain('Note: Markup in the question is not applied: a poll question is sent as written, with custom emoji only.');
+    expect(changed.text).toContain('Note: Markup in answer 2, 3 is not applied: an answer is sent as written, with custom emoji only.');
     expect(changed.text).toContain('Answers, 3: 1. "Yes"  2. "**No**"  3. "_Maybe_"');
     const venue = await prepare({ location: { lat: 3, lon: 4, title: ' Office ', address: '1 Main Street ' } });
     expect(venue.text).toContain('Note: Whitespace at the start or end of the title was dropped.');

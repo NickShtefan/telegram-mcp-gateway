@@ -81,9 +81,11 @@ function deliver(req: any, change: (media: Api.MessageMediaPoll) => void = () =>
   const id = nextId++;
   const scheduled = req.scheduleDate !== undefined;
   const media = storedSpecial(req.media, Math.floor(clock / 1000)) as Api.MessageMediaPoll;
-  (media as { attachedMedia?: Api.TypeMessageMedia }).attachedMedia = held(req.media.attachedMedia);
-  (media.results as { solutionMedia?: Api.TypeMessageMedia }).solutionMedia = held(req.media.solutionMedia);
-  media.poll.answers.forEach((answer, index) => { (answer as { media?: Api.TypeMessageMedia }).media = held(req.media.poll.answers[index].media); });
+  // A file stands where it was attached; a place or a link is stored as Telegram stores it.
+  const shown = (input: any, place: Api.TypeMessageMedia | null | undefined) => (input?.id ? held(input) : place ?? undefined);
+  (media as { attachedMedia?: Api.TypeMessageMedia }).attachedMedia = shown(req.media.attachedMedia, media.attachedMedia);
+  (media.results as { solutionMedia?: Api.TypeMessageMedia }).solutionMedia = shown(req.media.solutionMedia, media.results.solutionMedia);
+  media.poll.answers.forEach((answer, index) => { (answer as { media?: Api.TypeMessageMedia }).media = shown(req.media.poll.answers[index].media, (answer as { media?: Api.TypeMessageMedia | null }).media); });
   change(media);
   const message = new Api.Message({ id, peerId: new Api.PeerChannel({ channelId: bigInt(CHANNEL) }), date: scheduled ? req.scheduleDate : Math.floor(clock / 1000),
     message: req.message, entities: req.entities, out: true, post: true, silent: req.silent, media });
@@ -190,6 +192,24 @@ describe('files of a poll', () => {
     await confirm(await prepare({ answers: A }, 'No files?'));
     expect(gw.tg.last('messages.SendMedia').options?.waitBudgetMs).toBeUndefined();
     expect(callsOf('messages.UploadMedia')).toHaveLength(4);
+  });
+
+  it('sends a file, a place and a link side by side: only the file is uploaded, each stands in its place', async () => {
+    const second = await photo('second.png');
+    const reply = await prepare({ answers: ['1', '2', '3'], media: { location: { lat: 52.52, lon: 13.405 } },
+      answer_media: [second, { link: 'https://example.com/a' }, { location: { lat: 48.8584, lon: 2.2945, title: 'Tower', address: '5 Avenue' } }] });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toMatch(/File of answer 1: photo, "second\.png", [^\n]*\./);
+    expect(reply.text).toContain('Shown with answer 2: the link "https://example.com/a".');
+    expect(reply.text).toContain('Shown with the poll: the location 52.520000, 13.405000.');
+    const done = await confirm(reply);
+    expect(done.structured, done.text).toMatchObject({ state: 'verified', differences: [] });
+    expect(callsOf('messages.UploadMedia')).toHaveLength(1);
+    const media = sent().media as Api.InputMediaPoll;
+    expect(media.attachedMedia?.className).toBe('InputMediaGeoPoint');
+    const answers = (media.poll as Api.Poll).answers as unknown as Array<{ media?: Api.TypeInputMedia }>;
+    expect(madeOf(answers[0]!.media)).toBe(digestOf(second));
+    expect(answers.slice(1).map(answer => answer.media?.className)).toEqual(['InputMediaWebPage', 'InputMediaVenue']);
   });
 
   it('holds its files from preparation until the plan can no longer run', async () => {
@@ -391,13 +411,13 @@ describe('files of a poll', () => {
     const [picture, tune, paper] = [await photo('picture.png'), await song('tune.mp3'), await report('paper.pdf')];
     expect(await refusal({ answers: A, solution_media: picture })).toContain('request_json.poll.solution_media is shown with the explanation of a quiz: add "correct", for example [1].');
     expect(await refusal({ answers: A, answer_media: [picture] })).toContain('request_json.poll.answer_media lists one entry per answer, null for an answer without a file: the poll has 2 answers and the list 1 entries.');
-    expect(await refusal({ answers: A, answer_media: [null, null] })).toContain('request_json.poll.answer_media names no file. Omit it.');
+    expect(await refusal({ answers: A, answer_media: [null, null] })).toContain('request_json.poll.answer_media names no file, place or link. Omit it.');
     expect(await refusal({ answers: A, media: picture, answer_media: [picture, null] })).toContain(`request_json.poll names asset ${picture} twice. A staged file is attached once; for the same picture in two places, stage a copy of it under another name.`);
-    expect(await refusal({ answers: A, media: { media: picture, caption: 'x' } })).toContain('request_json.poll.media: unknown key "caption". Keys: media, as, filename, mime, title, performer, width, height, duration.');
+    expect(await refusal({ answers: A, media: { media: picture, caption: 'x' } })).toContain('request_json.poll.media: unknown key "caption". Keys: media, location, link, as, filename, mime, title, performer, width, height, duration.');
     // Telegram dropped the spoiler of every file of a poll in the test channel: one that would be lost is not approved.
-    expect(await refusal({ answers: A, media: { media: picture, spoiler: true } })).toContain('request_json.poll.media: unknown key "spoiler". Keys: media, as, filename, mime, title, performer, width, height, duration. Telegram shows the files of a poll openly: it keeps no spoiler there.');
-    expect(await refusal({ answers: A, answer_media: [null, { media: picture, spoiler: false }] })).toContain('request_json.poll.answer_media.1: unknown key "spoiler". Keys: media, as, filename, mime, title, performer, width, height, duration. Telegram shows the files of a poll openly');
-    expect(await refusal({ answers: A, correct: [1], solution_media: { media: picture, caption: 'x' } })).toContain('request_json.poll.solution_media: unknown key "caption". Keys: media, as, filename, mime, title, performer, width, height, duration.');
+    expect(await refusal({ answers: A, media: { media: picture, spoiler: true } })).toContain('request_json.poll.media: unknown key "spoiler". Keys: media, location, link, as, filename, mime, title, performer, width, height, duration. Telegram shows the files of a poll openly: it keeps no spoiler there.');
+    expect(await refusal({ answers: A, answer_media: [null, { media: picture, spoiler: false }] })).toContain('request_json.poll.answer_media.1: unknown key "spoiler". Keys: media, location, link, as, filename, mime, title, performer, width, height, duration. Telegram shows the files of a poll openly');
+    expect(await refusal({ answers: A, correct: [1], solution_media: { media: picture, caption: 'x' } })).toContain('request_json.poll.solution_media: unknown key "caption". Keys: media, location, link, as, filename, mime, title, performer, width, height, duration.');
     // Names and tags of a file are checked where they are written.
     expect(await refusal({ answers: A, media: { media: paper, as: 'document', filename: 'a/b.pdf' } })).toContain('request_json.poll.media.filename is a file name without path separators.');
     expect(await refusal({ answers: A, correct: [1], solution_media: { media: tune, title: 'A\nB' } })).toContain('request_json.poll.solution_media.title is one line without control characters, line breaks or directional marks.');
@@ -571,7 +591,7 @@ describe('files of a poll', () => {
     const limits = await agent.call('tg_send', { op: 'capabilities', chat: '@fixture_channel', request_json: json({ kind: 'poll' }) });
     expect(limits.text).toContain('Description limit, the caption limit: 1024 characters (Telegram configuration of this account).');
     expect(limits.text).toMatch(/Upload limit: \d+ bytes per file \(Telegram\), \d+ bytes per staged file and \d+ bytes staged per profile \(gateway owner settings\)\./);
-    expect(limits.text).toContain('A poll with files cannot be closed by tg_edit_post or forwarded by this gateway.');
+    expect(limits.text).toContain('A poll with attachments cannot be closed by tg_edit_post or forwarded by this gateway.');
     expect((await agent.call('tg_send', { op: 'capabilities' })).text).toContain('per file for "kind":"media" or "album" and for the files of a poll.');
     // Invisible characters in the name of a file are named with the place of the file.
     const hidden = await stage(Buffer.concat([png(800, 600), randomBytes(20)]), `co${String.fromCharCode(0x200b)}ver.png`);

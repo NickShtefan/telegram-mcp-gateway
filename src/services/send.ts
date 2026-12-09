@@ -885,6 +885,10 @@ export class SendService {
       if (plan.kind === 'checklist' && !await this.accountPremium(plan)) {
         throw new GatewayError('WRITE_FORBIDDEN', 'Only an account with Telegram Premium creates a checklist, and this one has none now. Send it from an account with Premium, or send the items as a text.');
       }
+      // Custom emoji in a question or an answer come only from an account with Premium.
+      if (plan.kind === 'poll' && (plan.poll.question_spans?.length || plan.poll.answer_spans?.some(spans => spans.length)) && !await this.accountPremium(plan)) {
+        throw new GatewayError('WRITE_FORBIDDEN', 'Only an account with Telegram Premium puts custom emoji in a poll, and this one has none now. Write ordinary emoji instead, or send it from an account with Premium.');
+      }
       if (plan.kind === 'poll') {
         // The closing date is weighed against the upload before approval and again at confirmation: found only after the upload, it would cost the whole transfer.
         const problem = pollFileProblem(plan.poll) ?? uploadTimeProblem(plan, uploadMinutes(places.map(place => place.file.bytes)), now);
