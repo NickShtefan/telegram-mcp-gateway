@@ -96,7 +96,7 @@ export function quote(value: string | null | undefined): string {
 }
 
 /** Digest of the formatting of a text: every range with its kind, place and target. Order does not matter. */
-function formatting(entities: Entity[] | null | undefined): string {
+export function formatting(entities: Entity[] | null | undefined): string {
   const ranges = (entities ?? []).map(entity => [entity.className ?? '', entity.offset ?? 0, entity.length ?? 0,
     String(entity.url ?? entity.userId ?? entity.documentId ?? entity.language ?? entity.date ?? ''), entity.collapsed === true].join(':'));
   return sha256Hex(canonicalJson(ranges.sort()));
@@ -302,4 +302,65 @@ export function forwardHint(telegramCode: string | undefined): string | undefine
   if (!telegramCode) return undefined;
   if (/^CHAT_SEND_[A-Z_]+_FORBIDDEN$/.test(telegramCode)) return 'The destination does not let the account send this kind of content.';
   return HINTS[telegramCode];
+}
+
+/** A story as a message shows it: its caption as the preview shows it, what the gateway states about the rest, and the digest of its formatting. */
+export interface StoryContent {
+  /** The caption with its formatting as HTML tags, or as it is written when its ranges cannot be shown as tags. */
+  shown: string;
+  /** What the gateway states about the story besides its media and dates: its audience, origin, tappable areas, music and caption. */
+  facts: string[];
+  /** Digest of the formatting of the caption, with the target of every link and mention. */
+  formatting: string;
+}
+
+type Area = { className?: string; url?: string; channelId?: unknown; msgId?: number; title?: string; address?: string | { street?: string } | null; geo?: { lat?: number; long?: number } | null;
+  reaction?: { className?: string; emoticon?: string; documentId?: unknown } | null; emoji?: string; temperatureC?: number; slug?: string };
+type Story = { caption?: string; entities?: Entity[]; public?: boolean; closeFriends?: boolean; contacts?: boolean; selectedContacts?: boolean;
+  fwdFrom?: { from?: Peer; fromName?: string; storyId?: number; modified?: boolean } | null; mediaAreas?: Area[]; music?: unknown };
+
+/** A tappable area a poster put on a story, as the owner is told about it. */
+function area(item: Area): string {
+  switch (item.className) {
+    case 'MediaAreaUrl': return `a tappable link to ${quote(item.url)}`;
+    case 'MediaAreaChannelPost': return `a tappable post, message ${item.msgId} of channel ${String(item.channelId)}`;
+    case 'MediaAreaVenue': return `a tappable place ${quote(item.title)}${typeof item.address === 'string' && item.address ? `, ${quote(item.address)}` : ''}`;
+    case 'MediaAreaGeoPoint': return `a tappable location ${place(item.geo)}`;
+    case 'MediaAreaSuggestedReaction': return `a reaction button ${item.reaction?.className === 'ReactionEmoji' ? quote(item.reaction.emoticon) : 'with a custom emoji'}`;
+    case 'MediaAreaWeather': return `the weather ${quote(item.emoji)} ${item.temperatureC ?? ''} °C`;
+    case 'MediaAreaStarGift': return `a gift ${quote(item.slug)}`;
+    default: return 'a tappable area of a kind this build cannot show';
+  }
+}
+
+/** Who sees a story: its poster chooses, and a recipient outside that audience cannot open it. */
+function audience(story: Story): string {
+  const only = (who: string): string => `its poster shows it to ${who} only: a recipient outside them cannot open it`;
+  return story.public === true ? 'shown to everyone' : story.closeFriends === true ? only('close friends') : story.contacts === true ? only('contacts')
+    : story.selectedContacts === true ? only('people the poster selected') : 'its audience is not named by Telegram: a recipient outside it cannot open it';
+}
+
+/** What a message that shows a story carries, as the gateway states it. A poster writes all of it: names and targets are quoted. */
+export function storyContent(story: Story): StoryContent {
+  const raw = story.caption ?? '';
+  const spans: Span[] = [];
+  let unknown = 0;
+  for (const entity of story.entities ?? []) {
+    try { const span = describeEntity(entity as Api.TypeMessageEntity); if (!isAutomatic(span.type)) spans.push(span); } catch { unknown++; }
+  }
+  const tags = showable(spans, raw.length);
+  // Ranges that cannot be shown as tags are counted, and the targets of their links are listed with the words they hide behind.
+  const links = tags ? [] : spans.flatMap(span => (span.url === undefined ? [] : [`${quote(raw.slice(span.offset, span.offset + span.length))} to ${quote(span.url)}`]));
+  const origin = story.fwdFrom;
+  const facts = [
+    audience(story),
+    ...(origin ? [`a repost of ${origin.storyId !== undefined ? `story ${origin.storyId}` : 'a story'} first posted by ${peerName(origin.from)
+      ?? (origin.fromName ? `a poster shown as ${quote(origin.fromName)}` : 'a hidden poster')}${origin.modified ? ', changed by whoever reposted it' : ''}`] : []),
+    ...(story.mediaAreas ?? []).map(area),
+    ...(story.music ? ['music its poster added'] : []),
+    raw === '' ? 'no caption' : `caption of ${[...raw].length} characters, ${spans.length === 0 ? 'no formatting' : tags ? `${spans.length} formatted ranges shown as HTML tags`
+      : `${spans.length} formatted ranges that overlap or reach beyond the text, not shown as tags${links.length ? `, with hidden links ${links.join(', ')}` : ''}`}`
+      + `${unknown ? `, ${unknown} more of a kind this build cannot show` : ''}`,
+  ];
+  return { shown: spans.length && tags ? renderHtml(raw, spans) : raw, facts, formatting: formatting(story.entities) };
 }

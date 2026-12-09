@@ -1,7 +1,10 @@
+import { createHash, randomBytes } from 'node:crypto';
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { rawChannel, rawUser } from '../../__tests__/helpers/fakeTg.js';
+import { png } from '../../__tests__/helpers/mediaFiles.js';
+import { storedSpecial } from '../../__tests__/helpers/specialMedia.js';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
 import { GatewayError } from '../../core/errors.js';
 import { writePrivateMode } from '../../policy/scopes.js';
@@ -9,6 +12,7 @@ import { formatMessage } from '../../mcp/format.js';
 import { createEnvelope } from '../../policy/envelope.js';
 import { normalizeMessage } from '../../services/messages.js';
 import { parsePrepareRequest } from '../../services/sendPayload.js';
+import { sniffMedia } from '../../services/mediaSniff.js';
 
 const CHANNEL = 500;
 const ANN = 42;
@@ -42,10 +46,15 @@ let keepsEffect: boolean;
 /** A refusal Telegram gives the next send, by its code. */
 let refusal: string | undefined;
 let draft: Api.TypeDraftMessage | undefined;
+/** Parts of uploaded files by Telegram file ID, and what Telegram stored for each uploaded file by the ID it gave it. */
+let uploaded: Map<string, Buffer[]>;
+let stored: Map<string, Api.MessageMediaPhoto>;
 
 const channel = () => rawChannel(CHANNEL, { username: 'fixture_channel', title: 'Fixture Channel' });
 const channelPeer = () => new Api.PeerChannel({ channelId: bigInt(CHANNEL) });
 const json = (value: unknown) => JSON.stringify(value);
+/** The effect a stored message carries: the typings of teleproto do not name the field. */
+const effectOfPost = (id: number): unknown => (posts.get(id) as { effect?: unknown } | undefined)?.effect;
 const callsOf = (name: string) => gw.tg.calls.filter(call => call.className === name);
 const requests = (name: string) => callsOf(name).map(call => call.request as any);
 const reply = (...updates: unknown[]) => ({ className: 'Updates', chats: [], users: [], updates });
@@ -60,6 +69,8 @@ beforeEach(async () => {
   keepsEffect = true;
   refusal = undefined;
   draft = undefined;
+  uploaded = new Map();
+  stored = new Map();
   gw = makeTestGateway({ now: () => clock });
   gw.config.toolsets = ALL;
   agent = await gw.client('user_a', ALL, { structuredSends: true });
@@ -88,10 +99,29 @@ beforeEach(async () => {
     (req.scheduleDate ? queue : posts).set(message.id, message);
     return [{ className: 'UpdateMessageID', id: message.id, randomId }, { className: req.scheduleDate ? 'UpdateNewScheduledMessage' : 'UpdateNewMessage', message }];
   };
-  gw.tg.on('messages.SendMessage', (req: any) => reply(...made(req, req.randomId, {})));
-  gw.tg.on('messages.SendMedia', (req: any) => reply(...made(req, req.randomId, { media: new Api.MessageMediaDice({ value: 4, emoticon: req.media.emoticon }) })));
+  // A rich message of text blocks comes back with the blocks it was sent with.
+  gw.tg.on('messages.SendMessage', (req: any) => reply(...made(req, req.randomId, req.richMessage ? { richMessage: new Api.RichMessage({ rtl: req.richMessage.rtl, blocks: req.richMessage.blocks, photos: [], documents: [] }) } : {})));
+  // A photo comes back as Telegram stores it; a poll, a dice and the other kinds as the helper of the fixtures stores them.
+  gw.tg.on('messages.SendMedia', async (req: any) => reply(...made(req, req.randomId, { media: req.media.className === 'InputMediaUploadedPhoto' ? await keep(req.media)
+    : storedSpecial(req.media, clock / 1000) })));
   gw.tg.on('messages.ForwardMessages', (req: any) => reply(...req.id.flatMap((id: number, index: number) => made({ ...req, message: posts.get(id)!.message }, req.randomId[index],
-    { fwdFrom: new Api.MessageFwdHeader({ date: 1, fromId: channelPeer(), channelPost: id }) }))));
+    // A forward keeps the effect of its source when the request names none.
+    { fwdFrom: new Api.MessageFwdHeader({ date: 1, fromId: channelPeer(), channelPost: id }), ...(req.effect ? {} : effectOfPost(id) ? { effect: effectOfPost(id) } : {}) }))));
+  const savePart = (req: { fileId: { toString(): string }; filePart: number; bytes: Buffer }) => {
+    const parts = uploaded.get(req.fileId.toString()) ?? [];
+    parts[req.filePart] = Buffer.from(req.bytes);
+    uploaded.set(req.fileId.toString(), parts);
+    return true;
+  };
+  gw.tg.on('upload.SaveFilePart', savePart);
+  gw.tg.on('upload.SaveBigFilePart', savePart);
+  gw.tg.on('messages.UploadMedia', (req: any) => keep(req.media));
+  // An album: one message per item, sharing a group, each with the effect Telegram keeps.
+  gw.tg.on('messages.SendMultiMedia', (req: any) => {
+    const group = bigInt(777000 + nextId);
+    return reply(...req.multiMedia.flatMap((single: any) => made({ ...req, message: single.message, entities: single.entities }, single.randomId,
+      { media: new Api.MessageMediaPhoto({ photo: stored.get(single.media.id.id.toString())!.photo }), groupedId: group })));
+  });
   gw.tg.on('messages.GetPeerDialogs', () => ({ dialogs: [{ className: 'Dialog', peer: new Api.PeerUser({ userId: bigInt(ANN) }), ...(draft ? { draft } : {}) }], messages: [], chats: [], users: [rawUser(ANN, { username: 'ann_user' })] }));
   gw.tg.on('messages.SaveDraft', (req: any) => {
     draft = req.message === '' ? new Api.DraftMessageEmpty({}) : new Api.DraftMessage({ message: req.message, date: clock / 1000, entities: req.entities, noWebpage: req.noWebpage,
@@ -105,6 +135,28 @@ afterEach(async () => {
   gw.cleanup();
   vi.restoreAllMocks();
 });
+
+const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex');
+/** A staged picture, different in its bytes from every other. */
+async function photo(name: string): Promise<string> {
+  const data = Buffer.concat([png(800, 600), randomBytes(600)]);
+  const assets = gw.services.writeGate.assets;
+  const id = (await assets.begin('user_a', 'agent', { filename: name, bytes: data.length, sha256: sha(data) })).record.id;
+  for (let offset = 0; offset < data.length; offset += assets.policy.chunkBytes) await assets.append('user_a', id, offset, data.subarray(offset, offset + assets.policy.chunkBytes));
+  await assets.finalize('user_a', id);
+  return id;
+}
+
+/** What Telegram keeps for an uploaded photo: the picture at half its size. */
+async function keep(media: any): Promise<Api.MessageMediaPhoto> {
+  const bytes = Buffer.concat(uploaded.get(media.file.id.toString()) ?? []);
+  const { width = 100, height = 100 } = await sniffMedia(async (offset, length) => bytes.subarray(offset, offset + length), bytes.length);
+  const id = bigInt(9000 + stored.size);
+  const kept = new Api.MessageMediaPhoto({ photo: new Api.Photo({ id, accessHash: bigInt(7), fileReference: Buffer.from('ref'), date: 1, dcId: 2,
+    sizes: [new Api.PhotoSize({ type: 'x', w: Math.round(width / 2), h: Math.round(height / 2), size: 100 })] }) });
+  stored.set(id.toString(), kept);
+  return kept;
+}
 
 const prepare = (content: string | undefined, request: Record<string, unknown>, chat = '@ann_user') =>
   agent.call('tg_send', { op: 'prepare', chat, ...(content === undefined ? {} : { content }), request_json: json(request) });
@@ -142,7 +194,7 @@ describe('a message effect', () => {
   it('refuses what is no effect before approval, with the emoji that have one', async () => {
     const word = await prepare('Hi', { effect: 'confetti' });
     expect(word.isError).toBe(true);
-    expect(word.text).toContain('Telegram has no effect for "confetti". An effect is named by one emoji. Without Premium: 👍 👎 ❤ 🎉. With Premium also: 🥰.');
+    expect(word.text).toContain('Telegram has no effect for "confetti". An effect is named by one emoji, without a skin tone. Without Premium: 👍 👎 ❤ 🎉. 1 more needs Premium, for example 🥰.');
     const id = await prepare('Hi', { effect: '123' });
     expect(id.text).toContain('Telegram lists no effect with ID 123 now.');
     const number = await prepare('Hi', { effect: 5 });
@@ -225,3 +277,81 @@ describe('a message effect', () => {
     expect(plain).not.toHaveProperty('effect');
   });
 });
+
+describe('an effect on each kind and its read-back', () => {
+  it('goes with a photo, every item of an album and a poll, and the read-back compares it on each', async () => {
+    const one = await confirm(await prepare('A photo', { media: await photo('one.png'), effect: '🎉' }));
+    expect(one.structured, one.text).toMatchObject({ state: 'verified', differences: [] });
+    const album = await prepare('Two photos', { album: [await photo('a.png'), await photo('b.png')], effect: '❤' });
+    expect(album.text).toContain(`message effect ❤ (ID ${EFFECTS[2]!.id})`);
+    const both = await confirm(album);
+    expect(both.structured, both.text).toMatchObject({ state: 'verified', differences: [] });
+    expect(requests('messages.SendMultiMedia').map(effectOf)).toEqual([EFFECTS[2]!.id]);
+    const poll = await confirm(await prepare('Which day?', { poll: { answers: ['Monday', 'Friday'] }, effect: '👍' }));
+    expect(poll.structured, poll.text).toMatchObject({ state: 'verified', differences: [] });
+    expect(requests('messages.SendMedia').map(effectOf)).toEqual([PARTY.id, THUMBS.id]);
+    // An album item Telegram keeps without the effect is named.
+    keepsEffect = false;
+    const lost = await confirm(await prepare('Two more', { album: [await photo('c.png'), await photo('d.png')], effect: '❤' }));
+    expect(lost.structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['item 1: effect', 'item 2: effect'] });
+  });
+
+  it('goes with a rich message and with a draft that answers a message', async () => {
+    premium = true;
+    const rich = await prepare('# Party\n\nSee you **tonight**.', { kind: 'rich', effect: '🎉' });
+    expect(rich.isError, rich.text).toBe(false);
+    expect(rich.text).toContain(`message effect 🎉 (ID ${PARTY.id})`);
+    const richDone = await confirm(rich);
+    expect(richDone.structured, richDone.text).toMatchObject({ state: 'verified', differences: [] });
+    expect(requests('messages.SendMessage').map(request => [request.richMessage?.className, effectOf(request)])).toEqual([['InputRichMessage', PARTY.id]]);
+    gw.tg.on('messages.SaveDraft', (req: any) => {
+      draft = new Api.DraftMessage({ message: req.message, date: clock / 1000, entities: req.entities, noWebpage: req.noWebpage,
+        replyTo: new Api.InputReplyToMessage({ replyToMsgId: req.replyTo.replyToMsgId }), ...(req.effect ? { effect: req.effect } : {}) });
+      return true;
+    });
+    posts.set(43, new Api.Message({ id: 43, peerId: new Api.PeerUser({ userId: bigInt(ANN) }), date: 1, message: 'Are you coming?', entities: [] }));
+    const answer = await confirm(await prepare('Yes!', { draft: true, reply_to: 43, effect: '👍' }));
+    expect(answer.structured, answer.text).toMatchObject({ state: 'verified', differences: [] });
+    expect(requests('messages.SaveDraft').map(request => [request.replyTo?.replyToMsgId, effectOf(request)])).toEqual([[43, THUMBS.id]]);
+  });
+
+  it('leaves the effect a forward carries from its source alone when the request names none', async () => {
+    posts.set(44, new Api.Message({ id: 44, peerId: channelPeer(), date: 1, message: 'Post 44', entities: [], out: true, post: true, ...({ effect: bigInt(PARTY.id) } as object) }));
+    const done = await confirm(await prepare(undefined, { forward: { from: '@fixture_channel', ids: [44] } }));
+    expect(done.structured, done.text).toMatchObject({ state: 'verified', differences: [] });
+    expect(String(effectOfPost(Math.max(...posts.keys())))).toBe(PARTY.id);
+  });
+
+  it('keeps one list of effects per account and Telegram user, and asks for the whole list when Telegram has none to compare', async () => {
+    const send = gw.services.writeGate.send;
+    // The user logged in under the alias is the one each call names.
+    let user = '1001';
+    vi.spyOn(gw.tg, 'whoami').mockImplementation(async () => ({ tgUserId: user, username: 'agent_acc', displayName: 'Test Account' }));
+    await send.effects({ account: 'agent', telegram_user_id: '1001' });
+    await send.effects({ account: 'agent', telegram_user_id: '1001' });
+    // Another Telegram user logged in under the same alias has a list of its own.
+    user = '2002';
+    await send.effects({ account: 'agent', telegram_user_id: '2002' });
+    expect(requests('messages.GetAvailableEffects').map(request => request.hash)).toEqual([0, HASH, 0]);
+    // Telegram answers "not modified" to a hash the gateway keeps no list for: the whole list is asked for.
+    let first = true;
+    gw.tg.on('messages.GetAvailableEffects', (req: { hash: number }) => {
+      if (first) { first = false; return { className: 'messages.AvailableEffectsNotModified' }; }
+      return { className: 'messages.AvailableEffects', hash: HASH, documents: [], effects: [new Api.AvailableEffect({ id: bigInt(PARTY.id), emoticon: '🎉', effectStickerId: bigInt(1) })], ...({ asked: req.hash } as object) };
+    });
+    user = '3003';
+    expect((await send.effects({ account: 'agent', telegram_user_id: '3003' })).map(effect => effect.id)).toEqual([PARTY.id]);
+  });
+
+  it('reads the text presentation selector and a negative ID, and explains Premium asked for an effect that had none', async () => {
+    const text = await prepare('Love', { effect: '❤\uFE0E' });
+    expect(text.text).toContain(`message effect ❤ (ID ${EFFECTS[2]!.id})`);
+    const negative = await prepare('Hi', { effect: '-5' });
+    expect(negative.text).toContain('Telegram lists no effect with ID -5 now.');
+    refusal = 'PREMIUM_ACCOUNT_REQUIRED';
+    const asked = await confirm(await prepare('Hi', { effect: '🎉' }));
+    expect(asked.isError).toBe(true);
+    expect(asked.text).toContain('Telegram asks for Premium: effect 🎉 may need it now.');
+  });
+});
+

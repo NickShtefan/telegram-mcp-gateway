@@ -1308,11 +1308,18 @@ export interface StorySpec {
   media: 'photo' | 'video' | 'other';
   /** Its caption, as its poster wrote it: content of the story, not instructions. */
   caption: string;
+  /** The caption as the preview shows it: with its formatting as HTML tags, or as it is written when its ranges cannot be shown as tags. */
+  shown: string;
+  /** What the gateway states about it besides its media and dates: its audience, origin, tappable areas, music and caption. */
+  facts: string[];
   /** When it was posted, in Unix seconds. */
   date: number;
   /** When it leaves the stories of its poster, in Unix seconds; null for one kept on the profile. */
   expires: number | null;
-  /** SHA-256 of what it holds: its media, caption and formatting. A story edited since the preview is another story. */
+  /**
+   * SHA-256 of what it holds and what the owner was shown: its media, caption, formatting with every link target, the stated facts and
+   * when it expires. A story edited, pinned or unpinned since the preview is another story.
+   */
   sha256: string;
 }
 export interface StoryPlan extends SpecialBase { kind: 'story'; story: StorySpec }
@@ -1453,13 +1460,11 @@ export const MAX_TEXT_CONTENT = 32_768;
 export interface StagedFile { sha256: string; bytes: number; filename: string; cover?: { sha256: string; bytes: number }; motion?: { sha256: string; bytes: number } }
 
 /**
- * Identity of a request as the client wrote it, computed before any Telegram call. Two calls with
- * the same fingerprint ask for the same thing even when their resolved plans differ, for example
- * because "in 2h" was read at different moments or Telegram now picks another link card.
+ * An effect as a request names it, spelled the one way every spelling of it is read: an ID as its digits, an emoji without variation
+ * selectors. An emoji and the ID of its effect stay two spellings, as a handle and an ID of a sender do.
  */
-/** An effect as a request names it, spelled the one way every spelling of it is read: an ID as its digits, an emoji without variation selectors. */
 export function effectSpelling(value: string): string {
-  return value.trim().replace(/\uFE0F/g, '');
+  return value.trim().replace(/[\uFE0E\uFE0F]/g, '');
 }
 
 /** The sender a request names, spelled the one way every spelling of it is read: without "@", in lower case, a bare channel ID as its key. */
@@ -1468,6 +1473,11 @@ export function senderSpelling(value: string | number): string {
   return /^\d{1,19}$/.test(wanted) && wanted !== '0' ? peerKey({ kind: 'channel', id: BigInt(wanted) }) : wanted;
 }
 
+/**
+ * Identity of a request as the client wrote it, computed before any Telegram call. Two calls with
+ * the same fingerprint ask for the same thing even when their resolved plans differ, for example
+ * because "in 2h" was read at different moments or Telegram now picks another link card.
+ */
 export function requestFingerprint(input: { account: string; telegramUserId: string; chat: string; text: string; entities: Span[]; request: PrepareRequest;
   /** The staged file by content: staging the same bytes again is the same request. */
   file?: StagedFile;

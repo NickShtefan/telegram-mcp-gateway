@@ -258,7 +258,7 @@ gw.tg.on('messages.GetAvailableEffects', () => ({ className: 'messages.Available
 gw.tg.on('stories.GetStoriesByID', req => ({ className: 'stories.Stories', count: 1, pinnedToTop: [], chats: [channel], users: [],
   stories: String(req.peer?.channelId) === '500' && req.id.includes(5) ? [new Api.StoryItem({ id: 5, date: Math.floor(Date.now() / 1000) - 3600, expireDate: Math.floor(Date.now() / 1000) + 20 * 3600,
     media: new Api.MessageMediaPhoto({ photo: new Api.Photo({ id: bigInt(7001), accessHash: bigInt(1), fileReference: Buffer.from('fixture'), date: 1, sizes: [], dcId: 1 }) }),
-    caption: 'Spring sale: everything 20% off until Sunday', entities: [] } as ConstructorParameters<typeof Api.StoryItem>[0])] : [] }));
+    caption: 'Spring sale: everything 20% off until Sunday', entities: [], public: true } as ConstructorParameters<typeof Api.StoryItem>[0])] : [] }));
 /** The scenario of a rest sent after a stop: Telegram refuses this text once, as after too many requests, and takes it afterwards. */
 let limited = false;
 gw.tg.on('messages.SendMessage', req => {

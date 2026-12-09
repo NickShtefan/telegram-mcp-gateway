@@ -15,7 +15,7 @@ import { GEO_TOLERANCE_METERS, metersBetween } from './geo.js';
 import { entityFingerprints } from './linkEdit.js';
 import { describeMedia, mediaDifferences, named } from './sendMedia.js';
 import { LIVE_FOREVER } from './specialPayload.js';
-import { WHEN_ONLINE, type ChecklistSpec, type LocationSpec, type MediaSpec, type PollPlace, type PollSpec, type SpecialPlan, type StorySpec } from './sendPayload.js';
+import { utc, WHEN_ONLINE, type ChecklistSpec, type LocationSpec, type MediaSpec, type PollPlace, type PollSpec, type SpecialPlan, type StorySpec } from './sendPayload.js';
 
 function invalid(message: string): never { throw new GatewayError('INVALID_ARGUMENT', message); }
 
@@ -208,7 +208,7 @@ export function checkSpecial(plan: SpecialPlan, limits: SpecialLimits | null, ch
     // A story that leaves its poster's stories before the message is published would be sent as an expired one.
     const at = plan.schedule_at === null || plan.schedule_at === WHEN_ONLINE ? null : plan.schedule_at;
     if (at !== null && plan.story.expires !== null && at >= plan.story.expires) {
-      invalid(`Story ${plan.story.id} expires at ${utcOf(plan.story.expires)} UTC, before the message is published. Schedule it earlier, or send it now.`);
+      invalid(`Story ${plan.story.id} expires at ${utc(plan.story.expires)} UTC, before the message is published. Schedule it earlier, or send it now.`);
     }
     return;
   }
@@ -664,20 +664,24 @@ const HINTS: Record<string, string> = {
   CHAT_SEND_POLL_FORBIDDEN: 'This chat does not let the account send polls.',
   ANONYMOUS_OPEN_INVALID: 'Voters cannot add answers to an anonymous poll. Omit open_answers.',
   EMOTICON_INVALID: 'Telegram does not roll this emoji.',
-  STORY_ID_INVALID: 'Telegram does not find the story: it expired or was deleted.',
-  MEDIA_EMPTY: 'Telegram does not find the story: it expired or was deleted.',
-  CHAT_FORWARDS_RESTRICTED: 'The story protects its content: Telegram lets it be neither forwarded nor shared.',
   PHONE_NUMBER_INVALID: 'Telegram does not accept this phone number for a contact.',
 };
 
-/** UTC date and time for a line the owner reads. */
-const utcOf = (unix: number): string => new Date(unix * 1000).toISOString().slice(0, 16).replace('T', ' ');
+/** What a refusal of Telegram means for a message that shows a story; these codes mean something else for the other kinds. */
+const STORY_HINTS: Record<string, string> = {
+  STORY_ID_INVALID: 'Telegram does not find the story: it expired or was deleted.',
+  MEDIA_EMPTY: 'Telegram does not find the story: it expired or was deleted.',
+  CHAT_FORWARDS_RESTRICTED: 'The story protects its content: Telegram lets it be neither forwarded nor shared.',
+};
 
-/** A story as the preview names it; its caption follows between the markers, as content of the story. */
-export function describeStory(story: StorySpec, utc: (unix: number) => string): string {
+/**
+ * A story as the preview names it: its media and dates, then what the gateway states about the rest, its caption with any hidden link
+ * among it. The caption itself follows between the markers, as content of the story.
+ */
+export function describeStory(story: StorySpec, when: (unix: number) => string): string {
   const what = story.media === 'other' ? 'a story' : `a story with a ${story.media}`;
-  return `Story: ${what}, story ${story.id} of its poster, posted at ${utc(story.date)} UTC, ${story.expires === null ? 'kept on the profile' : `shown until ${utc(story.expires)} UTC`}`
-    + `; ${story.caption === '' ? 'no caption' : `its caption of ${[...story.caption].length} characters is shown below`}. The message shows the story itself, as its poster keeps it: `
+  return `Story: ${what}, story ${story.id} of its poster, posted at ${when(story.date)} UTC, ${story.expires === null ? 'kept on the profile' : `shown until ${when(story.expires)} UTC`}`
+    + `; ${story.facts.join('; ')}. The message shows the story itself, as its poster keeps it: `
     + 'an edit of the story shows in the message, and the message shows that the story expired once it did. Nothing of it is written by the gateway.';
 }
 
@@ -690,5 +694,6 @@ export function specialHint(telegramCode: string | undefined, kind: SpecialPlan[
   // A custom emoji Telegram does not know, or does not let this account use, refuses the whole poll or checklist.
   if (telegramCode === 'DOCUMENT_INVALID' && (kind === 'poll' || kind === 'checklist')) return `A custom emoji of the ${kind} is unknown to Telegram or not available to this account.`;
   if (telegramCode === 'ATTACH_MEDIA_TYPE_INVALID' && kind === 'poll') return 'Telegram does not take one of these attachments at that place of the poll.';
+  if (telegramCode && kind === 'story' && STORY_HINTS[telegramCode]) return STORY_HINTS[telegramCode];
   return telegramCode ? HINTS[telegramCode] : undefined;
 }

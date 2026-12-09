@@ -23,7 +23,7 @@ import { messageLink } from './links.js';
 import type { AssetService } from './assets.js';
 import { checkSpans, coverageEntities, describeEntity, entityOf, isAutomatic, type Span } from './postEntities.js';
 import { allowsCaption, heldMedia, mediaDifferences, named, PART_BYTES, uploadedMedia, uploadMinutes, uploadParts, type HeldCompanions, type StoredCompanions } from './sendMedia.js';
-import { forwardDifferences, forwardHint, sourceMessage, type ForwardedMessage, type SourceMessage } from './sendForward.js';
+import { forwardDifferences, forwardHint, sourceMessage, storyContent, type ForwardedMessage, type SourceMessage } from './sendForward.js';
 import { seriesDigest, type QueueMessage } from './queueEntry.js';
 import { quoteDifferences, quoteHint, sourceDigest } from './sendQuote.js';
 import { readQuotePieces, richQuoteLength } from './richQuote.js';
@@ -425,6 +425,9 @@ export function effectChat(chat: Pick<EntityRecord, 'kind'>): void {
   }
 }
 
+/** How many of the emoji whose effect needs Premium a refusal names as examples. */
+const EFFECT_EXAMPLES = 12;
+
 /** The effect of a plan as Telegram takes it, or nothing. */
 const effectId = (plan: Pick<SendPlan, 'effect'>): bigInt.BigInteger | undefined => (plan.effect ? bigInt(plan.effect.id) : undefined);
 
@@ -433,7 +436,10 @@ function effectHint(telegramCode: string | undefined, plan: SendPlan): string | 
   if (!plan.effect) return undefined;
   if (telegramCode === 'EFFECT_CHAT_INVALID') return 'Telegram plays a message effect only in a private chat.';
   if (telegramCode === 'EFFECT_ID_INVALID') return `Telegram no longer lists effect ${plan.effect.id}. Prepare the request again: an emoji names one of the effects it lists now.`;
-  if (telegramCode === 'PREMIUM_ACCOUNT_REQUIRED' && plan.effect.premium && plan.repeat === undefined) return `Effect ${plan.effect.emoji} is sent only from an account with Telegram Premium.`;
+  if (telegramCode !== 'PREMIUM_ACCOUNT_REQUIRED' || plan.repeat !== undefined) return undefined;
+  if (plan.effect.premium) return `Effect ${plan.effect.emoji} is sent only from an account with Telegram Premium.`;
+  // An effect without Premium at preparation, on a kind that needs no Premium: Telegram may list it among those that need it now.
+  if (plan.kind !== 'checklist' && plan.kind !== 'rich') return `Telegram asks for Premium: effect ${plan.effect.emoji} may need it now. Prepare the request again: the preview says whether an effect needs Premium.`;
   return undefined;
 }
 
@@ -576,7 +582,6 @@ export class SendService {
     }
   }
 
-  /** A story expires: it is looked up again at confirmation and after the upload of files, where the profile may read this chat. */
   /** Read access of the profile to the poster of a story it sends: nothing of a story is shown or sent without it. */
   posterOf(userId: string, plan: Pick<StoryPlan, 'account' | 'story'>): EntityRecord {
     return this.deps.chat(userId, plan.account, plan.story.peer, 'read');
@@ -600,18 +605,23 @@ export class SendService {
     if (!kept && story.expireDate <= now) throw new GatewayError('MESSAGE_NOT_FOUND', `Story ${id} of this poster expired at ${utc(story.expireDate)} UTC.`);
     const media = story.media.className === 'MessageMediaPhoto' ? 'photo' : story.media.className === 'MessageMediaDocument' ? 'video' : 'other';
     const caption = story.caption ?? '';
-    const entities = (story.entities ?? []).map(entity => ({ className: entity.className, offset: entity.offset, length: entity.length }));
+    const content = storyContent(story as Parameters<typeof storyContent>[0]);
     const held = story.media as { photo?: { id?: unknown }; document?: { id?: unknown } };
-    return { peer: poster.peerKey, id, media, caption, date: story.date, expires: kept ? null : story.expireDate,
-      sha256: sha256Hex(canonicalJson({ media: story.media.className, file: String(held.photo?.id ?? held.document?.id ?? ''), caption, entities })) };
+    const expires = kept ? null : story.expireDate;
+    return { peer: poster.peerKey, id, media, caption, shown: content.shown, facts: content.facts, date: story.date, expires,
+      sha256: sha256Hex(canonicalJson({ media: story.media.className, file: String(held.photo?.id ?? held.document?.id ?? ''), caption, formatting: content.formatting, facts: content.facts, expires })) };
   }
 
-  /** At confirmation the story is read again: one that is gone, protected or edited since the preview stops the request. */
+  /**
+   * At confirmation the story is read again: one that is gone, protected, edited, pinned or unpinned since the preview stops the request,
+   * so the time it expires, which the schedule was checked against, is the one the owner saw.
+   */
   private async assertSharedStory(userId: string, plan: StoryPlan): Promise<void> {
     const now = await this.storyOf(userId, plan, this.posterOf(userId, plan), plan.story.id);
     if (now.sha256 !== plan.story.sha256) throw new GatewayError('EDIT_CONFLICT', `Story ${plan.story.id} changed since the preview. Prepare the request again: the new preview shows it as it is now.`);
   }
 
+  /** A story expires: it is looked up again at confirmation and after the upload of files, where the profile may read this chat. */
   private async assertStory(userId: string, plan: SendPlan, chat: EntityRecord): Promise<void> {
     const story = routeOf(plan).reply_story;
     if (story !== undefined && this.canVerify(userId, plan) && !await this.storyExists(plan, chat, story)) {
@@ -664,8 +674,12 @@ export class SendService {
   async effects(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>): Promise<EffectSpec[]> {
     const key = `${plan.account}\u0000${plan.telegram_user_id}`;
     const kept = this.effectLists.get(key);
-    const found = await this.deps.tg.invoke(plan.account, new Api.messages.GetAvailableEffects({ hash: kept?.hash ?? 0 }), { expectedTelegramUserId: plan.telegram_user_id });
-    if (found.className !== 'messages.AvailableEffects') return kept?.effects ?? [];
+    const ask = (hash: number) => this.deps.tg.invoke(plan.account, new Api.messages.GetAvailableEffects({ hash }), { expectedTelegramUserId: plan.telegram_user_id });
+    let found = await ask(kept?.hash ?? 0);
+    if (found.className !== 'messages.AvailableEffects' && kept) return kept.effects;
+    // "Not modified" without a list of its own to keep: the whole list is asked for.
+    if (found.className !== 'messages.AvailableEffects') found = await ask(0);
+    if (found.className !== 'messages.AvailableEffects') return [];
     const effects = found.effects.flatMap(effect => (effect.className === 'AvailableEffect' ? [{ id: effect.id.toString(), emoji: effect.emoticon, premium: effect.premiumRequired === true }] : []));
     this.effectLists.set(key, { hash: found.hash, effects });
     return effects;
@@ -678,7 +692,7 @@ export class SendService {
   async effectOf(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, written: string): Promise<EffectSpec> {
     const effects = await this.effects(plan);
     const wanted = effectSpelling(written);
-    if (/^\d+$/.test(wanted)) {
+    if (/^-?\d+$/.test(wanted)) {
       const found = effects.find(effect => effect.id === wanted);
       if (!found) throw new GatewayError('INVALID_ARGUMENT', `Telegram lists no effect with ID ${wanted} now. Name an effect by its emoji, such as "🎉".`);
       return found;
@@ -686,11 +700,13 @@ export class SendService {
     const named = effects.filter(effect => effectSpelling(effect.emoji) === wanted);
     const found = named.find(effect => !effect.premium) ?? named[0];
     if (found) return found;
+    if (!effects.length) throw new GatewayError('UNAVAILABLE', 'Telegram lists no message effects for this account now. Omit "effect".');
+    // The list runs to hundreds of emoji: the refusal names those without Premium and a few of the others.
     const free = [...new Set(effects.filter(effect => !effect.premium).map(effect => effect.emoji))];
     const premium = [...new Set(effects.filter(effect => effect.premium).map(effect => effect.emoji))].filter(emoji => !free.includes(emoji));
-    if (!effects.length) throw new GatewayError('UNAVAILABLE', 'Telegram lists no message effects for this account now. Omit "effect".');
-    throw new GatewayError('INVALID_ARGUMENT', `Telegram has no effect for ${JSON.stringify(written.trim().slice(0, 32))}. An effect is named by one emoji. `
-      + `Without Premium: ${free.join(' ')}.${premium.length ? ` With Premium also: ${premium.join(' ')}.` : ''}`);
+    const some = premium.slice(0, EFFECT_EXAMPLES);
+    throw new GatewayError('INVALID_ARGUMENT', `Telegram has no effect for ${JSON.stringify(written.trim().slice(0, 32))}. An effect is named by one emoji, without a skin tone. `
+      + `Without Premium: ${free.join(' ')}.${premium.length ? ` ${premium.length} more ${premium.length === 1 ? 'needs' : 'need'} Premium, for example ${some.join(' ')}.` : ''}`);
   }
 
   /** A comment under a channel post counts toward the owner's daily limit of replies, as one written with tg_reply does. */
@@ -1493,7 +1509,8 @@ export class SendService {
           const expected = plan.items[index]!.reply === null ? null : ids[plan.items[index]!.reply!] ?? null;
           const kept = answered !== undefined && expected !== null && answered === expected;
           const diff = [...forwardDifferences(plan, plan.items[index]!, message as unknown as ForwardedMessage),
-            ...deliveryDifferences(plan, message, namespace).filter(name => !(kept && name === 'reply_to'))];
+            // A forward without an effect of its own may carry the effect of its source: that is the source's, not a difference.
+            ...deliveryDifferences(plan, message, namespace).filter(name => !(kept && name === 'reply_to') && !(name === 'effect' && !plan.effect))];
           differences.push(...diff.map(name => `item ${index + 1}: ${name}`));
           return;
         }
@@ -1697,6 +1714,8 @@ export class SendService {
           if (plan.send_as !== undefined) this.assertWriteAs(intent.userId, plan.account, plan.send_as);
           // A forward reads its source to the last moment under the rights of the profile, and so does a reply that quotes.
           if (plan.kind === 'forward') this.sourceOf(intent.userId, plan);
+          // A message that shows a story reads its poster to the last moment too.
+          if (plan.kind === 'story') this.posterOf(intent.userId, plan);
           if (plan.quote) this.deps.chat(intent.userId, plan.account, plan.reply_chat ?? plan.chat, 'read');
           // So do the chat of a message elsewhere that the reply answers and the channel whose post the comments belong to.
           this.routeChats(intent.userId, plan);
