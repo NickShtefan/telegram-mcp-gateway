@@ -30,7 +30,7 @@ import { discussionRoot } from './comments.js';
 import type { DirectService } from './direct.js';
 import { answeredDigest, protectedAnswer, sameChecklistItem, samePollOption } from './sendRoute.js';
 import { inputRichMessage, quoteRichText, readRich, RICH_VERSION, richDifferences, richHint, stableJson, richLimitProblem, richLimits, richStats, withFiles, type HeldRichFile, type RichFileKind, type RichLimits } from './richMessage.js';
-import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, type DirectRoute, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
+import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, WHEN_ONLINE, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, type DirectRoute, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
 import { assertOpens, checkSpecial, listedDice, pollFilePlaces, pollFileProblem, specialDifferences, specialHint, specialMedia, storedId, uploadTimeProblem, type PollFileIds, type PollFiles, type SpecialLimits } from './sendSpecial.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
 import type { WriteService } from './write.js';
@@ -115,7 +115,7 @@ function manualEntities(entities: Api.TypeMessageEntity[] | undefined): Api.Type
 }
 
 /** A message as Telegram returns it. `savedPeerId`, the reader of a thread of direct messages, is parsed but not in the types of teleproto. */
-type Delivered = Api.Message & { invertMedia?: boolean; silent?: boolean; savedPeerId?: Api.TypePeer };
+type Delivered = Api.Message & { invertMedia?: boolean; silent?: boolean; savedPeerId?: Api.TypePeer; scheduleRepeatPeriod?: number };
 /** Where a plan leads besides its chat. A plan of several parts carries only the comments its parts go to. */
 type RouteFields = Partial<Pick<TextPlan, 'reply_chat' | 'reply_source' | 'reply_story' | 'poll_option' | 'checklist_item' | 'thread' | 'direct'>>;
 /** The route fields of any plan. */
@@ -364,8 +364,17 @@ export function planDifferences(plan: SinglePlan, message: Delivered, namespace:
   return diff;
 }
 
+/** What a refusal of Telegram means for a plan that waits for the recipient to be online, or repeats. */
+function scheduleHint(telegramCode: string | undefined, plan: SendPlan): string | undefined {
+  if (telegramCode === 'SCHEDULE_STATUS_PRIVATE') return 'Telegram sends "when_online" only to a person whose exact last-seen time this account sees, and this one hides it now. Schedule it with "at" or "in" instead.';
+  if (plan.repeat === undefined) return undefined;
+  if (telegramCode === 'PREMIUM_ACCOUNT_REQUIRED') return 'Only an account with Telegram Premium schedules a message that repeats.';
+  if (telegramCode === 'SCHEDULE_REPEAT_PERIOD_INVALID') return 'Telegram does not repeat by this period now.';
+  return undefined;
+}
+
 /** Where and how a message arrived: its reply target, topic, sender, notification and date. The same for a message the gateway wrote and for a forward. */
-function deliveryDifferences(plan: Pick<SendPlan, 'chat' | 'reply_to' | 'quote' | 'topic' | 'telegram_user_id' | 'silent' | 'schedule_at' | 'send_as'> & RouteFields, message: Delivered, namespace: 'published' | 'scheduled'): string[] {
+function deliveryDifferences(plan: Pick<SendPlan, 'chat' | 'reply_to' | 'quote' | 'topic' | 'telegram_user_id' | 'silent' | 'schedule_at' | 'repeat' | 'send_as'> & RouteFields, message: Delivered, namespace: 'published' | 'scheduled'): string[] {
   const diff: string[] = [];
   const reply = message.replyTo?.className === 'MessageReplyHeader' ? message.replyTo : undefined;
   if (plan.reply_story !== undefined) {
@@ -400,7 +409,9 @@ function deliveryDifferences(plan: Pick<SendPlan, 'chat' | 'reply_to' | 'quote' 
   if (message.post !== true && (author !== null ? author !== (speaker ?? plan.telegram_user_id) : speaker !== undefined && speaker !== plan.chat)) diff.push('sender');
   if ((message.silent === true) !== plan.silent) diff.push('silent');
   if (namespace === 'scheduled' && message.date !== plan.schedule_at) diff.push('schedule');
-  if (namespace === 'published' && plan.schedule_at !== null) diff.push('schedule');
+  // A message for when the recipient is next online is delivered at once to a recipient who is online then.
+  if (namespace === 'published' && plan.schedule_at !== null && plan.schedule_at !== WHEN_ONLINE) diff.push('schedule');
+  if (namespace === 'scheduled' && (message.scheduleRepeatPeriod ?? 0) !== (plan.repeat ?? 0)) diff.push('repeat');
   return diff;
 }
 
@@ -417,7 +428,7 @@ export class SendService {
 
   /** A schedule date that is too near would be published at once by Telegram instead of queued. */
   checkSchedule(plan: SendPlan, phase: 'prepare' | 'submit'): void {
-    if (plan.schedule_at === null) return;
+    if (plan.schedule_at === null || plan.schedule_at === WHEN_ONLINE) return;
     const now = Math.floor(this.deps.now() / 1000);
     if (plan.schedule_at - now < this.deps.minLeadSeconds) {
       throw new GatewayError('SCHEDULE_WINDOW_EXPIRED', phase === 'prepare'
@@ -493,6 +504,35 @@ export class SendService {
     const story = routeOf(plan).reply_story;
     if (story !== undefined && this.canVerify(userId, plan) && !await this.storyExists(plan, chat, story)) {
       throw new GatewayError('MESSAGE_NOT_FOUND', `Story ${story}, which the reply answers, is no longer there: it expired or was deleted. Nothing was sent.`);
+    }
+  }
+
+  /**
+   * "When online" goes to a person of a private chat whose exact last-seen time this account sees: Telegram refuses it elsewhere
+   * (SCHEDULE_STATUS_PRIVATE, SCHEDULE_DATE_TOO_LATE) and delivers it at once in Saved Messages. Checked before the approval and again at confirmation.
+   */
+  private async assertOnlineKnown(plan: SendPlan, chat: EntityRecord): Promise<void> {
+    const timed = 'Schedule it with "at" or "in" instead.';
+    if (chat.kind !== 'user') throw new GatewayError('INVALID_ARGUMENT', `"when_online" is for a private chat with a person; Telegram takes it in no group or channel. ${timed}`);
+    if (chat.peerKey === plan.telegram_user_id) throw new GatewayError('INVALID_ARGUMENT', `In Saved Messages Telegram delivers a "when_online" message at once. Send it without "schedule", or ${timed.slice(0, 1).toLowerCase()}${timed.slice(1)}`);
+    if (chat.meta.bot === true) throw new GatewayError('INVALID_ARGUMENT', `A bot shows no online status, so Telegram cannot wait for it. ${timed}`);
+    const [user] = await this.deps.tg.invoke(plan.account, new Api.users.GetUsers({ id: [toInputUser(chat)] }), { expectedTelegramUserId: plan.telegram_user_id });
+    const status = user?.className === 'User' ? user.status?.className : undefined;
+    if (status !== 'UserStatusOnline' && status !== 'UserStatusOffline') {
+      throw new GatewayError('INVALID_ARGUMENT', `This person does not let this account see when they were last online, and Telegram sends "when_online" only to someone whose exact last-seen time it shows (SCHEDULE_STATUS_PRIVATE). Nothing was prepared. ${timed}`);
+    }
+  }
+
+  /**
+   * A series Telegram publishes every period comes only from an account with Telegram Premium. A comment counts toward the owner's daily
+   * limit of replies, and what Telegram publishes later is not counted by the gateway: while that limit is on, a comment does not repeat.
+   */
+  private async assertRepeat(plan: SendPlan): Promise<void> {
+    if (routeOf(plan).thread && this.deps.write.dailyLimits.repliesPerDay > 0) {
+      throw new GatewayError('WRITE_FORBIDDEN', 'A comment counts toward the daily limit of replies the owner set, and the occurrences Telegram publishes later would not be counted. While that limit is on (TG_MCP_LIMIT_REPLIES), a comment is not repeated. Schedule it without "repeat".');
+    }
+    if (!await this.accountPremium(plan)) {
+      throw new GatewayError('WRITE_FORBIDDEN', 'Only an account with Telegram Premium schedules a message that repeats, and this one has none now. Schedule it without "repeat", or from an account with Premium.');
     }
   }
 
@@ -842,6 +882,8 @@ export class SendService {
     }
     if (plan.kind !== 'draft') this.assertVerifiable(userId, plan);
     this.checkSchedule(plan, phase);
+    if (plan.schedule_at === WHEN_ONLINE) await this.assertOnlineKnown(plan, chat);
+    if (plan.repeat !== undefined) await this.assertRepeat(plan);
     // At preparation the quote was taken from the message a moment ago; at confirmation the message is read again.
     if (phase === 'submit') await this.assertQuote(userId, plan, facts?.quoted);
     if (phase === 'submit') await this.assertStory(userId, plan, chat);
@@ -1067,12 +1109,13 @@ export class SendService {
     if (!['text', 'rich', 'media', 'poll', 'checklist', 'contact', 'location', 'dice'].includes(plan.kind)) throw new GatewayError('INVALID_ARGUMENT', `A plan of kind ${plan.kind} is not sent as a message.`);
     if (plan.kind === 'rich') {
       return new Api.messages.SendMessage({ peer: toInputPeer(chat), message: '', randomId: bigInt(randomId), silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined,
-        replyTo: this.replyTo(plan, userId), scheduleDate: plan.schedule_at ?? undefined, richMessage: inputRichMessage(plan.rich, id => this.richUser(plan.account, id), richFiles) });
+        replyTo: this.replyTo(plan, userId), scheduleDate: plan.schedule_at ?? undefined, scheduleRepeatPeriod: plan.repeat, richMessage: inputRichMessage(plan.rich, id => this.richUser(plan.account, id), richFiles) });
     }
     const entities = this.entities(plan.account, plan.entities);
     const common = {
       peer: toInputPeer(chat), message: plan.text, randomId: bigInt(randomId), entities: entities.length ? entities : undefined,
       silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined, replyTo: this.replyTo(plan, userId), scheduleDate: plan.schedule_at ?? undefined,
+      scheduleRepeatPeriod: plan.repeat,
     };
     if (plan.kind === 'media') {
       return new Api.messages.SendMedia({ ...common, media: uploadedMedia(plan.media, file!, companions), invertMedia: plan.caption_above || undefined });
@@ -1103,7 +1146,7 @@ export class SendService {
       return new Api.messages.ForwardMessages({
         fromPeer: toInputPeer(source), id: plan.items.map(item => item.id), randomId: steps.map(step => bigInt(step.randomId)), toPeer: toInputPeer(chat),
         silent: plan.silent || undefined, dropAuthor: plan.copy || undefined, dropMediaCaptions: plan.drop_captions || undefined,
-        topMsgId: plan.topic ?? undefined, scheduleDate: plan.schedule_at ?? undefined,
+        topMsgId: plan.topic ?? undefined, scheduleDate: plan.schedule_at ?? undefined, scheduleRepeatPeriod: plan.repeat,
         // A forward into the thread of a reader names that thread.
         ...(plan.direct?.reader !== undefined ? { replyTo: new Api.InputReplyToMonoForum({ monoforumPeerId: this.directReader(plan, intent.userId)! }) } : {}),
       });
@@ -1238,7 +1281,8 @@ export class SendService {
     // Items of an album that came back without an ID: what exists is reported as it is, and nothing is sent again.
     const missing = album && delivered.length > 0 ? ids.flatMap((id, index) => (id === null ? [index + 1] : [])) : [];
     const base = { message_id: delivered[0] ?? null, ...(album ? { message_ids: ids } : {}), ...(plan.kind === 'forward' ? { forwarded: ids.length } : {}), namespace: namespace ?? members[0]?.namespace ?? null,
-      ...(plan.schedule_at !== null ? { schedule_date: plan.schedule_at } : {}), ...(missing.length ? { missing_items: missing } : {}) };
+      ...(plan.schedule_at !== null ? { schedule_date: plan.schedule_at } : {}), ...(plan.repeat !== undefined ? { schedule_repeat_period: plan.repeat } : {}),
+      ...(missing.length ? { missing_items: missing } : {}) };
     const settled = (state: IntentState): IntentState => (missing.length ? 'partial' : state);
     const unverified = (extra: Record<string, unknown>): SendOutcome => ({ state: settled('acknowledged_unverified'), result: { ...base, ...extra } });
     if (delivered.length === 0) return unverified({ reason: 'Telegram acknowledged the request without returning a message ID.' });
@@ -1396,7 +1440,7 @@ export class SendService {
     if (!isGatewayError(err)) this.deps.log.error('a send failed before submission', { intent: intent.id, error: (err as Error)?.stack ?? String(err) });
     const raw = isGatewayError(err) ? err : new GatewayError('UNAVAILABLE', 'The gateway could not prepare the request (details are in its log). Nothing was sent.');
     // A refusal of a poll, checklist, contact, location or dice whose Telegram code says little is answered with what it means for the request.
-    const hint = (plan.kind === 'poll' || plan.kind === 'checklist' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' ? specialHint(raw.telegramCode, plan.kind)
+    const hint = scheduleHint(raw.telegramCode, plan) ?? (plan.kind === 'poll' || plan.kind === 'checklist' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' ? specialHint(raw.telegramCode, plan.kind)
       : plan.kind === 'forward' ? forwardHint(raw.telegramCode) : plan.kind === 'rich' ? richHint(raw.telegramCode) : undefined) ?? (plan.quote ? quoteHint(raw.telegramCode) : undefined);
     const error = hint ? new GatewayError(raw.code, `${hint} (Telegram: ${raw.telegramCode})`, { telegramCode: raw.telegramCode, retryAfter: raw.retryAfter }) : raw;
     this.mark(intent, steps, { state: 'not_sent', evidence: { code: error.code, telegram_code: error.telegramCode ?? null, ...(error.retryAfter !== undefined ? { retry_after: error.retryAfter } : {}),

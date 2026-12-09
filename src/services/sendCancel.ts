@@ -8,6 +8,7 @@
  * published message is never deleted.
  */
 import { randomBytes } from 'node:crypto';
+import bigInt from 'big-integer';
 import { Api } from 'teleproto';
 import { peerKeyOfPeer, toInputPeer } from '../core/entities.js';
 import { sha256Hex } from '../core/crypto.js';
@@ -51,7 +52,9 @@ interface Approved { id: number; sha256: string }
  * What one approval removes. `intentId` names the request that scheduled the entries; without it the entries were named by their
  * queue IDs alone, and the approval keeps the outcome itself.
  */
-export interface CancelPlan { version: 1; intentId?: string; accountId: string; telegramUserId: string; chatKey: string; entries: Approved[] }
+export interface CancelPlan { version: 1; intentId?: string; accountId: string; telegramUserId: string; chatKey: string; entries: Approved[];
+  /** A series Telegram moved to a new queue ID when one of its times passed: the entry of the request it continues, and the entry that waits now. */
+  series?: { was: number; now: number } }
 type Target = Pick<CancelPlan, 'accountId' | 'telegramUserId' | 'chatKey'>;
 /** `requested`: the queue IDs a cancellation by IDs was asked for, which its later pages repeat. `title`: the line of its approval. */
 interface Draft { userId: string; plan: CancelPlan; pages: string[]; issued: number; requested?: number[]; title?: string;
@@ -167,6 +170,33 @@ export class SendCancel {
 
   // ---------- the record ----------
 
+  /**
+   * The entry that continues the series of a request whose own entry left the queue: one that repeats by the same period, at a time of
+   * the series after the first, with the approved text. Null for a request that does not repeat, or when none waits. Several such
+   * entries cannot be told apart: the refusal names them, to be cancelled by their queue IDs.
+   */
+  private async successor(userId: string, target: Target, intent: IntentRecord, index: number): Promise<QueueMessage | null> {
+    const plan = intent.plan as unknown as SendPlan | null;
+    if (!plan || plan.repeat === undefined || plan.schedule_at === null || index < 0) return null;
+    const { repeat, schedule_at: first } = plan;
+    const chat = this.access(userId, target);
+    const read = await this.deps.tg.invoke(target.accountId, new Api.messages.GetScheduledHistory({ peer: toInputPeer(chat), hash: bigInt.zero }),
+      { expectedTelegramUserId: target.telegramUserId });
+    // Access may have been revoked while the read was in flight: nothing of it is used afterwards.
+    this.access(userId, target);
+    const found = ('messages' in read ? read.messages : []).flatMap(item => {
+      const message = item as unknown as QueueMessage;
+      const fits = item.className === 'Message' && peerKeyOfPeer(item.peerId) === target.chatKey && message.scheduleRepeatPeriod === repeat
+        && message.date > first && (message.date - first) % repeat === 0 && !(this.differences(intent, index, message) ?? ['unknown']).includes('its text');
+      return fits ? [message] : [];
+    });
+    if (found.length > 1) {
+      throw new GatewayError('INVALID_ARGUMENT', `Intent ${intent.id} was published at its first time, and ${found.length} entries of the queue could continue its series: queue IDs ${found.map(item => item.id).join(', ')}. `
+        + 'They cannot be told apart. Cancel the one meant with "chat" and request_json {"entries":[...]}.');
+    }
+    return found[0] ?? null;
+  }
+
   /** The entry of each message of an intent. An ID of a published message is not one. */
   private entryIds(steps: StepRecord[]): Array<number | null> {
     return steps.map(step => (step.namespace === 'scheduled' ? step.messageId : null));
@@ -176,13 +206,15 @@ export class SendCancel {
    * Change the record of an intent in one synchronous step, from what is stored at this moment: whatever was recorded while
    * Telegram was asked is kept. Returns the intent as it is afterwards.
    */
-  private record(intentId: string, change: (known: EntryOutcome[]) => EntryOutcome[], attempt = false): IntentRecord {
+  private record(intentId: string, change: (known: EntryOutcome[]) => EntryOutcome[], attempt = false, series?: CancelPlan['series']): IntentRecord {
     const { store } = this.deps;
     return this.deps.transaction(() => {
       const intent = store.get(intentId);
       if (!intent) throw new GatewayError('NOT_FOUND', `Intent "${intentId}" not found.`);
       const { cancellation, ...result } = (intent.result ?? {}) as { cancellation?: Cancellation };
-      const before = cancellation ?? { before: intent.state, queue: this.entryIds(store.steps(intentId)), entries: [], attempts: 0, at: 0 };
+      const first = cancellation ?? { before: intent.state, queue: this.entryIds(store.steps(intentId)), entries: [], attempts: 0, at: 0 };
+      // The entry a series was moved to takes the place of the one it continues.
+      const before = series ? { ...first, queue: first.queue.map(id => (id === series.was ? series.now : id)) } : first;
       const next: Cancellation = { ...before, entries: change(before.entries), attempts: before.attempts + (attempt ? 1 : 0), at: Math.floor(this.deps.now() / 1000) };
       const state = stateOf(next);
       if (!store.transition(intentId, [intent.state], state, next.entries.length ? { ...result, cancellation: next } : result)) {
@@ -195,8 +227,8 @@ export class SendCancel {
   }
 
   /** Add what is now known. What was definite stays, and an entry that was definite is never unclear again. */
-  private merge(intentId: string, found: EntryOutcome[], attempt = false): IntentRecord {
-    return this.record(intentId, known => overlay(known, found), attempt);
+  private merge(intentId: string, found: EntryOutcome[], attempt = false, series?: CancelPlan['series']): IntentRecord {
+    return this.record(intentId, known => overlay(known, found), attempt, series);
   }
 
   /** Outcomes are no longer unclear for entries that turned out to wait in the queue still. */
@@ -232,7 +264,11 @@ export class SendCancel {
     if (!plan) return null;
     const text = message.message ?? '';
     const same = plan.kind === 'forward' ? plan.items[index]?.text_sha256 === sha256Hex(text) : planMessages(plan)[index]?.text === text;
-    return [...(same ? [] : ['its text']), ...(message.date === plan.schedule_at ? [] : ['its time']), ...(message.scheduleRepeatPeriod ? ['it repeats'] : [])];
+    // A time of a series is its first one plus a whole number of periods.
+    const timed = plan.repeat !== undefined && plan.schedule_at !== null ? message.date >= plan.schedule_at && (message.date - plan.schedule_at) % plan.repeat === 0 : message.date === plan.schedule_at;
+    const period = message.scheduleRepeatPeriod ?? 0;
+    return [...(same ? [] : ['its text']), ...(timed ? [] : ['its time']),
+      ...(period === (plan.repeat ?? 0) ? [] : [period ? `it repeats every ${period} seconds` : 'it does not repeat'])];
   }
 
   private static refusal(intent: IntentRecord, steps: StepRecord[]): GatewayError {
@@ -268,8 +304,9 @@ export class SendCancel {
     }
 
     const steps = this.deps.store.steps(intentId);
-    const queued = this.entryIds(steps);
     const record = (intent.result as { cancellation?: Cancellation } | null)?.cancellation;
+    // The record names the entry a series was moved to, once a cancellation of it was attempted.
+    const queued = record?.queue ?? this.entryIds(steps);
     const ids = queued.filter((id): id is number => id !== null && !definite(record?.entries.find(item => item.entry === id)));
     const dated = typeof intent.result?.schedule_date === 'number';
     if (record && ids.length === 0) throw new GatewayError('INVALID_ARGUMENT', `Nothing is left to cancel. ${describeCancellation(record)}`);
@@ -284,6 +321,9 @@ export class SendCancel {
     const executing = (approval: ApprovalRecord) => new GatewayError('EDIT_CONFLICT', `A cancellation of intent ${intentId} is being executed under approval ${approval.id}. Read it with tg_confirm action=status.`);
     if (running) throw executing(running);
     const waiting = await this.queue(userId, target, ids);
+    // Each time of a series that passes, Telegram publishes the message and moves the series to a new queue ID.
+    const series = waiting.length === 0 && ids.length === 1 ? await this.successor(userId, target, intent, queued.indexOf(ids[0]!)) : null;
+    if (series) waiting.push(series);
     const there = waiting.map(message => message.id);
     // A removal may have been confirmed while the queue was read. What was read then is older than it and says nothing about it.
     const started = this.approvalFor(userId, intentId, approval => approval.state === 'executing');
@@ -300,15 +340,15 @@ export class SendCancel {
       throw new GatewayError('MESSAGE_NOT_FOUND', `Queue ${entries(gone)} of intent ${intentId} ${gone.length === 1 ? 'is' : 'are'} not in the queue any more: removed, or published under an ID Telegram did not give. Nothing can be cancelled. Read the chat before scheduling it again.${
         known ? ` ${describeSettled(known)}` : ''}`.trimEnd());
     }
-    const compared = waiting.map(message => ({ message, differs: this.differences(intent, queued.indexOf(message.id), message) }));
+    const compared = waiting.map(message => ({ message, differs: this.differences(intent, queued.indexOf(message === series ? ids[0]! : message.id), message) }));
     const shown = compared.map(({ message, differs }) => queueEntry(message, differs ?? []));
     // The record has to outlive what it describes, also when an entry was moved or made to repeat.
     const until = Math.max(...shown.map(entry => (entry.repeats ? FOREVER_MS : entry.date * 1000)));
     if (until > (current.keepUntil ?? 0)) this.deps.store.keepUntil(intentId, until);
 
-    const plan: CancelPlan = { version: 1, intentId, ...target, entries: shown.map(({ id, sha256 }) => ({ id, sha256 })) };
+    const plan: CancelPlan = { version: 1, intentId, ...target, entries: shown.map(({ id, sha256 }) => ({ id, sha256 })), ...(series ? { series: { was: ids[0]!, now: series.id } } : {}) };
     const draft: Draft = { userId, plan, issued: 0, pages: this.preview(describe(chat), current, plan, shown, {
-      gone, known, missing: queued.flatMap((id, index) => (id === null ? [index + 1] : [])), unkept: compared.some(item => item.differs === null) }) };
+      gone: series ? [] : gone, known, missing: queued.flatMap((id, index) => (id === null ? [index + 1] : [])), unkept: compared.some(item => item.differs === null) }) };
     this.drafts.delete(intentId);
     this.drafts.set(intentId, draft);
     if (this.drafts.size > HELD) this.drafts.delete(this.drafts.keys().next().value!);
@@ -327,6 +367,7 @@ export class SendCancel {
       `Prepared, nothing cancelled yet: tg_send v${SEND_CONTRACT} cancel_scheduled, intent ${intent.id}.`,
       `Chat: ${chat}. Account: ${this.deps.accountLabel(plan.accountId)}, Telegram ID ${plan.telegramUserId}.`,
       `Removes from the schedule queue: ${entries(plan.entries.map(entry => entry.id))}.${shown.some(entry => entry.repeats) ? ' An entry that repeats is removed with its whole series.' : ''}`,
+      ...(plan.series ? [`The series was scheduled as queue entry ${plan.series.was}. A time of it has passed: Telegram published the message then, and the series waits as entry ${plan.series.now} now. What was published stays.`] : []),
       ...(about.gone.length ? [`Not in the queue any more: ${entries(about.gone)} of the same request (removed, or published). ${about.gone.length === 1 ? 'It is' : 'They are'} left alone.`] : []),
       ...(about.known && describeSettled(about.known) ? [`Settled before. ${describeSettled(about.known)}`] : []),
       ...(about.missing.length ? [`Item ${about.missing.join(', ')} of the same request has no known queue entry and is not cancelled. Look for it in the schedule queue and in the chat.`] : []),
@@ -544,7 +585,7 @@ export class SendCancel {
     const peer = toInputPeer(chat);
     // From here the removal may reach Telegram: this record must exist before the network call. Without a request, the approval
     // is the record: a restart leaves it with an unknown outcome.
-    if (plan.intentId !== undefined) this.merge(plan.intentId, ids.map(entry => ({ entry, outcome: 'unclear' })), true);
+    if (plan.intentId !== undefined) this.merge(plan.intentId, ids.map(entry => ({ entry, outcome: 'unclear' })), true, plan.series);
     let reply: unknown;
     try {
       reply = await this.deps.tg.invoke(plan.accountId, new Api.messages.DeleteScheduledMessages({ peer, id: ids }),

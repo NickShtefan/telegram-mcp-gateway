@@ -347,6 +347,13 @@ describe('a comment on a channel post', () => {
     expect(sends()).toHaveLength(1);
   });
 
+  it('repeats no comment while the owner counts replies: the later ones would not be counted', async () => {
+    gw.tg.on('users.GetUsers', () => [{ className: 'User', id: bigInt(1001), premium: true }]);
+    expect(await refusal({ comment_on: POST, schedule: { in: '2h', repeat: '1w', acknowledge_unbounded: true } }))
+      .toContain('While that limit is on (TG_MCP_LIMIT_REPLIES), a comment is not repeated. Schedule it without "repeat".');
+    expect(sends()).toHaveLength(0);
+  });
+
   it('tells a model that cannot post in the channel that comments go to its group', async () => {
     gw.tg.on('channels.GetParticipant', () => ({ participant: { className: 'ChannelParticipant', userId: bigInt(1001), date: 1 } }));
     const reference = await agent.call('tg_send', { op: 'capabilities', chat: '@fixture_channel', request_json: json({ kind: 'routes' }) });

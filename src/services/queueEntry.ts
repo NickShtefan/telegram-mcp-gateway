@@ -10,7 +10,7 @@ import { attachmentOf, firstSender, peerName, quote, showable, type ForwardedMes
 import { renderRich } from './richMarkdown.js';
 import { readRich } from './richMessage.js';
 import { renderHtml } from './sendMarkup.js';
-import { canonicalJson, utc } from './sendPayload.js';
+import { canonicalJson, utc, WHEN_ONLINE } from './sendPayload.js';
 import { span as duration } from './sendSpecial.js';
 
 export interface QueueMessage extends ForwardedMessage {
@@ -108,6 +108,6 @@ export function queueEntry(message: QueueMessage, differs: string[] = []): Queue
       : raw === '' ? `no ${what}` : `${what} of ${[...raw].length} characters, ${spans.length === 0 ? 'no formatting' : tags ? `${spans.length} formatted ranges shown as HTML tags`
       : `${spans.length} formatted ranges that cannot be shown as tags${links.length ? `, with hidden links ${links.join(', ')}` : ''}`}${unknown ? `, ${unknown} more of a kind this build cannot show` : ''}`,
   ].join(', ');
-  return { id: message.id, date: message.date, repeats, sha256: sha256Hex(canonicalJson(content(message))), facts: `${utc(message.date)} UTC, ${stated}`,
+  return { id: message.id, date: message.date, repeats, sha256: sha256Hex(canonicalJson(content(message))), facts: `${message.date === WHEN_ONLINE ? 'when the recipient is next online' : `${utc(message.date)} UTC`}, ${stated}`,
     text: markdown ?? (spans.length && tags ? renderHtml(raw, spans) : raw) };
 }

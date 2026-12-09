@@ -90,6 +90,16 @@ describe('prepare request', () => {
     expect(failure(() => parsePrepareRequest('{"link_preview":"off","preview_position":"top"}'))).toContain('need link_preview');
     expect(failure(() => parsePrepareRequest('{"schedule":{}}'))).toContain('exactly one of "at"');
     expect(failure(() => parsePrepareRequest('{"schedule":{"at":"2026-12-05T09:00:00Z","in":"2h"}}'))).toContain('exactly one of "at"');
+    expect(failure(() => parsePrepareRequest('{"schedule":{"in":"2h","when_online":true}}'))).toContain('exactly one of "at"');
+    expect(failure(() => parsePrepareRequest('{"schedule":{"when_online":false}}'))).toContain('request_json.schedule.when_online');
+  });
+
+  it('reads "when_online" written as a word, and a repeat only with its acknowledgement', () => {
+    for (const written of ['when_online', 'when online', 'When-Online']) expect(parsePrepareRequest(JSON.stringify({ schedule: written })).schedule).toEqual({ when_online: true });
+    expect(parsePrepareRequest('{"schedule":{"in":"2h","repeat":"weekly","acknowledge_unbounded":true}}').schedule).toEqual({ in: '2h', repeat: 'weekly', acknowledge_unbounded: true });
+    expect(failure(() => parsePrepareRequest('{"schedule":{"in":"2h","repeat":"weekly"}}'))).toContain('Add "acknowledge_unbounded":true');
+    expect(failure(() => parsePrepareRequest('{"schedule":{"in":"2h","repeat":"1w","acknowledge_unbounded":false}}'))).toContain('request_json.schedule.acknowledge_unbounded');
+    expect(failure(() => parsePrepareRequest('{"schedule":{"in":"2h","repeat":"6h","acknowledge_unbounded":true}}'))).toContain('schedule.repeat is a period Telegram repeats by');
   });
 
   it('validates intent lookups', () => {
@@ -169,6 +179,16 @@ describe('request fingerprint', () => {
     for (const request of [{ silent: true }, { reply_to: 5 }, { topic: 2 }, { link_preview: 'auto' }, { verify: 'receipt_only' as const }, { clear_draft: true }]) {
       expect(requestFingerprint({ ...base, request })).not.toBe(requestFingerprint({ ...base, request: {} }));
     }
+  });
+
+  it('tells a series and a message for when the recipient is online from a message at one time', () => {
+    const once = requestFingerprint({ ...base, request: { schedule: { in: '2h' } } });
+    const weekly = requestFingerprint({ ...base, request: { schedule: { in: '2h', repeat: '1w', acknowledge_unbounded: true } } });
+    expect(weekly).not.toBe(once);
+    // The period is the request, not its spelling.
+    expect(requestFingerprint({ ...base, request: { schedule: { in: '2h', repeat: 'weekly', acknowledge_unbounded: true } } })).toBe(weekly);
+    expect(requestFingerprint({ ...base, request: { schedule: { in: '2h', repeat: 86_400, acknowledge_unbounded: true } } })).not.toBe(weekly);
+    expect(requestFingerprint({ ...base, request: { schedule: { when_online: true } } })).not.toBe(requestFingerprint({ ...base, request: {} }));
   });
 
   it('follows the content of the staged file: another handle for the same bytes is the same request', () => {
