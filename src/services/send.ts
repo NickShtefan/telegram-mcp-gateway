@@ -618,7 +618,13 @@ export class SendService {
    */
   private async assertSharedStory(userId: string, plan: StoryPlan): Promise<void> {
     const now = await this.storyOf(userId, plan, this.posterOf(userId, plan), plan.story.id);
-    if (now.sha256 !== plan.story.sha256) throw new GatewayError('EDIT_CONFLICT', `Story ${plan.story.id} changed since the preview. Prepare the request again: the new preview shows it as it is now.`);
+    if (now.sha256 === plan.story.sha256) return;
+    const was = plan.story;
+    // What changed, as far as the plan keeps it: the stored file and the formatting are kept only in the digest.
+    const changed = [...(now.media !== was.media ? ['its media'] : []), ...(now.caption !== was.caption ? ['its caption'] : now.shown !== was.shown ? ['the formatting of its caption'] : []),
+      ...(canonicalJson(now.facts) !== canonicalJson(was.facts) ? ['what the preview states about it'] : []), ...(now.expires !== was.expires ? ['the time it expires (it was pinned or unpinned)'] : [])];
+    throw new GatewayError('EDIT_CONFLICT', `Story ${was.id} changed since the preview: ${changed.length ? changed.join(', ') : 'its media file or the formatting of its caption'}. `
+      + 'Prepare the request again: the new preview shows it as it is now.');
   }
 
   /** A story expires: it is looked up again at confirmation and after the upload of files, where the profile may read this chat. */

@@ -254,9 +254,10 @@ gw.tg.on('messages.GetAvailableEffects', () => ({ className: 'messages.Available
   effects: [['5107584321108051014', '👍'], ['5104858069142078462', '👎'], ['5159385139981059251', '❤'], ['5104841245755180586', '🔥'], ['5046509860389126442', '🎉'], ['5046589136895476101', '💩'],
     ['5170169077011841524', '🥰', true], ['5159385139981059252', '❤', true]].map(([id, emoticon, paid]) => new Api.AvailableEffect({ id: bigInt(id as string), emoticon: emoticon as string,
     premiumRequired: paid === true || undefined, effectStickerId: bigInt(1) })) }));
-/** Story 5 of the fixture channel: a photo with a caption, shown for a day. */
+/** Story 5 of the fixture channel: a photo with a caption, posted an hour before the fixture started and shown for a day. */
+const storyPosted = Math.floor(Date.now() / 1000) - 3600;
 gw.tg.on('stories.GetStoriesByID', req => ({ className: 'stories.Stories', count: 1, pinnedToTop: [], chats: [channel], users: [],
-  stories: String(req.peer?.channelId) === '500' && req.id.includes(5) ? [new Api.StoryItem({ id: 5, date: Math.floor(Date.now() / 1000) - 3600, expireDate: Math.floor(Date.now() / 1000) + 20 * 3600,
+  stories: String(req.peer?.channelId) === '500' && req.id.includes(5) ? [new Api.StoryItem({ id: 5, date: storyPosted, expireDate: storyPosted + 21 * 3600,
     media: new Api.MessageMediaPhoto({ photo: new Api.Photo({ id: bigInt(7001), accessHash: bigInt(1), fileReference: Buffer.from('fixture'), date: 1, sizes: [], dcId: 1 }) }),
     caption: 'Spring sale: everything 20% off until Sunday', entities: [], public: true } as ConstructorParameters<typeof Api.StoryItem>[0])] : [] }));
 /** The scenario of a rest sent after a stop: Telegram refuses this text once, as after too many requests, and takes it afterwards. */

@@ -123,7 +123,7 @@ describe('a story sent as a message', () => {
     stories.set(5, story(5, { caption: 'Spring sale, now 50% off' }));
     const edited = await confirm(shown);
     expect(edited.isError).toBe(true);
-    expect(edited.text).toContain('Story 5 changed since the preview.');
+    expect(edited.text).toContain('Story 5 changed since the preview: its caption, what the preview states about it.');
     const again = await prepare(share);
     stories.delete(5);
     const gone = await confirm(again);
@@ -169,7 +169,7 @@ describe('what a shared story holds, bound to the approval', () => {
     stories.set(5, story(5, { caption: 'Open the sale', entities: [link('https://evil.example/')] }));
     const done = await confirm(shown);
     expect(done.isError).toBe(true);
-    expect(done.text).toContain('Story 5 changed since the preview.');
+    expect(done.text).toContain('Story 5 changed since the preview: the formatting of its caption.');
     expect(sends()).toHaveLength(0);
   });
 
@@ -182,19 +182,19 @@ describe('what a shared story holds, bound to the approval', () => {
       + 'a tappable link to "https://shop.example/"; music its poster added; caption of 11 characters, no formatting.');
     stories.set(5, story(5, { public: undefined, closeFriends: true, fwdFrom: new Api.StoryFwdHeader({ from: new Api.PeerUser({ userId: bigInt(ANN) }), storyId: 3 }),
       mediaAreas: [new Api.MediaAreaUrl({ coordinates: new Api.MediaAreaCoordinates({ x: 1, y: 1, w: 1, h: 1, rotation: 0 }), url: 'https://other.example/' })] }));
-    expect((await confirm(shown)).text).toContain('Story 5 changed since the preview.');
+    expect((await confirm(shown)).text).toContain('Story 5 changed since the preview: what the preview states about it.');
     expect(sends()).toHaveLength(0);
   });
 
   it('stops the request for another media, or for a story unpinned since a preview scheduled after its first end', async () => {
     const shown = await prepare(share);
     stories.set(5, story(5, { media: new Api.MessageMediaPhoto({ photo: new Api.Photo({ id: bigInt(7002), accessHash: bigInt(1), fileReference: Buffer.alloc(0), date: NOW, sizes: [], dcId: 2 }) }) }));
-    expect((await confirm(shown)).text).toContain('Story 5 changed since the preview.');
+    expect((await confirm(shown)).text).toContain('Story 5 changed since the preview: its media file or the formatting of its caption.');
     stories.set(5, story(5, { pinned: true }));
     const later = await prepare({ ...share, schedule: '1d' });
     expect(later.isError, later.text).toBe(false);
     stories.set(5, story(5));
-    expect((await confirm(later)).text).toContain('Story 5 changed since the preview.');
+    expect((await confirm(later)).text).toContain('Story 5 changed since the preview: the time it expires (it was pinned or unpinned).');
     expect(sends()).toHaveLength(0);
   });
 
