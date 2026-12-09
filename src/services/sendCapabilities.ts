@@ -29,6 +29,7 @@ const KINDS: Record<SendKind, string> = {
     'link_preview: "off" (default), "auto" (Telegram picks the card; the preview names it) or one https URL. preview_size: "small" or "large". preview_position: "top" or "bottom".',
     'reply_to: message ID in this chat, or its t.me link (then "chat" may be left out); a link to a channel post comments under it. quote: exact words of that message to show above the reply. topic: forum topic ID from tg_list_topics. Comments, other chats, stories, poll answers, checklist items: {"kind":"routes"}.',
     'silent: true sends without a notification. clear_draft: true clears the draft of this chat. send_as: in a group, a channel to post as (op=capabilities with the chat lists them).',
+    'effect: in a private chat, an emoji such as "\u{1F389}" Telegram animates when the message is opened; most need Premium. Not with parts; a forward of one message only.',
     'schedule: "2h" or {"in":"2h"} (units m, h, d, w), or a date "YYYY-MM-DDTHH:MM:SSZ" or {"at":...} (no zone means UTC; Unix seconds also work); "when_online" in a private chat; '
       + '"repeat":"1w" with "acknowledge_unbounded":true next to "at" or "in" repeats with no end (Premium).',
     'verify: "required" (default) reads the delivered message back; "receipt_only" for a chat this profile may write but not read.',
@@ -98,6 +99,13 @@ const KINDS: Record<SendKind, string> = {
     'A checklist that exists: op=checklist with chat and request_json {"message":ID,"done":[1,3]} marks items done, "undone" marks them not done (both may stand in one request); {"message":ID,"add":["..."]} adds items at its end. Items are named by their numbers in tg_get_message; a checklist in the comments of a post is changed with the discussion group as chat. Marking and adding need Premium too, and others_can_mark or others_can_add on a checklist of someone else. It has a preview and an approval of its own; tg_confirm reads the checklist back.',
     'Its author also edits it, one edit per request: {"message":ID,"title":"...","edit":{"2":"new words"},"remove":[3],"others_can_mark":true,"others_can_add":false}, any of them. Kept items keep their numbers and marks; a removed item goes with its mark.',
     'Example: {"op":"prepare","chat":"@group","content":"Before the release","request_json":"{\\"checklist\\":{\\"items\\":[\\"Freeze the branch\\",\\"Run the tests\\"],\\"others_can_mark\\":true}}"}',
+  ].join('\n'),
+  story: [
+    'kind=story: one message that shows a story a person or channel posted; recipients open the story itself. No content. request_json key "story" is {"from":"@poster","id":N}:',
+    'from: the person or channel that posted it, an @username or a numeric ID; this profile must be allowed to read that chat. id: the story ID there, as a story link t.me/poster/s/N shows it.',
+    'The preview shows what the story holds now, its caption as content of the story. A story that protects its content, has expired or was deleted is refused; it is read again at confirmation, and one edited since the preview stops the request.',
+    'A scheduled story is refused when the story expires before that time. reply_to, quote, topic, silent, effect, schedule, verify, idempotency_key and send_as work as in kind=text.',
+    'Example: {"op":"prepare","chat":"@friend","request_json":"{\\"story\\":{\\"from\\":\\"@channel\\",\\"id\\":5}}"}',
   ].join('\n'),
   forward: [
     'kind=forward: messages that exist in one chat, sent on to another. No content. request_json key "forward" is an object:',

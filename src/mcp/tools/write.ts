@@ -147,7 +147,7 @@ const tgReply = defineTool({
 });
 
 /** Kinds and keys that take no "format": "text" beside them is no plain content of a text, and a message in parts formats each part. */
-const NO_FORMAT = ['forward', 'poll', 'contact', 'location', 'dice', 'checklist', 'rich', 'parts'];
+const NO_FORMAT = ['forward', 'poll', 'contact', 'location', 'dice', 'story', 'checklist', 'rich', 'parts'];
 /** Arguments of tg_send that are no settings of a request. */
 const SEND_ARGUMENTS = new Set(['chat', 'text', 'op', 'content', 'request_json', 'reply_to', 'link_preview', 'account', 'response_format']);
 /** The settings of a request, taken as arguments of their own too and read as keys of request_json. Not advertised. */

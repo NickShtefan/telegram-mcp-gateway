@@ -36,6 +36,7 @@ export type MediaKind =
   | 'geo'
   | 'contact'
   | 'dice'
+  | 'story'
   | 'other';
 
 export interface MediaDto {
@@ -58,6 +59,8 @@ export interface MediaDto {
   /** A location, a venue or a live location. */
   place?: PlaceDto;
   dice?: DiceDto;
+  /** The story a message shows: its poster and its ID there. */
+  story?: { peerKey: string; id: number };
 }
 
 /**
@@ -203,6 +206,8 @@ export interface MessageDto {
   buttons: ButtonDto[][];
   /** The document of a rich message. */
   rich?: RichDto;
+  /** The ID of the message effect Telegram plays when the message is opened, as tg_send takes it. */
+  effect?: string;
 }
 
 interface RawUser {
@@ -341,6 +346,9 @@ interface RawMedia {
   userId?: unknown;
   emoticon?: string;
   value?: number;
+  /** The poster and the ID of a story the message shows. */
+  peer?: unknown;
+  id?: number;
   todo?: { title?: { text?: string }; list?: Array<{ id?: number; title?: { text?: string } }>; othersCanAppend?: boolean; othersCanComplete?: boolean } | null;
   completions?: Array<{ id?: number; completedBy?: unknown; date?: number }> | null;
   photo?: { className?: string; sizes?: Array<{ w?: number; h?: number }> } | null;
@@ -496,6 +504,10 @@ export function normalizeMedia(media: unknown, index: EntityIndex = { users: new
       firstName: m.firstName ?? '', lastName: m.lastName ?? '', phone: m.phoneNumber ?? '', vcard: m.vcard ?? '', userKey: peerKeyOfPeer({ userId: m.userId }),
     } };
   }
+  if (m.className === 'MessageMediaStory') {
+    const poster = peerKeyOfPeer(m.peer);
+    return { kind: 'story', downloadable: false, ...(poster !== null && typeof m.id === 'number' ? { story: { peerKey: poster, id: m.id } } : {}) };
+  }
   if (m.className === 'MessageMediaDice') return { kind: 'dice', downloadable: false, dice: { emoticon: m.emoticon ?? '', value: typeof m.value === 'number' ? m.value : 0 } };
   return { kind: 'other', downloadable: false };
 }
@@ -535,6 +547,7 @@ interface RawMessage {
   replies?: { replies?: number; comments?: boolean } | null;
   reactions?: unknown;
   groupedId?: unknown;
+  effect?: { toString(): string } | null;
   replyTo?: {
     replyToMsgId?: number; replyToTopId?: number; forumTopic?: boolean; replyToPeerId?: unknown;
     quote?: boolean; quoteText?: string | null; quoteRich?: unknown[] | null; pollOption?: unknown; todoItemId?: number | null;
@@ -628,6 +641,7 @@ export function normalizeMessage(raw: unknown, index: EntityIndex, chatKeyFallba
     out: m.out === true,
     buttons: normalizeButtons(m.replyMarkup),
     ...richOf((m as { richMessage?: unknown }).richMessage),
+    ...(m.effect != null ? { effect: m.effect.toString() } : {}),
   };
 }
 

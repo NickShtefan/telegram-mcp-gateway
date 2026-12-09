@@ -232,6 +232,34 @@ gw.tg.on('messages.SaveDraft', req => {
     ...(req.replyTo ? { replyTo: new Api.InputReplyToMessage({ replyToMsgId: req.replyTo.replyToMsgId }) } : {}) });
   return true;
 });
+/**
+ * The private chat of the account with the reader, for the scenario of a message effect and of a story sent as a message: what the account
+ * sent there, by ID, with the effect Telegram keeps.
+ */
+const dm = new Map<number, Record<string, unknown>>();
+/** A message to the reader, stored as Telegram stores it in the private chat. */
+function toReader(req: { message?: string; entities?: unknown; silent?: boolean; effect?: unknown; randomId: unknown; replyTo?: { replyToMsgId?: number } }, media?: unknown) {
+  const id = 300 + dm.size;
+  const stored = { ...rawMessage(0, id, { out: true, message: req.message ?? '', entities: req.entities, silent: req.silent, ...(media ? { media } : {}),
+    ...(req.effect ? { effect: req.effect } : {}), ...(req.replyTo?.replyToMsgId ? { replyTo: { className: 'MessageReplyHeader', replyToMsgId: req.replyTo.replyToMsgId } } : {}) }),
+    peerId: readerPeer(), fromId: new Api.PeerUser({ userId: bigInt(1001) }), date: Math.floor(Date.now() / 1000) };
+  dm.set(id, stored);
+  return { className: 'Updates', updates: [{ className: 'UpdateMessageID', id, randomId: req.randomId }, { className: 'UpdateNewMessage', message: stored }] };
+}
+const toReaderPeer = (peer: { className?: string; userId?: unknown } | undefined) => peer?.className === 'InputPeerUser' && String(peer.userId) === '1300';
+gw.tg.on('messages.GetMessages', req => ({ className: 'messages.Messages', chats: [channel], users: [reader],
+  messages: req.id.filter((item: { id: number }) => dm.has(item.id)).map((item: { id: number }) => dm.get(item.id)) }));
+/** The effects Telegram listed on 2026-12-09, in part: the free ones, then two that need Premium. */
+gw.tg.on('messages.GetAvailableEffects', () => ({ className: 'messages.AvailableEffects', hash: 1839683073, documents: [],
+  effects: [['5107584321108051014', '👍'], ['5104858069142078462', '👎'], ['5159385139981059251', '❤'], ['5104841245755180586', '🔥'], ['5046509860389126442', '🎉'], ['5046589136895476101', '💩'],
+    ['5170169077011841524', '🥰', true], ['5159385139981059252', '❤', true]].map(([id, emoticon, paid]) => new Api.AvailableEffect({ id: bigInt(id as string), emoticon: emoticon as string,
+    premiumRequired: paid === true || undefined, effectStickerId: bigInt(1) })) }));
+/** Story 5 of the fixture channel: a photo with a caption, posted an hour before the fixture started and shown for a day. */
+const storyPosted = Math.floor(Date.now() / 1000) - 3600;
+gw.tg.on('stories.GetStoriesByID', req => ({ className: 'stories.Stories', count: 1, pinnedToTop: [], chats: [channel], users: [],
+  stories: String(req.peer?.channelId) === '500' && req.id.includes(5) ? [new Api.StoryItem({ id: 5, date: storyPosted, expireDate: storyPosted + 21 * 3600,
+    media: new Api.MessageMediaPhoto({ photo: new Api.Photo({ id: bigInt(7001), accessHash: bigInt(1), fileReference: Buffer.from('fixture'), date: 1, sizes: [], dcId: 1 }) }),
+    caption: 'Spring sale: everything 20% off until Sunday', entities: [], public: true } as ConstructorParameters<typeof Api.StoryItem>[0])] : [] }));
 /** The scenario of a rest sent after a stop: Telegram refuses this text once, as after too many requests, and takes it afterwards. */
 let limited = false;
 gw.tg.on('messages.SendMessage', req => {
@@ -239,6 +267,7 @@ gw.tg.on('messages.SendMessage', req => {
     limited = true;
     throw new GatewayError('FLOOD_WAIT', 'Too many requests.', { telegramCode: 'FLOOD_WAIT_5', retryAfter: 5 });
   }
+  if (toReaderPeer(req.peer)) return toReader(req);
   // An answer in the direct messages stands in the thread of its reader and is signed with the channel.
   if (String(req.peer?.channelId) === '710') {
     const id = 9000 + directPosts.size;
@@ -313,6 +342,11 @@ gw.tg.on('help.GetAppConfig', () => ({ className: 'help.AppConfig', hash: 0, con
 const premium = process.argv.includes('--premium');
 gw.tg.on('users.GetUsers', () => [{ className: 'User', id: bigInt(1001), premium }]);
 gw.tg.on('messages.SendMedia', req => {
+  // A story sent to the reader shows the story of its poster; a dice there is rolled.
+  if (toReaderPeer(req.peer)) {
+    return toReader(req, req.media.className === 'InputMediaStory' ? new Api.MessageMediaStory({ peer: new Api.PeerChannel({ channelId: bigInt(String(req.media.peer.channelId)) }), id: req.media.id })
+      : storedSpecial(req.media, Math.floor(Date.now() / 1000)));
+  }
   // A checklist, a poll and the other special kinds sent to the group stand there, written by the account.
   if (String(req.peer?.channelId) === '700') {
     const id = 599 + groupPosts.size;

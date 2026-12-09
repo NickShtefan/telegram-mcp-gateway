@@ -168,6 +168,9 @@ function formatMediaTag(media: MediaDto | null, grouped: boolean, now: number): 
     case 'dice':
       // Only a die shows its value as a face: a slot machine, a ball or a dart codes what happened in it.
       return media.dice ? `[dice${safeLabel(media.dice.emoticon, 8) ? ` ${quotedLabel(media.dice.emoticon, 8)}` : ''} value ${media.dice.value}]` : '[dice]';
+    case 'story':
+      // The poster is named by its chat ID: tg_send kind=story takes it as "from", with the story ID as "id".
+      return media.story ? `[story ${media.story.id} of chat ${media.story.peerKey}]` : '[story]';
     default:
       return '[media]';
   }
@@ -375,6 +378,7 @@ function formatHeader(m: MessageDto, options: FormatOptions): string {
   // Brief mode only counts buttons; full mode and tg_get_message display them.
   if (options.mode === 'brief' && buttonCount(m) > 0) parts.push(`buttons ${buttonCount(m)}`);
   if (m.pinned) parts.push('pinned');
+  if (m.effect) parts.push(`effect ${m.effect}`);
   if (m.editDate !== null) parts.push('edited');
   if (m.service) parts.push(`service: ${m.service.replace(/^MessageAction/, '')}`);
   const link = options.linkFor?.(m);
