@@ -726,6 +726,26 @@ try {
     receipt.rows.push({ row: 'album_cover_stored', cover: shown?.videoCover?.className ?? null, same_photo: String(shown?.videoCover?.id ?? '') === storedIds[1], timestamp: shown?.videoTimestamp ?? null });
     check(covered.result.state === 'verified' && covered.result.message_ids?.length === 2, 'album_cover was not verified: ' + JSON.stringify(covered.result));
     check(String(shown?.videoCover?.id ?? '') === storedIds[1] && shown.videoTimestamp === 1, 'album_cover: the delivered video of the album does not carry the stored cover and the starting second.');
+    // A Live Photo as the first item of an album, next to a video: the moving part is stored first, the photo names it when it is stored,
+    // and the item of the album names it again, without which Telegram sends the photo still.
+    const still = encoded([...picture, '-frames:v', '1', '-q:v', '3'], 'album-still.jpg', tag + ' album live still');
+    const moving = encoded([...picture, ...h264, '-an'], 'album-moving.mp4', tag + ' album live motion');
+    const beside = encoded([...picture, ...h264, '-an'], 'album-beside.mp4', tag + ' album beside the live photo');
+    if (still && moving && beside) {
+      const files = [await stage('pr-live-' + marker + '-album-live.jpg', still, 'jpeg'), await stage('pr-live-' + marker + '-album-live.mp4', moving, 'mp4'),
+        await stage('pr-live-' + marker + '-album-beside.mp4', beside, 'mp4')];
+      const live = await publish('album_live', tag + ' album with a Live Photo', { album: [{ media: files[0], motion: files[1] }, files[2]], silent: true }, null, 'messages.SendMultiMedia',
+        // Three files are stored: the moving part, the photo that names it, then the video beside it. The photo of the album names the moving part again.
+        r => r.multiMedia?.length === 2 && storedIds.length === 3 && r.multiMedia[0].message === tag + ' album with a Live Photo' && r.multiMedia[1].message === ''
+          && r.multiMedia[0].media?.className === 'InputMediaPhoto' && r.multiMedia[0].media.livePhoto === true && String(r.multiMedia[0].media.video?.id ?? '') === storedIds[0]
+          && String(r.multiMedia[0].media.id?.id) === storedIds[1] && r.multiMedia[1].media?.className === 'InputMediaDocument' && r.multiMedia[1].media.video === undefined, true);
+      const delivered = await postsOf(live.result.message_ids ?? []);
+      receipt.rows.push({ row: 'album_live_stored', live: delivered[0]?.media?.livePhoto === true, same_document: String(delivered[0]?.media?.video?.id ?? '') === storedIds[0],
+        beside: delivered[1]?.media?.className ?? null, grouped: delivered.length === 2 && String(delivered[0]?.groupedId) === String(delivered[1]?.groupedId) });
+      check(live.result.state === 'verified' && live.result.message_ids?.length === 2, 'album_live was not verified: ' + JSON.stringify(live.result));
+      check(live.prepared.text.includes('a Live Photo, moving by "pr-live-' + marker + '-album-live.mp4"'), 'album_live: the preview does not name the moving part.');
+      check(delivered[0]?.media?.livePhoto === true && String(delivered[0].media.video?.id ?? '') === storedIds[0], 'album_live: the delivered photo of the album does not move by the stored video.');
+    } else receipt.rows.push({ row: 'album_live', skipped: 'ffmpeg with the needed encoder is not available' });
   } else receipt.rows.push({ row: 'album_mixed', skipped: 'ffmpeg with libx264 is not available' });
 
   }

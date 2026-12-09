@@ -317,7 +317,8 @@ export function heldMedia(spec: MediaSpec, stored: Api.TypeMessageMedia | null |
   if (stored.className === 'MessageMediaPhoto' && stored.photo?.className === 'Photo') {
     if (spec.as !== 'photo') refuse('a photo');
     const { id, accessHash, fileReference } = stored.photo;
-    return new Api.InputMediaPhoto({ id: new Api.InputPhoto({ id, accessHash, fileReference }), spoiler });
+    // A Live Photo of an album is named again with its moving part: Telegram sends the stored photo still without it.
+    return new Api.InputMediaPhoto({ id: new Api.InputPhoto({ id, accessHash, fileReference }), spoiler, ...(held.motion ? { livePhoto: true, video: held.motion } : {}) });
   }
   if (stored.className === 'MessageMediaDocument' && stored.document?.className === 'Document') {
     if (spec.as === 'photo') refuse('a file');

@@ -341,10 +341,47 @@ gw.tg.on('messages.SendMedia', req => {
     (media.results as { solutionMedia?: Api.TypeMessageMedia }).solutionMedia = shown(req.media.solutionMedia, media.results.solutionMedia);
     media.poll.answers.forEach((answer, index) => { (answer as { media?: Api.TypeMessageMedia }).media = shown(req.media.poll.answers[index].media, (answer as { media?: Api.TypeMessageMedia | null }).media); });
   }
+  // A video named long.mp4 is one Telegram still processes: it answers with an entry of the queue, publishes the post a few seconds
+  // later and says so on the connection, as it does with sent_messages.
+  const named = (req.media.attributes as Array<{ className?: string; fileName?: string }> | undefined)?.find(item => item.className === 'DocumentAttributeFilename')?.fileName;
+  if (named === 'long.mp4' && !req.scheduleDate) {
+    const fields = { post: true, out: true, message: req.message, entities: req.entities ?? [], silent: req.silent, media, invertMedia: req.invertMedia };
+    const entry = rawMessage(500, id, { ...fields, date: Math.floor(Date.now() / 1000) + 3600, videoProcessingPending: true });
+    scheduled.set(id, entry);
+    setTimeout(() => {
+      scheduled.set(id, null);
+      const post = 42 + posts.size + scheduled.size;
+      posts.set(post, rawMessage(500, post, { ...fields, date: Math.floor(Date.now() / 1000) }));
+      gw.queueUpdate('agent', '1001', new Api.UpdateDeleteScheduledMessages({ peer: new Api.PeerChannel({ channelId: bigInt(500) }), messages: [id], sentMessages: [post] }));
+    }, Number(process.env.FIXTURE_PROCESSING_MS ?? 4000)).unref();
+    return { className: 'Updates', updates: [{ className: 'UpdateMessageID', id, randomId: req.randomId }, { className: 'UpdateNewScheduledMessage', message: entry }] };
+  }
   // A live location runs from the moment it is sent.
   posts.set(id, rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities ?? [], silent: req.silent, media, invertMedia: req.invertMedia, ...replyHeader(req.replyTo, String(req.peer?.channelId)),
     ...(media.className === 'MessageMediaGeoLive' ? { date: Math.floor(Date.now() / 1000) } : {}) }));
   return { className: 'UpdateShortSentMessage', id };
+});
+/**
+ * An album of the channel, built from the files Telegram stored for it: one group, one message per item. A photo that names a stored
+ * video again in the album is a Live Photo; the stored photo alone is sent still.
+ */
+gw.tg.on('messages.SendMultiMedia', req => {
+  if (String(req.peer?.channelId) !== '500' || req.scheduleDate) throw new GatewayError('INVALID_ARGUMENT', 'The fixture takes albums in its channel, unscheduled.');
+  const group = bigInt(777000 + posts.size);
+  const updates: unknown[] = [];
+  for (const single of req.multiMedia as Array<{ media: any; message: string; entities?: unknown[]; randomId: unknown }>) {
+    const id = 42 + posts.size + scheduled.size;
+    const kept = storedFile(single.media.id);
+    const moving = single.media.livePhoto && storedFile(single.media.video)?.className === 'MessageMediaDocument' ? (storedFile(single.media.video) as Api.MessageMediaDocument).document : undefined;
+    const media = kept?.className === 'MessageMediaPhoto' ? new Api.MessageMediaPhoto({ photo: kept.photo, spoiler: single.media.spoiler, ...(moving ? { livePhoto: true, video: moving } : {}) })
+      : new Api.MessageMediaDocument({ document: (kept as Api.MessageMediaDocument).document, spoiler: single.media.spoiler,
+        ...(storedFile(single.media.videoCover)?.className === 'MessageMediaPhoto' ? { videoCover: (storedFile(single.media.videoCover) as Api.MessageMediaPhoto).photo } : {}), videoTimestamp: single.media.videoTimestamp });
+    const message = rawMessage(500, id, { post: true, out: true, message: single.message, entities: single.entities ?? [], silent: req.silent, media, groupedId: group,
+      ...(single.message !== '' ? { invertMedia: req.invertMedia } : {}), ...replyHeader(req.replyTo, '500') });
+    posts.set(id, message);
+    updates.push({ className: 'UpdateMessageID', id, randomId: single.randomId }, { className: 'UpdateNewChannelMessage', message });
+  }
+  return { className: 'Updates', chats: [], users: [], updates };
 });
 /** The checklist of a message of the group, which Telegram changes in place when items are marked or added. */
 const todoIn = (id: number): Api.MessageMediaToDo => {

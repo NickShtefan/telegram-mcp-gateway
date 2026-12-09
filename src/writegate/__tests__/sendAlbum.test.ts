@@ -287,7 +287,7 @@ describe('what may share an album', () => {
     // Neither answer sends the model to a place where the key is refused again.
     expect(await refusal({ album: [a, b], ttl_seconds: 5 })).toContain('An album has no ttl_seconds: a self-destruct timer applies to one photo or video sent on its own.');
     expect(await refusal({ album: [a, { media: b, ttl_seconds: 5 }] }))
-      .toContain('request_json.album.1: unknown key "ttl_seconds". Keys: media, as, caption, entities, spoiler, filename, mime, title, performer, width, height, duration, cover, start_at.');
+      .toContain('request_json.album.1: unknown key "ttl_seconds". Keys: media, as, caption, entities, spoiler, filename, mime, title, performer, width, height, duration, cover, motion, start_at.');
     expect(await refusal({ album: [a, { media: b, text: 'Second' }] })).toContain('unknown key "text". Keys: media, as, caption,');
     expect(await refusal({ album: [a, b], link_preview: 'auto' })).toContain('An album carries no link card. Omit link_preview.');
     expect(await refusal({ kind: 'media', album: [a, b] })).toContain('request_json.album belongs to "kind":"album".');
@@ -655,7 +655,9 @@ describe('review cases', () => {
     expect(writes()).toBe(4);
 
     // An unscheduled album that comes back as queue entries is being processed by Telegram.
-    const processing = await run(req => deliverAlbum({ ...req, scheduleDate: Math.floor(clock / 1000) + 600 }));
+    const processing = await run(req => deliverAlbum({ ...req, scheduleDate: Math.floor(clock / 1000) + 600 }, messages => {
+      for (const message of messages) (message as { videoProcessingPending?: boolean }).videoProcessingPending = true;
+    }));
     expect(processing.done.structured).toMatchObject({ state: 'acknowledged_unverified', namespace: 'scheduled' });
     expect(processing.done.text).toContain('Telegram is still processing the video');
 
@@ -667,6 +669,113 @@ describe('review cases', () => {
     const answer = await run(req => deliverAlbum(req), { reply_to: 55 });
     expect(answer.done.structured).toMatchObject({ state: 'verified' });
     expect(sent().replyTo).toMatchObject({ replyToMsgId: 55 });
+  });
+
+  it('follows an album Telegram is still processing to the posts Telegram names, item by item', async () => {
+    // Telegram holds the whole album in the queue while it processes its video, and publishes it whole later.
+    gw.tg.on('messages.SendMultiMedia', req => deliverAlbum({ ...req, scheduleDate: Math.floor(clock / 1000) + 600 }, messages => {
+      (messages[1] as { videoProcessingPending?: boolean }).videoProcessingPending = true;
+    }));
+    const reply = await prepare({ album: [await photo('a.png'), await clip('b.mp4')] }, 'Processed');
+    const done = await confirm(reply);
+    expect(done.structured).toMatchObject({ state: 'acknowledged_unverified', namespace: 'scheduled', message_ids: [100, 101], processing_pending: true });
+    const entries = sendStore().steps(intentOf(reply));
+    expect(entries.map(step => step.evidence)).toEqual([expect.objectContaining({ processing: true }), expect.objectContaining({ processing: true, video_processing_pending: true })]);
+    const publish = (entry: number, id: number) => {
+      const message = queue.get(entry)!;
+      queue.delete(entry);
+      const post = new Api.Message({ ...message, id, date: Math.floor(clock / 1000) } as ConstructorParameters<typeof Api.Message>[0]);
+      (post as { invertMedia?: boolean }).invertMedia = (message as { invertMedia?: boolean }).invertMedia;
+      posts.set(id, post);
+    };
+    const observe = (pairs: Array<[number, number]>) => gw.services.writeGate.queuePublished.observe('agent', '1001', '-1000000000500', pairs.map(pair => pair[0]), pairs.map(pair => pair[1]));
+    // Telegram's word for one item only: the album is neither taken for published nor read as a mix of spaces.
+    publish(100, 300);
+    observe([[100, 300]]);
+    const half = await status(reply);
+    // Each item is named in its own ID space: the post of the first, the entry the second still is.
+    expect(half.structured).toMatchObject({ state: 'acknowledged_unverified', processing_pending: true, namespace: 'published', message_id: 300, message_ids: [300, null], queue_ids: [100, 101] });
+    expect(half.text).toContain('Telegram accepted the album: item 1 message 300, item 2 queue entry 101; Telegram has published some items of the album and still holds the others in the queue while it processes their video.');
+    // The word for the other: the album is read back as its posts, in item order.
+    publish(101, 301);
+    observe([[101, 301]]);
+    const whole = await status(reply);
+    expect(whole.structured).toMatchObject({ state: 'verified', message_ids: [300, 301], namespace: 'published', queue_ids: [100, 101], differences: [] });
+    expect(whole.text).toContain('Telegram published them from queue entries 100, 101 and said so.');
+    expect(callsOf('messages.SendMultiMedia')).toHaveLength(1);
+  });
+
+  /** Telegram publishes queue entry `entry` as post `id`, as it was sent, and says so on the connection of the account. */
+  const publishEntry = (entry: number, id: number, tell = true) => {
+    const message = queue.get(entry)!;
+    queue.delete(entry);
+    const post = new Api.Message({ ...message, id, date: Math.floor(clock / 1000) } as ConstructorParameters<typeof Api.Message>[0]);
+    (post as { invertMedia?: boolean }).invertMedia = (message as { invertMedia?: boolean }).invertMedia;
+    posts.set(id, post);
+    if (tell) gw.queueUpdate('agent', '1001', new Api.UpdateDeleteScheduledMessages({ peer: channelPeer(), messages: [entry], sentMessages: [id] }));
+  };
+  /** Telegram holds the whole album in the queue while it processes its video. */
+  const queueAlbum = () => gw.tg.on('messages.SendMultiMedia', req => deliverAlbum({ ...req, scheduleDate: Math.floor(clock / 1000) + 600 }, messages => {
+    (messages[1] as { videoProcessingPending?: boolean }).videoProcessingPending = true;
+  }));
+
+  it('names each item of an album Telegram published in part in its own ID space, and waits for the rest', async () => {
+    // Telegram publishes the photo at once and holds the video in the queue while it processes it.
+    gw.tg.on('messages.SendMultiMedia', req => {
+      const reply = deliverAlbum(req, (messages, updates) => {
+        (messages[1] as { videoProcessingPending?: boolean }).videoProcessingPending = true;
+        updates[3].className = 'UpdateNewScheduledMessage';
+      });
+      queue.set(101, posts.get(101)!);
+      posts.delete(101);
+      return reply;
+    });
+    const reply = await prepare({ album: [await photo('a.png'), await clip('b.mp4')] }, 'Mixed');
+    const done = await confirm(reply);
+    expect(done.structured, done.text).toMatchObject({ state: 'acknowledged_unverified', namespace: 'published', message_id: 100, message_ids: [100, null], queue_ids: [null, 101],
+      processing_pending: true, video_processing_pending: true });
+    expect(done.text).toContain('Telegram accepted the album: item 1 message 100, item 2 queue entry 101; Telegram has published some items of the album and still holds the others in the queue while it processes their video.');
+    expect((await status(reply)).structured).toMatchObject({ processing_pending: true, message_ids: [100, null] });
+    publishEntry(101, 301);
+    const whole = await status(reply);
+    expect(whole.structured, whole.text).toMatchObject({ state: 'verified', message_ids: [100, 301], namespace: 'published', queue_ids: [null, 101], differences: [] });
+    for (const field of ['processing_pending', 'video_processing_pending', 'gone_items']) expect(whole.structured![field], field).toBeUndefined();
+    expect(whole.text).toContain('Telegram published it from queue entry 101 and said so.');
+    expect(callsOf('messages.SendMultiMedia')).toHaveLength(1);
+  });
+
+  it('reports an item whose entry left the queue without a word as gone, and reads back what Telegram published', async () => {
+    queueAlbum();
+    const reply = await prepare({ album: [await photo('a.png'), await clip('b.mp4')] }, 'Processed');
+    await confirm(reply);
+    publishEntry(100, 300);
+    // The second entry leaves the queue, and Telegram's word for it does not come.
+    publishEntry(101, 301, false);
+    const gone = await status(reply);
+    expect(gone.structured, gone.text).toMatchObject({ state: 'acknowledged_unverified', processing_done: true, gone_items: [2], message_ids: [300, null], queue_ids: [100, 101], differences: [] });
+    expect(gone.structured!.processing_pending).toBeUndefined();
+    expect(gone.text).toContain('Telegram accepted the album: item 1 message 300, item 2 queue entry 101 https://t.me/fixture_channel/300; The queue entry of item 2 is gone, '
+      + 'and Telegram did not tell the gateway what it became');
+    // The published item was read back; post 301, which nobody named, was not taken for the second one.
+    expect(gw.tg.last('channels.GetMessages').request.id.map((item: { id: number }) => item.id)).toEqual([300]);
+    expect(callsOf('messages.SendMultiMedia')).toHaveLength(1);
+  });
+
+  it('gives a request without read-back the posts of an album as Telegram names them, item by item', async () => {
+    queueAlbum();
+    const reply = await prepare({ album: [await photo('a.png'), await clip('b.mp4')], verify: 'receipt_only' }, 'Processed');
+    await confirm(reply);
+    publishEntry(100, 300);
+    const half = await status(reply);
+    expect(half.structured).toMatchObject({ state: 'acknowledged_unverified', processing_pending: true, message_ids: [300, null], queue_ids: [100, 101] });
+    expect(half.text).toContain('With receipt_only nothing is read back');
+    publishEntry(101, 301);
+    const whole = await status(reply);
+    expect(whole.structured).toMatchObject({ state: 'acknowledged_unverified', message_ids: [300, 301], namespace: 'published', queue_ids: [100, 101] });
+    expect(whole.structured!.processing_pending).toBeUndefined();
+    expect(whole.text).toContain('read-back was not requested (receipt only)');
+    expect(callsOf('messages.GetScheduledMessages')).toHaveLength(0);
+    expect(callsOf('channels.GetMessages')).toHaveLength(0);
   });
 
   it('answers with an album that quotes: the captions follow the quote, and every item carries it', async () => {

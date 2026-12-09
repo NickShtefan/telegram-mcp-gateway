@@ -67,7 +67,7 @@ const KINDS: Record<SendKind, string> = {
   ].join('\n'),
   album: [
     'kind=album: 2 to 10 staged files as one grouped post. Each item becomes a message with its own ID. Stage the files with tg-mcp upload as for kind=media. request_json keys:',
-    'album: the items in the order shown (required; it also selects this kind). An item is an asset ID, or an object {"media":"as_...", ...} with its own as, caption, spoiler, filename, mime, title, performer, width, height, duration, cover, start_at, meaning what they mean in kind=media.',
+    'album: the items in the order shown (required; it also selects this kind). An item is an asset ID, or an object {"media":"as_...", ...} with its own as, caption, spoiler, filename, mime, title, performer, width, height, duration, cover, start_at, motion, meaning what they mean in kind=media.',
     'Groups Telegram accepts: photos and videos together, or only documents, or only audio files. "as" is photo, video, document or audio. A GIF animation, voice message, video note or sticker goes on its own.',
     'content is the caption of the first item (or give "caption" in that item, not both). One caption in an album of photos and videos shows under the whole album; with several, each shows when its item is opened. Documents and audio show each caption below its file.',
     'caption_above: true puts the caption above an album of photos and videos. format applies to every caption; with "plain" an item takes its own "entities", also for a first caption written in content.',
