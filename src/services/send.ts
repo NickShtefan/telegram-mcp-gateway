@@ -52,6 +52,8 @@ export interface SendDeps {
   now(): number;
   /** Seconds a schedule date must still be ahead when the send request leaves. */
   minLeadSeconds: number;
+  /** A request journaled queue entries of a video Telegram is processing: what Telegram said of them a moment earlier applies now. */
+  queueJournaled?(accountId: string, telegramUserId: string, chatKey: string): void;
   log: Logger;
 }
 
@@ -70,17 +72,30 @@ export interface SendOutcome {
  */
 const SEND_AFTER_UPLOAD_WAIT_MS = 6 * 60_000;
 
-/** Why an unscheduled message has a queue ID instead of a message ID. */
-const PROCESSING = 'Telegram is still processing the video and publishes the message itself when that is done. The ID is a queue entry, not a post; read the chat later';
-/** The same, for a plan that reads nothing back: nobody looks when the video is published. */
-export const UNWATCHED = 'Telegram is still processing the video and publishes the message itself when that is done. The ID is a queue entry, not a post. With receipt_only the gateway does not look when that happens; read the chat later';
+/**
+ * Why an unscheduled message has a queue ID instead of a message ID, as Telegram said it: a video it is still processing, or nothing.
+ * `watched`: whether op=status reads the post back once Telegram has named it.
+ */
+function queueReason(video: boolean, watched: boolean): string {
+  return `${video ? 'Telegram is still processing the video and publishes the message itself when that is done.'
+    : 'Telegram answered with an entry of the schedule queue, although no schedule was asked for, and did not say why.'} The ID is a queue entry, not a post. `
+    + (watched ? 'When Telegram tells the gateway the ID of the post, op=status reads it' : UNWATCHED);
+}
+/** The end of that reason for a plan that reads nothing back. */
+export const UNWATCHED = 'With receipt_only nothing is read back: op=status gives the ID of the post once Telegram has told the gateway, if the gateway was running then';
+/** Some items of an album are published and the others are still in the queue. */
+const PROCESSING_SOME = 'Telegram has published some items of the album and still holds the others in the queue while it processes their video. op=status reads them once Telegram has told the gateway their IDs';
+/** The entry left the queue and nobody said what became of it. */
+const GONE = 'The queue entry is gone, and Telegram did not tell the gateway what it became: it may have published the video while the gateway was not running, or the entry was deleted. '
+  + 'The gateway does not guess which post it is. Read the chat to see it';
 
-interface Evidence { messageId: number | null; namespace: 'published' | 'scheduled' }
+/** `processing`: an unscheduled message came back as a queue entry; `videoProcessing`: Telegram marked it as a video it is still processing. */
+interface Evidence { messageId: number | null; namespace: 'published' | 'scheduled'; videoProcessing?: boolean }
 
 interface UpdatesLike {
   className?: string;
   id?: number;
-  updates?: Array<{ className?: string; id?: number; randomId?: { toString(): string }; message?: { id?: number } }>;
+  updates?: Array<{ className?: string; id?: number; randomId?: { toString(): string }; message?: { id?: number; videoProcessingPending?: boolean } }>;
 }
 
 /**
@@ -97,7 +112,9 @@ export function sendEvidence(reply: unknown, randomId: string, scheduleRequested
   if (!bound) return { messageId: null, namespace: scheduleRequested ? 'scheduled' : 'published' };
   const carrier = updates.find(u => u?.message?.id === bound.id && /^UpdateNew(?:Scheduled|Channel)?Message$/.test(u.className ?? ''));
   const namespace = carrier ? (carrier.className === 'UpdateNewScheduledMessage' ? 'scheduled' : 'published') : scheduleRequested ? 'scheduled' : 'published';
-  return { messageId: bound.id!, namespace };
+  // Why an entry is in the queue is what Telegram says of it, not what the gateway guesses.
+  const processing = namespace === 'scheduled' && (carrier?.message as { videoProcessingPending?: boolean } | undefined)?.videoProcessingPending === true;
+  return { messageId: bound.id!, namespace, ...(processing ? { videoProcessing: true } : {}) };
 }
 
 function fingerprints(entities: Api.TypeMessageEntity[]): string[] {
@@ -234,8 +251,9 @@ export function unsentRest(intentId: string, reports: PartReport[]): { from: num
   }
   if (from < 1 || reports.slice(from).some(report => report.state !== 'not_sent')) return { refusal: `Intent ${intentId} has no unsent rest after a part that is in the chat.` };
   const video = reports.slice(0, from).find(report => report.namespace === 'scheduled' && report.processing_done !== true);
-  if (video?.reason === UNWATCHED) {
-    return { refusal: `Part ${video.part} of intent ${intentId} is a video Telegram was still processing, and with "verify":"receipt_only" the gateway does not look when it is published. Look for it in the chat, then send the rest as a new request.` };
+  if (typeof video?.reason === 'string' && video.reason.endsWith(UNWATCHED)) {
+    return { refusal: `Part ${video.part} of intent ${intentId} is a video Telegram was still processing, and with "verify":"receipt_only" the gateway does not read the queue. `
+      + 'op=status gives the ID of the post once Telegram has told the gateway; otherwise look for it in the chat, then send the rest as a new request.' };
   }
   if (video) return { refusal: `Telegram is still processing the video of part ${video.part} of intent ${intentId}. Read it with op=status until that says that the video is published, then call op=resume again.` };
   return { from };
@@ -1283,18 +1301,22 @@ export class SendService {
     const delivered = ids.filter((id): id is number => id !== null);
     const spaces = new Set(members.filter(member => member.messageId !== null).map(member => member.namespace));
     const namespace = spaces.size === 1 ? [...spaces][0] ?? null : null;
+    // A message Telegram published after processing its video keeps the queue entry it came from, by Telegram's word.
+    const entries = members.map(member => (typeof member.evidence?.queue_id === 'number' ? member.evidence.queue_id : null));
     // Items of an album that came back without an ID: what exists is reported as it is, and nothing is sent again.
     const missing = album && delivered.length > 0 ? ids.flatMap((id, index) => (id === null ? [index + 1] : [])) : [];
     const base = { message_id: delivered[0] ?? null, ...(album ? { message_ids: ids } : {}), ...(plan.kind === 'forward' ? { forwarded: ids.length } : {}), namespace: namespace ?? members[0]?.namespace ?? null,
       ...(plan.schedule_at !== null ? { schedule_date: plan.schedule_at } : {}), ...(plan.repeat !== undefined ? { schedule_repeat_period: plan.repeat } : {}),
-      ...(missing.length ? { missing_items: missing } : {}) };
+      ...(missing.length ? { missing_items: missing } : {}), ...(entries.some(entry => entry !== null) ? { queue_ids: entries } : {}) };
     const settled = (state: IntentState): IntentState => (missing.length ? 'partial' : state);
     const unverified = (extra: Record<string, unknown>): SendOutcome => ({ state: settled('acknowledged_unverified'), result: { ...base, ...extra } });
     if (delivered.length === 0) return unverified({ reason: 'Telegram acknowledged the request without returning a message ID.' });
+    if (namespace === null && plan.schedule_at === null && spaces.has('scheduled')) return unverified({ reason: PROCESSING_SOME, processing_pending: true });
     if (namespace === null) return unverified({ reason: `Telegram returned the ${plan.kind === 'forward' ? 'messages' : 'items of the album'} in different ID spaces.` });
     // An unscheduled message that came back as a queue entry: Telegram is still processing its video and publishes it itself.
     const processing = plan.schedule_at === null && namespace === 'scheduled';
-    if (plan.verify === 'receipt_only') return unverified({ reason: processing ? UNWATCHED : 'receipt_only', ...(processing ? { processing_pending: true } : {}) });
+    const video = members.some(member => member.evidence?.video_processing_pending === true);
+    if (plan.verify === 'receipt_only') return unverified({ reason: processing ? queueReason(video, false) : 'receipt_only', ...(processing ? { processing_pending: true } : {}) });
     try {
       const chat = this.deps.chat(userId, plan.account, plan.chat, 'read');
       const options = { expectedTelegramUserId: plan.telegram_user_id };
@@ -1304,9 +1326,8 @@ export class SendService {
         messages = ('messages' in queue ? queue.messages : []).filter((m): m is Api.Message => m.className === 'Message' && delivered.includes(m.id) && peerKeyOfPeer(m.peerId) === plan.chat);
         if (processing) {
           this.deps.chat(userId, plan.account, plan.chat, 'read');
-          // The queue ID is not the ID of the post, so the published message cannot be named from here.
-          return unverified(messages.length ? { reason: PROCESSING, processing_pending: true }
-            : { reason: 'Telegram finished processing the video and published the message under a new ID. Read the chat to see it', processing_done: true });
+          // The queue ID is not the ID of the post: only Telegram's word names the post, and none came for this entry.
+          return unverified(messages.length ? { reason: queueReason(video, true), processing_pending: true } : { reason: GONE, processing_done: true });
         }
       } else {
         // A plan of several parts reads the chat once for all of them and hands each part what was read.
@@ -1504,14 +1525,31 @@ export class SendService {
     const evidence = steps.map(step => sendEvidence(reply, step.randomId, plan.schedule_at !== null));
     // Telegram accepted the request: its messages count against the day whatever happens to the records below.
     for (const item of evidence) this.journalWrite(intent, plan, item.messageId);
+    // An unscheduled message that came back as a queue entry is published by Telegram later: the entry is noted as such, with the reason
+    // Telegram gave, so that its word of the post it became moves the step there.
+    const queued = evidence.map(item => plan.schedule_at === null && item.namespace === 'scheduled' && item.messageId !== null);
+    steps.forEach((step, index) => {
+      if (queued[index]) step.evidence = { ...(step.evidence ?? {}), processing: true, ...(evidence[index]!.videoProcessing ? { video_processing_pending: true } : {}) };
+    });
     try {
       // Persist the acknowledgement before the next network call: recovery then verifies instead of guessing.
       store.updateSteps(intent.id, steps.map((step, index) => ({ step: step.step, member: step.member,
-        patch: { state: 'acknowledged' as const, messageId: evidence[index]!.messageId, namespace: evidence[index]!.namespace } })));
+        patch: { state: 'acknowledged' as const, messageId: evidence[index]!.messageId, namespace: evidence[index]!.namespace, ...(queued[index] ? { evidence: step.evidence } : {}) } })));
     } catch (err) {
       this.deps.log.error('could not journal an acknowledged send', { intent: intent.id, error: (err as Error).message });
       const ids = evidence.flatMap(item => item.messageId ?? []);
       throw new GatewayError('UNAVAILABLE', `Telegram accepted the message${ids.length ? ` as ID ${ids.join(', ')}` : ''}, but the gateway could not record it. Do not send it again; check the chat.`, { outcomeUnknown: true });
+    }
+    if (queued.some(Boolean) && this.deps.queueJournaled) {
+      this.deps.queueJournaled(intent.accountId, plan.telegram_user_id, plan.chat);
+      // Telegram may have named the posts a moment before the entries were journaled: the read-back that follows reads those posts.
+      const fresh = store.steps(intent.id);
+      steps.forEach((step, index) => {
+        const now = fresh.find(item => item.step === step.step && item.member === step.member);
+        if (!queued[index] || now?.namespace !== 'published' || typeof now.evidence?.queue_id !== 'number') return;
+        Object.assign(step, { messageId: now.messageId, namespace: now.namespace, evidence: now.evidence });
+        evidence[index] = { messageId: now.messageId, namespace: 'published' };
+      });
     }
     return { evidence, reply };
   }

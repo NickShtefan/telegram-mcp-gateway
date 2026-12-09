@@ -1,6 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import bigInt from 'big-integer';
 import { Api, type TelegramClient } from 'teleproto';
 import { signInUser } from 'teleproto/client/auth';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -114,6 +115,27 @@ describe('ClientPool', () => {
     await vi.advanceTimersByTimeAsync(40_000);
     await assertion;
     expect(onFatal).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes on what Telegram pushes about entries that left a schedule queue, with the Telegram user of the account, and nothing else', async () => {
+    const { factory, created } = makeFactory();
+    const { pool } = makePool(factory);
+    const seen: Array<[string, string, Api.UpdateDeleteScheduledMessages]> = [];
+    pool.observeQueue((accountId, telegramUserId, update) => { seen.push([accountId, telegramUserId, update]); });
+    await pool.getClient('agent');
+    // The pool asks Telegram nothing for it: it listens to the updates of the connection it already has.
+    const [, [onQueue, event]] = created[0]!.addEventHandler.mock.calls as Array<[(update: unknown) => void, { types?: unknown[] }]>;
+    expect(event.types).toEqual([Api.UpdateDeleteScheduledMessages]);
+    const update = new Api.UpdateDeleteScheduledMessages({ peer: new Api.PeerChannel({ channelId: bigInt(500) }), messages: [12], sentMessages: [700] });
+    onQueue(update);
+    onQueue(new Api.UpdateNewChannelMessage({ message: new Api.MessageEmpty({ id: 1 }), pts: 1, ptsCount: 1 }));
+    expect(seen).toEqual([['agent', '1001', update]]);
+    expect(created[0]!.invoke).not.toHaveBeenCalled();
+    // An observer that throws does not break the connection, and a closed client is heard no more.
+    pool.observeQueue(() => { throw new Error('broken'); });
+    expect(() => onQueue(update)).not.toThrow();
+    await pool.drop('agent');
+    expect(created[0]!.removeEventHandler).toHaveBeenCalledWith(onQueue, event);
   });
 
   it('destroyAll closes clients through destroy', async () => {

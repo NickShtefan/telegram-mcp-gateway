@@ -5,7 +5,7 @@
  *
  * Never create a second client on the same session: AUTH_KEY_DUPLICATED.
  */
-import { TelegramClient } from 'teleproto';
+import { Api, TelegramClient } from 'teleproto';
 import { Logger as GramLogger } from 'teleproto/extensions';
 import { LogLevel as GramLogLevel } from 'teleproto/extensions/Logger';
 import { StringSession } from 'teleproto/sessions';
@@ -60,6 +60,12 @@ export const defaultClientFactory: ClientFactory = ({ session, apiId, apiHash, l
     baseLogger: new StderrGramLogger(log),
   });
 
+/**
+ * Telegram's word, pushed on the connection of an account, that entries left a schedule queue: `sentMessages` names what each became when
+ * it was published. Called with the Telegram user the account is logged in as.
+ */
+export type QueueObserver = (accountId: string, telegramUserId: string, update: Api.UpdateDeleteScheduledMessages) => void;
+
 export interface AccountIdentity {
   tgUserId: string;
   username: string | null;
@@ -99,6 +105,7 @@ export class ClientPool {
   private readonly pending = new Map<string, Promise<TelegramClient>>();
   private readonly identities = new Map<string, AccountIdentity>();
   private readonly connectionHandlers = new Map<string, () => void>();
+  private queueObserver: QueueObserver | null = null;
   private restartRequested = false;
   private readonly factory: ClientFactory;
   private readonly connectTimeoutMs: number;
@@ -158,6 +165,11 @@ export class ClientPool {
     return new GatewayError('UNAVAILABLE', 'The gateway is restarting after losing its Telegram connection. Retry reads after restart; do not automatically repeat writes.');
   }
 
+  /** Where the word of Telegram about published queue entries goes. Set before the first account connects. */
+  observeQueue(observer: QueueObserver): void {
+    this.queueObserver = observer;
+  }
+
   private observeConnection(accountId: string, client: TelegramClient): void {
     const event = new Raw({ types: [UpdateConnectionState] });
     const handler = (update: unknown): void => {
@@ -167,7 +179,17 @@ export class ClientPool {
       }
     };
     client.addEventHandler(handler, event);
-    this.connectionHandlers.set(accountId, () => client.removeEventHandler(handler, event));
+    // Only what Telegram pushes anyway is read: nothing is asked of it for this.
+    const queued = new Raw({ types: [Api.UpdateDeleteScheduledMessages] });
+    const onQueue = (update: unknown): void => {
+      const identity = this.identities.get(accountId);
+      if (this.clients.get(accountId) !== client || !identity || !(update instanceof Api.UpdateDeleteScheduledMessages)) return;
+      try { this.queueObserver?.(accountId, identity.tgUserId, update); } catch (err) {
+        this.log.error('could not take an update of a schedule queue', { account: accountId, error: (err as Error).message });
+      }
+    };
+    client.addEventHandler(onQueue, queued);
+    this.connectionHandlers.set(accountId, () => { client.removeEventHandler(handler, event); client.removeEventHandler(onQueue, queued); });
   }
 
   /** Connected account identity, available after the first connection. */

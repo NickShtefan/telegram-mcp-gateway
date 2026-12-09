@@ -1620,7 +1620,8 @@ export class SendPlans {
       if (target === null || target >= from) return part;
       const id = reports[target]!.processing_done === true ? null : found.steps.find(step => step.step === target && step.member === 0)?.messageId ?? null;
       if (id === null) {
-        invalid(`Part ${from + index + 1} answers part ${target + 1}, a video Telegram published under an ID it did not give. Find the post in the chat and send the rest as a new request, with its ID as reply_to.`);
+        invalid(`Part ${from + index + 1} answers part ${target + 1}, a video whose queue entry is gone without Telegram telling the gateway which post it became. `
+          + 'The gateway does not guess it: find the post in the chat and send the rest as a new request, with its ID as reply_to.');
       }
       answered.set(id, { intent_id: intentId, part: target + 1 });
       return { ...part, reply_to: id };
@@ -1695,7 +1696,7 @@ export class SendPlans {
           : typeof report.read_error === 'string' ? ` Part ${report.part} could not be read back (${report.read_error}).` : '';
     }).join('');
     const about = `This sends the unsent rest of intent ${intentId}: ${bound.length === 1 ? `its part ${from + 1}` : `its parts ${from + 1} to ${plan.parts.length}`} of ${plan.parts.length}, as approved then. `
-      + `Sent before, and not sent again: ${earlier.map(report => (report.processing_done === true ? `part ${report.part} a video Telegram published under an ID it did not give` : partIds(report))).join('; ')}.`
+      + `Sent before, and not sent again: ${earlier.map(report => (report.processing_done === true ? `part ${report.part} a video whose queue entry is gone without Telegram telling the gateway which post it became` : partIds(report))).join('; ')}.`
       + `${bound.length > 1 ? ` Here part 1 is part ${from + 1} of that request.` : ''}${state}`;
     const digest = planDigest(next);
     const now = this.deps.now();
@@ -1959,9 +1960,15 @@ export class SendPlans {
       const before = intent.state;
       // The parts of a plan are verified one by one. A part about which nothing is left to find out is not read again, and when
       // that holds for every part Telegram accepted, nothing is read at all.
-      const known = plan.kind === 'parts' ? (intent.result?.parts ?? []) as PartReport[] : [];
+      // A queue entry of a processed video whose post Telegram has named since is the post now: what was reported of the entry is
+      // told again, read back if the plan reads back, and a part whose entry had left the queue without a word is no longer settled.
+      const moved = (part: number | null): boolean => steps.some(step => (part === null || step.step === part) && typeof step.evidence?.queue_id === 'number');
+      const told = (report: Record<string, unknown> | undefined): boolean => report?.namespace === 'scheduled' || report?.processing_done === true;
+      const known = plan.kind === 'parts' ? ((intent.result?.parts ?? []) as PartReport[])
+        .map((part, index) => (told(part) && moved(index) ? { ...part, processing_done: undefined } : part)) : [];
+      const stale = plan.kind === 'parts' ? ((intent.result?.parts ?? []) as PartReport[]).some((part, index) => told(part) && moved(index)) : told(intent.result ?? undefined) && moved(null);
       const settled = plan.kind === 'parts' && known.every(part => part.state === 'not_sent' || part.state === 'unknown' || partSettled(part));
-      if (plan.verify === 'required' && !settled) {
+      if ((plan.verify === 'required' || stale) && !settled) {
         let outcome = await this.deps.send.verify(userId, plan, steps, undefined, known);
         // A draft whose save had no answer is known to be there only when it reads back as approved. Anything else proves nothing:
         // the save may have been lost. The outcome stays unknown, with what was read.
@@ -1969,7 +1976,7 @@ export class SendPlans {
           outcome = { state: 'unknown', result: { ...outcome.result, unproven: true } };
         }
         // Differences of an earlier read are replaced by what was observed now.
-        const { differences: _differences, read_error: _error, reason: _reason, retry_after: _retry, ...kept } = intent.result ?? {};
+        const { differences: _differences, read_error: _error, reason: _reason, retry_after: _retry, processing_pending: _pending, processing_done: _done, ...kept } = intent.result ?? {};
         // Who took the rest of the request may have been recorded while the chat was read.
         const stored = store.get(intent.id)?.result;
         const result = { ...kept, ...outcome.result, ...(stored?.resumed_by !== undefined ? { resumed_by: stored.resumed_by } : {}) };
@@ -2098,7 +2105,7 @@ function describeParts(state: IntentState, r: Record<string, unknown>): string {
   const where = `${list}${link ? ` ${String(link)}` : ''}`;
   const unnamed = nameless.length ? `Telegram accepted ${listed(nameless)} and returned no message ID for it. ` : '';
   const queued = !video ? '' : video.processing_done === true
-    ? `The video of part ${video.part} has been processed, and Telegram published it under a new ID: read the chat to see it. `
+    ? `The queue entry of the video of part ${video.part} is gone, and Telegram did not tell the gateway which post it became: read the chat to see it. `
     : `Part ${video.part} is a video Telegram is still processing (queue entry ${String(video.message_id)}, not a post ID); Telegram publishes it itself. `;
   // What keeps a part that is in the chat from being verified.
   const open = posted.flatMap(part => (part.state === 'verified' ? [] : [{ part: part.part,
@@ -2128,7 +2135,8 @@ function describeParts(state: IntentState, r: Record<string, unknown>): string {
     ...(unsure.length ? [`It is not known whether all of ${listed(unsure)} arrived: check the chat for it before sending anything.`] : []),
     ...(!unsent.length ? [] : taken ? [NEVER_SENT.includes(r.rest_state as IntentState) ? `Intent ${taken}, which took over the rest, sent nothing (${String(r.rest_state)}): op=resume prepares the rest again.`
       : `Intent ${taken} took over the rest${typeof r.rest_state === 'string' ? ` and is ${r.rest_state}` : ''}: read it with op=status, and do not send the rest again.`]
-      : waiting && video?.reason === UNWATCHED ? ['With "verify":"receipt_only" the gateway does not look when the video is published: look for it in the chat, then send the rest as a new request.']
+      : waiting && typeof video?.reason === 'string' && video.reason.endsWith(UNWATCHED)
+        ? ['With "verify":"receipt_only" nothing is read back: op=status gives the ID of the post of the video once Telegram has told the gateway, if the gateway was running then. Otherwise look for it in the chat, then send the rest as a new request.']
         : waiting ? ['Once op=status says that the video is published, op=resume prepares the rest.']
       : stopped?.state === 'owner' ? ['Prepare the rest, with op=resume, only if the owner asks for it.']
         : unsure.length ? ['Send the rest only after that, as a new request.'] : ['op=resume with this intent_id prepares exactly what was not sent, for a new approval.']),
@@ -2152,14 +2160,17 @@ export function describeOutcome(state: IntentState, result: Record<string, unkno
   const why = Array.isArray(r.differences) && r.differences.length ? `the read-back differs in: ${r.differences.join(', ')}`
     : typeof r.read_error === 'string' ? `the read-back failed (${r.read_error})`
       : r.reason === 'receipt_only' ? 'read-back was not requested (receipt only)' : typeof r.reason === 'string' ? r.reason.replace(/\.$/, '') : '';
+  // A video Telegram processed was published from the queue: the entries it came from, by Telegram's word.
+  const entries = Array.isArray(r.queue_ids) ? r.queue_ids.filter((entry): entry is number => typeof entry === 'number') : [];
+  const from = entries.length ? ` Telegram published it from queue ${entries.length > 1 ? 'entries' : 'entry'} ${entries.join(', ')} once it had processed the video, and said so.` : '';
   if (state === 'verified') {
     if (typeof r.forwarded === 'number' && ids) {
       return `verified. ${ids.length === 1 ? `Forwarded message ${ids[0]}${link} was read back and matches its source.` : `${ids.length} forwarded messages ${ids.join(', ')}${link} were read back and match their source.`}`;
     }
     // A message for when the recipient is next online that came back delivered: the recipient was online.
     const online = r.schedule_date === WHEN_ONLINE ? ' The recipient was online, so Telegram delivered it at once.' : '';
-    return ids ? `verified. Album of ${ids.length} messages ${ids.join(', ')}${link} was read back and matches the approved plan.${online}`
-      : `verified. Message ${id}${link} was read back and matches the approved plan.${typeof r.dice_value === 'number' ? ` The dice shows ${r.dice_value}.` : ''}${online}`;
+    return ids ? `verified. Album of ${ids.length} messages ${ids.join(', ')}${link} was read back and matches the approved plan.${online}${from}`
+      : `verified. Message ${id}${link} was read back and matches the approved plan.${typeof r.dice_value === 'number' ? ` The dice shows ${r.dice_value}.` : ''}${online}${from}`;
   }
   if (state === 'scheduled_verified') {
     const date = Number(r.schedule_date);
@@ -2191,7 +2202,7 @@ export function describeOutcome(state: IntentState, result: Record<string, unkno
     const what = ids && ids.length !== 1 ? `${r.namespace === 'scheduled' ? 'queue entries' : 'messages'} ${ids.join(', ')}`
       : `${r.namespace === 'scheduled' ? 'queue entry' : 'message'} ${id ?? '(no ID returned)'}`;
     // The value a dice rolled is known from Telegram's acknowledgement also when the message was not read back.
-    return `acknowledged_unverified. Telegram accepted ${what}${link}; ${why || 'no read-back yet'}. Do not send it again.${typeof r.dice_value === 'number' ? ` The dice shows ${r.dice_value}.` : ''}`;
+    return `acknowledged_unverified. Telegram accepted ${what}${link}; ${why || 'no read-back yet'}. Do not send it again.${typeof r.dice_value === 'number' ? ` The dice shows ${r.dice_value}.` : ''}${from}`;
   }
   if (state === 'unknown') return `unknown. ${String(r.message ?? '')} Check the chat before preparing this content again; the gateway will not resend it.`;
   if (state === 'not_sent') {

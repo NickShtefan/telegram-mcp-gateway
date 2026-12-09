@@ -181,7 +181,7 @@ function check<T extends z.ZodType>(schema: T, data: unknown, what: string, keys
     const hint = argument ? ` "${argument}" is an argument of tg_send beside op, not a key of request_json.`
       : issue.path[0] === 'poll' && issue.keys.includes('question') ? ' The question of a poll is the "content" of the request.'
       : attachment && issue.keys.includes('spoiler') ? ' Telegram shows the files of a poll openly: it keeps no spoiler there.'
-        : item && issue.keys.includes('motion') ? ' A Live Photo is sent on its own, not in an album.' : '';
+        : '';
     invalid(`${path}: unknown key ${issue.keys.map(k => `"${k}"`).join(', ')}.${shape.length ? ` Keys: ${shape.join(', ')}.` : ''}${hint}`);
   }
   return invalid(`${path}: ${issue.message}.`);
@@ -228,14 +228,13 @@ const mediaOptions = {
 };
 /** The keys of an attachment that name or need a second file, or a place in a video. A file of a poll takes none of them. */
 const COMPANION_KEYS = ['cover', 'motion', 'start_at'] as const;
-/** One file of an album, with its own presentation and caption. A Live Photo is sent on its own, so an item names no moving part. */
-const { motion: _alone, ...albumItemOptions } = mediaOptions;
+/** One file of an album, with its own presentation and caption; a photo of it may be a Live Photo with its moving part. */
 const albumItemSchema = z.strictObject({
   media: assetId,
   as: z.enum(albumPresentations).optional(),
   caption: z.string().min(1).max(32_768).optional(),
   entities: z.array(entitySchema).max(200).optional(),
-  ...albumItemOptions,
+  ...mediaOptions,
 });
 export type AlbumItemRequest = z.infer<typeof albumItemSchema>;
 ALBUM_ITEM_KEYS.push(...Object.keys(albumItemSchema.shape));
@@ -855,8 +854,6 @@ function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequ
   }
   if (request.album === undefined) invalid(`"kind":"album" needs "album": ${ALBUM_MIN} to ${ALBUM_MAX} asset IDs, or objects such as {"media":"as_...","caption":"..."}.`);
   if (request.ttl_seconds !== undefined) invalid('An album has no ttl_seconds: a self-destruct timer applies to one photo or video sent on its own.');
-  // A Live Photo is sent on its own: its key is not pointed into an item, where it would be refused again.
-  if (request.motion !== undefined) invalid('request_json.motion makes one photo a Live Photo, which is sent on its own and not in an album. Omit "motion", or send the photo with "kind":"media".');
   const stray = ITEM_KEYS.find(key => request[key] !== undefined);
   if (stray) invalid(`request_json.${stray} describes one file: in an album it goes into the item, for example {"media":"as_...","${stray === 'media' ? 'caption' : stray}":...}.`);
   if (request.entities) invalid('request_json.entities describes one caption: in an album it goes into the item, next to its "caption".');

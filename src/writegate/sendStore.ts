@@ -185,6 +185,34 @@ export class SendStore {
       AND json_extract(result, '$.schedule_repeat_period') IS NOT NULL ORDER BY created_at`).all(userId, telegramUserId, telegramUserId, chatKey) as Row[]).map(r => this.mapIntent(r));
   }
 
+  /**
+   * Telegram published entries of the schedule queue of a chat as these messages (`[entry, message]`), and said so in an update. A message
+   * of a request that Telegram answered with a queue entry while it processed a video is now that message: its step moves to it, and keeps
+   * the entry it came from. No other step is touched, and an entry that names more than one step is left as it is. Returns the pairs that moved a step.
+   */
+  publishProcessed(accountId: string, telegramUserId: string, chatKey: string, pairs: Array<[number, number]>): Array<[number, number]> {
+    const moved: Array<[number, number]> = [];
+    this.db.transaction(() => {
+      for (const [entry, message] of pairs) {
+        const rows = this.db.prepare(`SELECT s.intent_id AS intent_id, s.step AS step, s.member AS member, s.evidence AS evidence FROM send_steps s JOIN send_intents i ON i.id = s.intent_id
+          WHERE i.account_id = ? AND i.tg_user_id = ? AND i.chat_key = ? AND s.namespace = 'scheduled' AND s.message_id = ? AND json_extract(s.evidence, '$.processing') = 1`)
+          .all(accountId, telegramUserId, chatKey, entry) as Row[];
+        if (rows.length !== 1) continue;
+        const row = rows[0]!;
+        const evidence = { ...json<Record<string, unknown>>(row.evidence, {}), queue_id: entry };
+        this.db.prepare(`UPDATE send_steps SET message_id = ?, namespace = 'published', evidence = ?, updated_at = ? WHERE intent_id = ? AND step = ? AND member = ?`)
+          .run(message, JSON.stringify(evidence), this.now(), str(row.intent_id), num(row.step), num(row.member));
+        moved.push([entry, message]);
+      }
+    });
+    return moved;
+  }
+
+  /** Whether a request of this account to this chat is being sent right now: its acknowledgement may not be journaled yet. */
+  sending(accountId: string, chatKey: string): boolean {
+    return this.db.prepare(`SELECT 1 FROM send_intents WHERE account_id = ? AND chat_key = ? AND state = 'executing' LIMIT 1`).get(accountId, chatKey) !== undefined;
+  }
+
   steps(intentId: string): StepRecord[] {
     return (this.db.prepare('SELECT * FROM send_steps WHERE intent_id = ? ORDER BY step, member').all(intentId) as Row[]).map(r => this.mapStep(r));
   }

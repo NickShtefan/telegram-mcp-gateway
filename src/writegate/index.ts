@@ -32,6 +32,8 @@ import { AssetService } from '../services/assets.js';
 import { Approvals } from './approvals.js';
 import { AssetStore } from './assetStore.js';
 import { SendStore } from './sendStore.js';
+import { QueuePublished } from './queuePublished.js';
+import { peerKeyOfPeer } from '../core/entities.js';
 import { WriteStore } from './store.js';
 import type { OpenUrl } from '../services/urlFile.js';
 
@@ -52,6 +54,8 @@ export interface WriteGate {
   assets: AssetService;
   /** Deleting, pinning, voting, marking read and leaving. */
   actions: MessageActions;
+  /** What Telegram says of queue entries it published: a processed video of a request becomes its post. */
+  queuePublished: QueuePublished;
 }
 
 export interface WriteGateDeps {
@@ -202,10 +206,17 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     return `account ${accountId}${account?.username ? ` (@${account.username})` : ''}`;
   };
   const sendStore = new SendStore(storage, now);
+  // Telegram's word about entries of a schedule queue it published: a video it processed for a request of the gateway becomes its post.
+  const queuePublished = new QueuePublished({ store: sendStore, now, log: log.child('send') });
+  runtime.pool.observeQueue?.((accountId, telegramUserId, update) => {
+    const chatKey = peerKeyOfPeer(update.peer);
+    if (chatKey) queuePublished.observe(accountId, telegramUserId, chatKey, update.messages, update.sentMessages);
+  });
   const send = new SendService({ tg: runtime.tg, store: sendStore, journal: store, write, history: deps.history, direct: deps.direct, profileCanWrite, now, assets,
     chat: (userId, accountId, chatKey, action) => chatOf({ userId }, accountId, chatKey, action),
     mentionUser: (accountId, id) => storage.entities.get(accountId, id),
-    minLeadSeconds: runtime.config.scheduleMinLeadSeconds ?? DEFAULT_SCHEDULE_LEAD_SECONDS, log: log.child('send') });
+    minLeadSeconds: runtime.config.scheduleMinLeadSeconds ?? DEFAULT_SCHEDULE_LEAD_SECONDS, log: log.child('send'),
+    queueJournaled: (accountId, telegramUserId, chatKey) => queuePublished.replay(accountId, telegramUserId, chatKey) });
   // Assigned below: both need what the other one knows, and neither is used before both exist.
   let sendCancel!: SendCancel;
   const sendPlans = new SendPlans({ healCancellation: (userId, intentId) => sendCancel.heal(userId, intentId), partsMax: runtime.config.sendPartsMax ?? DEFAULT_PARTS_MAX, send, store: sendStore, approvals, tg: runtime.tg, history: deps.history, now, log: log.child('send'),
@@ -230,5 +241,5 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     limits: (accountId, telegramUserId) => write.specialLimits(accountId, telegramUserId), profileCanWrite });
   approvals.register(SEND_CHECKLIST, approval => checklists.execute(approval.userId, approval.payload as unknown as ChecklistChange));
 
-  return { store, approvals, write, media, special, sendPlans, send, sendCancel, checklists, sendStore, assets, actions };
+  return { store, approvals, write, media, special, sendPlans, send, sendCancel, checklists, sendStore, assets, actions, queuePublished };
 }

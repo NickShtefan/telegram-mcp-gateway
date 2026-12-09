@@ -75,7 +75,9 @@ function shown(media: any): Api.TypeMessageMedia {
     return new Api.MessageMediaDocument({ document: documentOf(bigInt(nextMedia++), media, bytesOf(media.file).length), video: true, spoiler: media.spoiler, videoCover: coverOf(media.videoCover), videoTimestamp: media.videoTimestamp });
   }
   const kept = stored.get(media.id.id.toString())!;
-  return kept.className === 'MessageMediaPhoto' ? new Api.MessageMediaPhoto({ photo: kept.photo, spoiler: media.spoiler })
+  // A stored photo is a Live Photo in the message only when the message names its moving part.
+  const moving = media.livePhoto && media.video ? (stored.get(media.video.id.toString()) as Api.MessageMediaDocument | undefined)?.document : undefined;
+  return kept.className === 'MessageMediaPhoto' ? new Api.MessageMediaPhoto({ photo: kept.photo, spoiler: media.spoiler, ...(moving ? { livePhoto: true, video: moving } : {}) })
     : new Api.MessageMediaDocument({ document: kept.document, video: true, spoiler: media.spoiler, videoCover: coverOf(media.videoCover), videoTimestamp: media.videoTimestamp });
 }
 
@@ -320,15 +322,16 @@ describe('a second file of an attachment', () => {
     // The reference of the kind names the keys, so that a model that read it can write them.
     expect((await agent.call('tg_send', { op: 'capabilities', request_json: json({ kind: 'media' }) })).text)
       .toContain('cover: asset ID of a JPEG or PNG shown for a video before it plays. start_at: the second at which a video starts to play. motion: asset ID of an MP4 or MOV that makes a photo a Live Photo.');
-    expect((await agent.call('tg_send', { op: 'capabilities', request_json: json({ kind: 'album' }) })).text).toContain('width, height, duration, cover, start_at, meaning what they mean in kind=media.');
+    expect((await agent.call('tg_send', { op: 'capabilities', request_json: json({ kind: 'album' }) })).text).toContain('width, height, duration, cover, start_at, motion, meaning what they mean in kind=media.');
   });
 
   it('leads no refusal to another refusal', async () => {
     const [video, cover, still, moving] = [await clip('talk.mp4'), await picture('cover.png'), await picture('still.png'), await clip('moving.mp4', 3)];
-    // A Live Photo is sent on its own: neither the top of an album request nor an item takes its key, and neither answer points to the other.
-    const top = await refusal({ album: [still, await picture('b.png')], motion: moving });
-    expect(top).toContain('request_json.motion makes one photo a Live Photo, which is sent on its own and not in an album. Omit "motion", or send the photo with "kind":"media".');
-    expect(top).not.toContain('goes into the item');
+    // The moving part of a Live Photo in an album belongs to its item, which takes it.
+    expect(await refusal({ album: [still, await picture('b.png')], motion: moving })).toContain('request_json.motion describes one file: in an album it goes into the item, for example {"media":"as_...","motion":...}.');
+    const pointed = await prepare({ album: [{ media: still, motion: moving }, await picture('b.png')] });
+    expect(pointed.isError, pointed.text).toBe(false);
+    await confirm(pointed, 'reject');
     // The upload helper returns the same asset for the same bytes under the same name, so a second use needs a copy under another name.
     expect(await refusal({ album: [{ media: video, cover }, { media: await clip('second.mp4'), cover }] }))
       .toContain(`request_json.album.1: asset ${cover} is already named by item 1. A staged file is attached once; for the same picture in two places, stage a copy of it under another name.`);
@@ -455,6 +458,35 @@ describe('a Live Photo', () => {
     expect((await outcome({ media: await picture('s4.png'), motion: await clip('m4.mp4', 3) }, 'Another video.', media => { media.video = other; })).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['motion (another file)'] });
   });
 
+  it('is an item of an album: stored with its moving part, named with it in the album, and compared as an item', async () => {
+    const [still, moving, other, video] = [await picture('still.png'), await clip('moving.mp4', 3), await picture('b.png'), await clip('talk.mp4')];
+    const reply = await prepare({ album: [{ media: still, motion: moving, caption: 'It moves.' }, other, video] });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toMatch(/\n1\. photo, "still\.png", [^\n]*; a Live Photo, moving by "moving\.mp4", [^\n]*3 s, SHA-256/);
+    const done = await confirm(reply);
+    expect(done.structured, done.text).toMatchObject({ state: 'verified', differences: [] });
+    // The moving part is stored first, then the photo that names it, then the other items.
+    const uploads = callsOf('messages.UploadMedia').map(call => call.request.media);
+    expect(uploads.map(media => media.className)).toEqual(['InputMediaUploadedDocument', 'InputMediaUploadedPhoto', 'InputMediaUploadedPhoto', 'InputMediaUploadedDocument']);
+    expect(uploads[1]).toMatchObject({ livePhoto: true, video: { className: 'InputDocument' } });
+    expect(uploads[2].livePhoto).toBeUndefined();
+    const items = gw.tg.last('messages.SendMultiMedia').request.multiMedia.map((single: any) => single.media);
+    expect(items[0]).toMatchObject({ className: 'InputMediaPhoto', livePhoto: true, video: { className: 'InputDocument' } });
+    expect(origin.get(items[0].video.id.toString())).toBe(digestOf(moving));
+    expect(items[1].livePhoto).toBeUndefined();
+    expect(items[2].livePhoto).toBeUndefined();
+    expect(sendStore().steps(String(done.structured!.intent_id)).map(step => step.evidence?.companions ?? null)).toEqual([{ motion: 'document:9000' }, null, null]);
+
+    // An item Telegram sent still, or with another moving part, is a difference of that item.
+    const otherVideo = documentOf(bigInt(5), { mimeType: 'video/mp4', attributes: [] }, 10);
+    for (const [change, difference] of [[(media: any) => { media.livePhoto = false; media.video = undefined; }, 'motion (missing)'], [(media: any) => { media.video = otherVideo; }, 'motion (another file)']] as const) {
+      gw.tg.on('messages.SendMultiMedia', req => deliverAlbum(req, messages => change(messages[0]!.media)));
+      const again = await confirm(await prepare({ album: [{ media: await picture(`s${difference.length}.png`), motion: await clip(`m${difference.length}.mp4`, 3) }, await picture(`o${difference.length}.png`)] }));
+      expect(again.structured, again.text).toMatchObject({ state: 'acknowledged_unverified' });
+      expect(again.text).toContain(difference);
+    }
+  });
+
   it('takes the moving part by URL, and a refusal that names its staged file names the URL too', async () => {
     const still = await picture('still.png');
     const moving = Buffer.concat([mp4({ video: [1280, 720], audio: true, seconds: 3 }), randomBytes(600)]);
@@ -478,8 +510,11 @@ describe('a Live Photo', () => {
     expect(await refusal({ media: still, as: 'document', motion: moving })).toContain('this file is sent as a document. Omit "motion".');
     expect(await refusal({ media: still, motion: await picture('other.png') })).toMatch(/The moving part of the Live Photo: it has to be an MP4 or MOV file with a video track; asset as_[0-9a-f]{12} is PNG\. A Live Photo moves by an MP4 or MOV file that states its size and length\./);
     expect(await refusal({ media: still, motion: still })).toContain(`request_json names asset ${still} twice: the file itself and its moving part are two staged files.`);
-    // A Live Photo is sent on its own.
-    expect(await refusal({ album: [{ media: still, motion: moving }, await picture('b.png')] })).toContain('request_json.album.0: unknown key "motion". Keys: media, as, caption, entities, spoiler, filename, mime, title, performer, width, height, duration, cover, start_at. A Live Photo is sent on its own, not in an album.');
+    // In an album too, only a photo moves.
+    expect(await refusal({ album: [{ media: video, motion: moving }, await picture('b.png')] })).toContain('motion is the moving part of a Live Photo, which is "as":"photo"; this file is sent as a video. Omit "motion".');
+    expect(await refusal({ album: [{ media: still, as: 'document', motion: moving }, { media: await picture('b.png'), as: 'document' }] })).toContain('this file is sent as a document. Omit "motion".');
+    expect(await refusal({ album: [{ media: still, motion: still }, await picture('b.png')] })).toContain(`request_json.album.0 names asset ${still} twice: the file itself and its moving part are two staged files.`);
+    expect(await refusal({ album: [{ media: still, motion: await picture('other.png') }, await picture('b.png')] })).toMatch(/Item 1: The moving part of the Live Photo: it has to be an MP4 or MOV file with a video track/);
     expect(await refusal({ poll: { answers: ['Yes', 'No'], media: { media: still, motion: moving } } }, 'Poll?')).toContain('request_json.poll.media: unknown key "motion".');
     expect(sends()).toBe(0);
   });

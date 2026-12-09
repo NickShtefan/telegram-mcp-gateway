@@ -169,6 +169,9 @@ function intentOutput(operation: SendOp, intent: IntentRecord, lead: string, now
         // An album: one ID per item in the order of the plan, null for an item Telegram returned no ID for.
         ...(Array.isArray(result.message_ids) ? { message_ids: result.message_ids } : {}),
         ...(Array.isArray(result.missing_items) ? { missing_items: result.missing_items } : {}),
+        // A video Telegram is still processing, and the queue entries a processed video was published from, by Telegram's word.
+        ...(result.processing_pending === true ? { processing_pending: true } : {}),
+        ...(Array.isArray(result.queue_ids) ? { queue_ids: result.queue_ids } : {}),
       }),
       // A plan of several parts: the state and the IDs of each part in order, and the part that stopped the ones after it.
       ...(Array.isArray(result.parts) ? { parts: result.parts }

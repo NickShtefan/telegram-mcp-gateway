@@ -132,6 +132,7 @@ const stepsOf = (reply: ToolReply) => sendStore().steps(String(reply.structured!
 const queueVideos = (entry: number) => gw.tg.on('messages.SendMedia', (req: any) => {
   onSend('messages.SendMedia', req);
   const queued = new Api.Message({ id: entry, peerId: channelPeer(), date: Math.floor(clock / 1000), message: req.message, entities: [], out: true, post: true });
+  (queued as { videoProcessingPending?: boolean }).videoProcessingPending = true;
   return { className: 'Updates', chats: [], users: [], updates: [{ className: 'UpdateMessageID', id: entry, randomId: req.randomId }, { className: 'UpdateNewScheduledMessage', message: queued }] };
 });
 /** The queue of the chat, as long as Telegram is processing the video, and empty once it has published it. */
@@ -498,11 +499,11 @@ describe('what stops the parts after a part', () => {
     const published = await status(reply);
     expect(published.structured, published.text).toMatchObject({ state: 'partial', parts: [{}, { part: 2, message_id: null, processing_done: true }, {}], stopped: { part: 2, state: 'processing' } });
     expect(published.structured!.parts as any[]).not.toContainEqual(expect.objectContaining({ processing_pending: true }));
-    expect(published.text).toContain('The video of part 2 has been processed, and Telegram published it under a new ID: read the chat to see it. Part 3 was not sent. '
+    expect(published.text).toContain('The queue entry of the video of part 2 is gone, and Telegram did not tell the gateway which post it became: read the chat to see it. Part 3 was not sent. '
       + 'Nothing is sent again or taken back. op=resume with this intent_id prepares exactly what was not sent, for a new approval.');
     // Nothing is left to find out: later status calls ask Telegram nothing.
     gw.tg.calls.length = 0;
-    expect((await status(reply)).text).toContain('The video of part 2 has been processed');
+    expect((await status(reply)).text).toContain('The queue entry of the video of part 2 is gone');
     expect(gw.tg.calls).toHaveLength(0);
   });
 
@@ -1286,7 +1287,7 @@ describe('resuming a request of several parts', () => {
     queueHolds();
     const published = await resume(root);
     expect(published.isError).toBe(true);
-    expect(published.text).toContain('Part 4 answers part 2, a video Telegram published under an ID it did not give.');
+    expect(published.text).toContain('Part 4 answers part 2, a video whose queue entry is gone without Telegram telling the gateway which post it became. The gateway does not guess it');
     expect(sends()).toHaveLength(2);
     // Without that answer the rest goes after the video.
     const other = await prepare({ parts: [{ text: 'Start' }, { media: await clip('demo.mp4'), text: 'The demo' }, { text: 'End' }] });
@@ -1296,7 +1297,45 @@ describe('resuming a request of several parts', () => {
     queueHolds();
     const rest = await resume(other.structured!.intent_id);
     expect(rest.structured, rest.text).toMatchObject({ kind: 'text', state: 'prepared' });
-    expect(rest.text).toContain('Sent before, and not sent again: part 1 message 101; part 2 a video Telegram published under an ID it did not give.');
+    expect(rest.text).toContain('Sent before, and not sent again: part 1 message 101; part 2 a video whose queue entry is gone without Telegram telling the gateway which post it became.');
+  });
+
+  it('answers the post Telegram named for a video it processed, and reads it back before the rest', async () => {
+    const reply = await prepare({ parts: [{ text: 'Before' }, { media: await clip('talk.mp4'), text: 'The talk' }, { text: 'After' }, { text: 'About it', reply_to: { part: 2 } }] });
+    queueVideos(7);
+    queueHolds(7);
+    await confirm(reply);
+    const root = String(reply.structured!.intent_id);
+    // Telegram publishes the video as post 120 and says so; the post is read back as part 2 before anything answers it.
+    queueHolds();
+    posts.set(120, Object.assign(message(gw.tg.last('messages.SendMedia').request), { id: 120 }));
+    gw.services.writeGate.queuePublished.observe('agent', '1001', '-1000000000500', [7], [120]);
+    const after = await status(reply);
+    expect(after.structured, after.text).toMatchObject({ parts: [{ part: 1, state: 'verified' }, { part: 2, state: 'verified', message_id: 120, queue_ids: [7] }, { part: 3, state: 'not_sent' }, { part: 4, state: 'not_sent' }] });
+    expect((after.structured!.parts as any[])[1].namespace).toBeUndefined();
+    // The rest answers the post, under the ID Telegram named: nothing is guessed and nothing is sent twice.
+    const rest = await resume(root);
+    expect(rest.isError, rest.text).toBe(false);
+    const done = await confirm(rest);
+    expect(done.isError, done.text).toBe(false);
+    expect((sends().at(-1)!.request as any).replyTo).toMatchObject({ replyToMsgId: 120 });
+    expect(sends().filter(call => call.className === 'messages.SendMedia')).toHaveLength(1);
+  });
+
+  it('goes on with the parts after a video once Telegram has named its post before the next part', async () => {
+    // Telegram names the post while the reply that names the entry is still on its way: the parts after it go on, after it.
+    gw.tg.on('messages.SendMedia', (req: any) => {
+      onSend('messages.SendMedia', req);
+      const queued = new Api.Message({ id: 9, peerId: channelPeer(), date: Math.floor(clock / 1000), message: req.message, entities: [], out: true, post: true });
+      (queued as { videoProcessingPending?: boolean }).videoProcessingPending = true;
+      posts.set(130, Object.assign(message(req), { id: 130 }));
+      gw.services.writeGate.queuePublished.observe('agent', '1001', '-1000000000500', [9], [130]);
+      return { className: 'Updates', chats: [], users: [], updates: [{ className: 'UpdateMessageID', id: 9, randomId: req.randomId }, { className: 'UpdateNewScheduledMessage', message: queued }] };
+    });
+    const reply = await prepare({ verify: 'receipt_only', parts: [{ media: await clip('talk.mp4'), text: 'The talk' }, { text: 'About it', reply_to: { part: 1 } }] });
+    const done = await confirm(reply);
+    expect(done.structured, done.text).toMatchObject({ parts: [{ part: 1, message_id: 130, queue_ids: [9] }, { part: 2 }] });
+    expect((sends().at(-1)!.request as any).replyTo).toMatchObject({ replyToMsgId: 130 });
   });
 
   it('shows what was quoted and what arrived otherwise, and reads the quote again', async () => {
@@ -1439,8 +1478,8 @@ describe('resuming a request of several parts', () => {
     const reply = await prepare({ verify: 'receipt_only', parts: [{ text: 'Before' }, { media: await clip('talk.mp4'), text: 'The talk' }, { text: 'After' }] });
     queueVideos(7);
     const done = await confirm(reply);
-    expect(done.text).toContain('With "verify":"receipt_only" the gateway does not look when the video is published: look for it in the chat, then send the rest as a new request.');
-    expect((await resume(reply.structured!.intent_id)).text).toContain('is a video Telegram was still processing, and with "verify":"receipt_only" the gateway does not look when it is published. Look for it in the chat, then send the rest as a new request.');
+    expect(done.text).toContain('With "verify":"receipt_only" nothing is read back: op=status gives the ID of the post of the video once Telegram has told the gateway, if the gateway was running then. Otherwise look for it in the chat, then send the rest as a new request.');
+    expect((await resume(reply.structured!.intent_id)).text).toContain('is a video Telegram was still processing, and with "verify":"receipt_only" the gateway does not read the queue. op=status gives the ID of the post once Telegram has told the gateway; otherwise look for it in the chat, then send the rest as a new request.');
   });
 
   it('checks the rest as a new request: Telegram user, owner limits, topic and slow mode', async () => {
