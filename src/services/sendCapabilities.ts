@@ -11,13 +11,32 @@ import type { RichLimits } from './richMessage.js';
 /** Pinned MTProto library and schema layer the request builders were written against. */
 export const SEND_SDK = 'teleproto 1.234.0, layer 234';
 
+/** One call of each kind, as short as it can be written. The reference of a kind holds the rest of its keys. */
+const EXAMPLES: Record<SendKind, string> = {
+  text: 'content "**Release 1.2** is out"; request_json may be left out',
+  rich: '{"kind":"rich"}, content in rich Markdown: headings, lists, tables, files, buttons',
+  media: '{"media":"https://a.example/chart.png"} or an asset ID; content is the caption',
+  album: '{"album":["as_1a2b3c4d5e6f","https://a.example/2.jpg"]}',
+  poll: '{"poll":{"answers":["Yes","No"]}}; content is the question',
+  checklist: '{"checklist":{"items":["Freeze","Test"]}}; content is the title',
+  contact: '{"contact":{"phone":"+15550100","first_name":"Ann"}}',
+  location: '{"location":{"lat":52.52,"lon":13.405}}',
+  dice: '{"dice":"\u{1F3B2}"}',
+  story: '{"story":{"from":"@channel","id":5}}',
+  forward: '{"forward":{"from":"@source","ids":[120,121]}}',
+  parts: '{"parts":[{"text":"First"},{"media":"as_1a2b3c4d5e6f","text":"Second"}]}: several messages under one approval',
+  draft: '{"draft":true}: content goes into the input field of the chat, not sent',
+};
+
 const INDEX = [
   `tg_send contract v${SEND_CONTRACT} (gateway ${RELEASE_VERSION}; ${SEND_SDK}). Nothing reaches Telegram before tg_confirm.`,
-  `Kinds in this build: ${sendKinds.join(', ')} (parts: several messages under one approval; draft: into the input field, not sent). op=capabilities with request_json {"kind":"..."} returns one kind; a top-level "chat" adds the limits and rights there.`,
-  'op=prepare: chat, content (the text) and optional request_json (a JSON object written as a string; unknown keys are refused). Returns the preview.',
+  'op=prepare: chat, content (the text, in Markdown) and request_json (a JSON object written as a string; unknown keys are refused). It returns the preview; tg_confirm with its approval_id after the owner agrees.',
+  'Kinds, with request_json of each; op=capabilities with request_json {"kind":"..."} gives all keys of one, and a top-level "chat" adds the limits and rights there:',
+  ...sendKinds.map(kind => `- ${kind}: ${EXAMPLES[kind]}`),
+  'Settings most kinds take (the reference of a kind says which): reply_to (a message ID or its link; quote: exact words of it), silent: true, schedule: "2h", "2030-01-15T09:00:00Z" or {"in":"2h","repeat":"1w"} (a repeat needs Premium), effect: an emoji, in a private chat, link_preview: "auto" for a link card (off by default), topic, send_as, idempotency_key. Markdown, HTML, entities and link cards: {"kind":"text"}. Comments, direct messages and other reply targets: {"kind":"routes"}.',
   'A long preview continues with op=preview and request_json {"intent_id":"in_...","page":1}. The approval_id arrives with the last page; then tg_confirm.',
   'op=status with request_json {"intent_id":"in_..."} (or the {"approval_id":"ap_..."} of its preview) reads the state and re-checks a delivered message. It never sends. op=cancel_scheduled with the same, or "chat" + {"entries":[12]} (queue IDs), prepares a removal from the schedule queue.',
-  'Files: run "tg-mcp upload --client <codex|claude|cursor|hermes|opencode|openclaw> <file>..." in a shell, naming the client you run in; it prints one asset ID (as_...) per file for "kind":"media" or "album" and for the files of a poll. An https URL of a file stands in place of an ID. op=upload_status lists the staged files, or one with request_json {"asset_id":"as_..."}; op=upload_abort removes one.',
+  'Files: run "tg-mcp upload --client <codex|claude|cursor|hermes|opencode|openclaw> <file>..." in a shell, naming the client you run in; it prints one asset ID (as_...) per file. An https URL of a file stands in place of an ID. op=upload_status lists the staged files, or one with request_json {"asset_id":"as_..."}; op=upload_abort removes one.',
   'Keys of request_json are also taken as arguments of their own; "text" is plain content.',
 ].join('\n');
 
@@ -46,8 +65,7 @@ const KINDS: Record<SendKind, string> = {
     'Directives, each closed by a line ":::" and nestable: "::: details | Title" (open before | shows it unfolded), "::: quote | Credit" (collapsed folds it), "::: pullquote | Credit" around one paragraph, "::: footer" around one paragraph, "::: table bordered striped compact | Caption" around one pipe table, "::: buttons center" around 1 to 8 buttons, one per line (left, center, right, or none for the full width), "::: json" around one JSON block or an array of them.',
     'Inline: as in kind=text (**bold** *italic* __underline__ ~~strike~~ ||spoiler|| `code`, links, tg://user, tg://emoji, tg://time), plus ==marked==, ~sub~, ^sup^ (a space in them is \\ ), $formula$, [words](#name) to an anchor, {#name} or [words]{#name} as an anchor, [mail](mailto:a@example.org), [call](tel:+15550100). A backslash escapes a marker.',
     'Buttons: [label](target){button}, in a row or a text, outside styles and links. target: an https, http or tg:// address, tg://user?id=1 a profile the account knows, copy:words copies 1-256 characters on one line. {button primary}, danger or success colors it. A label is words and custom emoji. \\{button} writes the words.',
-    'JSON blocks: {"type":...} with texts as inline Markdown strings. heading {level 1-6, text}, paragraph {text}, code {text, language}, math {source}, footer {text}, divider, anchor {name}, list {ordered: false, true, "1", "a", "A", "i" or "I"; start; items: a text, or {text or blocks, checked}}, quote {blocks, credit, collapsed}, pullquote {text, credit}, details {title, open, blocks}, table {caption, bordered, striped, compact, rows: [[a text, null for an empty cell, or {text, header, align left|center|right, valign top|middle|bottom, colspan, rowspan}]]}, media {media: an asset ID, as: photo, video, animation, audio, voice or document, caption, credit, spoiler: true hides a photo, video or animation until tapped}, collage and slideshow {items: media blocks, caption, credit}, map {lat, lon: degrees; zoom 0-24, default 15; width and height in pixels, default 800 and 400, which Telegram keeps at least 800 wide and at most 800 high; caption, credit}, buttons {align, buttons: [{text, url or copy_text, style}]}.',
-    'HTML ("format":"html"): blocks p, h1-h6, ul and ol (start, type 1 a A i I) of li, <input type="checkbox" checked> first in an li, blockquote (expandable) and aside with a <cite> credit, details (open) with summary first, pre or <pre><code class="language-x">, tg-math-block, footer, hr, <a name="x"></a> alone as an anchor, table (bordered striped compact) of caption, tr, th and td (colspan rowspan align valign). Files: src="as_..." or https://... on img (photo), video (video or GIF; as="animation" for an MP4 GIF), audio (music; OGG Opus a voice message), tg-document; alone or in <figure> with <figcaption>caption<cite>credit</cite></figcaption>; tg-spoiler on img or video. tg-collage, tg-slideshow around img, video, one figcaption. <tg-map lat long zoom width height/>. tg-button-row (align) of tg-button (type="url" url, or type="copy_text" text; style), also inline. Inline: b i u s code (plain text) mark sub sup tg-spoiler, a href (https, #name, mailto:, tel:, tg://user?id=), a name, tg-emoji emoji-id, tg-time unix format, tg-math, br. Whitespace collapses as in HTML (pre keeps it); spaces at the edges of a style move out. Write < & as &lt; &amp;.',
+    'Blocks as JSON in request_json rich.blocks: {"kind":"rich_json"}. Rich HTML with "format":"html": {"kind":"rich_html"}.',
     'Telegram takes a rich message from an account with Premium, within the limits of the account: characters of all texts, blocks (each list item and table row counts), nesting, table columns and files. With chat they are given here.',
     'The preview shows the message in this Markdown, also one in HTML, a block it cannot state exactly as ::: json, and lists the files. They reach Telegram only after tg_confirm, as in kind=media. tg_confirm reads the message back and compares every block and file.',
     'reply_to, quote, topic, comment_on, direct, silent, clear_draft, schedule, verify, idempotency_key and send_as work as in kind=text. A rich message takes no entities, link_preview or request_json media.',
@@ -152,6 +170,20 @@ const KINDS: Record<SendKind, string> = {
   ].join('\n'),
 };
 
+/** The JSON blocks and the HTML of a rich message: served on their own, for a model that writes a rich message that way. */
+const RICH_PARTS: Record<string, string> = {
+  rich_json: [
+    'kind=rich, blocks as JSON in request_json rich.blocks, in place of content:',
+    'JSON blocks: {"type":...} with texts as inline Markdown strings. heading {level 1-6, text}, paragraph {text}, code {text, language}, math {source}, footer {text}, divider, anchor {name}, list {ordered: false, true, "1", "a", "A", "i" or "I"; start; items: a text, or {text or blocks, checked}}, quote {blocks, credit, collapsed}, pullquote {text, credit}, details {title, open, blocks}, table {caption, bordered, striped, compact, rows: [[a text, null for an empty cell, or {text, header, align left|center|right, valign top|middle|bottom, colspan, rowspan}]]}, media {media: an asset ID, as: photo, video, animation, audio, voice or document, caption, credit, spoiler: true hides a photo, video or animation until tapped}, collage and slideshow {items: media blocks, caption, credit}, map {lat, lon: degrees; zoom 0-24, default 15; width and height in pixels, default 800 and 400, which Telegram keeps at least 800 wide and at most 800 high; caption, credit}, buttons {align, buttons: [{text, url or copy_text, style}]}.',
+    'Example: {"op":"prepare","chat":"@channel","request_json":"{\\"rich\\":{\\"blocks\\":[{\\"type\\":\\"heading\\",\\"level\\":1,\\"text\\":\\"Release 1.2\\"},{\\"type\\":\\"paragraph\\",\\"text\\":\\"**Faster** sync\\"}]}}"}',
+  ].join('\n'),
+  rich_html: [
+    'kind=rich with "format":"html": content in the rich HTML of Telegram.',
+    'HTML ("format":"html"): blocks p, h1-h6, ul and ol (start, type 1 a A i I) of li, <input type="checkbox" checked> first in an li, blockquote (expandable) and aside with a <cite> credit, details (open) with summary first, pre or <pre><code class="language-x">, tg-math-block, footer, hr, <a name="x"></a> alone as an anchor, table (bordered striped compact) of caption, tr, th and td (colspan rowspan align valign). Files: src="as_..." or https://... on img (photo), video (video or GIF; as="animation" for an MP4 GIF), audio (music; OGG Opus a voice message), tg-document; alone or in <figure> with <figcaption>caption<cite>credit</cite></figcaption>; tg-spoiler on img or video. tg-collage, tg-slideshow around img, video, one figcaption. <tg-map lat long zoom width height/>. tg-button-row (align) of tg-button (type="url" url, or type="copy_text" text; style), also inline. Inline: b i u s code (plain text) mark sub sup tg-spoiler, a href (https, #name, mailto:, tel:, tg://user?id=), a name, tg-emoji emoji-id, tg-time unix format, tg-math, br. Whitespace collapses as in HTML (pre keeps it); spaces at the edges of a style move out. Write < & as &lt; &amp;.',
+    'Example: {"op":"prepare","chat":"@channel","content":"<h1>Release 1.2</h1><p><b>Faster</b> sync</p>","request_json":"{\\"kind\\":\\"rich\\",\\"format\\":\\"html\\"}"}',
+  ].join('\n'),
+};
+
 /** What a message answers and where it goes besides its chat: served on its own, for a model that needs more than reply_to. */
 const ROUTES = [
   'Reply targets and routes: request_json keys of kind=text, media, album, poll, checklist, contact, location and dice.',
@@ -173,10 +205,13 @@ export function capabilitiesIndex(): string {
 /** The reference of one kind. `partsMax` is the owner setting that bounds a request of several parts. */
 export function kindReference(kind: string, partsMax: number): string {
   if (kind === 'routes') return ROUTES;
+  if (Object.hasOwn(RICH_PARTS, kind)) return RICH_PARTS[kind]!;
   if (!Object.hasOwn(KINDS, kind)) {
     // A setting of every message, asked for as a kind: the reference of kind=text describes it.
-    const setting = REQUEST_KEYS.includes(kind) ? ` "${kind}" is a key of request_json of every kind, not a kind: {"kind":"text"} describes it.` : '';
-    throw new GatewayError('INVALID_ARGUMENT', `Kind "${kind}" is not available in this gateway build. Kinds: ${sendKinds.join(', ')}; reply targets and routes: "routes".${setting}`);
+    const setting = REQUEST_KEYS.includes(kind) ? ` "${kind}" is a key of request_json of every kind, not a kind: {"kind":"text"} describes it.`
+      // The Markdown and HTML of an ordinary message, which a rich message (Premium only) is not.
+      : /^(?:html|markdown|md|entities)$/i.test(kind) ? ' The Markdown, HTML and entities of a message are in {"kind":"text"}.' : '';
+    throw new GatewayError('INVALID_ARGUMENT', `Kind "${kind}" is not available in this gateway build. Kinds: ${sendKinds.join(', ')}; reply targets and routes: "routes"; rich JSON blocks and HTML: "rich_json", "rich_html".${setting}`);
   }
   return KINDS[kind as SendKind].replace('RANGE', partsRange(partsMax));
 }

@@ -10,6 +10,9 @@ import { toBotApiChatId } from '../../core/chatId.js';
 import { GatewayError } from '../../core/errors.js';
 import { makeTestGateway, type TestClient, type TestGateway } from '../../__tests__/helpers/gateway.js';
 import { rawChannel, rawMessage } from '../../__tests__/helpers/fakeTg.js';
+import { FakeWeb } from '../../__tests__/helpers/fakeWeb.js';
+import { mp4, png } from '../../__tests__/helpers/mediaFiles.js';
+import { createHash } from 'node:crypto';
 
 const channel = rawChannel(500,{username:'fixture_channel'});
 const link = 'https://t.me/fixture_channel/42', source = 'https://t.me/fixture_channel/44';
@@ -21,7 +24,7 @@ function document(id: number, name: string, size: number, video = false) {
   return new Api.MessageMediaDocument({video,document:new Api.Document({id:bigInt(id),accessHash:bigInt(11),fileReference:Buffer.from('doc'),
     date:1,dcId:1,size:bigInt(size),mimeType:video?'video/mp4':'application/octet-stream',attributes})});
 }
-let gw: TestGateway, client: TestClient;
+let gw: TestGateway, client: TestClient, web: FakeWeb, clock: number;
 let posts: Record<number,Record<string,unknown>>;
 const draft = (args = {}) => client.call('tg_edit_post',{ response_format: 'structured', link,op:'replace_media',...args});
 const confirm = (approval_id: unknown, action = 'approve') => client.call('tg_confirm',{approval_id,action});
@@ -45,7 +48,7 @@ function apply(req: Api.messages.EditMessage) {
   return {};
 }
 beforeEach(async()=>{
-  gw=makeTestGateway(); client=await gw.client('user_a',['core','write']);
+  web=new FakeWeb(); clock=Date.now(); gw=makeTestGateway({openUrl:web.open,now:()=>clock}); client=await gw.client('user_a',['core','write']);
   posts=Object.fromEntries([42,43,44].map(id=>[id,rawMessage(500,id,{post:true,message:id===42?'Caption':'Other',
     entities:id===42?[new Api.MessageEntityBold({offset:0,length:7})]:[],media:photo(id)})]));
   gw.tg.on('contacts.ResolveUsername',()=>({peer:{channelId:500n},chats:[channel]}));
@@ -164,6 +167,110 @@ describe('conditional channel media edits',()=>{
     expect((await confirm(id)).structured?.outcome).toBe('verified');
     expect(gw.tg.callsOf('messages.EditMessage')).toHaveLength(1);
   }, 300_000);
+  /** Stage a file as tg-mcp upload stages it. */
+  async function stageAsset(data: Buffer, filename: string) {
+    const assets=gw.services.writeGate.assets;
+    const id=(await assets.begin('user_a','agent',{filename,bytes:data.length,sha256:createHash('sha256').update(data).digest('hex')})).record.id;
+    for (let at=0;at<data.length;at+=assets.policy.chunkBytes) await assets.append('user_a',id,at,data.subarray(at,at+assets.policy.chunkBytes));
+    await assets.finalize('user_a',id);
+    return id;
+  }
+  /** Telegram takes the uploaded photo and the edit that puts it in the post. */
+  function takePhoto() {
+    const parts: Buffer[]=[];
+    gw.tg.on('upload.SaveFilePart',req=>{parts.push(Buffer.from(req.bytes));return true;});
+    let next=900;
+    gw.tg.on('messages.UploadMedia',()=>photo(++next));
+    return parts;
+  }
+  it('takes a file staged with tg-mcp upload as the new attachment, and sends exactly its bytes',async()=>{
+    const image=png(40,30);
+    const asset=await stageAsset(image,'chart.png');
+    const parts=takePhoto();
+    const reply=await draft({request_json:JSON.stringify({media:asset})});
+    expect(reply.structured,reply.text).toMatchObject({status:'preview',after:{kind:'photo'}});
+    expect(gw.tg.callsOf('upload.SaveFilePart')).toHaveLength(0);
+    expect((await confirm(reply.structured!.approval_id)).structured?.outcome).toBe('verified');
+    expect(Buffer.concat(parts).equals(image)).toBe(true);
+    expect((posts[42].media as Api.MessageMediaPhoto).photo?.id.toString()).toBe('901');
+    // A staged document keeps its name; a file that is gone is refused.
+    const pdf=await stageAsset(Buffer.from('%PDF-1.7\nbody'),'report.pdf');
+    expect((await draft({media_source:pdf})).structured).toMatchObject({status:'preview',after:{kind:'document',filename:'report.pdf'}});
+    expect((await draft({media_source:'as_000000000999'})).text).toContain('Asset "as_000000000999" not found');
+  });
+  it('holds the staged file while the approval waits, and keeps it a short while once the post has it',async()=>{
+    const assets=gw.services.writeGate.assets;
+    const asset=await stageAsset(png(40,30),'chart.png');
+    takePhoto();
+    // Staged almost a day ago: the approval keeps it past its lifetime, as a plan of tg_send keeps its files.
+    clock+=24*3_600_000-10*60_000;
+    const id=await preview({request_json:JSON.stringify({media:asset})});
+    await expect(assets.abort('user_a',asset)).rejects.toThrow(`Decline the waiting ones first: tg_confirm approval_id ${id} action=reject`);
+    clock+=15*60_000;
+    expect(await assets.sweep()).toBe(0);
+    expect((await confirm(id)).structured?.outcome).toBe('verified');
+    // Delivered: a file staged just now is kept an hour for another request, then it lapses.
+    const fresh=await stageAsset(png(30,40),'fresh.png');
+    expect((await confirm(await preview({media_source:fresh}))).structured?.outcome).toBe('verified');
+    expect(assets.status('user_a',fresh).record.expiresAt).toBe(clock+60*60_000);
+    // A declined approval lets the file go.
+    const other=await stageAsset(png(20,10),'other.png');
+    const declined=await preview({media_source:other});
+    await confirm(declined,'reject');
+    await expect(assets.abort('user_a',other)).resolves.toBeDefined();
+  });
+  it('judges a staged file as tg_send does: a photo within the limits of Telegram, a video with its size and length',async()=>{
+    for (const [data,name,text] of [
+      [png(100,5000),'tall.png','Telegram does not take asset'],
+      [Buffer.concat([png(400,300),Buffer.alloc(10*1024*1024)]),'big.png','A photo is at most 10485760 bytes'],
+    ] as const) {
+      const asset=await stageAsset(data,name);
+      expect((await draft({media_source:asset})).text,name).toContain(text);
+      // As a document it is taken.
+      expect((await draft({request_json:JSON.stringify({media:asset,as:'document'})})).structured,name).toMatchObject({status:'preview',after:{kind:'document'}});
+    }
+    const clip=await stageAsset(mp4({video:[640,360],seconds:8}),'clip.mp4');
+    expect((await draft({media_source:clip})).structured).toMatchObject({status:'preview',after:{kind:'video',width:640,height:360,duration:8}});
+    expect((await draft({request_json:JSON.stringify({media:clip,width:100})})).text).toContain(`Asset ${clip} states its width as 640. Omit "width" in media_options_json`);
+    const bare=await stageAsset(mp4({video:[640,360]}),'bare.mp4');
+    expect((await draft({request_json:JSON.stringify({media:bare,as:'video'})})).text).toContain(`Asset ${bare} does not state its duration. Add "duration" to media_options_json, or "upload_as":"document".`);
+    expect((await draft({request_json:JSON.stringify({media:bare,as:'video',duration:5})})).structured).toMatchObject({status:'preview',after:{kind:'video',duration:5}});
+    // The options of the file stand at the top as tg_send writes them, or in media_options_json; one given in both is refused.
+    const photo=await stageAsset(png(40,30),'p.png');
+    expect((await draft({request_json:JSON.stringify({media:photo,spoiler:true})})).structured).toMatchObject({status:'preview',after:{spoiler:true}});
+    expect((await draft({request_json:JSON.stringify({media:photo,spoiler:true,media_options:{spoiler:false}})})).text).toContain('request_json gives spoiler twice, at the top and in media_options_json.');
+    // A file is no cover, and a name of a file of this machine is not a file the gateway can read.
+    expect((await draft({request_json:JSON.stringify({cover:photo})})).text).toContain('cover is a link to a channel post with a photo');
+    expect((await draft({media_source:'/tmp/chart.png'})).text).toContain('a file of this machine is staged with it first');
+  });
+  it('judges the post before it downloads a file, and downloads no more than an attachment takes',async()=>{
+    posts[42].media=undefined;
+    web.file('https://files.example.com/chart.png',png(40,30),{'content-type':'image/png'});
+    expect((await draft({media_source:'https://files.example.com/chart.png'})).isError).toBe(true);
+    expect(web.opened).toHaveLength(0);
+    posts[42].media=photo(42);
+    web.file('https://files.example.com/huge.bin',Buffer.alloc(33*1024*1024));
+    const huge=await draft({media_source:'https://files.example.com/huge.bin'});
+    expect(huge.isError,huge.text).toBe(true);
+    expect(gw.services.writeGate.assets.list('user_a').assets).toHaveLength(0);
+  });
+  it('downloads the new attachment by its https URL, says where it came from, and refuses other addresses',async()=>{
+    const image=png(40,30);
+    web.file('https://files.example.com/chart.png',image,{'content-type':'image/png'});
+    const parts=takePhoto();
+    const reply=await client.call('tg_edit_post',{link,op:'replace_media',request_json:JSON.stringify({media:'https://files.example.com/chart.png'})});
+    expect(reply.text).toContain('The gateway downloaded the new attachment from https://files.example.com/chart.png: staged as asset as_');
+    const id=/approval_id: (\S+)/.exec(reply.text)?.[1];
+    const done=await confirm(id);
+    expect(done.text).toContain('outcome: verified');
+    expect(Buffer.concat(parts).equals(image)).toBe(true);
+    for (const [media,text] of [
+      ['http://files.example.com/chart.png','The new attachment: the gateway downloads a file only over https'],
+      ['https://localhost/chart.png','The new attachment: the URL names a host that is not on the public internet'],
+      ['https://files.example.com/missing.png','could not be downloaded'],
+    ] as const) expect((await draft({media_source:media})).text,media).toContain(text);
+    expect(web.opened).not.toContain('https://localhost/chart.png');
+  });
   it.runIf(process.platform === 'win32')('refuses a file that gives Users read access inside a private inbox',async()=>{
     const path=stageDocument();
     execFileSync('C:\\Windows\\System32\\icacls.exe',[path,'/grant','*S-1-5-32-545:(R)'],{stdio:'ignore',timeout:30_000});

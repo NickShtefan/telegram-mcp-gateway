@@ -1758,7 +1758,7 @@ describe('what a request of several parts costs', () => {
     request.parts[1].media = await picture('chart.png');
     expect((await prepare(request)).isError).toBe(false);
     const index = await agent.call('tg_send', { op: 'capabilities' });
-    expect(index.text).toContain('forward, parts, draft (parts: several messages under one approval; draft: into the input field, not sent).');
+    expect(index.text).toContain('- parts: {"parts":[{"text":"First"},{"media":"as_1a2b3c4d5e6f","text":"Second"}]}: several messages under one approval');
     expect(index.text).not.toContain('kind=parts:');
   });
 });

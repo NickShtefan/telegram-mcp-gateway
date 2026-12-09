@@ -101,6 +101,8 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     limits: runtime.config.writeLimits, now, log: log.child('write') });
 
   const media = new PostMediaService({ write, history:deps.history, store, home:runtime.config.home, tg:runtime.tg,
+    // The asset service is made further down; it is reached only when an edit is prepared or confirmed.
+    assets: { resolve: (...args) => assets.resolve(...args), openForSend: record => assets.openForSend(record), delivered: (...args) => assets.delivered(...args) },
     chat:(userId, target) => chatOf({userId},target.accountId,target.chatKey,'read') });
   const special = new SpecialPostService({write,tg:runtime.tg,store,now,
     chat:(userId,target)=>chatOf({userId},target.accountId,target.chatKey,'read'),

@@ -7,7 +7,8 @@ import type { WriteStore } from '../writegate/store.js';
 import type { HistoryService } from './history.js';
 import { differences, postEditState, sameRevision, type PostEditState, type PostTarget, type PublishedPost } from './linkEdit.js';
 import { assetOf, conflict, eligible, inputMedia, invalid, MEDIA_EDIT, settings, type Asset, type MediaOptions } from './mediaPayload.js';
-import { openUpload, uploadAsset, type UploadHandle } from './mediaUpload.js';
+import { ASSET_HANDLE, openAsset, openUpload, uploadAsset, type UploadHandle } from './mediaUpload.js';
+import type { AssetService } from './assets.js';
 import { editRefusal, lockScope, type WriteService } from './write.js';
 
 type Fields = PostEditState['fields'];
@@ -20,9 +21,11 @@ export interface MediaPlan extends PostTarget {
 }
 interface Dependencies {
   write: WriteService; history: HistoryService; store: WriteStore; home: string; tg: Tg;
+  /** Files staged with tg-mcp upload or downloaded by their URL. */
+  assets: Pick<AssetService, 'resolve' | 'openForSend' | 'delivered'>;
   chat(user: string, target: PostTarget): EntityRecord;
 }
-interface MediaArgs { source?: PostTarget; upload?: string; cover?: PostTarget; options: MediaOptions }
+interface MediaArgs { source?: PostTarget; upload?: string; asset?: string; cover?: PostTarget; options: MediaOptions }
 function same(a: unknown, b: unknown) { return JSON.stringify(a) === JSON.stringify(b); }
 
 /** Immutable source identity and semantic results only. Never store Telegram file references. */
@@ -93,10 +96,11 @@ export class PostMediaService {
     if (!args) return { ...identity, view:'media', available:!denial, ...denial, media:current.info, items:ids };
     if (denial) throw new GatewayError(denial.code,denial.reason);
     const {options} = args;
-    if (!args.source && !args.upload && !Object.keys(options).length) invalid('Supply a media_source or explicit media options.');
-    if (!args.upload && [options.upload_as,options.filename,options.width,options.height,options.duration].some(v=>v!==undefined)) invalid('A filename or file attribute change requires a new upload.');
+    if (!args.source && !args.upload && !args.asset && !Object.keys(options).length) invalid('Supply a media_source or explicit media options.');
+    if (!args.upload && !args.asset && [options.upload_as,options.filename,options.width,options.height,options.duration].some(v=>v!==undefined)) invalid('A filename or file attribute change requires a new upload.');
     const source = args.source ? await this.source(user,args.source,state.telegramUserId,target) : undefined;
-    const upload = args.upload !== undefined ? (await openUpload(this.deps.home,user,target.accountId,args.upload,options)).handle : undefined;
+    const upload = args.upload !== undefined ? (await openUpload(this.deps.home,user,target.accountId,args.upload,options)).handle
+      : args.asset !== undefined ? (await openAsset(this.deps.assets,user,target.accountId,args.asset,options)).handle : undefined;
     const next = source?.asset.info ?? upload ?? current.info;
     if (group.length > 1 && group.some(i => (eligible(i.post).info.kind === 'document') !== (next.kind === 'document'))) {
       invalid('A document album takes documents. A visual album takes photos and videos.');
@@ -145,7 +149,9 @@ export class PostMediaService {
       for (let attempt=0;;attempt++) {
         let upload: Asset | undefined;
         if (plan.upload) {
-          const file = await openUpload(this.deps.home,user,plan.accountId,plan.upload.name,plan.options);
+          const file = plan.upload.name.startsWith(ASSET_HANDLE)
+            ? await openAsset(this.deps.assets,user,plan.accountId,plan.upload.name.slice(ASSET_HANDLE.length),plan.options)
+            : await openUpload(this.deps.home,user,plan.accountId,plan.upload.name,plan.options);
           if (!same(file.handle,plan.upload)) conflict('The staged upload changed after approval.');
           upload = await uploadAsset(this.deps.tg,plan.accountId,toInputPeer(access()),plan.upload,file.bytes,opts);
           if (uploadedId && upload.info.id !== uploadedId) conflict('The refreshed upload has a different Telegram identity.');
@@ -178,6 +184,8 @@ export class PostMediaService {
           }
         }
         this.deps.store.updateApproval(approvalId,{result:{rpc_evidence:evidence}});
+        // The staged file is in the post: kept a short while, as after a send, unless another request holds it.
+        if (plan.upload?.name.startsWith(ASSET_HANDLE) && evidence !== 'unknown') this.deps.assets.delivered([plan.upload.name.slice(ASSET_HANDLE.length)],approvalId);
         const result = await this.observe(user,plan,expected,evidence);
         if (result.data.outcome === 'verified') this.deps.write.recordPostEdit(user,plan);
         return result;

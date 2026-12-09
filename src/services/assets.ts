@@ -284,10 +284,13 @@ export class AssetService {
     });
   }
 
-  /** The messages of these files are delivered: unheld files are kept a short while for another send, then lapse. */
-  delivered(ids: string[]): void {
+  /**
+   * The messages of these files are delivered: unheld files are kept a short while for another send, then lapse. `by` is the plan or
+   * approval that delivered them, which holds them no longer.
+   */
+  delivered(ids: string[], by?: string): void {
     for (const id of ids) {
-      if (this.deps.store.holders(id).length === 0) this.deps.store.shorten(id, this.now() + this.policy.afterSendMs);
+      if (this.deps.store.holders(id).every(holder => holder === by)) this.deps.store.shorten(id, this.now() + this.policy.afterSendMs);
     }
   }
 

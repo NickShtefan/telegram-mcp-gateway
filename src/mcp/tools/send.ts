@@ -328,8 +328,10 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
   if (args.op === 'capabilities') {
     if (args.content !== undefined) invalid('op=capabilities takes no content.');
     const { kind } = parseCapabilitiesRequest(args.request_json);
-    // Without a kind: the index and the reference of the common kind, so one call is enough to write a post.
-    const parts = kind ? [kindReference(kind, sendPlans.partsMax)] : [capabilitiesIndex(), kindReference('text', sendPlans.partsMax)];
+    // The JSON blocks and the HTML of a rich message are a rich message too: with a chat they carry its limits.
+    const rich = kind === 'rich' || kind === 'rich_json' || kind === 'rich_html';
+    // Without a kind: the index, with a call of each kind; the reference of one kind holds the rest of its keys.
+    const parts = [kind ? kindReference(kind, sendPlans.partsMax) : capabilitiesIndex()];
     if (args.chat === undefined) return { text: parts.join('\n'), structuredContent: markers('capabilities') };
     const accountId = ctx.account(args.account);
     const { chat } = await ctx.openChat(args.chat, accountId, 'write');
@@ -350,13 +352,13 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
         stagingFileBytes: assets.policy.fileMaxBytes, stagingQuotaBytes: assets.policy.quotaBytes },
       // A part can be a text as well as a file with a caption.
       ...(kind === 'parts' ? { textLimit: await send.textLimit(identity) } : {}) }
-        : kind === 'poll' || kind === 'checklist' || kind === 'contact' || kind === 'location' || kind === 'dice' || kind === 'story' || kind === 'forward' || kind === 'rich' ? {} : { textLimit: await send.textLimit(identity) }),
+        : kind === 'poll' || kind === 'checklist' || kind === 'contact' || kind === 'location' || kind === 'dice' || kind === 'story' || kind === 'forward' || rich ? {} : { textLimit: await send.textLimit(identity) }),
       ...(special && kind === 'poll' ? { poll: { answers: special.pollAnswers, closeSeconds: special.pollClosePeriod, countries: special.pollCountries,
         allowed: rights?.allowed ?? null, forbiddenFiles: rights?.forbidden ?? [] } } : {}),
       ...(special && kind === 'checklist' ? { checklist: { items: special.checklistItems, title: special.checklistTitle, item: special.checklistItem,
         premium: await send.accountPremium(identity), channel: broadcast } } : {}),
       ...(special && kind === 'dice' ? { dice: special.dice } : {}),
-      ...(kind === 'rich' ? { rich: { limits: await send.richLimits(identity), premium: await send.accountPremium(identity) } } : {}),
+      ...(rich ? { rich: { limits: await send.richLimits(identity), premium: await send.accountPremium(identity) } } : {}),
       minLeadSeconds: kind === 'parts' || kind === 'draft' ? null : send.minLeadSeconds, newDialogsLeft: write.newDialogsLeft(accountId, chat),
       // A draft has no sender of its own: it waits in the input field of the account.
       // The senders are a hint: a group that does not answer for them leaves the line out, not the reference.

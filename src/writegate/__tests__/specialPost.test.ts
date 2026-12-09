@@ -30,7 +30,8 @@ function applied(req:Api.messages.EditMessage) {
   if (send.scheduleDate) {
     const post=scheduled.find(p=>p.id===send.id)!;
     post.date=send.scheduleDate;
-    post.scheduleRepeatPeriod=send.scheduleRepeatPeriod;
+    // As the test channel showed: an entry keeps its repeat when the edit leaves it out or sends 0.
+    if (send.scheduleRepeatPeriod) post.scheduleRepeatPeriod=send.scheduleRepeatPeriod;
     if (send.message!==null && send.message!==undefined) post.message=send.message;
     if (send.entities) post.entities=send.entities;
   } else if (send.replyMarkup) {
@@ -88,6 +89,68 @@ describe('scheduled channel entries',()=>{
     expect((await schedule({request_json:JSON.stringify({special_options:null})})).isError).toBe(true);
   });
 
+  it('takes the time and repeat as tg_send writes them, fixed at preparation, and each one way only',async()=>{
+    const json=(o:Record<string,unknown>)=>schedule({request_json:JSON.stringify(o)});
+    const plan=(reply:{structured?:Record<string,unknown>})=>gateway.services.writeGate.store.getApproval(String(reply.structured?.approval_id))!.payload as {schedule:{date:number;repeat:number|null}};
+    for (const [o,date,repeat] of [
+      [{schedule:'2h'},initial+7200,null],
+      [{schedule:'2 hours'},initial+7200,null],
+      [{schedule:{in:'90m'},repeat:'1w'},initial+5400,604800],
+      [{schedule:{at:'2027-01-15T10:30:00Z',repeat:'weekly'}},Date.parse('2027-01-15T10:30:00Z')/1000,604800],
+      [{schedule:'2027-01-15 10:30'},Date.parse('2027-01-15T10:30:00Z')/1000,null],
+      [{special_options:{schedule:initial+7200}},initial+7200,null],
+    ] as const) {
+      const reply=await json(o);
+      expect(reply.structured?.status,`${JSON.stringify(o)}: ${reply.text}`).toBe('preview');
+      expect(plan(reply).schedule,JSON.stringify(o)).toEqual({date,repeat});
+    }
+    // The delay counts from the preparation: a later confirmation keeps the approved time.
+    const later=await json({schedule:'2h'});
+    now+=600;
+    await confirm(later.structured?.approval_id);
+    expect(decoded(gateway.tg.last('messages.EditMessage').request).scheduleDate).toBe(initial+7200);
+    for (const [o,text] of [
+      [{schedule:'2h',schedule_date:initial+7200},'"schedule" and "schedule_date" both give the time: pass one.'],
+      [{repeat:'1w',schedule_repeat_period:604800},'"repeat" and "schedule_repeat_period" both give the repeat: pass one.'],
+      [{schedule:{in:'2h',repeat:'1w'},repeat:'1w'},'"repeat" is given twice, next to "schedule" and in it.'],
+      [{schedule:'when online'},'schedule: an entry of the queue moves to a time'],
+      [{repeat:'5d'},'repeat is a period Telegram repeats by'],
+      [{schedule:{in:'2h',repeat:'5d'}},'schedule.repeat is a period Telegram repeats by'],
+      [{schedule:'1m'},'schedule is 60 seconds from now: a queue entry moves to at least 5 minutes ahead'],
+      [{schedule:'100w'},'schedule is more than 367 days ahead'],
+      [{schedule_date:initial+400*86_400},'schedule_date is more than 367 days ahead'],
+      [{schedule:'90s'},'schedule "90s": a delay takes the units m, h, d and w'],
+      [{schedule:'2H'},'schedule "2H": a delay takes the units m, h, d and w'],
+      [{schedule:''},'request_json: "schedule"'],
+      [{schedule:'2h',special_options:{schedule:'3h'}},'request_json gives schedule twice, at the top and in special_options_json.'],
+    ] as const) {
+      const reply=await json(o);
+      expect(reply.isError,JSON.stringify(o)).toBe(true);
+      expect(reply.text,JSON.stringify(o)).toContain(text);
+    }
+    expect((await draft('live_location',{request_json:JSON.stringify({special_options:{schedule:'2h'}})})).text).toContain('"schedule" and "repeat" move an entry of the queue: op=edit_scheduled');
+  });
+
+  it('takes a null repeat, beside "schedule" or inside it, and refuses it for an entry that repeats, which Telegram keeps repeating',async()=>{
+    const plan=(reply:{structured?:Record<string,unknown>})=>gateway.services.writeGate.store.getApproval(String(reply.structured?.approval_id))!.payload as {schedule:{date:number;repeat:number|null}};
+    const forms=[{schedule:{in:'2h',repeat:null}},{schedule:'2h',repeat:null},{schedule:{at:initial+7200,repeat:null}}];
+    for (const o of forms) {
+      const reply=await schedule({request_json:JSON.stringify(o)});
+      expect(reply.structured?.status,`${JSON.stringify(o)}: ${reply.text}`).toBe('preview');
+      expect(plan(reply).schedule.repeat,JSON.stringify(o)).toBeNull();
+    }
+    scheduled[0]!.scheduleRepeatPeriod=604800;
+    for (const o of [...forms,{repeat:null},{schedule_repeat_period:null}]) {
+      expect((await schedule({request_json:JSON.stringify(o)})).text,JSON.stringify(o))
+        .toContain('Entry 42 repeats every 604800 seconds, and Telegram keeps the repeat of a queue entry through an edit. To send it once, cancel the series');
+    }
+    expect(gateway.tg.callsOf('messages.EditMessage')).toHaveLength(0);
+    // A move that leaves the repeat as it is keeps it.
+    const moved=await schedule({request_json:JSON.stringify({schedule:'2h'})});
+    expect(plan(moved).schedule.repeat).toBe(604800);
+  });
+
+
   it('takes the whole new text of a scheduled post in Markdown, with the formatting it writes',async()=>{
     const p=await client.call('tg_edit_post',{chat,id:42,op:'edit_scheduled',content:'**Edited** text',request_json:JSON.stringify({special_options:{schedule_date:initial+7200}})});
     expect(p.isError,p.text).toBe(false);
@@ -140,15 +203,7 @@ describe('scheduled channel entries',()=>{
     expect(req.scheduleRepeatPeriod).toBe(86400);
     expect(scheduled[0].message).toBe('Queued text');
   });
-  it('removes repetition using the one-time scheduled wire shape',async()=>{
-    scheduled[0].scheduleRepeatPeriod=86400;
-    const p=await schedule(options({schedule_repeat_period:null}));
-    expect(p.structured?.after).toMatchObject({schedule_repeat_period:null,schedule_date:initial+3600});
-    expect((await confirm(p.structured?.approval_id)).structured?.outcome).toBe('verified');
-    const req=decoded(gateway.tg.last('messages.EditMessage').request);
-    expect(req.scheduleDate).toBe(initial+3600);
-    expect(req.scheduleRepeatPeriod).toBeFalsy();
-  });
+
   it('refuses a video-processing queue entry',async()=>{
     scheduled[0].videoProcessingPending=true;
     expect((await schedule(options({schedule_date:initial+7200}))).text).toContain('processing video');
@@ -252,6 +307,12 @@ describe('keyboards and special messages',()=>{
     published.fromId=new Api.PeerUser({userId:bigInt(999)});
     expect((await draft('edit_keyboard',options({rows}))).isError).toBe(true);
     published.fromId=new Api.PeerUser({userId:bigInt(1001)});
+    // The rows at the top of request_json, as tg_send writes its settings, prepare what the older form prepares.
+    const top=await draft('edit_keyboard',{request_json:JSON.stringify({rows})});
+    const nested=await draft('edit_keyboard',options({rows}));
+    const {approval_id:_t,...shownTop}=top.structured!;
+    const {approval_id:_n,...shownNested}=nested.structured!;
+    expect(shownTop,top.text).toEqual(shownNested);
     for(const desired of [rows,[]]){
       const p=await draft('edit_keyboard',options({rows:desired}));
       expect(p.structured,p.text).toMatchObject({status:'preview',after:desired});
@@ -345,6 +406,18 @@ describe('a live location',()=>{
     expect((wire().geoPoint as Api.InputGeoPoint).accuracyRadius).toBeFalsy();
   });
 
+  it('takes the options at the top of request_json, as tg_send writes its options',async()=>{
+    const top=await draft('live_location',{request_json:JSON.stringify({lat:52.53,lon:13.41})});
+    const nested=await draft('live_location',options({lat:52.53,lon:13.41}));
+    const {approval_id:_a,...shownTop}=top.structured!;
+    const {approval_id:_b,...shownNested}=nested.structured!;
+    expect(shownTop).toEqual(shownNested);
+    expect((await draft('live_location',{request_json:JSON.stringify({lat:52.53,special_options:{lon:13.41}})})).structured?.status).toBe('preview');
+    expect((await draft('live_location',{request_json:JSON.stringify({stop:true})})).structured?.status).toBe('preview');
+    expect((await draft('live_location',{...options({lon:13.41}),request_json:JSON.stringify({lat:52.53})})).text)
+      .toContain('special_options_json is given as an argument, and its options in request_json: pass them once, in request_json.');
+  });
+
   it('extends it from now, makes it last until stopped, and turns alerts off with a radius of 0',async()=>{
     const longer=await draft('live_location',options({live_for:'2h',proximity_radius:0}));
     expect(longer.structured,longer.text).toMatchObject({after:{proximity_alert_m:null,live_until:'2027-01-15 10:00 UTC'}});
@@ -373,9 +446,9 @@ describe('a live location',()=>{
       [{stop:true,heading:5},'"stop" ends the live location where it stands'],
       [{heading:90},'The live location is like that already'],
       [{},'live_location takes "stop":true, or what changes'],
-      [{live_for:'30s'},'special_options_json.live_for is "forever" or a delay in lowercase units'],
+      [{live_for:'30s'},'live_for is "forever" or a delay in lowercase units'],
       [{live_for:'0m'},'live_for is at least "1m" from now, or "forever".'],
-      [{rows:[]},'live_location takes special_options_json with "stop":true'],
+      [{rows:[]},'live_location takes request_json {"stop":true}'],
       [{headng:5},'no key "headng"'],
       [{lat:91,lon:0},'"lat"'],
     ] as const) expect((await draft('live_location',options(o))).text,JSON.stringify(o)).toContain(text);

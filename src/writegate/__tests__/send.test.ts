@@ -6,7 +6,7 @@ import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } fr
 import { rawChannel, rawUser } from '../../__tests__/helpers/fakeTg.js';
 import { GatewayError } from '../../core/errors.js';
 import { writePrivateMode } from '../../policy/scopes.js';
-import { NAMESPACE_MS, namespaceOf } from '../../services/sendPayload.js';
+import { NAMESPACE_MS, namespaceOf, parsePrepareRequest, sendKinds } from '../../services/sendPayload.js';
 import { paginate } from '../../services/previewPages.js';
 import { INTENT_QUOTA } from '../../services/sendPlan.js';
 
@@ -996,16 +996,30 @@ describe('capabilities on demand', () => {
     expect(index.isError, index.text).toBe(false);
     expect(index.text).toContain('tg_send contract v1');
     expect(index.text).toContain('teleproto 1.234.0, layer 234');
-    expect(index.text).toContain('Kinds in this build: text, rich, media, album, poll, checklist, contact, location, dice, story, forward, parts, draft (parts: several messages under one approval; draft: into the input field, not sent).');
+    // Every kind of this build, each with a call of its own; the grammar of a kind stays in its reference.
+    for (const kind of sendKinds) expect(index.text, kind).toMatch(new RegExp(`^- ${kind}: `, 'm'));
+    expect(index.text).toContain('- media: {"media":"https://a.example/chart.png"} or an asset ID; content is the caption');
+    expect(index.text).not.toContain('kind=text: one message.');
     expect(index.structured).toEqual({ operation: 'capabilities', contract_version: 1 });
-    // One call is enough to write a first post: the index carries the reference of the common kind.
-    expect(index.text).toContain('kind=text: one message.');
     const kind = await agent.call('tg_send', { op: 'capabilities', request_json: '{"kind":"text"}' });
     expect(kind.text).toContain('kind=text: one message.');
     expect(kind.text).toContain('idempotency_key');
     expect(kind.text).not.toContain('tg_send contract v1');
     expect(gw.tg.calls.length).toBe(before);
-    expect((await agent.call('tg_send', { op: 'capabilities', request_json: '{"kind":"html"}' })).text).toContain('Kind "html" is not available in this gateway build. Kinds: text, rich, media, album, poll, checklist, contact, location, dice, story, forward, parts, draft; reply targets and routes: "routes".');
+    expect((await agent.call('tg_send', { op: 'capabilities', request_json: '{"kind":"html"}' })).text).toContain('Kind "html" is not available in this gateway build. Kinds: text, rich, media, album, poll, checklist, contact, location, dice, story, forward, parts, draft; reply targets and routes: "routes"; rich JSON blocks and HTML: "rich_json", "rich_html". The Markdown, HTML and entities of a message are in {"kind":"text"}.');
+  });
+
+  it('every request_json of the index is a valid request of its kind', async () => {
+    const index = (await agent.call('tg_send', { op: 'capabilities' })).text;
+    const examples = index.split('\n').filter(line => /^- [a-z]+: \{/.test(line));
+    expect(examples.length).toBe(sendKinds.length - 1);
+    for (const line of examples) {
+      // The shortest run from the first brace that is a JSON object.
+      const start = line.indexOf('{');
+      const json = [...line.matchAll(/\}/g)].map(m => line.slice(start, m.index + 1)).find(text => { try { JSON.parse(text); return true; } catch { return false; } })!;
+      expect(json, line).toBeDefined();
+      expect(() => parsePrepareRequest(json), line).not.toThrow();
+    }
   });
 
   it('every example in the reference is a valid call', async () => {

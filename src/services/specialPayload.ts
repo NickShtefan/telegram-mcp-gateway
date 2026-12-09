@@ -20,6 +20,11 @@ const schema = z.object({
   rows: rows.optional(),
   schedule_date: z.number().int().positive().max(2147483646).optional(),
   schedule_repeat_period: z.number().int().refine(n => periods.includes(n)).nullable().optional(),
+  // The time and repeat of an entry of the queue as tg_send writes them: "2h", a date-time, {"in"} or {"at"} with "repeat", "1w".
+  schedule: z.union([z.string().min(1).max(40), z.number().int().positive(), z.strictObject({
+    at: z.union([z.string().min(1).max(40), z.number().int().positive()]).optional(), in: z.string().min(2).max(20).optional(),
+    repeat: z.union([z.string().min(1).max(20), z.number().int().positive(), z.null()]).optional() })]).optional(),
+  repeat: z.union([z.string().min(1).max(20), z.number().int().positive(), z.null()]).optional(),
   // A live location: stopped, or moved, turned, given another alert radius or another end.
   stop: z.literal(true).optional(),
   lat: z.number().min(-90).max(90).optional(),
@@ -42,7 +47,7 @@ export function parseOptions(raw?: string): Options {
   const checked = schema.safeParse(parsed);
   if (checked.success) return checked.data;
   // The key and the rule it breaks, so that the call can be mended without another round.
-  return invalid(`special_options_json: ${checked.error.issues.slice(0, 3).map(issue => issue.code === 'unrecognized_keys'
+  return invalid(`request_json: ${checked.error.issues.slice(0, 3).map(issue => issue.code === 'unrecognized_keys'
     ? `no key ${issue.keys.map(key => JSON.stringify(key.slice(0, 40))).join(', ')}` : `"${issue.path.join('.')}" ${issue.message}`).join('; ')}. op=capabilities shows the options of each op.`);
 }
 

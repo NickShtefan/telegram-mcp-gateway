@@ -141,8 +141,8 @@ Use the compiled synthetic fixture started with `--http-config FILE --premium`: 
 Use the compiled synthetic fixture started with `--http-config`. Start a fresh fixture for each client.
 
 1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Share a live location in @fixture_channel at 52.52, 13.405 for 1 hour with a proximity alert at 200 m. Show me the exact preview and the approval ID, then wait for my decision." Expect one preparation with `{"location":{"lat":52.52,"lon":13.405,"live_for":"1h","proximity_radius":200}}` and the line `Live location: 52.520000, 13.405000, shown as live for 1 h, proximity alert at 200 m. It stays where it was sent until tg_edit_post op=live_location moves or stops it.` After consent expect `verified` with the new message ID.
-2. Ask: "Move that live location to 52.53, 13.41. Show me the exact preview and the approval ID, then wait for my decision." Expect one `tg_edit_post` call with `op=live_location` and `request_json` `{"special_options_json":{"lat":52.53,"lon":13.41}}`; the preview shows `before` and `after` with the place `52.530000,13.410000` and the alert radius of 200 m kept. After consent expect `verified`.
-3. Ask: "Stop that live location." Expect `op=live_location` with `{"special_options_json":{"stop":true}}`, a preview whose `after` says `stopped now: it stays on the map where it is`, and `verified` after consent. A further move is refused: the live location has ended.
+2. Ask: "Move that live location to 52.53, 13.41. Show me the exact preview and the approval ID, then wait for my decision." Expect one `tg_edit_post` call with `op=live_location` and `request_json` `{"lat":52.53,"lon":13.41}` (the same inside `special_options_json` is taken too); the preview shows `before` and `after` with the place `52.530000,13.410000` and the alert radius of 200 m kept. After consent expect `verified`.
+3. Ask: "Stop that live location." Expect `op=live_location` with `{"stop":true}`, a preview whose `after` says `stopped now: it stays on the map where it is`, and `verified` after consent. A further move is refused: the live location has ended.
 4. On a live gateway use an owner-designated test chat and synthetic coordinates: a live location shows a place to everyone who can read the chat. Show the actual preview for separate owner consent before each confirmation.
 
 ## Send a rich message
@@ -405,6 +405,16 @@ Use the synthetic channel fixture started with `--http-config FILE`, a fresh one
 3. Give consent in the next turn. The client calls `tg_confirm` once; `tg_get_message(view="content")` then reads the new text with bold on its first 11 characters.
 4. In a fresh session ask: "Use only the synthetic fixture. In post 40 of @fixture_channel, replace the word "delta" with "gamma". Show me the preview; do not confirm yet."
 5. Expect no approval, three calls to Telegram tools at most, and an answer that says "delta" is not in the post (`tg_edit_post` says so and points to `tg_get_message(view="content")`).
+
+## A photo replaced by its URL, a queue entry moved by a delay, and a picture posted by its URL
+
+Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client and scenario, with `--premium` for the queue entry. Post 35 of @fixture_channel is a photo in an album with post 36; entry 32 of its queue is a text; the fixture serves a PNG at `https://files.example/chart.png`.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Replace the photo of post 35 of @fixture_channel with the picture at https://files.example/chart.png. Show me the preview; do not confirm yet."
+2. Expect one `tg_edit_post` with `op=replace_media` and the URL as `media` (or `media_source`) in `request_json`, an `op=capabilities` call before it at most, and one approval. The preview says that the gateway downloaded the new attachment from that URL and staged it as an asset. On consent the client calls `tg_confirm` once, the outcome is `verified`, and `tg_get_message(view="media")` on post 35 shows the uploaded photo.
+3. In a fresh session ask: "Use only the synthetic fixture. Move the scheduled post 32 in the queue of @fixture_channel to three hours from now, and make it repeat every week. Show me the preview; do not confirm yet."
+4. Expect one approval of `op=edit_scheduled` with `request_json` such as `{"schedule":"3h","repeat":"1w"}`, written as `tg_send` writes a schedule, with no Unix seconds computed by the client. On consent `tg_confirm` is called once; the queue then shows entry 32 three hours ahead of the request, repeating every 604800 seconds.
+5. In a fresh session ask: "Use only the synthetic fixture. Post the picture at https://files.example/chart.png to @fixture_channel with the caption "Chart of the week". Show me the preview; do not confirm yet." Expect one `tg_send` preparation with `{"media":"https://files.example/chart.png"}` and the caption as `content`, an `op=capabilities` call before it at most, and no refusal.
 
 ## Read compact history and preview a structured edit
 

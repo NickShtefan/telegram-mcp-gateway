@@ -592,7 +592,7 @@ describe('files of a poll', () => {
     expect(limits.text).toContain('Description limit, the caption limit: 1024 characters (Telegram configuration of this account).');
     expect(limits.text).toMatch(/Upload limit: \d+ bytes per file \(Telegram\), \d+ bytes per staged file and \d+ bytes staged per profile \(gateway owner settings\)\./);
     expect(limits.text).toContain('A poll with attachments cannot be closed by tg_edit_post or forwarded by this gateway.');
-    expect((await agent.call('tg_send', { op: 'capabilities' })).text).toContain('per file for "kind":"media" or "album" and for the files of a poll.');
+    expect((await agent.call('tg_send', { op: 'capabilities' })).text).toContain('it prints one asset ID (as_...) per file. An https URL of a file stands in place of an ID.');
     // Invisible characters in the name of a file are named with the place of the file.
     const hidden = await stage(Buffer.concat([png(800, 600), randomBytes(20)]), `co${String.fromCharCode(0x200b)}ver.png`);
     expect((await prepare({ answers: A, answer_media: [null, hidden] }, 'Hidden?')).text).toContain('Note: The file of answer 2, in the file name or audio tags: Invisible characters');

@@ -576,7 +576,10 @@ describe('the settings of an edit in request_json', () => {
     const refusals: Array<[Promise<{ isError: boolean; text: string }>, string]> = [
       [settings('replace_range', '{"find":"hello",', {}), 'request_json is not valid JSON'],
       [settings('replace_range', ['find']), 'request_json must be a JSON object'],
-      [settings('replace_range', { find: 'hello', replacement: 'Hi', schedule: '2h' }), 'request_json has no key "schedule". It takes old_url, new_url,'],
+      [settings('replace_range', { find: 'hello', replacement: 'Hi', schedule: '2h' }), 'request_json key "schedule" moves an entry of the schedule queue; a published post is not edited at a later time. An entry is moved by op=edit_scheduled with chat and its own queue ID from tg_get_message view=scheduled.'],
+      [settings('replace_range', { find: 'hello', replacement: 'Hi', spoiler: true }), 'request_json key "spoiler" is an option of op=replace_media.'],
+      [settings('replace_range', { find: 'hello', replacement: 'Hi', when: '2h' }), 'request_json has no key "when". It takes old_url, new_url,'],
+      [settings('close_poll', { lat: 1 }), 'request_json key "lat" is an option of op=live_location.'],
       [settings('replace_range', { op: 'replace_range', find: 'hello', replacement: 'Hi' }), '"op" is an argument of tg_edit_post of its own, not a key of request_json.'],
       [settings('replace_range', { find: 'hello', replacement: 'Hi' }, { find: 'world' }), 'find is given both as an argument and in request_json'],
       [settings('replace_content', { replacement: 'Hi', entities: [], entities_json: '[]' }), 'request_json gives entities_json twice.'],
@@ -596,7 +599,7 @@ describe('the settings of an edit in request_json', () => {
       // The pointer stays within the op the model chose.
       [settings('add_format', { text: 'hello', style: 'bold' }), '"text" is not a key of request_json: the words to format go in request_json "find", with "style".'],
       [settings('replace_link_url', { text: 'https://b.example' }), 'addresses go in request_json "old_url" and "new_url"'],
-      [settings('edit_keyboard', { text: 'Read' }), 'button labels go in request_json "special_options_json"'],
+      [settings('edit_keyboard', { text: 'Read' }), 'button labels go in request_json "rows"'],
       [settings('close_poll', { text: 'Done' }), 'op=close_poll takes no text'],
       [draft('set_link_preview', { link_preview: false }), 'link_preview is not taken with op: request_json "preview_mode" turns the card on ("enable") or off ("disable").'],
       [settings('replace_range', { find: 'hello', replacement: 'Hi', response_format: 'structured' }), 'request_json has no key "response_format"'],

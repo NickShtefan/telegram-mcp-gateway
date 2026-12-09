@@ -1008,7 +1008,7 @@ export class SendPlans {
    * The size the owner allows for a staged file bounds the download. The quota and the uploads in progress are judged when the
    * file is staged: a file staged before with the same bytes and name is reused and needs neither, and only its bytes tell.
    */
-  private async fetchFiles(input: PrepareInput, refs: UrlRef[]): Promise<{ staged: Map<string, string>; notes: string[] }> {
+  private async fetchFiles(input: PrepareInput, refs: UrlRef[], limit?: number): Promise<{ staged: Map<string, string>; notes: string[] }> {
     const first = new Map<string, UrlRef>();
     for (const ref of refs) if (!first.has(ref.url)) first.set(ref.url, ref);
     const staged = new Map<string, string>();
@@ -1020,7 +1020,7 @@ export class SendPlans {
     const stop = new AbortController();
     const timeout = AbortSignal.timeout(URL_FILES_TOTAL_MS);
     const signal = AbortSignal.any([timeout, stop.signal, ...(input.signal ? [input.signal] : [])]);
-    const maxBytes = Math.min(URL_FILE_MAX_BYTES, this.deps.assets.policy.fileMaxBytes);
+    const maxBytes = Math.min(URL_FILE_MAX_BYTES, this.deps.assets.policy.fileMaxBytes, limit ?? Infinity);
     const lines = new Map<string, string>();
     let failure: { error: unknown } | null = null;
     const worker = async (): Promise<void> => {
@@ -1061,6 +1061,15 @@ export class SendPlans {
     await Promise.all(Array.from({ length: Math.min(URL_FILES_AT_ONCE, queue.length) }, worker));
     if (failure) throw (failure as { error: unknown }).error;
     return { staged, notes: [...first.keys()].map(url => lines.get(url)!) };
+  }
+
+  /**
+   * Download one file named by its https URL and stage it for an account, as a request of tg_send stages its files: the asset ID,
+   * and the line of a preview that says where it came from. `where` names the place of the file in that line.
+   */
+  async stageUrlFile(input: { userId: string; accountId: string; signal?: AbortSignal }, url: string, where: string, maxBytes?: number): Promise<{ id: string; note: string }> {
+    const { staged, notes } = await this.fetchFiles(input as PrepareInput, [{ url, where }], maxBytes);
+    return { id: staged.get(url)!, note: notes[0]! };
   }
 
   /** Stage one downloaded file, after the files staged before it: the same bytes downloaded twice at once are staged once. */

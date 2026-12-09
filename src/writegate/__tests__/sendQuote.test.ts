@@ -478,7 +478,8 @@ describe('a quote in a reply', () => {
     expect((await confirm(reply)).structured).toMatchObject({ state: 'verified', differences: [] });
     expect(gw.tg.last('messages.SendMessage').request.replyTo).toMatchObject({ replyToMsgId: 9, topMsgId: 3, quoteText: 'message of the topic', quoteOffset: 2 });
     // A model that fetched the reference of one kind learns the key there.
-    expect((await agent.call('tg_send', { op: 'capabilities' })).text).toContain('quote: exact words of that message to show above the reply');
+    expect((await agent.call('tg_send', { op: 'capabilities' })).text).toContain('reply_to (a message ID or its link; quote: exact words of it)');
+    expect((await agent.call('tg_send', { op: 'capabilities', request_json: '{"kind":"text"}' })).text).toContain('quote: exact words of that message to show above the reply');
     for (const kind of ['media', 'album', 'poll', 'contact', 'location', 'dice']) {
       expect((await agent.call('tg_send', { op: 'capabilities', request_json: json({ kind }) })).text, kind).toContain('reply_to, quote, topic,');
     }
