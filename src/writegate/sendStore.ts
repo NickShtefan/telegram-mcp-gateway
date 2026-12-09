@@ -176,6 +176,15 @@ export class SendStore {
     return rows.map(row => ({ intentId: row.intent_id, accountId: row.account_id, entry: Number(row.entry) }));
   }
 
+  /**
+   * Requests of this profile that scheduled a series in the chat and were not cancelled, oldest first. `telegramUserId` names the Telegram
+   * user whose queue it is; null looks under every user, for a queue the chat shares between them.
+   */
+  seriesInChat(userId: string, telegramUserId: string | null, chatKey: string): IntentRecord[] {
+    return (this.db.prepare(`SELECT * FROM send_intents WHERE user_id = ? AND (? IS NULL OR tg_user_id = ?) AND chat_key = ? AND state != 'cancelled'
+      AND json_extract(result, '$.schedule_repeat_period') IS NOT NULL ORDER BY created_at`).all(userId, telegramUserId, telegramUserId, chatKey) as Row[]).map(r => this.mapIntent(r));
+  }
+
   steps(intentId: string): StepRecord[] {
     return (this.db.prepare('SELECT * FROM send_steps WHERE intent_id = ? ORDER BY step, member').all(intentId) as Row[]).map(r => this.mapStep(r));
   }

@@ -359,7 +359,9 @@ const prepareSchema = z.strictObject({
   draft: z.literal(true).optional(),
   // A channel the message is sent as, in a group where Telegram offers it: its @username or numeric ID.
   send_as: z.union([z.string().min(1).max(64), z.number().int()]).optional(),
-  schedule: z.strictObject({ at: z.union([z.string().min(1).max(40), z.number().int().positive()]).optional(), in: z.string().min(2).max(12).optional() }).optional(),
+  schedule: z.strictObject({ at: z.union([z.string().min(1).max(40), z.number().int().positive()]).optional(), in: z.string().min(2).max(12).optional(),
+    // A private chat: sent when the recipient is next online. Or a series Telegram publishes every period from the first time, with no end.
+    when_online: z.literal(true).optional(), repeat: z.union([z.string().min(1).max(20), z.number().int().positive()]).optional(), acknowledge_unbounded: z.literal(true).optional() }).optional(),
   verify: z.enum(['required', 'receipt_only']).optional(),
   idempotency_key: z.string().min(1).max(96).optional(),
   // kind=media
@@ -497,6 +499,10 @@ function checkSpecial(request: PrepareRequest, kind: SpecialKind): PrepareReques
     // Voters add no answers to a quiz (Bot API, allow_adding_options). That they need public voters depends on the chat and is judged there.
     if (poll.open_answers === true && poll.correct) invalid('request_json.poll.open_answers does not apply to a quiz. Omit it, or omit "correct".');
     if (poll.close_in !== undefined && poll.close_at !== undefined) invalid('request_json.poll takes one of "close_in" (a delay such as "1h") or "close_at" (a date-time), not both.');
+    const timer = poll.close_in !== undefined ? 'close_in' : poll.close_at !== undefined ? 'close_at' : null;
+    // Telegram counts close_in from the request, and every later poll of a series keeps the closing date of the first one.
+    if (timer && request.schedule?.when_online) invalid(`request_json.poll.${timer}: a poll sent when the recipient is next online has no timer, since nobody knows when it is delivered and Telegram counts it from the request. Omit "${timer}", or schedule the poll with "at" or "in".`);
+    if (timer && request.schedule?.repeat !== undefined) invalid(`request_json.poll.${timer}: a poll that repeats has no timer, since Telegram gives every later poll of the series the closing date of the first one, and they would be published closed. Omit "${timer}", or "repeat".`);
     if (poll.solution_media !== undefined && !poll.correct) invalid('request_json.poll.solution_media is shown with the explanation of a quiz: add "correct", for example [1].');
     if (poll.answer_media !== undefined) {
       if (poll.answer_media.length !== poll.answers.length) invalid(`request_json.poll.answer_media lists one entry per answer, null for an answer without a file: the poll has ${poll.answers.length} answers and the list ${poll.answer_media.length} entries.`);
@@ -753,7 +759,8 @@ function commonForms(raw: Record<string, unknown>): string | undefined {
     } else raw.reply_to = chat === undefined ? number : { chat, id: number };
   }
   const schedule = raw.schedule;
-  if (typeof schedule === 'string') {
+  if (typeof schedule === 'string' && /^when[ _-]?online$/i.test(schedule.trim())) raw.schedule = { when_online: true };
+  else if (typeof schedule === 'string') {
     // "2h" or "2 hours" is a delay; what else starts with a digit a date, which "at" reads and refuses with its own message.
     const delay = delayOf(schedule);
     if (delay !== null && /^\d{7}/.test(delay)) invalid(`request_json.schedule "${schedule.trim().slice(0, 20)}" is longer than a delay may be: at most 6 digits, such as "48h" or "2w".`);
@@ -766,6 +773,18 @@ function commonForms(raw: Record<string, unknown>): string | undefined {
     const delay = delayOf(written);
     if (delay !== null && /^\d{7}/.test(delay)) invalid(`request_json.schedule.in "${written.trim().slice(0, 20)}" is longer than a delay may be: at most 6 digits, such as "48h" or "2w".`);
     if (delay !== null) raw.schedule = { ...schedule, in: delay };
+  }
+  // The period and its acknowledgement belong to the schedule: written next to it, they are moved into it.
+  for (const key of ['repeat', 'acknowledge_unbounded'] as const) {
+    if (raw[key] === undefined) continue;
+    const inner = raw.schedule;
+    if (inner === null || typeof inner !== 'object' || Array.isArray(inner)) {
+      invalid(`request_json.${key} belongs to "schedule", next to "at" or "in", such as {"schedule":{"in":"2h","repeat":"1w","acknowledge_unbounded":true}}.`);
+    }
+    const written = (inner as Record<string, unknown>)[key];
+    if (written !== undefined && written !== raw[key]) invalid(`request_json.${key} is given twice, next to "schedule" and in it, with two values.`);
+    raw.schedule = { ...(inner as Record<string, unknown>), [key]: raw[key] };
+    delete raw[key];
   }
   return link;
 }
@@ -797,9 +816,7 @@ function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequ
   }
   const link = commonForms(raw);
   const request: PrepareRequest = { ...readReply(check(prepareSchema, raw, 'request_json', keys)), ...(link !== undefined ? { reply_link: link } : {}) };
-  if (request.schedule && (request.schedule.at === undefined) === (request.schedule.in === undefined)) {
-    invalid('request_json.schedule takes exactly one of "at" (a date-time) or "in" (a delay such as "2h").');
-  }
+  if (request.schedule) checkScheduleForm(request.schedule);
   // "parts" selects its kind before any other key is judged: every other key is judged inside its part.
   if (request.parts !== undefined || request.kind === 'parts') return readParts(request);
   if (request.draft !== undefined || request.kind === 'draft') return checkDraft(request);
@@ -999,11 +1016,48 @@ export function liveFor(value: string, what: string): number | 'forever' {
   return delaySeconds(value, what);
 }
 
+/** The date Telegram gives a message that waits until the recipient is next online: what the gateway sends and reads back for it. */
+export const WHEN_ONLINE = 0x7ffffffe;
+/** The periods Telegram repeats a scheduled message by, in seconds. A test server also takes 60 and 300. */
+export const REPEAT_PERIODS: readonly number[] = [86_400, 604_800, 1_209_600, 2_592_000, 7_862_400, 15_724_800, 31_536_000];
+const REPEAT_WORDS: Record<string, number> = { daily: 86_400, weekly: 604_800, biweekly: 1_209_600, fortnightly: 1_209_600, monthly: 2_592_000,
+  quarterly: 7_862_400, 'half-yearly': 15_724_800, semiannually: 15_724_800, yearly: 31_536_000, annually: 31_536_000 };
+
+/** Seconds of a repeat period written as seconds, a delay such as "1w" or a word such as "weekly". Only the periods Telegram takes. */
+export function repeatSeconds(value: string | number): number {
+  const text = String(value).trim().toLowerCase();
+  const delay = delayOf(text);
+  const seconds = typeof value === 'number' || /^\d+$/.test(text) ? Number(text) : REPEAT_WORDS[text] ?? (delay !== null && DELAY.test(delay) ? delaySeconds(delay, 'schedule.repeat') : NaN);
+  if (!REPEAT_PERIODS.includes(seconds)) {
+    invalid(`schedule.repeat is a period Telegram repeats by: "1d" (86400 seconds), "1w" (604800), "2w" (1209600), "30d" (2592000), "91d" (7862400), "182d" (15724800) or "365d" (31536000). `
+      + 'Words work too: daily, weekly, biweekly, monthly (30 days), quarterly (91 days), half-yearly (182 days), yearly (365 days).');
+  }
+  return seconds;
+}
+
+/** How "schedule" is written: one way to say when, and a repeat only from a time, acknowledged as a series without end. */
+function checkScheduleForm(schedule: NonNullable<PrepareRequest['schedule']>): void {
+  if ([schedule.at, schedule.in, schedule.when_online].filter(value => value !== undefined).length !== 1) {
+    invalid('request_json.schedule takes exactly one of "at" (a date-time), "in" (a delay such as "2h") or "when_online": true.');
+  }
+  if (schedule.when_online && schedule.repeat !== undefined) invalid('request_json.schedule: a message sent when the recipient is next online does not repeat. Give the first time as "at" or "in" next to "repeat".');
+  if (schedule.acknowledge_unbounded !== undefined && schedule.repeat === undefined) invalid('request_json.schedule.acknowledge_unbounded goes with "repeat".');
+  if (schedule.repeat === undefined) return;
+  repeatSeconds(schedule.repeat);
+  if (schedule.acknowledge_unbounded !== true) {
+    invalid('request_json.schedule.repeat makes Telegram publish the message again every period with no end, until the queue entry is cancelled with op=cancel_scheduled. '
+      + 'Add "acknowledge_unbounded":true to the schedule once the owner wants such a series.');
+  }
+}
+
 /** Resolve the requested moment to Unix seconds once, at preparation, so the approved time is fixed. */
 export function resolveSchedule(schedule: NonNullable<PrepareRequest['schedule']>, nowMs: number): number {
   const now = Math.floor(nowMs / 1000);
-  if (schedule.in !== undefined) return now + delaySeconds(schedule.in);
-  return resolveMoment(schedule.at!, 'schedule.at');
+  if (schedule.when_online) return WHEN_ONLINE;
+  const at = schedule.in !== undefined ? now + delaySeconds(schedule.in) : resolveMoment(schedule.at!, 'schedule.at');
+  // The last dates Telegram can name stand for "when online", not for a time.
+  if (at >= WHEN_ONLINE) invalid('Telegram schedules messages at most 367 days ahead.');
+  return at;
 }
 
 /** A date-time or Unix seconds as Unix seconds. `what` names the key in a refusal. */
@@ -1071,8 +1125,10 @@ export interface TextPlan {
   topic: number | null;
   silent: boolean;
   clear_draft: boolean;
-  /** Unix seconds, or null for immediate delivery. */
+  /** Unix seconds, or null for immediate delivery. WHEN_ONLINE: when the recipient of a private chat is next online. */
   schedule_at: number | null;
+  /** Seconds after which Telegram publishes the scheduled message again, with no end. Present only for a plan that repeats. */
+  repeat?: number;
   verify: 'required' | 'receipt_only';
   /** Stars this plan may spend. Structured sends never spend unless a plan says so. */
   max_stars: 0;
@@ -1398,7 +1454,9 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
     // Present only for a request that names a sender, so the fingerprint of every other request is what it was. The spelling is
     // read the way the sender is looked up: without "@", in any case, and a bare channel ID as its canonical key.
     send_as: r.send_as === undefined ? undefined : senderSpelling(r.send_as),
-    schedule: !r.schedule ? null : r.schedule.in !== undefined ? { in: delaySeconds(r.schedule.in) } : { at: resolveSchedule(r.schedule, 0) },
+    schedule: !r.schedule ? null : { ...(r.schedule.in !== undefined ? { in: delaySeconds(r.schedule.in) } : r.schedule.when_online ? { when_online: true } : { at: resolveSchedule(r.schedule, 0) }),
+      // Present only for a request that repeats, so the fingerprint of every other request is what it was.
+      ...(r.schedule.repeat !== undefined ? { repeat: repeatSeconds(r.schedule.repeat) } : {}) },
     media: r.media === undefined ? null : { sha256: input.file?.sha256 ?? null, bytes: input.file?.bytes ?? null, as: r.as ?? null, spoiler: r.spoiler === true,
       caption_above: r.caption_above === true, filename: r.filename ?? input.file?.filename ?? null, mime: r.mime ?? null, title: r.title ?? null,
       performer: r.performer ?? null, width: r.width ?? null, height: r.height ?? null, duration: r.duration ?? null, ttl_seconds: r.ttl_seconds ?? null,

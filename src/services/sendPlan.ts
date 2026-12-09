@@ -21,7 +21,7 @@ import { journaledParts, journaledStop, partSettled, unsentRest, UNWATCHED, type
 import { compileMarkup, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
 import { allowsCaption, checkMediaOptions, companionSpec, defaultPresentation, describeMedia, mediaSpec, named, NO_LENGTH, uploadMinutes } from './sendMedia.js';
 import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, liveFor, labelProblem, MAX_TEXT_CONTENT, partError, partsFingerprint, planAttachments, canonicalJson, planDigest, planMessages, requestFingerprint, resolveMoment, senderSpelling,
-  pollContent, resolveSchedule, richContent, retainedSince, SEND_CONTRACT, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ChecklistSpec, type ContactSpec, type ForwardPlan, type PollAttachmentRequest, type PollPlace, type PollPlaces, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
+  pollContent, repeatSeconds, resolveSchedule, richContent, retainedSince, SEND_CONTRACT, WHEN_ONLINE, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ChecklistSpec, type ContactSpec, type ForwardPlan, type PollAttachmentRequest, type PollPlace, type PollPlaces, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
   type DraftPlan, type PartPlan, type PartsPlan, type PrepareRequest, type QuoteSpec, type RichPlan, type SendPlan, type SpecialPlan, type StagedFile, type TextPlan } from './sendPayload.js';
 import { LIVE_FOREVER } from './specialPayload.js';
 import { describeCancellation, type Cancellation } from './sendCancel.js';
@@ -283,6 +283,23 @@ function withStaged(request: PrepareRequest, staged: ReadonlyMap<string, string>
   }
   return out;
 }
+
+/**
+ * The "When:" line of a preview of a plan that waits in the queue for the recipient to be online, or that repeats; null for one queued
+ * entry at one time. `entries` is what waits in the queue.
+ */
+function waitLine(plan: Pick<SendPlan, 'schedule_at' | 'repeat'>, entries: string): string | null {
+  const at = plan.schedule_at;
+  if (at === WHEN_ONLINE) {
+    return `When: as soon as the recipient is next online; if they are online at confirmation, Telegram may deliver it at once. Result: ${entries} until then, or a message delivered at once.`;
+  }
+  if (at === null || plan.repeat === undefined) return null;
+  return `When: first at ${utc(at)} UTC${hostTime(at)}, then again every ${span(plan.repeat)} (${plan.repeat} seconds) at the same UTC time, with no end: until the entry is cancelled with op=cancel_scheduled, or Telegram stops it. `
+    + `Result: ${entries}, published at each of these times; every time it passes, Telegram publishes a message and moves the entry to a new queue ID. What is published stays.`;
+}
+
+/** How long the record of a series is kept: nothing says when Telegram stops publishing it. */
+const SERIES_MS = 2_147_483_647_000;
 
 /** The same moment on the gateway host's clock, when that differs from UTC. */
 function hostTime(unix: number): string {
@@ -580,7 +597,7 @@ export class SendPlans {
         `Prepared, nothing sent yet: tg_send v${plan.contract} kind=forward, intent ${intentId}, digest ${digest.slice(0, 12)}.`,
         this.fromLine(plan, input.destination),
         plan.schedule_at === null ? `When: immediately after confirmation. Result: ${count === 1 ? '1 message' : `${count} messages, each with its own ID`}.`
-          : `When: scheduled for ${utc(plan.schedule_at)} UTC${hostTime(plan.schedule_at)}. Result: ${count === 1 ? '1 entry' : `${count} entries`} in the Telegram schedule queue, published at that time.`,
+          : waitLine(plan, count === 1 ? '1 entry in the Telegram schedule queue' : `${count} entries in the Telegram schedule queue`) ?? `When: scheduled for ${utc(plan.schedule_at)} UTC${hostTime(plan.schedule_at)}. Result: ${count === 1 ? '1 entry' : `${count} entries`} in the Telegram schedule queue, published at that time.`,
         // The record of the source was refreshed by the reading of its messages: its name is the one Telegram gives it now.
         describeForward(plan, this.source(input).describe(this.deps.send.sourceOf(input.userId, plan))),
         `Options: ${options.length ? options.join('; ') : 'none'}.`,
@@ -619,7 +636,8 @@ export class SendPlans {
       `Prepared, nothing sent yet: tg_send v${plan.contract} kind=${plan.kind}, intent ${intentId}, digest ${digest.slice(0, 12)}.`,
       this.fromLine(plan, input.destination),
       plan.schedule_at === null ? `When: ${upload > 1 ? `after confirmation and the upload of the ${files}, about ${upload} minutes` : 'immediately after confirmation'}. Result: ${result}.`
-        : `When: scheduled for ${utc(plan.schedule_at)} UTC${hostTime(plan.schedule_at)}. Result: ${queued}.`,
+        : waitLine(plan, plan.kind === 'album' ? `${messages.length} entries in the Telegram schedule queue, one album` : '1 entry in the Telegram schedule queue')
+          ?? `When: scheduled for ${utc(plan.schedule_at)} UTC${hostTime(plan.schedule_at)}. Result: ${queued}.`,
       ...(plan.kind === 'media' ? [`Attachment: ${describeMedia(plan.media)}. ${attached.length > 1 ? 'The files are' : 'The file is'} ${uploaded}`] : []),
       ...(plan.kind === 'album' ? [`Attachments: ${messages.length}, shown in this order. The files are ${uploaded}`, ...plan.items.map((item, index) => `${index + 1}. ${describeMedia(item.media)}`)] : []),
       ...(special ? describeSpecial(special, utc, special.kind === 'poll' && special.poll.solution !== null
@@ -1266,6 +1284,7 @@ export class SendPlans {
       ...(input.direct ? { direct: { channel: input.direct.channel.peerKey, ...(input.direct.reader ? { reader: input.direct.reader.peerKey } : {}) } } : {}),
       silent: request.silent === true, clear_draft: request.clear_draft === true,
       schedule_at: request.schedule ? resolveSchedule(request.schedule, this.deps.now()) : null,
+      ...(request.schedule?.repeat !== undefined ? { repeat: repeatSeconds(request.schedule.repeat) } : {}),
       verify: request.verify ?? 'required', max_stars: 0,
     } as const;
     const single = { text: drafts[0]!.text, entities: drafts[0]!.spans };
@@ -1288,6 +1307,11 @@ export class SendPlans {
           : rich ? { ...common, text: '', entities: [], kind: 'rich', rich: rich.doc, ...(shown.specs.length ? { files: shown.specs } : {}) } satisfies RichPlan
             : { ...common, ...single, kind: 'text', link_preview: null } satisfies TextPlan);
     send.checkSchedule(plan, 'prepare');
+    // Telegram repeats one message: an album is sent with no period, and a forward repeats only when it is one message.
+    if (plan.repeat !== undefined && plan.kind === 'album') invalid('Telegram repeats one message, not an album. Send the album without "repeat", or each file as a message of its own.');
+    if (plan.repeat !== undefined && plan.kind === 'forward' && plan.items.length > 1) {
+      invalid(`Telegram repeats a forward of one message only, and this one forwards ${plan.items.length}. Forward one message per request, or omit "repeat".`);
+    }
     // Every file the plan uploads: the attachments of a message or an album, and the files of a poll.
     const files = planAttachments(plan);
     if (files.length && plan.schedule_at !== null) {
@@ -1721,7 +1745,7 @@ export class SendPlans {
 
   private assertQuota(userId: string): void {
     if (this.deps.store.count(userId) >= INTENT_QUOTA) {
-      throw new GatewayError('LIMIT_REACHED', `This profile holds ${INTENT_QUOTA} publishing records, the gateway limit. Records are removed about 30 to 60 days after they are created.`);
+      throw new GatewayError('LIMIT_REACHED', `This profile holds ${INTENT_QUOTA} publishing records, the gateway limit. Records are removed about 30 to 60 days after they are created; one of a queue entry is kept until its date, and one of a series or of a message for when the recipient is next online until it is cancelled.`);
     }
   }
 
@@ -1823,7 +1847,8 @@ export class SendPlans {
     // Queue entries are identified by this row until their date has passed, verified or not.
     if (outcome.result.namespace === 'scheduled' && typeof outcome.result.schedule_date === 'number'
       && ['scheduled_verified', 'acknowledged_unverified', 'partial'].includes(outcome.state)) {
-      this.deps.store.keepUntil(intent.id, outcome.result.schedule_date * 1000);
+      // Nothing says when a series ends: its record is kept with no end, so that op=cancel_scheduled finds it.
+      this.deps.store.keepUntil(intent.id, typeof outcome.result.schedule_repeat_period === 'number' ? SERIES_MS : outcome.result.schedule_date * 1000);
     }
     // The files of a request that stopped part of the way are kept as long as any staged file: its rest may still need them.
     if (intent.kind !== 'text' && intent.kind !== 'rich' && !(intent.kind === 'parts' && outcome.state === 'partial') && ['verified', 'scheduled_verified', 'acknowledged_unverified', 'partial'].includes(outcome.state)) {
@@ -1955,7 +1980,7 @@ export class SendPlans {
           const matched = reports ? steps.filter(step => step.state === 'acknowledged' && reports[step.step]?.state === 'verified')
             : outcome.state === 'verified' || outcome.state === 'scheduled_verified' ? steps : [];
           if (matched.length) store.updateSteps(intent.id, matched.map(step => ({ step: step.step, member: step.member, patch: { state: 'verified' as const } })));
-          if (outcome.state === 'scheduled_verified' && plan.schedule_at !== null) store.keepUntil(intent.id, plan.schedule_at * 1000);
+          if (outcome.state === 'scheduled_verified' && plan.schedule_at !== null) store.keepUntil(intent.id, plan.repeat !== undefined ? SERIES_MS : plan.schedule_at * 1000);
         }
         intent = store.get(intent.id)!;
       }
@@ -1988,7 +2013,8 @@ export class SendPlans {
     const accepted = steps.some(step => step.state === 'acknowledged' || step.state === 'verified');
     const open = steps.flatMap((step, index) => (step.state === 'acknowledged' || step.state === 'verified' ? [] : [index + 1]));
     const delivered = { message_id: ids.find(id => id !== null) ?? null, ...(steps.length > 1 ? { message_ids: ids } : {}), namespace: steps.find(step => step.namespace)?.namespace ?? null,
-      ...(typeof (intent.plan as { schedule_at?: unknown } | null)?.schedule_at === 'number' ? { schedule_date: (intent.plan as { schedule_at: number }).schedule_at } : {}) };
+      ...(typeof (intent.plan as { schedule_at?: unknown } | null)?.schedule_at === 'number' ? { schedule_date: (intent.plan as { schedule_at: number }).schedule_at } : {}),
+      ...(typeof (intent.plan as { repeat?: unknown } | null)?.repeat === 'number' ? { schedule_repeat_period: (intent.plan as { repeat: number }).repeat } : {}) };
     // A plan of several parts is one request per part: what the journal proves is said part by part, with what stopped the rest.
     const parts = intent.kind === 'parts' && accepted ? journaledParts(steps) : null;
     const stopped = parts ? journaledStop(steps) : null;
@@ -2130,14 +2156,25 @@ export function describeOutcome(state: IntentState, result: Record<string, unkno
     if (typeof r.forwarded === 'number' && ids) {
       return `verified. ${ids.length === 1 ? `Forwarded message ${ids[0]}${link} was read back and matches its source.` : `${ids.length} forwarded messages ${ids.join(', ')}${link} were read back and match their source.`}`;
     }
-    return ids ? `verified. Album of ${ids.length} messages ${ids.join(', ')}${link} was read back and matches the approved plan.`
-      : `verified. Message ${id}${link} was read back and matches the approved plan.${typeof r.dice_value === 'number' ? ` The dice shows ${r.dice_value}.` : ''}`;
+    // A message for when the recipient is next online that came back delivered: the recipient was online.
+    const online = r.schedule_date === WHEN_ONLINE ? ' The recipient was online, so Telegram delivered it at once.' : '';
+    return ids ? `verified. Album of ${ids.length} messages ${ids.join(', ')}${link} was read back and matches the approved plan.${online}`
+      : `verified. Message ${id}${link} was read back and matches the approved plan.${typeof r.dice_value === 'number' ? ` The dice shows ${r.dice_value}.` : ''}${online}`;
   }
   if (state === 'scheduled_verified') {
     const date = Number(r.schedule_date);
     // A forward of one message is one entry, although its IDs come as a list.
     const many = ids !== null && ids.length !== 1;
     const entry = many ? `Queue entries ${ids!.join(', ')}` : `Queue entry ${ids ? ids[0] : id}`;
+    if (date === WHEN_ONLINE) {
+      return `scheduled_verified. ${entry} ${many ? 'match' : 'matches'} the approved plan and ${many ? 'wait' : 'waits'} until the recipient is next online; Telegram delivers ${many ? 'them' : 'it'} then, and may have done so since: the gateway does not follow ${many ? 'them' : 'it'}. Queue IDs are not post IDs.`;
+    }
+    const period = typeof r.schedule_repeat_period === 'number' ? r.schedule_repeat_period : null;
+    if (period !== null) {
+      return date * 1000 > nowMs
+        ? `scheduled_verified. ${entry}, first at ${utc(date)} UTC and then every ${span(period)} (${period} seconds) with no end, matches the approved plan. It is not published yet; queue IDs are not post IDs. op=cancel_scheduled ends the series.`
+        : `scheduled_verified. ${entry} matched the approved plan, first at ${utc(date)} UTC and then every ${span(period)} (${period} seconds). That time has passed: Telegram published the message and keeps the series under a new queue ID each time; the gateway did not follow it. Read the chat for the posts; op=cancel_scheduled with this intent_id finds the entry that waits now and ends the series.`;
+    }
     return date * 1000 > nowMs
       ? `scheduled_verified. ${entry} for ${utc(date)} UTC ${many ? 'match' : 'matches'} the approved plan. ${many ? 'They are' : 'It is'} not published yet; queue IDs are not post IDs.`
       : `scheduled_verified. ${entry} matched the approved plan for ${utc(date)} UTC. That time has passed: Telegram has published or dropped ${many ? 'them' : 'it'} since, and the gateway did not follow ${many ? 'them' : 'it'}. Read the chat for the post.`;

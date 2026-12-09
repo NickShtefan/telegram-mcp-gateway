@@ -265,7 +265,7 @@ gw.tg.on('messages.SendMessage', req => {
     documents: kept(req.richMessage.documents).flatMap(media => (media?.document ? [media.document as Api.Document] : [])) }) } : {};
   const stored = rawMessage(500, id, { post: true, out: true, message: req.message, entities: req.entities, silent: req.silent, ...rich,
     ...replyHeader(req.replyTo, String(req.peer?.channelId)),
-    ...(req.scheduleDate ? { date: req.scheduleDate } : {}) });
+    ...(req.scheduleDate ? { date: req.scheduleDate } : {}), ...(req.scheduleRepeatPeriod ? { scheduleRepeatPeriod: req.scheduleRepeatPeriod } : {}) });
   if (req.scheduleDate) {
     scheduled.set(id, stored);
     return { className: 'Updates', updates: [{ className: 'UpdateMessageID', id, randomId: req.randomId }, { className: 'UpdateNewScheduledMessage', message: stored }] };

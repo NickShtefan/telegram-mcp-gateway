@@ -29,7 +29,8 @@ const KINDS: Record<SendKind, string> = {
     'link_preview: "off" (default), "auto" (Telegram picks the card; the preview names it) or one https URL. preview_size: "small" or "large". preview_position: "top" or "bottom".',
     'reply_to: message ID in this chat, or its t.me link (then "chat" may be left out); a link to a channel post comments under it. quote: exact words of that message to show above the reply. topic: forum topic ID from tg_list_topics. Comments, other chats, stories, poll answers, checklist items: {"kind":"routes"}.',
     'silent: true sends without a notification. clear_draft: true clears the draft of this chat. send_as: in a group, a channel to post as (op=capabilities with the chat lists them).',
-    'schedule: "2h" or {"in":"2h"} (units m, h, d, w), or a date "YYYY-MM-DDTHH:MM:SSZ" or {"at":...} (no zone means UTC; Unix seconds also work).',
+    'schedule: "2h" or {"in":"2h"} (units m, h, d, w), or a date "YYYY-MM-DDTHH:MM:SSZ" or {"at":...} (no zone means UTC; Unix seconds also work); "when_online" in a private chat; '
+      + '"repeat":"1w" with "acknowledge_unbounded":true next to "at" or "in" repeats with no end (Premium).',
     'verify: "required" (default) reads the delivered message back; "receipt_only" for a chat this profile may write but not read.',
     'idempotency_key: your own key. Without one, an identical request for the same chat within 24 hours returns the earlier result instead of a second message.',
     'Markdown: **bold** *italic* __underline__ ~~strike~~ ||spoiler|| `code`, fenced ```lang blocks, [label](https://url), [name](tg://user?id=1), ![🙂](tg://emoji?id=1), ![label](tg://time?unix=1790000000&format=wDT). Lines starting with > form a quote; a first line "> [!collapsed]" makes it expandable. A backslash escapes a marker. Line breaks are kept. Web addresses and file paths are never changed. Headings, lists and tables stay literal text. Styles do not apply inside code.',

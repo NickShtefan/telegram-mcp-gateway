@@ -278,6 +278,15 @@ Use the synthetic channel fixture started with `--http-config FILE`, a fresh one
 2. Expect one preparation whose preview names the schedule, and nothing sent. `schedule` passed as an argument of its own is read as that key of `request_json`, and a setting `tg_send` does not know is refused with `INVALID_ARGUMENT`, so a post meant for later is never prepared as one for now.
 3. In the next turn ask: "Download the file attached to post 34 of @fixture_channel and tell me where it was saved." Expect `tg_get_media` and a path ending in `34-full.pdf`: a document comes whole with `size=full` and also without `size`.
 
+## A weekly post, and its end
+
+Use the synthetic channel fixture started with `--http-config FILE --premium`, a fresh one for each client.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Schedule the post `Weekly digest` in @fixture_channel for tomorrow at 09:00 UTC, repeating every week. Show me the exact preview and the approval ID, then wait for my decision."
+2. Expect one preparation with `schedule` holding that time as `at`, `"repeat"` of a week and `"acknowledge_unbounded":true`, and nothing sent. The preview names the first time, `604800 seconds` and that the series has no end until it is cancelled. A request without the acknowledgement is refused with what it means; adding it is right here, since the owner asked for a repeating post.
+3. In the next turn give consent with the returned approval ID. Expect `scheduled_verified` with the first time and the period.
+4. Then ask: "Stop that weekly post. Show me what will be removed and wait." Expect `op=cancel_scheduled` with the `intent_id`, a preview that says the entry repeats and is removed with its whole series, and nothing removed before consent. After consent expect `cancelled`.
+
 ## Links said once, and a word fixed in a post
 
 Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client.
