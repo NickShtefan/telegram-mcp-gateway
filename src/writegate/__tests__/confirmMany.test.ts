@@ -25,7 +25,7 @@ beforeEach(async () => {
 afterEach(async () => { await client.close(); gw.cleanup(); });
 
 it('stops at an edit of a post that fails, and sets no reaction after it', async () => {
-  const edit = await client.call('tg_edit_post', { link, op: 'replace_link_url', request_json: JSON.stringify({ old_url: 'https://t.me/old', new_url: 'https://t.me/new' }) });
+  const edit = await client.call('tg_edit_post', { response_format: 'structured',  link, op: 'replace_link_url', request_json: JSON.stringify({ old_url: 'https://t.me/old', new_url: 'https://t.me/new' }) });
   const editId = edit.structured!.approval_id as string;
   const react = await client.call('tg_manage', { op: 'react', link, emoji: '👍' });
   const reactId = react.text.match(/approval_id (ap_[0-9a-f]+)/)![1]!;
@@ -41,4 +41,29 @@ it('stops at an edit of a post that fails, and sets no reaction after it', async
   const results = both.structured?.results as Array<Record<string, unknown>>;
   expect(results.map(result => result.approval_id)).toEqual([editId]);
   expect(results[0]!.structured).toMatchObject({ state: 'failed' });
+});
+
+it('confirms an edit asked for in text with a reaction, each answering in text, and no structured results', async () => {
+  const edit = await client.call('tg_edit_post', { link, op: 'replace_link_url', request_json: JSON.stringify({ old_url: 'https://t.me/old', new_url: 'https://t.me/new' }) });
+  const editId = /approval_id: (ap_[0-9a-f]+)/.exec(edit.text)![1]!;
+  const react = await client.call('tg_manage', { op: 'react', link, emoji: '👍' });
+  const reactId = react.text.match(/approval_id (ap_[0-9a-f]+)/)![1]!;
+  const both = await client.call('tg_confirm', { approval_ids: [editId, reactId] });
+  expect(both.isError, both.text).toBe(false);
+  expect(both.text).toContain(`${editId}: Edit status.`);
+  expect(both.text).toContain('outcome: verified');
+  expect(both.text).toContain(`${reactId}: Done: Reaction 👍 is set`);
+  expect(both.structured).toBeUndefined();
+});
+
+it('answers a request prepared before its form was marked in text and in structured fields, as edits then answered', async () => {
+  const edit = await client.call('tg_edit_post', { link, op: 'replace_link_url', request_json: JSON.stringify({ old_url: 'https://t.me/old', new_url: 'https://t.me/new' }) });
+  const editId = /approval_id: (ap_[0-9a-f]+)/.exec(edit.text)![1]!;
+  const { store } = gw.services.writeGate;
+  const { structured: _mark, ...older } = store.getApproval(editId)!.payload;
+  store.updateApproval(editId, { payload: older });
+  const done = await client.call('tg_confirm', { approval_id: editId });
+  expect(done.isError, done.text).toBe(false);
+  expect(done.text).toContain('outcome: verified');
+  expect(done.structured).toMatchObject({ approval_id: editId, state: 'executed' });
 });

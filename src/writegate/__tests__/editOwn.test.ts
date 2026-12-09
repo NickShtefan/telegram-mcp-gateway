@@ -87,6 +87,19 @@ describe('tg_edit_post: messages of this account outside broadcast channels', ()
     expect(gw.services.writeGate.store.writesSince('agent', 'edit', 0)).toBe(1);
   });
 
+  it('rewrites a message of this account in a supergroup with "content", keeping its formatting and adding bold', async () => {
+    put(channelKey(GROUP), rawMessage(GROUP, 71, { out: true, message: 'Meet at 5 pm', fromId: new Api.PeerUser({ userId: bigInt(1001) }),
+      entities: [new Api.MessageEntityItalic({ offset: 0, length: 4 })] }));
+    const preview = await client.call('tg_edit_post', { link: 'https://t.me/fixture_group/71', content: 'Meet at **6 pm**' });
+    expect(preview.isError, preview.text).toBe(false);
+    expect(preview.text).toContain('after the edit: <i>Meet</i> at <b>6 pm</b>');
+    const done = await confirm(approvalIdOf(preview.text));
+    expect(done.text).toContain('outcome: verified');
+    const request = gw.tg.last('messages.EditMessage').request;
+    expect(request).toMatchObject({ id: 71, message: 'Meet at 6 pm' });
+    expect(request.entities.map((e: Api.TypeMessageEntity) => [e.className, e.offset, e.length])).toEqual([['MessageEntityItalic', 0, 4], ['MessageEntityBold', 8, 4]]);
+  });
+
   it('refuses a message someone else sent in a group, and a service message', async () => {
     put(channelKey(GROUP), rawMessage(GROUP, 71, { message: 'Theirs', fromId: new Api.PeerUser({ userId: bigInt(5) }) }));
     put(channelKey(GROUP), { className: 'MessageService', id: 72, peerId: new Api.PeerChannel({ channelId: bigInt(GROUP) }), date: 1_790_000_000,
@@ -190,7 +203,7 @@ describe('tg_edit_post: messages of this account outside broadcast channels', ()
     const listed = await client.call('tg_get_message', { chat: '@fixture_group', view: 'scheduled' });
     expect(listed.isError, listed.text).toBe(false);
     expect(listed.text).toContain('Later in the group');
-    expect(listed.text).toContain('"id":3');
+    expect(listed.text).toContain('- id: 3');
     const dm = await client.call('tg_get_message', { chat: '@friend', view: 'scheduled' });
     expect(dm.text).toContain('Later to a friend');
 
@@ -222,7 +235,7 @@ describe('tg_edit_post: messages of this account outside broadcast channels', ()
     expect(gw.services.writeGate.store.getApproval(approvalIdOf(prepared.text))!.preview).toBe('Edit the attachment on the original message of this account.');
     const done = await confirm(approvalIdOf(prepared.text));
     expect(done.isError, done.text).toBe(false);
-    expect(done.text).toContain('"outcome":"verified"');
+    expect(done.text).toContain('outcome: verified');
     expect(gw.services.writeGate.store.writesSince('agent', 'edit', 0)).toBe(1);
   });
 
@@ -249,7 +262,7 @@ describe('tg_edit_post: messages of this account outside broadcast channels', ()
     put(channelKey(GROUP), rawMessage(GROUP, 80, { out: true, message: 'my coment', replyTo: replyHeader() }));
     const named = await client.call('tg_edit_post', { chat: 'https://t.me/fixture_channel/10?comment=80', id: 80, ...fix('coment', 'comment') });
     expect(named.isError, named.text).toBe(false);
-    expect(named.text).toContain('"message_id":80');
+    expect(named.text).toContain('Message 80 of chat');
     const post = await client.call('tg_edit_post', { chat: 'https://t.me/fixture_channel/10?comment=80', id: 10, ...fix('coment', 'comment') });
     expect(post.text).toContain('"chat" links to message 80, and "id" is 10: pass one.');
   });
