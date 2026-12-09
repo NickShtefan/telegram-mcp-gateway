@@ -93,6 +93,13 @@ describe('tg_edit_post: messages of this account outside broadcast channels', ()
       action: new Api.MessageActionPinMessage() });
     const theirs = await client.call('tg_edit_post', { chat: '@fixture_group', id: 71, ...fix('Theirs', 'Mine') });
     expect(theirs.text).toContain('Message #71 was not sent by this account. In a group or a private chat, an account edits only its own messages.');
+    // A view of it serves an edit: the message is read as it is instead of refused, and the read says why.
+    for (const view of ['special', 'content', 'edit']) {
+      const read = await client.call('tg_get_message', { chat: '@fixture_group', id: 71, view });
+      expect(read.isError, read.text).toBe(false);
+      expect(read.text, view).toContain(`Note: Message #71 was not sent by this account. view=${view} serves an edit, so the message is read as it is.`);
+      expect(read.text, view).toContain('Theirs');
+    }
     const service = await client.call('tg_edit_post', { chat: '@fixture_group', id: 72, ...fix('x', 'y') });
     expect(service.isError).toBe(true);
     expect(service.text).toContain('Message #72 is a service message of the chat: it cannot be edited.');
@@ -263,13 +270,25 @@ describe('tg_edit_post: messages of this account outside broadcast channels', ()
       : { className: 'messages.Dialogs', dialogs: [{ className: 'Dialog', peer, topMessage: 1, unreadCount: 0 }],
         messages: [{ className: 'Message', id: 1, date: 1_790_000_000, peerId: peer }], chats: [group()], users: [] }));
     const listed = await client.call('tg_get_message', { chat: '@fixture_group', view: 'scheduled' });
-    expect(listed.text).toContain('An entry is cancelled with tg_send op=cancel_scheduled, this "chat" and request_json {"entries":[id]}');
+    expect(listed.text).toContain('An entry is cancelled with tg_manage op=cancel_scheduled, this "chat" and its "id"');
     const titled = await client.call('tg_get_message', { chat: 'Fixture Group', view: 'scheduled' });
     expect(titled.isError, titled.text).toBe(false);
     expect(titled.text).toContain('Reminder from the app');
+    // A model looks for the removal among the actions on messages: tg_manage prepares the very cancellation tg_send does.
+    const managed = await client.call('tg_manage', { op: 'cancel_scheduled', chat: '@fixture_group', id: 6 });
+    expect(managed.isError, managed.text).toBe(false);
+    expect(managed.text).toContain('Removes from the schedule queue: entry 6.');
     const shown = await client.call('tg_send', { op: 'cancel_scheduled', chat: '@fixture_group', request_json: JSON.stringify({ entries: [6] }) });
     expect(shown.isError, shown.text).toBe(false);
-    expect(shown.text).toContain('Removes from the schedule queue: entry 6.');
+    expect(approvalIdOf(shown.text)).toBe(approvalIdOf(managed.text));
+    expect((await client.call('tg_manage', { op: 'cancel_scheduled', chat: '@fixture_group' })).text).toContain('op=cancel_scheduled takes "chat" and "id"');
+    // A queue ID given to op=delete finds no message, and the refusal says where the removal is.
+    expect((await client.call('tg_manage', { op: 'delete', chat: '@fixture_group', id: 6 })).text).toContain('op=cancel_scheduled removes it by its queue ID');
+    // Only a deletion is pointed to the queue; a link names a published message, not a queue entry.
+    expect((await client.call('tg_manage', { op: 'pin', chat: '@fixture_group', id: 6 })).text).not.toContain('op=cancel_scheduled');
+    expect((await client.call('tg_manage', { op: 'cancel_scheduled', chat: 'https://t.me/fixture_group/92', id: 6 })).text)
+      .toContain('"chat" is the chat of the schedule queue, not a link to message 92: give the chat, and the queue ID as "id". A published message is deleted with op=delete.');
+    expect((await client.call('tg_manage', { op: 'capabilities' })).text).toContain('- cancel_scheduled: "chat" and "id"');
     const done = await confirm(approvalIdOf(shown.text));
     expect(done.text).toContain('Queue entry 6: cancelled.');
     expect(String(gw.tg.last('messages.DeleteScheduledMessages').request.peer.channelId)).toBe(String(GROUP));

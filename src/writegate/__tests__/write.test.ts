@@ -30,6 +30,7 @@ beforeEach(async () => {
     users: [],
   }));
   gw.tg.on('messages.SendMessage', req => ({ className: 'Updates', updates: [{ className: 'UpdateMessageID', id: 7777, randomId: req.randomId }] }));
+  gw.tg.on('help.GetConfig', () => ({ messageLengthMax: 4096, captionLengthMax: 1024 }));
 });
 
 afterEach(async () => {
@@ -93,6 +94,16 @@ describe('two-step writes: preview and tg_confirm', () => {
     expect(again.text).toContain('Nothing was done by this call');
     expect((await confirm(approvalId, { action: 'reject' })).text).toContain('already executed');
     expect(gw.tg.callsOf('messages.SendMessage')).toHaveLength(1);
+  });
+
+  it('an approval of the plain send of an earlier build does nothing and says so', async () => {
+    // Approvals outlive a restart: one the earlier build prepared for its plain "send", which this build no longer has.
+    const legacy = gw.services.writeGate.store.createApproval({ id: 'ap_0123456789', userId: 'user_a', accountId: 'agent', kind: 'send', preview: 'Send to @fixture_channel.',
+      payload: { accountId: 'agent', chatKey: '-1000000000500', text: 'hello' }, expiresAt: Date.now() + 60_000 }).id;
+    const reply = await confirm(legacy);
+    expect(reply.isError).toBe(true);
+    expect(reply.text).toContain('This approval (send) was prepared by an earlier version of the gateway, which carried it out differently. Nothing was done: prepare the action again.');
+    expect(gw.tg.callsOf('messages.SendMessage')).toHaveLength(0);
   });
 
   it('the owner replaces wording at confirmation', async () => {
@@ -193,8 +204,9 @@ describe('two-step writes: preview and tg_confirm', () => {
     expect(gw.tg.last('messages.SendMessage').request.noWebpage).toBeUndefined();
 
     gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: BigInt(GROUP) }, chats: [group()], users: [] }));
+    gw.tg.on('messages.GetWebPagePreview', () => ({ media: { className: 'MessageMediaWebPage', webpage: { className: 'WebPage', id: 9n, url: 'https://example.com', displayUrl: 'example.com', hash: 0 } } }));
     const sent = await user_a.call('tg_send', { chat: '@fixture_group', text: 'https://example.com', link_preview: true });
-    expect(sent.text).toContain('Link preview: on');
+    expect(sent.text).toContain('Options: link preview https://example.com');
     await confirm(approvalIdOf(sent.text));
     expect(gw.tg.last('messages.SendMessage').request.noWebpage).toBeUndefined();
   });
@@ -208,7 +220,7 @@ describe('two-step writes: preview and tg_confirm', () => {
     }));
     const drafted = await user_a.call('tg_send', { chat: '@fixture_group', text: 'I am selling one', reply_to: 120 });
     expect(drafted.isError, drafted.text).toBe(false);
-    expect(drafted.text).toContain('in reply to message https://t.me/c/600/120');
+    expect(drafted.text).toContain('reply to message 120.');
     // The target message is untrusted and must not enter the action preview.
     expect(drafted.text).not.toContain('bicycle');
     await confirm(approvalIdOf(drafted.text));
@@ -218,8 +230,7 @@ describe('two-step writes: preview and tg_confirm', () => {
 
     const missing = await user_a.call('tg_send', { chat: '@fixture_group', text: 'anyone there?', reply_to: 999 });
     expect(missing.isError).toBe(true);
-    expect(missing.text).toContain('Error: MESSAGE_NOT_FOUND');
-    expect(missing.text).toContain('Message 999 not found');
+    expect(missing.text).toContain('Message 999 was not found in this chat');
 
     // Without reply_to, send an ordinary message.
     const plain = await user_a.call('tg_send', { chat: '@fixture_group', text: 'hello everyone' });
@@ -239,7 +250,7 @@ describe('two-step writes: preview and tg_confirm', () => {
     const drafted = await user_a.call('tg_send', { chat: 'Fixture Channel chat', text: 'hello by title' });
     expect(drafted.isError, drafted.text).toBe(false);
     expect(drafted.text.split('\n')[0]).toBe('Note: Chat "Fixture Channel chat" found by its title: "Fixture Channel chat", id -1000000000600.');
-    expect(drafted.text).toContain('This is what will be done:\nMessage to "Fixture Channel chat" (id -1000000000600)\n');
+    expect(drafted.text).toContain('To: "Fixture Channel chat" (supergroup, ID -1000000000600).');
     await confirm(approvalIdOf(drafted.text));
     expect(String(gw.tg.last('messages.SendMessage').request.peer.channelId)).toBe(String(GROUP));
 
@@ -345,8 +356,12 @@ describe('two-step writes: preview and tg_confirm', () => {
   it('tg_join prepares a join and skips chats the account already belongs to', async () => {
     gw.tg.on('channels.GetFullChannel', () => ({ fullChat: { participantsCount: 900 }, chats: [channel({ left: true })] }));
     gw.tg.on('channels.JoinChannel', () => ({ className: 'Updates', updates: [] }));
-    const reply = await user_a.call('tg_join', { ref: '@fixture_channel' });
+    // "chat", as every tool names it; the older "ref" and "link" are taken, and one name at a time.
+    const reply = await user_a.call('tg_join', { chat: '@fixture_channel' });
     expect(reply.text).toContain('Joining is prepared');
+    expect((await user_a.call('tg_join', { link: 'https://t.me/fixture_channel' })).text).toContain('Join @fixture_channel (channel, 900 members)');
+    expect((await user_a.call('tg_join', { chat: '@fixture_channel', ref: '@fixture_channel' })).text).toContain('tg_join takes "chat" once');
+    expect((await user_a.call('tg_join', {})).text).toContain('tg_join takes "chat" once');
     expect(reply.text).toContain('Join @fixture_channel (channel, 900 members)');
     expect(gw.tg.callsOf('channels.JoinChannel')).toHaveLength(0);
     const done = await confirm(approvalIdOf(reply.text));
@@ -524,17 +539,19 @@ describe('response details', () => {
 
     gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: 'friend', effect: 'allow' });
     const drafted = await user_a.call('tg_send', { chat: '@friend', text: 'hello' });
-    expect(drafted.text).toContain('Message to @friend is prepared');
-    expect(drafted.text).toContain('Nothing has been done in Telegram yet');
+    expect(drafted.text).toContain('To: @friend (user, ID 42).');
+    expect(drafted.text).toContain('Prepared, nothing sent yet');
     expect(gw.tg.callsOf('messages.SendMessage')).toHaveLength(0);
-    expect((await confirm(approvalIdOf(drafted.text))).text).toBe('Done: Sent');
+    expect((await confirm(approvalIdOf(drafted.text))).text).toMatch(/^Done: intent in_[0-9a-f]{12}/);
     const sent = gw.tg.last('messages.SendMessage').request;
     expect(sent.message).toBe('hello');
     expect(sent.peer.className).toBe('InputPeerUser');
 
+    // A message is sent as it was shown: the owner who wants other words gets a new preview.
     const toGroup = await user_a.call('tg_send', { chat: '@fixture_group', text: 'group message' });
-    expect((await confirm(approvalIdOf(toGroup.text), { text: 'different text' })).isError).toBe(false);
-    expect(gw.tg.last('messages.SendMessage').request.message).toBe('different text');
+    expect((await confirm(approvalIdOf(toGroup.text), { text: 'different text' })).text).toContain('cannot be reworded at confirmation');
+    expect((await confirm(approvalIdOf(toGroup.text))).isError).toBe(false);
+    expect(gw.tg.last('messages.SendMessage').request.message).toBe('group message');
   });
 
   it('send mode allows messaging any person without reading conversations', async () => {
@@ -544,7 +561,7 @@ describe('response details', () => {
     const drafted = await user_a.call('tg_send', { chat: '@friend', text: 'hello' });
     expect(drafted.isError, drafted.text).toBe(false);
     expect(gw.tg.callsOf('messages.SendMessage')).toHaveLength(0);
-    expect((await confirm(approvalIdOf(drafted.text))).text).toBe('Done: Sent');
+    expect((await confirm(approvalIdOf(drafted.text))).text).toMatch(/^Done: intent in_[0-9a-f]{12}/);
     expect(gw.tg.last('messages.SendMessage').request.peer.className).toBe('InputPeerUser');
 
     const read = await user_a.call('tg_read_history', { chat: '@friend' });

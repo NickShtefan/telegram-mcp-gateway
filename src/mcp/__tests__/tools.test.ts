@@ -184,6 +184,14 @@ describe('case 1: marketplace listings', () => {
     const mine = await user_a.call('tg_search_chat', { chat: '@fixture_market', filter: 'mentions' });
     expect(mine.isError).toBe(false);
     expect(gw.tg.last('messages.Search').request.filter.className).toBe('InputMessagesFilterMyMentions');
+    // A display name is no reference to an author: the refusal says what is.
+    const named = await user_a.call('tg_search_chat', { chat: '@fixture_market', from: 'Cid' });
+    expect(named.text).toBe('Error: INVALID_ARGUMENT\n"from" is the author\'s @username or ID, as reads print them ("Ann" (id 103) is "103"), not a name such as "Cid". For the username, write "@Cid".');
+    // A first name long enough to be a username is not looked up as one: that would filter by a stranger.
+    const calls = gw.tg.callsOf('contacts.ResolveUsername').length;
+    expect((await user_a.call('tg_search_chat', { chat: '@fixture_market', from: 'Alice' })).text).toContain('not a name such as "Alice". For the username, write "@Alice".');
+    expect((await user_a.call('tg_search_chat', { chat: '@fixture_market', from: 'Ann Lee' })).text).toContain('not a name such as "Ann Lee".');
+    expect(gw.tg.callsOf('contacts.ResolveUsername')).toHaveLength(calls);
     const seller = await user_a.call('tg_search_chat', { chat: '@fixture_market', from: '@seller' });
     expect(seller.text).toContain('Search from @seller in @fixture_market');
     expect(gw.tg.last('messages.Search').request.fromId.className).toBe('InputPeerUser');

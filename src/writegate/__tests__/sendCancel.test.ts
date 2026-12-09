@@ -1013,6 +1013,34 @@ describe('cancelling entries named by their queue IDs', () => {
     expect((await byIds([40])).text).toContain('Queue entry 40 is not in the schedule queue of');
   });
 
+  it('cancels an entry a request of this account scheduled through that request, from tg_send and from tg_manage', async () => {
+    const intent = await schedule('Tonight');
+    const managed = await agent.call('tg_manage', { op: 'cancel_scheduled', chat: '@fixture_channel', id: 30 });
+    expect(managed.isError, managed.text).toBe(false);
+    const [first, second] = managed.text.split('\n');
+    // The first line keeps the markers of the contract; the second says why the request is cancelled.
+    expect(first).toContain(`tg_send v1 cancel_scheduled, intent ${intent}`);
+    expect(second).toBe(`Queue entry 30 was scheduled through this gateway by intent ${intent}: the cancellation goes through that request, which keeps its record.`);
+    expect(managed.text).toContain('Tonight');
+    expect(removals()).toHaveLength(0);
+    const again = await byIds([30]);
+    expect(again.isError, again.text).toBe(false);
+    expect(again.structured).toMatchObject({ intent_id: intent, entries: [30], approval_id: expect.stringMatching(/^ap_/) });
+    expect((await confirm(again)).structured).toMatchObject({ state: 'cancelled' });
+    expect(removals()).toHaveLength(1);
+    expect((await status(intent)).text).toContain('cancelled');
+  });
+
+  it('names the other entries a request holds when one of them is named by its queue ID', async () => {
+    const intent = await scheduleForward(['One', 'Two']);
+    const entries = (await cancel(intent)).structured!.entries as number[];
+    expect(entries).toHaveLength(2);
+    const shown = await byIds([entries[1]!]);
+    expect(shown.isError, shown.text).toBe(false);
+    expect(shown.text.split('\n')[1]).toBe(`Queue entry ${entries[1]} was scheduled through this gateway by intent ${intent}: the cancellation goes through that request, which keeps its record, and takes its other entry ${entries[0]} too.`);
+    expect(shown.structured).toMatchObject({ intent_id: intent, entries });
+  });
+
   it('points entries a request of this profile scheduled to that request', async () => {
     const intent = await schedule('Tonight');
     queue.set(45, entry(45, 'Outside'));

@@ -1005,7 +1005,7 @@ export class SendService {
   private assertVerifiable(userId: string, plan: Pick<SendPlan, 'account' | 'chat' | 'verify'> & { direct?: DirectRoute }): void {
     if (plan.verify === 'required' && !this.canVerify(userId, plan)) {
       throw new GatewayError('ACCESS_DENIED', 'This profile may send to this chat but not read it, so the delivered message cannot be read back. '
-        + 'Add "verify":"receipt_only" to request_json to send with an acknowledgement only.');
+        + 'Without "verify":"required" the request is prepared with Telegram\'s receipt alone, as its preview then says.');
     }
   }
 

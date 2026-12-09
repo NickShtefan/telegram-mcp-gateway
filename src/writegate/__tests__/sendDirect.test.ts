@@ -335,9 +335,11 @@ describe('an account that manages the direct messages answers a reader', () => {
     // Refused before Telegram is asked about the thread.
     expect(gw.tg.callsOf('messages.GetSavedDialogsByID')).toHaveLength(0);
     writePrivateMode(gw.storage, 'user_a', 'agent', 'send');
-    expect(await refusal({ direct: '@ann_user' })).toContain('so the delivered message cannot be read back');
-    const blind = await prepare('Sent without reading.', { direct: '@ann_user', verify: 'receipt_only' });
+    expect(await refusal({ direct: '@ann_user', verify: 'required' })).toContain('so the delivered message cannot be read back');
+    // Without a word on it, the reader is answered on Telegram's receipt alone, and the preview says so before the owner consents.
+    const blind = await prepare('Sent without reading.', { direct: '@ann_user' });
     expect(blind.isError, blind.text).toBe(false);
+    expect(blind.text).toContain('no read-back (receipt only)');
     expect((await confirm(blind)).structured).toMatchObject({ state: 'acknowledged_unverified' });
     // Sending to a reader is no right to read the reader: the answered message is not read, so no message of another thread is answered.
     expect(await refusal({ direct: '@ann_user', reply_to: 101, verify: 'receipt_only' })).toContain('so it cannot check that the answered message stands there. Omit "reply_to".');

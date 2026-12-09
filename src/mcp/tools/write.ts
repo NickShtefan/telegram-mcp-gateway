@@ -25,8 +25,8 @@ import { MANAGE_KINDS, type ManageKind } from '../../services/messageActions.js'
 import { confirmNote, messageTarget } from './writeNote.js';
 import { tgManage } from './manage.js';
 import { accountArg, chatArg, chatLabel, locateMessage } from './shared.js';
-import { REQUEST_KEYS, SEND_CANCEL, SEND_CHECKLIST, SEND_CONTRACT, SEND_INTENT, sendOps } from '../../services/sendPayload.js';
-import { cancelApprovalResult, isMessageLink, sendApprovalResult, structuredSend, withSettings } from './send.js';
+import { botApiHint, REQUEST_KEYS, SCHEDULE_KEYS, SEND_CANCEL, SEND_CHECKLIST, SEND_CONTRACT, SEND_INTENT, sendOps } from '../../services/sendPayload.js';
+import { cancelApprovalResult, sendApprovalResult, structuredSend, withSettings } from './send.js';
 
 const STATE_TEXT: Record<ApprovalRecord['state'], string> = {
   pending: 'waiting for a decision',
@@ -151,97 +151,80 @@ const NO_FORMAT = ['forward', 'poll', 'contact', 'location', 'dice', 'story', 'c
 /** Arguments of tg_send that are no settings of a request. */
 const SEND_ARGUMENTS = new Set(['chat', 'text', 'op', 'content', 'request_json', 'reply_to', 'link_preview', 'account', 'response_format']);
 /** The settings of a request, taken as arguments of their own too and read as keys of request_json. Not advertised. */
-const SEND_SETTINGS = Object.fromEntries(REQUEST_KEYS.filter(key => !SEND_ARGUMENTS.has(key)).map(key => [key, z.unknown().optional()]));
+const SEND_SETTINGS = Object.fromEntries([...REQUEST_KEYS.filter(key => !SEND_ARGUMENTS.has(key)), ...SCHEDULE_KEYS].map(key => [key, z.unknown().optional()]));
+/** The keys of request_json of the other ops, taken as arguments of their own too, as the settings of a message are. */
+const OP_KEYS: Partial<Record<(typeof sendOps)[number], readonly string[]>> = {
+  capabilities: ['kind'],
+  preview: ['intent_id', 'approval_id', 'page', 'digest'],
+  status: ['intent_id', 'approval_id'],
+  resume: ['intent_id', 'approval_id'],
+  cancel_scheduled: ['intent_id', 'approval_id', 'entries', 'page'],
+  checklist: ['message', 'done', 'undone', 'add', 'title', 'edit', 'remove', 'others_can_mark', 'others_can_add'],
+  upload_status: ['asset_id'],
+  upload_abort: ['asset_id'],
+};
+const OP_ARGUMENTS = Object.fromEntries(Object.values(OP_KEYS).flat().filter(key => !SEND_ARGUMENTS.has(key) && !Object.hasOwn(SEND_SETTINGS, key))
+  .map(key => [key, z.unknown().optional()]));
 
 const tgSend = defineTool({
   name: 'tg_send',
   toolset: 'write',
   title: 'Send a message',
   description:
-    'Prepares a message and returns a preview; nothing is sent until tg_confirm, called after the owner agrees. "chat" is a group, a channel where the account may post, a person, or the t.me link of the message answered (a link to a channel post comments under it). People can be messaged only if the owner opened that chat or allowed private messages (tg_status shows the mode). op=capabilities lists files, polls, drafts and link cards.',
+    'Prepares a message and returns a preview; nothing is sent until tg_confirm, called after the owner agrees. "chat" is a group, a channel where the account may post, a person, or the t.me link of the message answered (a link to a channel post comments under it). People can be messaged only if the owner opened that chat or allowed private messages (tg_status shows the mode). op=capabilities lists files, polls, forwards and copies, drafts and link cards.',
   strictInputHint: 'Settings such as format, silent, quote or schedule are keys of request_json; op=capabilities lists them.',
+  argumentHint: botApiHint,
   input: {
     chat: z.string().optional().describe(chatArg.description!),
     content: z.string().optional().describe('The message in Markdown: **bold** *italic* __underline__ ~~strike~~ ||spoiler|| `code` [label](https://url), > quote. request_json "format" may say "html" or "plain".'),
-    text: z.string().optional().describe('The message as plain text, instead of content.'),
     // Advertised as the ID it mostly is; the forms a request takes (a t.me link, "120", {"id":120,"quote":"..."}) are read as well.
     // A flat schema has one type per argument, so the others stay unlisted, as the settings of a request do.
     reply_to: z.unknown().meta({ type: 'integer' }).describe('ID of the message in this chat that this one answers.').optional(),
-    request_json: z.string().optional().describe('Settings: a JSON object written as a string, such as {"quote":"exact words","silent":true,"schedule":"2h"}. op=capabilities lists them.'),
+    request_json: z.string().optional().describe('Settings: a JSON object written as a string, such as {"media":"https://...","silent":true,"schedule":"2h"}. op=capabilities lists them.'),
     op: z.enum(sendOps).optional().describe('prepare (default), capabilities, preview, status and the like.'),
     account: accountArg,
   },
   hiddenInput: {
+    // The message as plain text, the older name of content with format plain: prepared and read back as content is.
+    text: z.string().optional(),
     // The older form shows a link card for "true"; a request takes "off", "auto" or a URL.
     link_preview: z.union([z.boolean(), z.string()]).optional(),
     ...SEND_SETTINGS,
+    ...OP_ARGUMENTS,
     // For programs: adds structuredContent. Not advertised to models.
     response_format: z.enum(['structured']).optional(),
   },
   readOnly: false,
   handler: async (args, ctx) => {
     const { chat: target, text: plain, op, content, request_json, reply_to, link_preview, account, response_format, ...rest } = args;
-    const settings = Object.fromEntries(Object.entries(rest).filter(([key, value]) => Object.hasOwn(SEND_SETTINGS, key) && value !== undefined));
-    // The older plain form: a chat, a text and a message of that chat answered by its ID. Anything more is a request of op=prepare,
-    // so that no setting is lost and the preview shows every one.
-    const older = op === undefined && content === undefined && request_json === undefined && Object.keys(settings).length === 0
-      && (link_preview === undefined || typeof link_preview === 'boolean')
-      && (reply_to === undefined || typeof reply_to === 'number')
-      && (target === undefined || !isMessageLink(target));
-    if (!older) {
-      const operation = op ?? 'prepare';
-      if (operation !== 'prepare') {
-        // The reference of one kind is asked for with the kind as an argument as well.
-        const kind = operation === 'capabilities' ? settings.kind : undefined;
-        const other = Object.keys(settings).filter(key => !(operation === 'capabilities' && key === 'kind'));
-        const stray = [...(plain !== undefined ? ['text'] : []), ...(reply_to !== undefined ? ['reply_to'] : []), ...(link_preview !== undefined ? ['link_preview'] : []), ...other];
-        if (stray.length) throw new GatewayError('INVALID_ARGUMENT', `${stray.map(key => `"${key}"`).join(', ')} ${stray.length === 1 ? 'is a setting' : 'are settings'} of a message to prepare, not of op=${operation}.`);
-        return structuredSend(ctx, { op: operation, chat: target, content, request_json: withSettings(request_json, { kind }), account, response_format });
+    const passed = Object.fromEntries(Object.entries(rest).filter(([, value]) => value !== undefined));
+    const operation = op ?? 'prepare';
+    if (operation !== 'prepare') {
+      // The keys of the op's own request_json are taken as arguments as well: {"op":"status","intent_id":"in_..."}.
+      const own = OP_KEYS[operation] ?? [];
+      const stray = [...(plain !== undefined ? ['text'] : []), ...(reply_to !== undefined ? ['reply_to'] : []), ...(link_preview !== undefined ? ['link_preview'] : []),
+        ...Object.keys(passed).filter(key => !own.includes(key))];
+      if (stray.length) {
+        throw new GatewayError('INVALID_ARGUMENT', `${stray.map(key => `"${key}"`).join(', ')} ${stray.length === 1 ? 'is no key' : 'are no keys'} of op=${operation}`
+          + (own.length ? `, which takes ${own.map(key => `"${key}"`).join(', ')}.` : '.'));
       }
-      if (plain !== undefined && content !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Pass the message once: "content" (Markdown) or "text" (plain).');
-      const card = typeof link_preview === 'boolean' ? (link_preview ? 'auto' : 'off') : link_preview;
-      // Plain text stays plain unless the request says otherwise.
-      // A kind that takes no format is refused for its content, not for a format the call never wrote.
-      const json = withSettings(request_json, { ...settings, reply_to, link_preview: card }, plain !== undefined ? { format: 'plain' } : {},
-        request => !NO_FORMAT.some(key => request[key] !== undefined || request.kind === key));
-      return structuredSend(ctx, { op: 'prepare', chat: target, content: content ?? plain, request_json: json, account, response_format });
+      return structuredSend(ctx, { op: operation, chat: target, content, request_json: withSettings(request_json, passed), account, response_format });
     }
-    if (response_format !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Structured output requires op.');
-    const { writeGate, history, runtime } = ctx.services;
-    const text = assertMessageText(plain);
-    if (!target) throw new GatewayError('INVALID_ARGUMENT', 'Pass "chat": the destination.');
-    const accountId = ctx.account(account);
-    const { chat } = await ctx.openChat(target, accountId, 'write');
-    writeGate.write.assertCanMessage(accountId, chat);
-    // A post the account may not make is refused now, as op=prepare refuses it, not after the owner approved it.
-    if (chat.kind === 'channel' && chat.meta.broadcast === true) {
-      await writeGate.send.assertPosts({ account: accountId, telegram_user_id: (await runtime.tg.whoami(accountId)).tgUserId }, chat);
+    const misplaced = Object.keys(passed).filter(key => !Object.hasOwn(SEND_SETTINGS, key));
+    // Words written as "message" are the text of the message, as MTProto names it; the number of a message is a key of op=checklist.
+    if (typeof passed.message === 'string') throw new GatewayError('INVALID_ARGUMENT', 'The words of a message go in "content" (Markdown), not in "message".');
+    if (misplaced.length) {
+      const ops = (key: string) => Object.entries(OP_KEYS).filter(([, keys]) => keys.includes(key)).map(([name]) => `op=${name}`).join(', ');
+      throw new GatewayError('INVALID_ARGUMENT', misplaced.map(key => `"${key}" belongs to ${ops(key)}, not to a message to prepare.`).join(' '));
     }
-
-    const replyToId = reply_to as number | undefined;
-    if (replyToId !== undefined && !(Number.isInteger(replyToId) && replyToId >= 1 && replyToId <= 2_147_483_647)) {
-      throw new GatewayError('INVALID_ARGUMENT', `"reply_to" is the ID of a message: a whole number from 1, not ${replyToId}.`);
-    }
-    if (replyToId !== undefined) {
-      // Check existence only; do not expose message text to the agent here.
-      const found = await history.byIds(accountId, chat, [replyToId]);
-      if (found.messages.length === 0) {
-        throw new GatewayError('MESSAGE_NOT_FOUND', `Message ${replyToId} not found in ${chatLabel(chat)}: it was deleted or the id is wrong.`);
-      }
-    }
-    const linkPreview = link_preview === true;
-    const replyLink = replyToId !== undefined ? messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: replyToId }) : null;
-    const destination = chat.meta.broadcast === true
-      ? `Publish to ${chatLabel(chat)} (channel ID ${chat.peerKey})`
-      : `Message to ${chatLabel(chat)}`;
-    const approval = writeGate.approvals.request({
-      userId: ctx.principal.userId,
-      accountId,
-      kind: 'send',
-      payload: { accountId, chatKey: chat.peerKey, text, ...(replyToId !== undefined ? { replyToId } : {}), ...(linkPreview ? { linkPreview } : {}) },
-      title: `${destination}${replyToId !== undefined ? ` in reply to message ${replyLink ?? `#${replyToId}`}` : ''}`,
-    });
-    return { accountId, peerKey: chat.peerKey, text: `Message to ${chatLabel(chat)} is prepared.\n${confirmNote(approval, ctx)}` };
+    const settings = passed;
+    if (plain !== undefined && content !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Pass the message once: "content" (Markdown) or "text" (plain).');
+    const card = typeof link_preview === 'boolean' ? (link_preview ? 'auto' : 'off') : link_preview;
+    // Plain text stays plain unless the request says otherwise.
+    // A kind that takes no format is refused for its content, not for a format the call never wrote.
+    const json = withSettings(request_json, { ...settings, reply_to, link_preview: card }, plain !== undefined ? { format: 'plain' } : {},
+      request => !NO_FORMAT.some(key => request[key] !== undefined || request.kind === key));
+    return structuredSend(ctx, { op: 'prepare', chat: target, content: content ?? plain, request_json: json, account, response_format });
   },
 });
 
@@ -419,12 +402,17 @@ const tgJoin = defineTool({
   title: 'Join a chat',
   description:
     'Prepares joining a channel or group (public or by invite link) and returns a preview with an approval_id; the account joins only after tg_confirm, which you call after the owner agrees. Joining does not pass the check of a gatekeeper bot: if the chat has one, tell the owner what it asks.',
-  input: { ref: chatArg, account: accountArg },
+  // "chat", as every other tool names it; "ref" and "link" are its older names.
+  input: { chat: chatArg.optional(), account: accountArg },
+  hiddenInput: { ref: z.string().optional(), link: z.string().optional() },
   readOnly: false,
   handler: async (args, ctx) => {
     const { writeGate, resolver } = ctx.services;
+    const named = [args.chat, args.ref, args.link].filter(value => value !== undefined);
+    if (named.length !== 1) throw new GatewayError('INVALID_ARGUMENT', 'tg_join takes "chat" once: an @username, a t.me link or an invite link.');
+    const ref = named[0]!;
     const accountId = ctx.account(args.account);
-    const parsed = parseRef(args.ref);
+    const parsed = parseRef(ref);
 
     let payload: Record<string, unknown>;
     let label: string;
@@ -434,7 +422,7 @@ const tgJoin = defineTool({
       label = `the private chat "${unquotable(invite.title, 60) || 'untitled'}"${invite.members ? `, ${invite.members} members` : ''}${invite.requestNeeded ? ' (joining needs an admin to accept the request)' : ''}`;
       payload = { accountId, inviteHash: parsed.chat.hash, label };
     } else {
-      const { chat } = await ctx.openChat(args.ref, accountId);
+      const { chat } = await ctx.openChat(ref, accountId);
       if (chat.kind !== 'channel') throw new GatewayError('INVALID_ARGUMENT', 'Only channels and supergroups can be joined.');
       const card = await resolver.card(accountId, chat);
       if (card.isMember === true) return { accountId, peerKey: chat.peerKey, text: `The account is already a member of ${chatLabel(chat)}.` };
@@ -508,8 +496,12 @@ const tgConfirm = defineTool({
   input: {
     approval_id: z.string().describe('Request id like ap_1a2b3c4d5e, returned by the write tool.'),
     action: z.enum(['approve', 'reject', 'status']).optional().describe('approve (default), reject, or status (read only).'),
-    text: z.string().optional().describe("For approve: the owner's own wording that replaces the prepared text, up to 4096 characters."),
     account: z.string().optional().describe('Not needed: the request knows its account. Another account is refused.'),
+  },
+  hiddenInput: {
+    // The owner's own wording for a request of the older reply and edit forms. A message prepared by tg_send is sent as it was
+    // shown, so the argument is not advertised.
+    text: z.string().optional(),
   },
   readOnly: false,
   handler: async (args, ctx) => {

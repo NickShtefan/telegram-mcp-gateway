@@ -172,7 +172,8 @@ export class Approvals {
     const entry = this.executors.get(approval.kind);
     let executorReturned = false;
     try {
-      if (!entry) throw new GatewayError('INVALID_ARGUMENT', `No executor for "${approval.kind}".`);
+      // An approval an earlier build prepared, of an action this build no longer carries out (such as its plain "send"), does nothing.
+      if (!entry) throw new GatewayError('INVALID_ARGUMENT', `This approval (${approval.kind}) was prepared by an earlier version of the gateway, which carried it out differently. Nothing was done: prepare the action again.`);
       const outcome = await entry.run(approval);
       executorReturned = true;
       const failed = outcome.data?.outcome === 'outcome_unknown' || outcome.data?.outcome === 'conflict';

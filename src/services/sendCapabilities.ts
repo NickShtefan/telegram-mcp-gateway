@@ -4,7 +4,7 @@
  */
 import { GatewayError } from '../core/errors.js';
 import { RELEASE_VERSION } from '../core/version.js';
-import { partsRange, SEND_CONTRACT, sendKinds, type SendKind } from './sendPayload.js';
+import { partsRange, REQUEST_KEYS, SEND_CONTRACT, sendKinds, type SendKind } from './sendPayload.js';
 import { span } from './sendSpecial.js';
 import type { RichLimits } from './richMessage.js';
 
@@ -31,8 +31,8 @@ const KINDS: Record<SendKind, string> = {
     'silent: true sends without a notification. clear_draft: true clears the draft of this chat. send_as: in a group, a channel to post as (op=capabilities with the chat lists them).',
     'effect: in a private chat, an emoji such as "\u{1F389}" Telegram animates when the message is opened; most need Premium. Not with parts; a forward of one message only.',
     'schedule: "2h" or {"in":"2h"} (units m, h, d, w), or a date "YYYY-MM-DDTHH:MM:SSZ" or {"at":...} (no zone means UTC; Unix seconds also work); "when_online" in a private chat; '
-      + '"repeat":"1w" with "acknowledge_unbounded":true next to "at" or "in" repeats with no end (Premium).',
-    'verify: "required" (default) reads the delivered message back; "receipt_only" for a chat this profile may write but not read.',
+      + '"repeat":"1w" next to "at" or "in" repeats with no end (Premium).',
+    'verify: "required" reads the delivered message back, the default where this profile may read the chat; "receipt_only", the default elsewhere, checks Telegram\'s receipt alone.',
     'idempotency_key: your own key. Without one, an identical request for the same chat within 24 hours returns the earlier result instead of a second message.',
     'Markdown: **bold** *italic* __underline__ ~~strike~~ ||spoiler|| `code`, fenced ```lang blocks, [label](https://url), [name](tg://user?id=1), ![🙂](tg://emoji?id=1), ![label](tg://time?unix=1790000000&format=wDT). Lines starting with > form a quote; a first line "> [!collapsed]" makes it expandable. A backslash escapes a marker. Line breaks are kept. Web addresses and file paths are never changed. Headings, lists and tables stay literal text. Styles do not apply inside code.',
     'HTML: b, i, u, s, tg-spoiler, a href, code, pre (optionally <pre><code class="language-x">), blockquote (expandable), tg-emoji emoji-id, tg-time unix format, br. Write < > & as &lt; &gt; &amp;.',
@@ -174,7 +174,9 @@ export function capabilitiesIndex(): string {
 export function kindReference(kind: string, partsMax: number): string {
   if (kind === 'routes') return ROUTES;
   if (!Object.hasOwn(KINDS, kind)) {
-    throw new GatewayError('INVALID_ARGUMENT', `Kind "${kind}" is not available in this gateway build. Kinds: ${sendKinds.join(', ')}; reply targets and routes: "routes".`);
+    // A setting of every message, asked for as a kind: the reference of kind=text describes it.
+    const setting = REQUEST_KEYS.includes(kind) ? ` "${kind}" is a key of request_json of every kind, not a kind: {"kind":"text"} describes it.` : '';
+    throw new GatewayError('INVALID_ARGUMENT', `Kind "${kind}" is not available in this gateway build. Kinds: ${sendKinds.join(', ')}; reply targets and routes: "routes".${setting}`);
   }
   return KINDS[kind as SendKind].replace('RANGE', partsRange(partsMax));
 }
@@ -231,7 +233,7 @@ export function destinationReference(facts: DestinationFacts): string {
     facts.canPost === null ? 'Posting: decided by Telegram when the message is sent; this chat type has no right to read in advance.'
       : `Posting: ${facts.canPost ? 'allowed for this account' : 'refused, the account lacks the right to post here'} (Telegram participant rights).`
         + (facts.canPost === false && facts.broadcast ? ' Comments under its posts go to its discussion group with "comment_on", checked when prepared.' : ''),
-    `Read-back: ${facts.canVerify ? 'available' : 'unavailable, this profile cannot read the chat; use "verify":"receipt_only"'} (gateway scopes).`,
+    `Read-back: ${facts.canVerify ? 'available' : 'unavailable, this profile cannot read the chat, so Telegram\'s receipt alone is checked'} (gateway scopes).`,
     ...(facts.textLimit !== undefined ? [`Text limit: ${facts.textLimit} characters per message (Telegram configuration of this account).`] : []),
     ...(facts.media ? [
       // The description of a poll is the text of a message with media: the caption limit bounds it.

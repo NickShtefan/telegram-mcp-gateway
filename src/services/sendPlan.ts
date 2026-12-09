@@ -1234,7 +1234,10 @@ export class SendPlans {
   private fingerprint(input: PrepareInput, shape: Shape, telegramUserId: string): string {
     const { request, chat } = input;
     const { drafts, special, rich, richStaged, fileOf } = shape;
-    return requestFingerprint({ account: input.accountId, telegramUserId, chat: chat.peerKey, request,
+    // The read-back changes nothing Telegram receives, and its default follows the rights of the profile, which the owner may change
+    // between two calls: a request is the same whatever read-back it names or leaves out.
+    const { verify: _readBack, ...written } = request;
+    return requestFingerprint({ account: input.accountId, telegramUserId, chat: chat.peerKey, request: written,
       text: request.kind === 'album' ? '' : drafts[0]!.text, entities: request.kind === 'album' ? [] : drafts[0]!.spans,
       // The files of a poll are part of the request by their content, not by the handle they were staged under.
       ...(special ? { special: request.kind === 'poll' ? pollContent(special.spec as PollSpec) as PollSpec : special.spec } : {}),
@@ -1253,6 +1256,21 @@ export class SendPlans {
    * The plan of one request, with every check that can refuse it before approval. `facts` are what an earlier part of the same
    * request has read of the account and the chat.
    */
+  /**
+   * The read-back of a request: what it asked for, or else a read-back wherever this profile may read the chat, and Telegram's receipt
+   * alone where it may write but not read. The preview says which, so the owner sees it before consenting.
+   */
+  private verifyOf(input: PrepareInput): 'required' | 'receipt_only' {
+    if (input.request.verify !== undefined) return input.request.verify;
+    return this.readable(input) ? 'required' : 'receipt_only';
+  }
+
+  /** Whether this profile may read the chat of the request: what a read-back and a cancellation of a queue entry need. */
+  private readable(input: PrepareInput): boolean {
+    const direct = input.direct ? { channel: input.direct.channel.peerKey, ...(input.direct.reader ? { reader: input.direct.reader.peerKey } : {}) } : undefined;
+    return this.deps.send.canVerify(input.userId, { account: input.accountId, chat: input.chat.peerKey, ...(direct ? { direct } : {}) });
+  }
+
   private async planOf(input: PrepareInput, telegramUserId: string, shape: Shape, facts?: AccountFacts): Promise<Planned> {
     const { send } = this.deps;
     const { request, chat } = input;
@@ -1306,7 +1324,7 @@ export class SendPlans {
       silent: request.silent === true, ...(effect ? { effect } : {}), clear_draft: request.clear_draft === true,
       schedule_at: request.schedule ? resolveSchedule(request.schedule, this.deps.now()) : null,
       ...(request.schedule?.repeat !== undefined ? { repeat: repeatSeconds(request.schedule.repeat) } : {}),
-      verify: request.verify ?? 'required', max_stars: 0,
+      verify: this.verifyOf(input), max_stars: 0,
     } as const;
     const single = { text: drafts[0]!.text, entities: drafts[0]!.spans };
     const whole = { ...common, ...single };
@@ -1330,6 +1348,11 @@ export class SendPlans {
             : { ...common, ...single, kind: 'text', link_preview: null } satisfies TextPlan);
     send.checkSchedule(plan, 'prepare');
     // Telegram repeats one message: an album is sent with no period, and a forward repeats only when it is one message.
+    // A series goes on until it is cancelled, and a cancellation reads the queue of the chat: where this profile may only send, the
+    // owner could stop it only in a Telegram app.
+    if (plan.repeat !== undefined && !this.readable(input)) {
+      invalid('A series repeats until it is cancelled, and cancelling it reads the schedule queue of the chat, which this profile may send to but not read. Send the message once, or ask the owner to open the chat to this profile.');
+    }
     if (plan.repeat !== undefined && plan.kind === 'album') invalid('Telegram repeats one message, not an album. Send the album without "repeat", or each file as a message of its own.');
     if (plan.repeat !== undefined && plan.kind === 'forward' && plan.items.length > 1) {
       invalid(`Telegram repeats a forward of one message only, and this one forwards ${plan.items.length}. Forward one message per request, or omit "repeat".`);
@@ -1564,7 +1587,7 @@ export class SendPlans {
     /** What the preview says about the whole request, not about one part. */
     const general: string[] = [];
     if (facts) {
-      const whole = { account: input.accountId, chat: chat.peerKey, telegram_user_id: telegramUserId, verify: request.verify ?? 'required' } as const;
+      const whole = { account: input.accountId, chat: chat.peerKey, telegram_user_id: telegramUserId, verify: this.verifyOf(input) } as const;
       await send.assertWhole(input.userId, whole, facts);
       if (await send.slowMode(whole, chat)) general.push(SLOW_MODE);
     }
@@ -1573,7 +1596,7 @@ export class SendPlans {
     }
     const plan: SendPlan = !pieces ? planned[0]!.plan : {
       contract: SEND_CONTRACT, kind: 'parts', account: input.accountId, telegram_user_id: telegramUserId, chat: chat.peerKey, reply_to: null, topic: request.topic ?? null,
-      silent: request.silent === true, clear_draft: request.clear_draft === true, schedule_at: null, verify: request.verify ?? 'required', max_stars: 0,
+      silent: request.silent === true, clear_draft: request.clear_draft === true, schedule_at: null, verify: this.verifyOf(input), max_stars: 0,
       // Every part goes out as the same sender: the whole request names it once.
       ...(planned[0]!.plan.send_as !== undefined ? { send_as: planned[0]!.plan.send_as } : {}),
       // Every part goes to the same comments.
@@ -2168,8 +2191,11 @@ function describeParts(state: IntentState, r: Record<string, unknown>): string {
   const video = accepted.find(part => awaitsPublication(part));
   const gone = accepted.find(part => part.processing_done === true);
   const list = posted.map(partIds).join('; ');
-  const link = posted.map(part => part.link).find(value => typeof value === 'string');
-  const where = `${list}${link ? ` ${String(link)}` : ''}`;
+  // The links of the parts differ in the ID alone, as the links of a read do: they are said once, as reads say them.
+  const linked = posted.find(part => typeof part.link === 'string' && typeof part.message_id === 'number');
+  const link = linked ? String(linked.link) : undefined;
+  const stem = link !== undefined && posted.length > 1 && link.endsWith(`/${String(linked!.message_id)}`) ? link.slice(0, -String(linked!.message_id).length) : undefined;
+  const where = `${list}${stem !== undefined ? ` (links ${stem}{id})` : link ? ` ${link}` : ''}`;
   const unnamed = nameless.length ? `Telegram accepted ${listed(nameless)} and returned no message ID for it. ` : '';
   const lost = (part: PartReport): string => (Array.isArray(part.gone_items) && part.gone_items.length ? `item${part.gone_items.length > 1 ? 's' : ''} ${part.gone_items.join(', ')} of part ${part.part}`
     : `the ${part.video_processing_pending === true ? 'video' : 'message'} of part ${part.part}`);

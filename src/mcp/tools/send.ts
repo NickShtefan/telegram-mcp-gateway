@@ -233,11 +233,6 @@ export function withSettings(json: string | undefined, settings: Record<string, 
   return JSON.stringify(request);
 }
 
-/** Whether a reference is a t.me link to one message rather than to a chat. */
-export function isMessageLink(ref: string): boolean {
-  return messageOf(ref) !== null;
-}
-
 /** The message a reference names, when it is a t.me link to one message; null for a chat, a title or anything else. */
 function messageOf(ref: string): (ParsedRef & { messageId: number }) | null {
   let parsed: ParsedRef;
@@ -261,8 +256,8 @@ function sameChat(chat: string, link: ParsedRef): boolean {
 
 /**
  * Where a t.me link to the answered message leads, with "chat" the destination as written, if it was. A link to a post of a channel
- * comments under the post, and one to a comment answers that comment in the comments; a link to a message of the chat answers it
- * there. With "chat" naming another chat, the message goes there and answers the message of the link, as {"chat","id"} does.
+ * comments under the post, unless "chat" names that channel, and one to a comment answers that comment in the comments; a link to a
+ * message of the chat answers it there. With "chat" naming another chat, the message goes there and answers the message of the link, as {"chat","id"} does.
  */
 async function followLink(ctx: ToolContext, accountId: string, request: PrepareRequest, chat: string | undefined): Promise<{ request: PrepareRequest; chat: string }> {
   const { reply_link: link, ...rest } = request;
@@ -272,9 +267,13 @@ async function followLink(ctx: ToolContext, accountId: string, request: PrepareR
   const of = (await ctx.findChat(ref, accountId, 'write')).chat;
   // The chat named as "chat" is often the chat of the link itself: it is looked up once.
   const destination = chat === undefined || sameChat(chat, parsed) ? of : (await ctx.findChat(chat, accountId, 'write')).chat;
+  // A post of a channel is answered in its comments, unless "chat" names that channel itself: then the post is answered in the
+  // channel, as its ID would be.
+  const broadcast = of.kind === 'channel' && of.meta.broadcast === true;
+  const inChannel = broadcast && chat !== undefined && destination.peerKey === of.peerKey && parsed.commentId === undefined;
   // The rights of the profile on the chat of the link come before anything the link says of it: a chat it may not use stays unnamed.
   // A message of the destination is answered there, under the right to write to it; a post or a message elsewhere is read.
-  const there = destination.peerKey === of.peerKey && parsed.commentId === undefined && !(of.kind === 'channel' && of.meta.broadcast === true);
+  const there = destination.peerKey === of.peerKey && parsed.commentId === undefined && (!broadcast || inChannel);
   ctx.services.scopes.assertAllowed(ctx.principal.userId, accountId, of, there ? 'write' : 'read');
   let routed: PrepareRequest;
   if (destination.peerKey !== of.peerKey) {
@@ -284,8 +283,7 @@ async function followLink(ctx: ToolContext, accountId: string, request: PrepareR
     routed = { ...rest, reply_to: parsed.messageId, reply_chat: of.peerKey };
   } else if (parsed.commentId !== undefined) {
     routed = { ...rest, comment_on: parsed.messageId, reply_to: parsed.commentId };
-  } else if (of.kind === 'channel' && of.meta.broadcast === true) {
-    // A post of a channel is answered in its comments. A post that answers another post of the channel takes that post's ID.
+  } else if (broadcast && !inChannel) {
     routed = { ...rest, comment_on: parsed.messageId };
   } else {
     // The topic of a link counts in a forum; elsewhere a thread of replies is no place a message is sent to.
@@ -410,22 +408,29 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
   }
 
   if (args.op === 'checklist') {
-    if (!args.chat) invalid('op=checklist needs "chat": the chat of the checklist, and request_json with "message", for example {"message":211,"done":[1]}.');
+    if (!args.chat) invalid('op=checklist needs "chat": the link of the checklist message, or its chat and request_json "message", for example {"message":211,"done":[1]}.');
     if (args.content !== undefined) invalid('op=checklist takes no content: new items stand in request_json "add", a new title in "title".');
     const request = parseChecklistRequest(args.request_json);
     const accountId = ctx.account(args.account);
     const { chat, parsed } = await ctx.openChat(args.chat, accountId, 'write');
-    // A link to one message would be read as its chat, and the message it names silently dropped.
-    if (parsed.messageId !== undefined) invalid(`"chat" is the chat of the checklist, not a link to message ${parsed.messageId}. Give the chat as "chat" and the message as request_json "message".`);
+    // A link names the message of the checklist, as the links that reads print do; a comment link names a message of another chat.
+    if (parsed.commentId !== undefined || parsed.topicId !== undefined && parsed.messageId === undefined) {
+      invalid('"chat" is the link of the checklist message itself, or its chat with request_json "message". A comment under a post stands in the discussion group: give that group and the ID of the message there.');
+    }
+    if (parsed.messageId !== undefined && request.message !== undefined && request.message !== parsed.messageId) {
+      invalid(`"chat" links to message ${parsed.messageId}, and request_json "message" is ${request.message}: pass one.`);
+    }
+    const message = request.message ?? parsed.messageId;
+    if (message === undefined) invalid('op=checklist needs the message: "chat" as its t.me link, or request_json "message", for example {"message":211,"done":[1]}.');
     if (chat.kind === 'channel' && chat.meta.broadcast === true) {
       invalid('A channel holds no checklist. A checklist under a post stands in the discussion group of the channel: give that group as "chat" and the ID of the message there.');
     }
     const telegramUserId = (await ctx.services.runtime.tg.whoami(accountId)).tgUserId;
-    const link = messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: request.message });
-    const prepared = await ctx.services.writeGate.checklists.prepare(userId, { accountId, telegramUserId, chat, request,
-      where: link ?? `message ${request.message}`, destination: destinationLabel(chat) });
+    const link = messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: message });
+    const prepared = await ctx.services.writeGate.checklists.prepare(userId, { accountId, telegramUserId, chat, request: { ...request, message },
+      where: link ?? `message ${message}`, destination: destinationLabel(chat) });
     return { accountId, peerKey: chat.peerKey, text: prepared.text,
-      structuredContent: markers('checklist', undefined, { message_id: request.message, approval_id: prepared.approval.id, expires_at: Math.floor(prepared.approval.expiresAt / 1000) }) };
+      structuredContent: markers('checklist', undefined, { message_id: message, approval_id: prepared.approval.id, expires_at: Math.floor(prepared.approval.expiresAt / 1000) }) };
   }
 
   if (args.op === 'cancel_scheduled' && args.chat !== undefined) {
@@ -436,9 +441,21 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
     const { chat, parsed } = await ctx.openChat(args.chat, accountId, 'write');
     if (parsed.messageId !== undefined) invalid(`"chat" is the chat of the schedule queue, not a link to message ${parsed.messageId}. Name the queue entries in request_json "entries".`);
     const telegramUserId = (await ctx.services.runtime.tg.whoami(accountId)).tgUserId;
-    const shown = await ctx.services.writeGate.sendCancel.prepareEntries(userId, { accountId, telegramUserId, chatKey: chat.peerKey }, request.entries, request.page ?? 0, destinationLabel);
-    const { approval, entries, page, pages } = shown;
-    return { accountId, peerKey: chat.peerKey, text: shown.text,
+    const named = await ctx.services.writeGate.sendCancel.prepareEntries(userId, { accountId, telegramUserId, chatKey: chat.peerKey }, request.entries, request.page ?? 0, destinationLabel);
+    if ('follow' in named) {
+      // Entries a request of this account scheduled are cancelled through that request, which keeps its record.
+      const byRequest = await ctx.services.writeGate.sendCancel.prepare(userId, named.follow, 0, destinationLabel, accountId);
+      const asked = [...new Set(request.entries)];
+      const more = byRequest.entries.filter(id => !asked.includes(id));
+      const note = `Queue ${asked.length === 1 ? `entry ${asked[0]} was` : `entries ${asked.join(', ')} were`} scheduled through this gateway by intent ${named.follow}: `
+        + `the cancellation goes through that request, which keeps its record${more.length ? `, and takes its other ${more.length === 1 ? 'entry' : 'entries'} ${more.join(', ')} too` : ''}.`;
+      const [first, ...rest] = byRequest.text.split('\n');
+      return { accountId: byRequest.intent.accountId, peerKey: byRequest.intent.chatKey, text: [first, note, ...rest].join('\n'),
+        structuredContent: markers('cancel_scheduled', byRequest.intent, { entries: byRequest.entries, page: byRequest.page, pages: byRequest.pages, all_pages_issued: byRequest.approval !== null,
+          ...(byRequest.approval ? { approval_id: byRequest.approval.id, expires_at: Math.floor(byRequest.approval.expiresAt / 1000) } : {}) }) };
+    }
+    const { approval, entries, page, pages } = named;
+    return { accountId, peerKey: chat.peerKey, text: named.text,
       structuredContent: markers('cancel_scheduled', undefined, { chat: chat.peerKey, entries, page, pages, all_pages_issued: approval !== null,
         ...(approval ? { approval_id: approval.id, expires_at: Math.floor(approval.expiresAt / 1000) } : {}) }) };
   }

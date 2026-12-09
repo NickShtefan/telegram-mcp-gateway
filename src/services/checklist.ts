@@ -13,7 +13,7 @@ import type { EntityRecord } from '../storage/port.js';
 import type { Approvals } from '../writegate/approvals.js';
 import type { HistoryService } from './history.js';
 import { describeEntity, entityOf, isAutomatic, type Span } from './postEntities.js';
-import { SEND_CHECKLIST, utc, type ChecklistOpRequest } from './sendPayload.js';
+import { SEND_CHECKLIST, utc, type ChecklistRequest } from './sendPayload.js';
 import { describeHidden } from './sendPlan.js';
 import { checklistItems, checklistItemsProblem, checklistShown, checklistText, checklistTitleProblem, styledText, type SpecialLimits } from './sendSpecial.js';
 
@@ -148,12 +148,21 @@ export class ChecklistChanges {
   }
 
   /** Prepares a change for an approval of its own. Nothing is asked of Telegram that changes anything. */
-  async prepare(userId: string, input: { accountId: string; telegramUserId: string; chat: EntityRecord; where: string; destination: string; request: ChecklistOpRequest }): Promise<{ text: string; approval: { id: string; expiresAt: number } }> {
+  async prepare(userId: string, input: { accountId: string; telegramUserId: string; chat: EntityRecord; where: string; destination: string; request: ChecklistRequest }): Promise<{ text: string; approval: { id: string; expiresAt: number } }> {
     const { accountId, telegramUserId, chat, request } = input;
     if (!this.deps.profileCanWrite(userId)) throw new GatewayError('ACCESS_DENIED', 'This profile is read-only.');
     const messageId = request.message;
     const waiting = this.deps.approvals.findPending(userId, SEND_CHECKLIST, p => p.accountId === accountId && p.chatKey === chat.peerKey && p.messageId === messageId);
-    if (waiting) throw new GatewayError('LIMIT_REACHED', `A change of this checklist is already prepared (${waiting.id}). Confirm or reject it with tg_confirm first.`);
+    if (waiting) {
+      // Marks, additions and edits are requests of their own; within one of them, one request takes every change of that sort.
+      const sort = (change: { marks?: unknown; add?: unknown; edit?: unknown; done?: unknown; undone?: unknown }) =>
+        change.edit !== undefined || change.marks === undefined && change.add === undefined && change.done === undefined && change.undone === undefined ? 'edit'
+          : change.marks !== undefined || change.done !== undefined || change.undone !== undefined ? 'mark' : 'add';
+      const same = sort(waiting.payload) === sort(request);
+      const together = { edit: '"title", "edit", "remove" and the rights together', mark: '"done" and "undone" together', add: 'every new item in "add"' }[sort(request)];
+      throw new GatewayError('LIMIT_REACHED', `A change of this checklist is already prepared (${waiting.id}). Confirm or reject it with tg_confirm first.`
+        + (same ? ` One request takes ${together}: to change more at once, reject it and prepare them as one.` : ''));
+    }
     // The checklist is shown to the owner: the profile has to be allowed to read the chat.
     this.deps.chat(userId, accountId, chat.peerKey, 'read');
     const state = await this.read(accountId, telegramUserId, chat, messageId);
@@ -276,7 +285,7 @@ export class ChecklistChanges {
    * Prepares an edit by the author of a checklist. Telegram takes the whole checklist in its place: items kept keep their IDs and
    * marks, an item left out is removed with its mark. Each part that changes is named; a part asked for as it is already is refused.
    */
-  private async prepareEdit(userId: string, input: { accountId: string; telegramUserId: string; chat: EntityRecord; where: string; destination: string; request: ChecklistOpRequest },
+  private async prepareEdit(userId: string, input: { accountId: string; telegramUserId: string; chat: EntityRecord; where: string; destination: string; request: ChecklistRequest },
     state: ChecklistState): Promise<{ text: string; approval: { id: string; expiresAt: number } }> {
     const { accountId, telegramUserId, chat, request } = input;
     const messageId = request.message;

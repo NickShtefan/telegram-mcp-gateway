@@ -69,6 +69,9 @@ describe('parseRef: usernames and numeric IDs', () => {
     ['@abcd', username('abcd')],
     // Reserved words are forbidden only as the first link path segment.
     ['@share', username('share')],
+    // "id" and digits without a space, ":" or "=" between them is a username, not the form listings print an ID in.
+    ['id12345678', username('id12345678')],
+    ['ID2024x', username('ID2024x')],
   ])('username: %j', (input, expected) => {
     expect(parseRef(input)).toStrictEqual(expected);
   });
@@ -95,6 +98,12 @@ describe('parseRef: usernames and numeric IDs', () => {
       expect(rejectMessage(input)).toMatch(/username/);
     },
   );
+});
+
+describe('parseRef: the "id" form listings print', () => {
+  it.each(['id -1001234567890', 'ID: -1001234567890', 'id=-1001234567890', 'Id  -1001234567890'])('%j is the ID', written => {
+    expect(parseRef(written)).toStrictEqual(parseRef('-1001234567890'));
+  });
 });
 
 describe('parseRef: public t.me links', () => {

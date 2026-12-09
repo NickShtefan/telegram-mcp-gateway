@@ -57,6 +57,15 @@ export interface DateWindow {
   maxDate?: number;
 }
 
+/**
+ * The value of an argument given under its own name or under the name a model writes for it on other tools ("limit" for
+ * "max_rows"). Both at once are refused: one would be dropped.
+ */
+export function aliased<T>(value: T | undefined, alias: T | undefined, name: string, aliasName: string): T | undefined {
+  if (value !== undefined && alias !== undefined) throw new GatewayError('INVALID_ARGUMENT', `"${aliasName}" is another name of "${name}": pass one.`);
+  return value ?? alias;
+}
+
 export function parseWindow(since: string | undefined, until: string | undefined, nowMs: number): DateWindow {
   const minDate = since ? parseWhen(since, nowMs, 'since') : undefined;
   const maxDate = until ? parseWhen(until, nowMs, 'until') : undefined;

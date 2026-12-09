@@ -355,7 +355,14 @@ describe('op=checklist marks items', () => {
   it('allows one change of a checklist at a time', async () => {
     checklist(50, ['A', 'B']);
     const first = await change({ message: 50, done: [1] });
-    expect(await refused(change({ message: 50, done: [2] }))).toContain(`A change of this checklist is already prepared (${String(first.structured!.approval_id)}).`);
+    const again = await refused(change({ message: 50, done: [2] }));
+    expect(again).toContain(`A change of this checklist is already prepared (${String(first.structured!.approval_id)}).`);
+    // A model that splits one change in two learns that one request takes them together.
+    expect(again).toContain('One request takes "done" and "undone" together: to change more at once, reject it and prepare them as one.');
+    // Marking and adding are requests of their own: no advice to join them.
+    const adding = await refused(change({ message: 50, add: ['C'] }));
+    expect(adding).toContain(`A change of this checklist is already prepared (${String(first.structured!.approval_id)}). Confirm or reject it with tg_confirm first.`);
+    expect(adding).not.toContain('One request takes');
     // Another checklist of the same chat has its own change.
     checklist(51, ['A']);
     expect((await change({ message: 51, done: [1] })).isError).toBe(false);
@@ -457,9 +464,22 @@ describe('op=checklist marks items', () => {
     expect(callsOf('messages.ToggleTodoCompleted')).toHaveLength(0);
   });
 
-  it('refuses a channel and a link to a message as "chat", and names the schedule queue when the message is not found', async () => {
+  it('refuses a channel, takes the link of the message as "chat", and names the schedule queue when the message is not found', async () => {
     expect(await refused(change({ message: 50, done: [1] }, '@fixture_channel'))).toContain('A channel holds no checklist. A checklist under a post stands in the discussion group of the channel');
-    expect(await refused(change({ message: 50, done: [1] }, 'https://t.me/fixture_group/77'))).toContain('"chat" is the chat of the checklist, not a link to message 77.');
+    expect(await refused(change({ message: 50, done: [1] }, 'https://t.me/fixture_group/77'))).toContain('"chat" links to message 77, and request_json "message" is 50: pass one.');
+    expect(await refused(change({ done: [1] }))).toContain('op=checklist needs the message: "chat" as its t.me link, or request_json "message"');
+    // Reads print the link of a message: it names the checklist with no "message".
+    checklist(50, ['A', 'B']);
+    const linked = await change({ done: [1] }, 'https://t.me/fixture_group/50');
+    expect(linked.isError, linked.text).toBe(false);
+    expect(linked.structured).toMatchObject({ message_id: 50 });
+    // The keys of the change are taken as arguments of their own as well.
+    expect((await agent.call('tg_send', { op: 'checklist', chat: 'https://t.me/fixture_group/50', done: [2] })).text).toContain('A change of this checklist is already prepared');
+    expect(await refused(change({ message: 50, done: [1] }))).toContain('A change of this checklist is already prepared');
+    // tg_edit_post names the call that changes a checklist.
+    const edited = await agent.call('tg_edit_post', { link: 'https://t.me/fixture_group/50', text: 'Other words' });
+    expect(edited.isError).toBe(true);
+    expect(edited.text).toContain('A checklist is changed by tg_send op=checklist: "chat" as the link of the message');
     expect(await refused(change({ message: 99, done: [1] }))).toContain('op=checklist changes published messages; a checklist in the schedule queue is changed once it is published.');
   });
 
@@ -576,6 +596,8 @@ describe('op=checklist edits a checklist of its author', () => {
     expect(reply.text).toContain('Remove item 3: "C", which is done');
     expect(reply.text).toContain('Others may mark items from now on.');
     expect(callsOf('messages.EditMessage')).toHaveLength(0);
+    // A second edit while this one waits: one request takes every edit.
+    expect(await refused(change({ message: 50, remove: [4] }))).toContain('One request takes "title", "edit", "remove" and the rights together: to change more at once, reject it and prepare them as one.');
     const done = await confirm(reply);
     expect(done.structured, done.text).toMatchObject({ operation: 'checklist', state: 'executed', verified: true, done: 1, items: 3 });
     expect(done.text).toContain('edited. Read back: 3 items, 1 done.');

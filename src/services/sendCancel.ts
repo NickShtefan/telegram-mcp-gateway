@@ -519,10 +519,11 @@ export class SendCancel {
   /**
    * Show entries of the schedule queue of a chat named by their queue IDs, page by page, and with the last page create the
    * approval that can cancel exactly these. Entries a request of this profile scheduled are cancelled by that request, which keeps
-   * its record. Page 0 reads the queue; the pages after it are the ones it was cut into.
+   * its record: when every entry named belongs to one request of this account, the answer names it in `follow`, for the caller to
+   * prepare the cancellation of that request instead. Page 0 reads the queue; the pages after it are the ones it was cut into.
    */
   async prepareEntries(userId: string, target: Target, requested: number[], page: number, describe: (chat: EntityRecord) => string):
-  Promise<{ approval: ApprovalRecord | null; entries: number[]; page: number; pages: number; text: string }> {
+  Promise<{ approval: ApprovalRecord | null; entries: number[]; page: number; pages: number; text: string } | { follow: string }> {
     const ids = [...new Set(requested)].sort((a, b) => a - b);
     const chat = this.access(userId, target);
     const key = `entries:${userId}:${target.accountId}:${target.chatKey}:${ids.join(',')}`;
@@ -564,6 +565,8 @@ export class SendCancel {
       const known = owned.get(intentId);
       owned.set(intentId, { accountId, ids: [...new Set([...(known?.ids ?? []), entry])] });
     }
+    const [only] = owned.size === 1 ? [...owned] : [];
+    if (only && only[1].accountId === target.accountId && gone.length === 0 && there.every(id => only[1].ids.includes(id))) return { follow: only[0] };
     if (owned.size) {
       throw new GatewayError('INVALID_ARGUMENT', [...owned].map(([intentId, { accountId, ids }]) => `Queue ${entries(ids)} ${ids.length === 1 ? 'was' : 'were'} scheduled through this gateway by intent ${intentId}${accountId === target.accountId ? '' : ` of account ${accountId}`}: cancel ${ids.length === 1 ? 'it' : 'them'} with request_json {"intent_id":"${intentId}"} and without "chat", which keeps the record of that request.`).join(' ') + ' Nothing was prepared.');
     }

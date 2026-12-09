@@ -26,6 +26,7 @@ import type { HistoryService } from './history.js';
 import { shownEditDate } from './editDate.js';
 import { messageLink } from './links.js';
 import type { MessageDto } from './messages.js';
+import { specialRefusal } from './specialPayload.js';
 import { changedEntities, differences, entityFingerprints, isCaption, matchesPostRevision, postEditState, requireBoundLinkPlan, type LinkPlan, type PostEditState, type PostTarget, type PublishedPost } from './linkEdit.js';
 import { assertContentLength, type ContentPlan } from './contentEdit.js';
 import { CARD_EDIT, type CardPlan } from './cardEdit.js';
@@ -126,12 +127,6 @@ export interface ReplyOptions {
   /** Reply to this comment within the post thread instead of the post itself. */
   commentId?: number;
   /** Preview the first text link; disabled by default to send exactly the approved preview. */
-  linkPreview?: boolean;
-}
-
-export interface SendOptions {
-  /** Reply target message ID in this chat. */
-  replyToId?: number;
   linkPreview?: boolean;
 }
 
@@ -244,6 +239,9 @@ export function lockScope(telegramUserId: string, chatKey: string): string {
   return parsePeerKey(chatKey).kind === 'channel' ? chatKey : `${telegramUserId}:${chatKey}`;
 }
 
+/** The end of the refusal of a message another sent, in a group or a private chat: a view of it may read it as it is instead. */
+export const NOT_OWN_EDIT = 'In a group or a private chat, an account edits only its own messages.';
+
 /**
  * Why this message cannot be edited by this account, or null. A broadcast channel holds posts, which its admins edit by their
  * rights. Anywhere else an account edits only what it sent itself.
@@ -251,7 +249,7 @@ export function lockScope(telegramUserId: string, chatKey: string): string {
 export function editRefusal(chat: EntityRecord, post: { className: string; id: number; post?: boolean; out?: boolean }): string | null {
   if (isBroadcast(chat)) return post.className === 'Message' && post.post ? null : 'Choose a published broadcast channel post.';
   if (post.className !== 'Message') return `Message #${post.id} is a service message of the chat: it cannot be edited.`;
-  if (!post.out) return `Message #${post.id} was not sent by this account. In a group or a private chat, an account edits only its own messages.`;
+  if (!post.out) return `Message #${post.id} was not sent by this account. ${NOT_OWN_EDIT}`;
   return null;
 }
 
@@ -357,35 +355,6 @@ export class WriteService {
     return Math.max(0, this.limits.newDialogsPerDay - this.deps.store.newDialogsSince(accountId, dayStart(this.now())));
   }
 
-  /** Sends a message to a chat or person. */
-  async send(context: WriteContext, peer: EntityRecord, text: string, options: SendOptions = {}): Promise<SentMessage> {
-    const message = assertMessageText(text);
-    this.assertCanMessage(context.accountId, peer);
-    const messageId = await this.sendMessage(
-      context.accountId,
-      new Api.messages.SendMessage({
-        peer: toInputPeer(peer),
-        message,
-        randomId: randomId(),
-        noWebpage: options.linkPreview === true ? undefined : true,
-        replyTo: options.replyToId ? new Api.InputReplyToMessage({ replyToMsgId: options.replyToId }) : undefined,
-      }),
-    );
-    this.record({
-      ts: this.now(),
-      userId: context.userId,
-      accountId: context.accountId,
-      kind: 'send',
-      chatKey: peer.peerKey,
-      postId: null,
-      sentMessageId: messageId,
-    });
-    return {
-      messageId,
-      link: messageId !== null && peer.kind === 'channel' ? messageLink({ username: peer.username, peerKey: peer.peerKey, messageId }) : null,
-    };
-  }
-
   /**
    * A message this account may edit: a post of a broadcast channel, or a message the account sent anywhere else (a group, a
    * private chat, Saved Messages). Who may edit a channel post is read separately, from the rights of the account.
@@ -407,14 +376,15 @@ export class WriteService {
   /** Keep the original revision format for approvals persisted by earlier releases. */
   async inspectPost(context: WriteContext, chatKey: string, id: number) {
     const { post, chat } = await this.publishedPost(context, chatKey, id);
-    if (post.richMessage || post.replyMarkup) {
-      throw new GatewayError('INVALID_ARGUMENT', 'Choose a published text post or media caption without buttons or rich-message content.');
-    }
+    // A message of a kind that is changed otherwise, such as a checklist or a rich message, is answered with that way.
+    const special = specialRefusal({ ...post, replyMarkup: undefined } as PublishedPost);
+    if (post.richMessage) throw new GatewayError('INVALID_ARGUMENT', special!);
+    if (post.replyMarkup) throw new GatewayError('INVALID_ARGUMENT', 'Choose a published text post or media caption without buttons or rich-message content.');
     const media = post.media;
     const caption = media?.className === 'MessageMediaPhoto' || media?.className === 'MessageMediaDocument';
     const webpage = media?.className === 'MessageMediaWebPage';
     if (media && !caption && !webpage && media.className !== 'MessageMediaEmpty') {
-      throw new GatewayError('INVALID_ARGUMENT', 'Only text posts and photo or document captions can be edited.');
+      throw new GatewayError('INVALID_ARGUMENT', special ?? 'Only text posts and photo or document captions can be edited.');
     }
     const mediaId = media?.className === 'MessageMediaPhoto' ? media.photo?.id
       : media?.className === 'MessageMediaDocument' ? media.document?.id

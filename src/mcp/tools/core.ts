@@ -7,16 +7,17 @@ import { z } from 'zod';
 import { SEARCH_FILTERS, type GlobalPosition } from '../../services/search.js';
 import { PAGE_MAX } from '../../services/history.js';
 import { GatewayError, isGatewayError } from '../../core/errors.js';
+import { NOT_OWN_EDIT } from '../../services/write.js';
 import type { ConnectionState } from '../../core/clientPool.js';
 import { createEnvelope, quotedLabel, safeLabel } from '../../policy/envelope.js';
 import type { PrivateMode } from '../../policy/scopes.js';
 import type { DialogDto, DialogFolder, DialogsPosition } from '../../services/dialogs.js';
 import { EXPORT_MAX_ROWS, type ExportParams, type ExportResult } from '../../services/export.js';
-import { messageLink, parseRef } from '../../services/links.js';
+import { chatTitleOf, messageLink, parseRef } from '../../services/links.js';
 import type { MessageDto } from '../../services/messages.js';
 import { richFileSources } from '../../services/richMessage.js';
 import type { EntityRecord, JobRecord } from '../../storage/port.js';
-import { boundedInt, clampCount, clampLimit, describeWindow, parseWindow } from '../args.js';
+import { aliased, boundedInt, clampCount, clampLimit, describeWindow, parseWindow } from '../args.js';
 import { contentEdit, linkEdit, mediaEdit, previewCard, specialEdit } from './postEdit.js';
 import { cursorDigest, decodeCursor, encodeCursor } from '../cursor.js';
 import { compactNumber, formatCard, formatDate, formatMessageList } from '../format.js';
@@ -123,9 +124,11 @@ const tgResolve = defineTool({
     const accountId = ctx.account(args.account);
     const { services, principal } = ctx;
     const env = createEnvelope();
-    const parsed = parseRef(args.ref);
+    // A title names a chat of the account, found as every other tool finds it; anything else is a reference parsed here.
+    const titled = chatTitleOf(args.ref) !== null;
+    const parsed = titled ? null : parseRef(args.ref);
 
-    if (parsed.chat.type === 'invite') {
+    if (parsed?.chat.type === 'invite') {
       const invite = await services.resolver.invite(accountId, parsed.chat.hash);
       if (!invite.chat) {
         return {
@@ -142,7 +145,7 @@ const tgResolve = defineTool({
       }
     }
 
-    const { chat } = await services.resolver.resolve(accountId, args.ref);
+    const { chat } = titled ? await ctx.findChat(args.ref, accountId) : await services.resolver.resolve(accountId, args.ref);
     const decision = services.scopes.decide(principal.userId, accountId, chat);
     // Profiles are allowed, conversations are not. Owner blocks and service-chat restrictions still apply.
     if (!decision.allowed && (chat.kind !== 'user' || decision.code !== 'private')) throw new GatewayError('ACCESS_DENIED', decision.reason);
@@ -165,7 +168,7 @@ const tgResolve = defineTool({
       ['flags', [card.verified ? 'verified' : '', card.scam ? 'SCAM or FAKE' : ''].filter(Boolean).join(', ')],
       ['link', card.link],
       ['about', card.about ? env.inline(card.about, 500) : null],
-      ['message', parsed.messageId !== undefined ? `#${parsed.messageId} (read it with tg_get_message)` : null],
+      ['message', parsed?.messageId !== undefined ? `#${parsed.messageId} (read it with tg_get_message)` : null],
       ['topics', card.type === 'forum' ? 'this is a forum: list topics with tg_list_topics' : null],
       [
         'access',
@@ -550,6 +553,13 @@ const tgSearchChat = defineTool({
     if (query === '' && !args.from && !args.filter) {
       throw new GatewayError('INVALID_ARGUMENT', 'Pass "query", "from" or "filter": a search keeps some of the messages. tg_read_history reads a chat whole.');
     }
+    // An author is named as reads print one, "@name" or "(id 103)"; a display name is no reference, and is said to be none. A word
+    // without "@" may be a first name ("Alice") as well as a username: it is not looked up as one, which would find a stranger.
+    const bare = args.from !== undefined && /^[a-z]\w*$/i.test(args.from.trim());
+    if (args.from && (chatTitleOf(args.from) !== null || bare)) {
+      throw new GatewayError('INVALID_ARGUMENT', `"from" is the author's @username or ID, as reads print them ("Ann" (id 103) is "103"), not a name such as ${JSON.stringify(args.from.trim().slice(0, 40))}.`
+        + (bare ? ` For the username, write "@${args.from.trim()}".` : ''));
+    }
     const from = args.from ? (await ctx.services.resolver.resolve(accountId, args.from)).chat : undefined;
 
     let offsetId = 0;
@@ -708,7 +718,7 @@ const tgGetMessage = defineTool({
   description:
     'One message in full by its t.me link (also a comment link with ?comment=), or by chat and id. "ids" fetches up to 100 messages at once; "before" and "after" add surrounding messages for context. Links hidden under words and inline buttons (row.position, label, kind) are listed after the text.',
   input: {
-    view: z.enum(['edit','content','preview','media','scheduled','special']).optional().describe('Edit detail of a channel post or an own message. scheduled reads the schedule queue by chat and optional scheduled ID. special inspects the keyboard or poll.'),
+    view: z.enum(['edit','content','preview','media','scheduled','special']).optional().describe('Edit detail of a channel post or an own message, for tg_edit_post. scheduled reads the schedule queue by chat and optional scheduled ID. special: the keyboard or poll as an edit sees it. Any message is read in full without a view.'),
     link: z.string().optional().describe('t.me link to the message.'),
     chat: z.string().optional().describe('Chat, when "link" is not given.'),
     id: z.number().int().positive().max(2_147_483_647).optional().describe('Message id, when "link" is not given.'),
@@ -721,6 +731,8 @@ const tgGetMessage = defineTool({
     // For programs: compact lists of ids, or the structured data of a post view. Not advertised to models.
     response_format: z.enum(['compact', 'structured']).optional(),
   },
+  // The views serve an edit: a profile that cannot edit is not offered them.
+  writeInput: ['view'],
   readOnly: true,
   handler: async (args, ctx) => {
     if (args.response_format === 'structured' && args.view === undefined) {
@@ -733,10 +745,17 @@ const tgGetMessage = defineTool({
     if (args.view !== undefined) {
       if (args.ids !== undefined || args.before !== undefined || args.after !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'An edit view reads one post or message without surrounding context.');
       const post = { ...args, response_format: args.response_format === 'structured' ? args.response_format : undefined };
-      if (args.view === 'scheduled' || args.view === 'special') return specialEdit(ctx,post,undefined,args.view === 'scheduled');
-      if (args.view === 'media') return mediaEdit(ctx,post);
-      if (args.view === 'preview') return previewCard(ctx, post);
-      return args.view === 'content' ? contentEdit(ctx, post) : linkEdit(ctx, post, true);
+      try {
+        if (args.view === 'scheduled' || args.view === 'special') return await specialEdit(ctx,post,undefined,args.view === 'scheduled');
+        if (args.view === 'media') return await mediaEdit(ctx,post);
+        if (args.view === 'preview') return await previewCard(ctx, post);
+        return await (args.view === 'content' ? contentEdit(ctx, post) : linkEdit(ctx, post, true));
+      } catch (err) {
+        // A view shows what this account may change. A message someone else sent is read as it is: its poll, buttons and files
+        // are part of that reading.
+        if (args.view === 'scheduled' || args.response_format === 'structured' || !isGatewayError(err, 'INVALID_ARGUMENT') || !err.message.endsWith(NOT_OWN_EDIT)) throw err;
+        ctx.note(`${err.message.slice(0, err.message.indexOf('.') + 1)} view=${args.view} serves an edit, so the message is read as it is.`);
+      }
     }
     const { services } = ctx;
 
@@ -988,6 +1007,8 @@ const tgExport = defineTool({
     job_id: z.string().optional().describe('Check a running export instead of starting a new one.'),
     account: accountArg,
   },
+  // The name the reading tools give the number of messages.
+  hiddenInput: { limit: boundedInt(1, EXPORT_MAX_ROWS).optional() },
   readOnly: true,
   strictInput: true,
   handler: async (args, ctx) => {
@@ -1009,7 +1030,7 @@ const tgExport = defineTool({
       minDate: window.minDate,
       maxDate: window.maxDate,
       format: args.format ?? 'jsonl',
-      maxRows: clampLimit(args.max_rows, 1000, EXPORT_MAX_ROWS, ctx.note, 'max_rows'),
+      maxRows: clampLimit(aliased(args.max_rows, args.limit, 'max_rows', 'limit'), 1000, EXPORT_MAX_ROWS, ctx.note, 'max_rows'),
       photos: args.photos ?? 'none',
       includeContacts: args.include_contacts === true,
     };
