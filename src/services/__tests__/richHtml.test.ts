@@ -264,8 +264,7 @@ describe('rich HTML', () => {
 
   it('refuses what Telegram rich HTML has and this build does not write, saying what to write', () => {
     expect(problem('<p>See <tg-reference name="n">note</tg-reference></p>')).toContain('References (<tg-reference>) are not written by this build. Link to an anchor instead');
-    expect(problem('<tg-button-row><tg-button type="url" url="https://t.me">x</tg-button></tg-button-row>')).toContain('Buttons inside a rich message are not sent by this build: link in the text instead, <a href="https://...">words</a>.');
-    expect(problem('<p><tg-button type="url" url="https://t.me">x</tg-button></p>')).toContain('Buttons inside a rich message are not sent by this build');
+    expect(problem('<tg-button-row><tg-button type="callback_data" data="x">x</tg-button></tg-button-row>')).toContain('<tg-button type="callback_data"> is a button of bots');
     expect(problem('<tg-thinking>hm</tg-thinking>')).toContain('belongs to the drafts of bots');
     expect(problem('<ol reversed><li>x</li></ol>')).toContain('A list counting down (reversed) is not written by this build');
     expect(problem('<ol><li value="7">x</li></ol>')).toContain('An item numbered on its own (<li value> or <li type>)');

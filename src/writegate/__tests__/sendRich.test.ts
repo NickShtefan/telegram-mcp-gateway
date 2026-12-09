@@ -40,7 +40,9 @@ function asStored<T>(node: T): T {
   for (const [key, value] of Object.entries(node)) copy[key] = key === 'className' ? value : asStored(value);
   if (copy.className === 'PageTableCell' && copy.text === undefined) copy.text = new Api.TextEmpty();
   if (copy.className === 'PageListOrderedItemBlocks' && typeof copy.num === 'string') copy.num = copy.num.replace(/\.$/, '');
-  if (copy.className === 'TextUrl' && typeof copy.url === 'string' && /^https?:\/\//.test(copy.url)) copy.url = new URL(copy.url).href;
+  if ((copy.className === 'TextUrl' || copy.className === 'InlineButtonTypeUrl') && typeof copy.url === 'string' && /^https?:\/\//.test(copy.url)) copy.url = new URL(copy.url).href;
+  // A button to a profile comes back naming the user by ID.
+  if (copy.className === 'InputInlineButtonTypeUserProfile') return new Api.InlineButtonTypeUserProfile({ userId: (copy.userId as { userId: bigInt.BigInteger }).userId }) as T;
   return copy as T;
 }
 
@@ -203,6 +205,23 @@ describe('a rich message', () => {
     server = rich => new Api.RichMessage({ part: true, blocks: [new Api.PageBlockParagraph({ text: new Api.TextPlain({ text: 'Changed' }) }), ...rich.blocks.slice(1, 2)], photos: [], documents: [] });
     const changed = await confirm(await prepare({ kind: 'rich', schedule: { in: '3h' } }, '## Sooner\n\nThe rest.\n\nMore.'));
     expect(changed.structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['rich_content', 'rich_part'] });
+  });
+
+  it('sends buttons that open an address, a profile or copy a text, and verifies them as Telegram stores them', async () => {
+    gw.storage.entities.putMany([{ accountId: 'agent', peerKey: '42', kind: 'user', accessHash: '127', username: 'ann', title: 'Ann', meta: {} }]);
+    const content = '# Spring sale\n\nTap [the code](copy:SPRING 25){button success} to copy it.\n\n::: buttons center\n[Open the shop](https://example.org){button primary}\n[Ask Ann](tg://user?id=42){button}\n:::';
+    const reply = await prepare({ kind: 'rich' }, content);
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain(`\n${content}\n`);
+    const done = await confirm(reply);
+    expect(done.structured, done.text).toMatchObject({ state: 'verified', differences: [] });
+    const row = (sent().richMessage as Api.InputRichMessage).blocks[2] as Api.PageBlockButtonRow;
+    expect(row.alignCenter).toBe(true);
+    expect(row.buttons.map(button => button.type.className)).toEqual(['InlineButtonTypeUrl', 'InputInlineButtonTypeUserProfile']);
+    expect(((row.buttons[1]!.type as Api.InputInlineButtonTypeUserProfile).userId as Api.InputUser).accessHash.toString()).toBe('127');
+    // A profile the account does not know cannot be named on a button, and a classic message holds no buttons.
+    expect(await refused(prepare({ kind: 'rich' }, '[Ask](tg://user?id=77){button}'))).toContain('User 77 is not known to this account. Resolve them with tg_resolve first, then prepare again.');
+    expect(await refused(prepare({}, '[Open](https://example.org){button}'))).toContain('Buttons stand only in a rich message ("kind":"rich")');
   });
 
   it('refuses before approval what does not make one rich message', async () => {

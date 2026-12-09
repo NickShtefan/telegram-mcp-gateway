@@ -129,7 +129,7 @@ describe('context cost of connecting to the gateway', () => {
     expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"routes"}' })).text)).toBeLessThanOrEqual(2_500);
     // A rich message has a reference of its own, its Markdown and its HTML together, fetched only by a session that sends one.
     expect(index.text).not.toContain('kind=rich:');
-    expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"rich"}' })).text)).toBeLessThanOrEqual(5_250);
+    expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"rich"}' })).text)).toBeLessThanOrEqual(5_800);
     expect(gw.tg.calls).toHaveLength(0);
     await writer.close();
   });

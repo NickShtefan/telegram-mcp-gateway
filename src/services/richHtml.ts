@@ -12,9 +12,9 @@
  */
 import { GatewayError } from '../core/errors.js';
 import { fileRefProblem } from './fileUrl.js';
-import { BLOCKS_TOO_DEEP, listOf, mapOf, renderRich, shows } from './richMarkdown.js';
-import { ASSET_ID, inlineOf, MAX_BLOCK_NESTING, plainText, type Align, type Block, type Cell, type FileBlock, type Inline, type ListItem, type ListType, type RichFileKind, type VAlign } from './richMessage.js';
-import { ANCHOR_NAME, dateFlags, linkNode, MarkupError, MAX_INLINE_NESTING, WORD, type Node } from './sendMarkup.js';
+import { BLOCKS_TOO_DEEP, buttonRowOf, listOf, mapOf, renderRich, shows } from './richMarkdown.js';
+import { ASSET_ID, inlineOf, MAX_BLOCK_NESTING, plainText, type Align, type Block, type ButtonPiece, type Cell, type FileBlock, type Inline, type ListItem, type ListType, type RichFileKind, type VAlign } from './richMessage.js';
+import { ANCHOR_NAME, BUTTON_INSIDE, buttonNode, buttonStyle, buttonTarget, dateFlags, linkNode, MarkupError, MAX_INLINE_NESTING, WORD, type Node } from './sendMarkup.js';
 
 interface Element { tag: string; attrs: Map<string, string>; children: Item[]; at: number }
 interface Text { text: string; at: number }
@@ -47,21 +47,26 @@ const ATTRS: Record<string, string[]> = {
   img: ['src', 'alt', 'tg-spoiler'], video: ['src', 'as', 'tg-spoiler'], audio: ['src', 'as'], 'tg-document': ['src'],
   'tg-map': ['lat', 'long', 'lon', 'zoom', 'width', 'height'], 'tg-collage': [], 'tg-slideshow': [],
   table: ['bordered', 'striped', 'compact'], caption: [], thead: [], tbody: [], tfoot: [], tr: [], th: CELL_ATTRS, td: CELL_ATTRS,
+  // The attributes of the buttons of bots are read too, so that such a button is refused for what it is.
+  'tg-button': ['type', 'style', 'url', 'text', 'data', 'query', 'forward-text', 'request-write-access', 'allow-user-chats', 'allow-bot-chats', 'allow-group-chats', 'allow-channel-chats'],
+  'tg-button-row': ['align'],
 };
+/** What each type of <tg-button> a user account sends takes, besides type and style. */
+const BUTTON_TYPES: Record<string, string> = { url: 'url', copy_text: 'text' };
+/** Types of <tg-button> only bots send. */
+const BOT_BUTTON_TYPES = new Set(['callback_data', 'web_app', 'login_url', 'switch_inline_query', 'switch_inline_query_current_chat', 'switch_inline_query_chosen_chat', 'disabled', 'pay', 'callback_game']);
 /** Tags that stand inside a text. */
-const PHRASING = new Set([...Object.keys(WRAP_TAGS), 'span', 'a', 'tg-emoji', 'tg-time', 'tg-math', 'br']);
+const PHRASING = new Set([...Object.keys(WRAP_TAGS), 'span', 'a', 'tg-emoji', 'tg-time', 'tg-math', 'br', 'tg-button']);
 /** Tags without content and without an end tag. */
 const VOID = new Set(['br', 'hr', 'img', 'input']);
 /** Tags that may also be written as closing themselves: <tg-map ... />. */
 const SELF_CLOSING = new Set([...VOID, 'tg-map', 'video', 'audio', 'tg-document']);
 const FILE_TAGS = new Set(['img', 'video', 'audio', 'tg-document']);
 const KNOWN = 'p, h1-h6, ul, ol, li, blockquote, aside, details, summary, pre, footer, hr, table, caption, tr, th, td, figure, figcaption, cite, '
-  + 'img, video, audio, tg-document, tg-map, tg-collage, tg-slideshow, tg-math-block, a, b, i, u, s, code, mark, sub, sup, tg-spoiler, tg-emoji, tg-time, tg-math, br';
+  + 'img, video, audio, tg-document, tg-map, tg-collage, tg-slideshow, tg-math-block, tg-button-row, a, b, i, u, s, code, mark, sub, sup, tg-spoiler, tg-emoji, tg-time, tg-math, tg-button, br';
 /** Tags of Telegram's rich HTML that this build does not write, with what to do instead. */
 const REFUSED: Record<string, string> = {
   'tg-reference': 'References (<tg-reference>) are not written by this build. Link to an anchor instead: <a name="note-1"></a> where the note stands and <a href="#note-1">words</a> where it is cited.',
-  'tg-button': 'Buttons inside a rich message are not sent by this build: link in the text instead, <a href="https://...">words</a>.',
-  'tg-button-row': 'Buttons inside a rich message are not sent by this build: link in the text instead, <a href="https://...">words</a>.',
   'tg-thinking': '<tg-thinking> belongs to the drafts of bots, not to a message.',
 };
 
@@ -456,7 +461,13 @@ class Builder {
           if (styles.has('spoiler')) out.push(...children());
           else out.push({ type: 'spoiler', children: children(new Set([...styles, 'spoiler'])) });
           break;
-        case 'a': out.push(this.link(item, children)); break;
+        // What stands inside a link is marked so: a button cannot stand there.
+        case 'a': out.push(this.link(item, () => children(new Set([...styles, 'a'])))); break;
+        case 'tg-button': {
+          if (styles.size > 0) this.fail(BUTTON_INSIDE, at);
+          out.push(this.button(item, () => children(new Set([...styles, 'tg-button']))));
+          break;
+        }
         case 'tg-emoji': {
           const id = attrs.get('emoji-id') ?? '';
           if (!/^[1-9]\d{0,18}$/.test(id)) this.fail('<tg-emoji> needs emoji-id, the decimal ID of the custom emoji.', at);
@@ -527,6 +538,44 @@ class Builder {
     }
   }
 
+  /**
+   * A button: type="url" with url, an http, https or tg:// address (tg://user?id=... opens the profile of a user), or type="copy_text"
+   * with text, the words it copies; style primary, danger or success. Its label holds words and custom emoji.
+   */
+  private button(element: Element, children: () => Node[]): Node {
+    const { attrs, at } = element;
+    const type = attrs.get('type');
+    if (type !== undefined && BOT_BUTTON_TYPES.has(type)) this.fail(`<tg-button type="${type}"> is a button of bots. A user account sends type="url" (an http, https or tg:// address; tg://user?id=... opens a profile) or type="copy_text".`, at);
+    if (type === undefined || !Object.hasOwn(BUTTON_TYPES, type)) this.fail('<tg-button> takes type="url" with url, or type="copy_text" with text.', at);
+    const takes = BUTTON_TYPES[type]!;
+    const stray = [...attrs.keys()].find(name => name !== 'type' && name !== 'style' && name !== takes);
+    if (stray) this.fail(`<tg-button type="${type}"> takes ${takes} and style, not ${stray}.`, at);
+    const value = attrs.get(takes);
+    if (value === undefined) this.fail(`<tg-button type="${type}"> needs ${takes}.`, at);
+    try {
+      return buttonNode(buttonTarget(value, this.source, at, type === 'url' ? 'address' : 'copy'), buttonStyle(attrs.get('style'), this.source, at), children(), this.source, at);
+    } catch (err) {
+      // The rules of buttons are those of rich Markdown; their advice is given in HTML.
+      if (err instanceof MarkupError) this.fail(err.problem.replace('(copy:words)', '(type="copy_text")'), err.index);
+      throw err;
+    }
+  }
+
+  /** A row of buttons: <tg-button> tags only, with align left, center or right, or none for a row as wide as the message. */
+  private buttonRow(element: Element): Block {
+    const align = element.attrs.get('align');
+    if (align !== undefined && !['left', 'center', 'right'].includes(align)) this.fail('<tg-button-row> takes align="left", "center" or "right", or none for a row as wide as the message.', element.at);
+    const stray = element.children.find(child => !blank(child) && (isText(child) || child.tag !== 'tg-button'));
+    if (stray) this.fail('<tg-button-row> holds <tg-button> tags only.', stray.at);
+    const buttons = element.children.filter(child => !isText(child)) as Element[];
+    const pieces = buttons.map(button => {
+      const nodes = this.nodes([button], 0, 'tg-button-row');
+      collapse(nodes);
+      return this.at(button.at, () => inlineOf(hoisted(nodes)).find((piece): piece is ButtonPiece => piece.t === 'button')!);
+    });
+    return this.at(element.at, () => buttonRowOf(pieces, (align as Align | undefined) ?? null, key => (key ? `<tg-button-row ${key}>` : '<tg-button-row>')));
+  }
+
   /** The text of a tag that holds text only: a formula or code. */
   private raw(element: Element, what: string): string {
     const tag = element.children.find(child => !isText(child)) as Element | undefined;
@@ -568,6 +617,7 @@ class Builder {
       case 'tg-map': return this.map(element, [], []);
       case 'tg-collage': case 'tg-slideshow': return this.gallery(element);
       case 'table': return this.table(element);
+      case 'tg-button-row': return this.buttonRow(element);
       default: {
         const home: Record<string, string> = {
           li: '<ul> or <ol>', summary: 'a <details>, first', figcaption: 'a <figure>, <tg-collage> or <tg-slideshow>', cite: '<blockquote>, <aside> or <figcaption>',

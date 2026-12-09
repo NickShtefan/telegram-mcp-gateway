@@ -41,7 +41,7 @@ const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audi
 /** Rows of a section that can also run on their own. */
 const PART_ROWS = ['parts_resume'];
 /** Rows of the rich section, each of which can also run on its own. */
-const RICH_ROWS = ['rich_markdown', 'rich_json', 'rich_rtl', 'rich_long', 'rich_group', 'rich_files', 'rich_gallery', 'rich_html', 'rich_quote'];
+const RICH_ROWS = ['rich_markdown', 'rich_json', 'rich_rtl', 'rich_long', 'rich_group', 'rich_files', 'rich_gallery', 'rich_html', 'rich_buttons', 'rich_quote'];
 const selected = only === '' ? SECTIONS : only.split(',');
 /** Whether a section runs, or one named row of it. */
 const section = (name, row) => selected.includes(name) || (row !== undefined && selected.includes(row));
@@ -52,7 +52,7 @@ const accountId = 'devwip_test';
 /** The Premium test account the owner logged in to this profile; it owns the discussion group and speaks there as the channel or as the group. */
 const premiumId = 'devwip_premium';
 const userId = 'live_owner';
-const scenario = 'send-text-media-album-special-parts-forward-sendas-routes-checklist-direct-rich-v21';
+const scenario = 'send-text-media-album-special-parts-forward-sendas-routes-checklist-direct-rich-v22';
 const consent = { policy: 'devwip-channel-tests-v3', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 // A run that only reads the limits keeps the record of the last run that published.
 const receiptPath = join(state, only === 'limits' ? 'send-limits.json' : 'send-result.json');
@@ -1764,6 +1764,18 @@ try {
       ['photo', 'photo', 'animation', 'audio', 'voice', 'document']);
   }
   for (const id of richAssets) await assets.abort(userId, id).catch(() => {});
+
+  // Buttons of a user account: one that copies words inside a text, and a centered row of an address and a tg:// link. Telegram
+  // stores the web address in its standard form, which the gateway's comparison allows for.
+  if (section('rich', 'rich_buttons')) {
+    const content = ['# Buttons ' + marker, '', 'Copy [the code](copy:CODE ' + marker + '){button success} and read on.', '', '::: buttons center',
+      '[Open](https://example.org){button primary}', '[Channel](tg://resolve?domain=telegram){button}', ':::'].join('\n');
+    await richRow('rich_buttons', 'channel', content, { kind: 'rich' }, ['Heading1', 'Paragraph', 'ButtonRow'],
+      rich => rich.blocks[2].alignCenter === true && rich.blocks[2].buttons.map(button => button.type.className).join() === 'InlineButtonTypeUrl,InlineButtonTypeUrl'
+        && rich.blocks[1].text.texts?.[1]?.type?.className === 'InlineButtonTypeCopy',
+      ['::: buttons center', '[Open](https://example.org){button primary}', '(copy:CODE ' + marker + '){button success}'],
+      [marker, '::: buttons center', '[Open](https://example.org/){button primary}', '[Channel](tg://resolve?domain=telegram){button}']);
+  }
 
   // Replies of the Premium account that quote the rich posts of this run. A quote of a rich message is one piece of each text it covers,
   // with the formatting a quote keeps, placed in the texts of the message joined by line breaks; texts without words count for nothing.

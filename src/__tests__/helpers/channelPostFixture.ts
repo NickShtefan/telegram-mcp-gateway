@@ -188,7 +188,9 @@ function storedBlocks<T>(node: T): T {
   const copy = Object.create(Object.getPrototypeOf(node)) as Record<string, unknown>;
   for (const [key, value] of Object.entries(node)) copy[key] = key === 'className' ? value : storedBlocks(value);
   if (copy.className === 'PageTableCell' && copy.text === undefined) copy.text = new Api.TextEmpty();
-  if (copy.className === 'TextUrl' && typeof copy.url === 'string' && /^https?:\/\//.test(copy.url)) copy.url = new URL(copy.url).href;
+  if ((copy.className === 'TextUrl' || copy.className === 'InlineButtonTypeUrl') && typeof copy.url === 'string' && /^https?:\/\//.test(copy.url)) copy.url = new URL(copy.url).href;
+  // A button to a profile comes back naming the user by ID.
+  if (copy.className === 'InputInlineButtonTypeUserProfile') return new Api.InlineButtonTypeUserProfile({ userId: (copy.userId as { userId: bigInt.BigInteger }).userId }) as T;
   if (copy.className === 'InputPageBlockMap') {
     const geo = copy.geo as { lat: number; long: number };
     const size = keptMapSize(copy.w as number, copy.h as number);

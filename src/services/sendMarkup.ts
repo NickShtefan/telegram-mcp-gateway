@@ -23,7 +23,62 @@ export type Attrs = {
   url?: string; user_id?: string; document_id?: string; language?: string; collapsed?: boolean; date?: number; flags?: Span['flags'];
   /** Rich messages only: the name of an anchor or of the anchor a link leads to, an e-mail address, a phone number, a formula. */
   name?: string; email?: string; phone?: string; source?: string;
+  /** Rich messages only: what a button does and how it looks. */
+  button?: ButtonTarget & { style: ButtonStyle | null };
 };
+
+/** The styles a button of a user account may have. Telegram keeps one of them; "link" is for the callback buttons of bots. */
+export const BUTTON_STYLES = ['primary', 'danger', 'success'] as const;
+export type ButtonStyle = typeof BUTTON_STYLES[number];
+/** What a button of a user account does: open a web or tg:// address, open the profile of a user, or copy a text. */
+export type ButtonTarget = { kind: 'url' | 'user' | 'copy'; value: string };
+/** The most characters a button copies, as Telegram counts them (a character is a code point: an emoji counts once). */
+export const COPY_TEXT_MAX = 256;
+/** How a button is written after its label and target: {button} or {button primary}. */
+const BUTTON_AT = /\{button(?:[ \t]+([^\s}]*))?[ \t]*\}/iy;
+const BUTTON_TARGETS = 'a button opens an http, https or tg:// address, the profile of a user (tg://user?id=...), or copies a text (copy:words)';
+
+/**
+ * What a button written with `target` does, or a refusal naming the place `index` in `source`. In Markdown the target says it:
+ * copy:words copies, anything else is an address. JSON and HTML name the kind of the target apart, `copy` or `address`.
+ */
+export function buttonTarget(target: string, source: string, index: number, kind: 'copy' | 'address' | 'written' = 'written'): ButtonTarget {
+  if (kind === 'copy' || (kind === 'written' && target.startsWith('copy:'))) {
+    const text = kind === 'copy' ? target : target.slice('copy:'.length);
+    const length = [...text].length;
+    if (length === 0 || length > COPY_TEXT_MAX) fail(`A button copies 1 to ${COPY_TEXT_MAX} characters, not ${length}.`, source, index);
+    if (/\p{Cs}/u.test(text)) fail('The text a button copies holds an unpaired UTF-16 surrogate.', source, index);
+    return { kind: 'copy', value: text };
+  }
+  const user = /^tg:\/\/user\?(.*)$/i.exec(target);
+  if (user) {
+    const id = new URLSearchParams(user[1]).get('id');
+    if (!id || !/^[1-9]\d{0,18}$/.test(id)) fail('A button to the profile of a user needs the decimal ID of the user: tg://user?id=123.', source, index);
+    return { kind: 'user', value: id };
+  }
+  try { validateUrl(target); } catch { fail(`Here ${BUTTON_TARGETS}, not "${target.slice(0, 80)}".`, source, index); }
+  return { kind: 'url', value: target };
+}
+
+/** A style of a button by its name, or a refusal. */
+export function buttonStyle(name: string | undefined, source: string, index: number): ButtonStyle | null {
+  if (name === undefined || name === '') return null;
+  const lower = name.toLowerCase();
+  if (lower === 'link') fail('The style "link" is for the callback buttons of bots; the style of a button of a user account is primary, danger or success, or none.', source, index);
+  if (!(BUTTON_STYLES as readonly string[]).includes(lower)) fail(`The style of a button is primary, danger or success, or none, not "${name}".`, source, index);
+  return lower as ButtonStyle;
+}
+
+/**
+ * A button of a rich message with its label: words and custom emoji only, which is what Telegram keeps on a button (it drops other
+ * styles from a label, and the gateway does not let a preview show what would not be sent).
+ */
+export function buttonNode(target: ButtonTarget, style: ButtonStyle | null, label: Node[], source: string, index: number): Node {
+  const stray = label.find(node => node.type !== 'text' && node.type !== 'custom_emoji');
+  if (stray) fail('A button label holds words and custom emoji only: Telegram shows it without styles, links, mentions, dates or formulas.', source, index);
+  if (!label.some(node => node.type === 'custom_emoji' || ('value' in node && node.value.trim() !== ''))) fail('A button needs a label: the words or custom emoji people tap.', source, index);
+  return { type: 'button', attrs: { button: { ...target, style } }, children: label };
+}
 export type Node = { type: 'text'; value: string } | { type: string; attrs?: Attrs; children: Node[] };
 
 /** A markup error, with the problem and its place in the text that was parsed: a caller that parsed a piece of a larger text names the place there. */
@@ -279,14 +334,15 @@ function codeSpanEnd(s: string, i: number, end: number, scan: Scan): { content: 
 }
 
 /** `[label](target)` starting at the opening bracket. */
-function bracketLink(s: string, open: number, end: number, scan: Scan): { label: [number, number]; url: string; next: number } | null {
+function bracketLink(s: string, open: number, end: number, scan: Scan): { label: [number, number]; url: string; target: string; next: number } | null {
   if (open >= scan.lastLinkClose) return null;
   const close = closeOf(s, open, end, scan);
   if (close < 0 || close + 1 >= end || s[close + 1] !== '(' || close >= scan.lastParenClose) return null;
   const paren = parenOf(s, close + 1, end, scan);
   if (paren < 0) return null;
-  const url = s.slice(close + 2, paren).trim().replace(/\\([!-/:-@[-`{-~])/g, '$1');
-  return { label: [open + 1, close], url, next: paren + 1 };
+  // The words a button copies keep the spaces at their end: only a web address is trimmed.
+  const target = s.slice(close + 2, paren).trimStart().replace(/\\([!-/:-@[-`{-~])/g, '$1');
+  return { label: [open + 1, close], url: target.trimEnd(), target, next: paren + 1 };
 }
 
 /**
@@ -390,12 +446,15 @@ function lastAt(s: string, what: string, start: number, end: number): number {
  */
 export const MAX_INLINE_NESTING = 64;
 const tooDeep = `Links and marks are nested more than ${MAX_INLINE_NESTING} levels deep here.`;
+/** Telegram moves a style around a button onto its label, and drops it there: a button stands in the text itself. */
+export const BUTTON_INSIDE = 'A button stands in the text itself, not inside bold, italic, a link or other formatting: write it outside them.';
 
 /** How many inline nodes of a rich message enclose its deepest text, the node itself included; text and nodes not listed have none. */
 const LEVELS = new WeakMap<Node, number>();
 /** `node` with `children` inside, refused at `at` when that nests deeper than a rich message may. */
 function nested(node: Node, children: Node[], rich: boolean, s: string, at: number): Node {
   if (!rich) return node;
+  if (node.type !== 'button' && children.some(child => child.type === 'button')) fail(BUTTON_INSIDE, s, at);
   let deepest = 0;
   for (const child of children) deepest = Math.max(deepest, LEVELS.get(child) ?? 0);
   if (deepest >= MAX_INLINE_NESTING) fail(tooDeep, s, at);
@@ -466,6 +525,15 @@ export function markdownInline(s: string, start: number, end: number, rich = fal
       const link = bracketLink(s, image ? i + 1 : i, end, scan);
       if (link) {
         const label = markdownInline(s, link.label[0], link.label[1], rich, depth + 1, tight);
+        BUTTON_AT.lastIndex = link.next;
+        const button = !image ? BUTTON_AT.exec(s) : null;
+        if (button && link.next + button[0].length <= end) {
+          if (!rich) fail('Buttons stand only in a rich message ("kind":"rich"): Telegram drops buttons a user account puts under a classic message.', s, i);
+          flush();
+          items.push({ node: nested(buttonNode(buttonTarget(link.url.startsWith('copy:') ? link.target : link.url, s, i), buttonStyle(button[1], s, link.next), label, s, i), label, rich, s, i) });
+          i = link.next + button[0].length;
+          continue;
+        }
         if (!hasText(label)) fail('A link needs a visible label between the brackets.', s, i);
         flush();
         items.push({ node: nested(linkNode(link.url, image, label, s, i, rich), label, rich, s, i) });
