@@ -66,6 +66,72 @@ describe('log', () => {
     expect(redactFields({ Authorization: 'Bearer 1', n: 1n })).toEqual({ Authorization: '[redacted]', n: '1' });
     expect(parseLogLevel('nonsense')).toBe('info');
   });
+
+  it('keeps file references, access hashes, sessions and message words of a nested object off stderr', () => {
+    const written: string[] = [];
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(((chunk: string | Uint8Array) => { written.push(String(chunk)); return true; }) as never);
+    const fileReference = Buffer.from('file-reference-bytes');
+    const fields = {
+      intent: 'in_0123456789ab',
+      // A request logged whole, as a caller might pass it: what Telegram sent, with what identifies the file and the person.
+      request: {
+        className: 'messages.SendMedia',
+        message: 'private words of the owner',
+        media: { id: { id: 9001n, accessHash: 77777777777n, fileReference }, caption: 'more private words' },
+        entities: [{ className: 'MessageEntityTextUrl', url: 'https://a.example/', text: 'private link words' }],
+        peer: { className: 'InputPeerUser', userId: 42n, access_hash: '88888888888' },
+      },
+      account: { id: 'agent', auth: { session: '1BQANOTAREALSESSIONSTRING==', apiHash: 'abcdef0123456789' } },
+      parts: [{ bytes: new Uint8Array([1, 2, 3, 4]) }, Buffer.from('raw-part-bytes')],
+    };
+    try {
+      createLogger('test', { level: 'info' }).warn('a send failed', fields);
+    } finally {
+      stderr.mockRestore();
+    }
+    expect(written).toHaveLength(1);
+    const line = written[0]!;
+    for (const secret of ['private words', 'more private words', 'private link words', '77777777777', '88888888888', '1BQANOTAREALSESSIONSTRING', 'abcdef0123456789',
+      'file-reference-bytes', fileReference.toString('base64'), JSON.stringify([...fileReference]).slice(1, -1), 'raw-part-bytes', '"data":[']) {
+      expect(line, secret).not.toContain(secret);
+    }
+    // The rest of the line keeps its form: time, level, tag, message, then the fields as JSON.
+    expect(line).toMatch(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z WARN \[test\] a send failed \{.*\}\n$/);
+    const logged = JSON.parse(line.slice(line.indexOf('{')));
+    expect(logged).toMatchObject({
+      intent: 'in_0123456789ab',
+      request: { className: 'messages.SendMedia', message: '[redacted]', media: { id: { id: '9001', accessHash: '[redacted]', fileReference: '[redacted]' }, caption: '[redacted]' },
+        entities: [{ className: 'MessageEntityTextUrl', url: 'https://a.example/', text: '[redacted]' }], peer: { className: 'InputPeerUser', userId: '42', access_hash: '[redacted]' } },
+      account: { id: 'agent', auth: { session: '[redacted]', apiHash: '[redacted]' } },
+      parts: [{ bytes: '[4 bytes]' }, '[14 bytes]'],
+    });
+  });
+
+  it('redacts nested fields to a bounded depth, survives cycles and keeps the top level as it was', () => {
+    const lines: string[] = [];
+    const log = createLogger('t', { level: 'info', write: l => lines.push(l) });
+    // A cycle is named, not followed, and an object shared by two fields is shown at both.
+    const shared = { kind: 'shared' };
+    const cyclic: Record<string, unknown> = { name: 'loop', shared, other: shared };
+    cyclic.self = cyclic;
+    log.info('cycle', { cyclic });
+    expect(JSON.parse(lines[0]!.slice(lines[0]!.indexOf('{')))).toEqual({ cyclic: { name: 'loop', shared: { kind: 'shared' }, other: { kind: 'shared' }, self: '[circular]' } });
+    // Past the depth bound a value is replaced, so a deep secret is never printed.
+    let deep: Record<string, unknown> = { token: 'deep-secret', session: 'deep-secret', note: 'deep-secret' };
+    for (let level = 0; level < 20; level++) deep = { next: deep };
+    log.info('deep', { deep });
+    expect(lines[1]).not.toContain('deep-secret');
+    expect(lines[1]).toContain('[too deep]');
+    // The top level keeps the fields callers pass as they were: an ID named message, a count of bytes, an error by its text, the plain text the audit keeps.
+    expect(redactFields({ message: 42, bytes: 1024, error: new Error('boom'), text: 'kept for the audit', session: 's', n: 1n }))
+      .toEqual({ message: 42, bytes: 1024, error: 'boom', text: 'kept for the audit', session: '[redacted]', n: '1' });
+    const at = new Date(Date.UTC(2026, 11, 10));
+    expect(redactFields({ nested: { at, list: [1, 'two', null] } })).toEqual({ nested: { at: at.toISOString(), list: [1, 'two', null] } });
+    // A value that throws when it is read costs the fields of the line, never the line or the caller.
+    const hostile = { get broken() { throw new Error('no'); } };
+    expect(() => log.warn('hostile', { hostile, other: { toJSON: () => { throw new Error('no'); } } })).not.toThrow();
+    expect(lines[2]).toMatch(/ WARN \[t\] hostile \{"log":"unserializable fields"\}$/);
+  });
 });
 
 describe('reactions', () => {

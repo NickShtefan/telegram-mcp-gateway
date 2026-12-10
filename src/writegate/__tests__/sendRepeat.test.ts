@@ -8,7 +8,7 @@ import { png } from '../../__tests__/helpers/mediaFiles.js';
 import { GatewayError } from '../../core/errors.js';
 import { writePrivateMode } from '../../policy/scopes.js';
 import { queueEntry, seriesDigest, type QueueMessage } from '../../services/queueEntry.js';
-import { WHEN_ONLINE } from '../../services/sendPayload.js';
+import { NAMESPACE_MS, namespaceOf, WHEN_ONLINE } from '../../services/sendPayload.js';
 
 const CHANNEL = 500;
 const ANN = 42;
@@ -350,6 +350,54 @@ describe('a scheduled message that repeats', () => {
     expect(byId.text).toContain(`Queue entry 31 was scheduled through this gateway by intent ${intent}: the cancellation goes through that request, which keeps its record.`);
     expect(byId.text).toContain('removed with its whole series');
     expect(byId.structured).toMatchObject({ intent_id: intent, entries: [31] });
+  });
+
+  it('stays the request of its key after both key namespaces retire, and never runs again from that key', async () => {
+    const request = { schedule: { at: DATE, repeat: '1d', acknowledge_unbounded: true }, idempotency_key: 'daily-digest' };
+    const shown = await prepare('Daily', request);
+    const done = await confirm(shown);
+    expect(done.structured, done.text).toMatchObject({ state: 'scheduled_verified' });
+    const intent = String(done.structured!.intent_id);
+    const qualified = store().get(intent)!.idemKey;
+    expect(qualified).toBe(`${namespaceOf(START)}:daily-digest`);
+
+    // Three namespaces later the key is retired twice over and the content is pruned, but the series is kept with no end.
+    clock = START + 3 * NAMESPACE_MS;
+    gw.services.writeGate.approvals.sweep();
+    gw.services.writeGate.sendPlans.sweep();
+    expect(store().get(intent)).toMatchObject({ state: 'scheduled_verified', plan: null, keepUntil: 2_147_483_647_000 });
+    expect(gw.services.writeGate.store.getApproval(String(shown.structured!.approval_id))).toBeNull();
+    // The retired key, the bare key and the key under the current namespace answer with the kept series: nothing is prepared again.
+    for (const key of [qualified, 'daily-digest', `${namespaceOf(clock)}:daily-digest`]) {
+      const again = await prepare('Daily', { ...request, idempotency_key: key });
+      expect(again.isError, `${key}: ${again.text}`).toBe(false);
+      expect(again.text).toContain('Nothing new was prepared');
+      expect(again.structured).toMatchObject({ intent_id: intent, state: 'scheduled_verified' });
+      // It names the approval it was sent under, which no longer exists, and issues none.
+      expect(again.structured!.approval_id ?? null).toBe(shown.structured!.approval_id);
+      expect(gw.services.writeGate.store.listApprovals('user_a', ['pending'])).toHaveLength(0);
+    }
+    // Other content under the retired key is a conflict, not a new series.
+    expect((await prepare('Weekly', { ...request, idempotency_key: qualified })).text).toContain('Error: IDEMPOTENCY_CONFLICT');
+    // The approval of the first preview runs nothing either.
+    expect((await confirm(shown)).isError).toBe(true);
+    expect(gw.services.writeGate.store.listApprovals('user_a', ['pending'])).toHaveLength(0);
+    expect(sent()).toHaveLength(1);
+
+    // The series is cancelled under the queue ID it waits at now. Its retired key never prepares it again: not while the record is kept, not after it is pruned.
+    queue.delete(30);
+    queue.set(31, entry(31, 'Daily', { date: DATE + 90 * DAY, scheduleRepeatPeriod: DAY }));
+    const asked = await cancel(intent);
+    expect(asked.isError, asked.text).toBe(false);
+    expect((await confirm(asked)).structured).toMatchObject({ state: 'cancelled' });
+    expect(queue.size).toBe(0);
+    const retired = await prepare('Daily', { ...request, idempotency_key: qualified });
+    expect(retired.text).toContain('Error: IDEMPOTENCY_KEY_EXPIRED');
+    gw.services.writeGate.sendPlans.sweep();
+    expect(store().get(intent)).toBeNull();
+    expect((await prepare('Daily', { ...request, idempotency_key: qualified })).text).toContain('Error: IDEMPOTENCY_KEY_EXPIRED');
+    expect(gw.services.writeGate.store.listApprovals('user_a', ['pending'])).toHaveLength(0);
+    expect(sent()).toHaveLength(1);
   });
 
   it('keeps the period and the record of a series an interrupted execution had sent', async () => {

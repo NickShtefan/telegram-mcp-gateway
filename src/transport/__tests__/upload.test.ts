@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { appendFileSync, chmodSync, closeSync, constants, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync,
-  writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, constants, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync,
+  utimesSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
@@ -431,6 +431,45 @@ describe('tg-mcp upload', () => {
       writeFileSync(join(work, 'here.txt'), 'here');
       expect((await run(['here.txt'])).err).toContain('outside the directories uploads may come from');
     } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  // A directory junction needs no privilege on Windows, unlike a symbolic link, so any process of the client can plant one in a root.
+  it.runIf(process.platform === 'win32')('refuses a file reached through a directory junction that leads out of the allowed roots', async () => {
+    const outside = mkdtempSync(join(tmpdir(), 'tgmcp-outside-'));
+    try {
+      writeFileSync(join(outside, 'data.txt'), 'secret');
+      mkdirSync(join(work, 'kept'));
+      writeFileSync(join(work, 'kept', 'ok.txt'), 'ok');
+      symlinkSync(outside, join(work, 'junction'), 'junction');
+      symlinkSync(join(work, 'kept'), join(work, 'inner'), 'junction');
+      // Through the junction the file lies outside the working directory, the only root here.
+      const through = await run([join('junction', 'data.txt')]);
+      expect(through.code).toBe(1);
+      expect(through.err).toContain('junction');
+      expect(through.err).toContain('outside the directories uploads may come from');
+      expect(through.out).toEqual([]);
+      // The junction itself is a link, and a link is never read.
+      const named = await run(['junction']);
+      expect(named.code).toBe(1);
+      expect(named.err).toContain('symbolic links are not uploaded');
+      // A junction deeper in the path is resolved the same way, also when the roots are listed by the owner.
+      roots([join(work, 'kept')]);
+      const listed = await run([join('junction', 'data.txt')]);
+      expect(listed.code).toBe(1);
+      expect(listed.err).toContain('outside the directories uploads may come from');
+      expect(staged()).toEqual([]);
+      // A junction that stays inside a root leads to a file of that root, which is read as itself.
+      const inside = await run([join('inner', 'ok.txt')]);
+      expect(inside.code, inside.err).toBe(0);
+      expect(inside.out).toHaveLength(1);
+      expect(inside.out[0]).toContain('ok.txt');
+    } finally {
+      // The junctions go first, so that removing the working directory never walks into what they point at.
+      for (const link of ['junction', 'inner']) {
+        try { unlinkSync(join(work, link)); } catch { /* not planted */ }
+      }
       rmSync(outside, { recursive: true, force: true });
     }
   });

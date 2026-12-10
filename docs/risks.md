@@ -86,6 +86,8 @@ Ordered from highest impact to lower impact.
 
 **stdout logs.** MTProto library logging uses `console.log` by default and breaks stdio JSON-RPC. The gateway replaces it with a stderr logger, verified by a test.
 
+**Secrets in logs.** The gateway's logger (`core/log.ts`) redacts the fields of a line at every depth: a field named like a token, hash, session, password, key or file reference is replaced, bytes are written as their count, and inside a nested object the words of a message (`message`, `text`, `caption`, `content`, `quote`) are replaced too. Nested objects are followed six levels deep and never around a cycle. A top-level `message` or `text` keeps its value, since callers use it for an ID or the argument the audit keeps. Library log lines are teleproto's own text, warnings and errors only, and carry no fields.
+
 ## Telegram rules
 
 Sources behind the risks above were checked October 1, 2026. Recheck current terms and their applicability before publication.
