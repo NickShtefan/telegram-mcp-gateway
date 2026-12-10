@@ -240,8 +240,8 @@ try {
   receipt.stage = 'staging';
   const helper = (args, cwd) => {
     const run = spawnSync(process.execPath, [join(repo, 'dist', 'cli', 'index.js'), 'upload', '--account', premiumId, '--json', ...args],
-      { cwd, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: process.env.HOME, TG_MCP_URL: url, TG_MCP_TOKEN: token }, timeout: 120_000 });
-    check(run.status === 0, 'tg-mcp upload failed: ' + (run.stderr ?? '').slice(0, 400));
+      { cwd, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: process.env.HOME, NODE_NO_WARNINGS: '1', TG_MCP_URL: url, TG_MCP_TOKEN: token }, timeout: 120_000 });
+    check(run.status === 0, 'tg-mcp upload failed: ' + (run.stderr ?? '').trim().slice(-600));
     return run.stdout.trim().split('\n').map(line => JSON.parse(line));
   };
   writeFileSync(join(work, 'photo.png'), pngImage(640, 400, tag + ' photo'));
