@@ -437,5 +437,5 @@ try {
   }
   if (lock) await lock.release().catch(() => {});
   rmSync(work, { recursive: true, force: true });
-  console.log(JSON.stringify({ stage: receipt.stage, client: which, marker, links: receipt.links ?? [], approvals: receipt.approvals ?? {}, logs, refused: receipt.refused_by_guard ?? null }));
+  console.log(JSON.stringify({ stage: receipt.stage, client: which, marker: receipt.marker, links: receipt.links ?? [], approvals: receipt.approvals ?? {}, logs, refused: receipt.refused_by_guard ?? null }));
 }
