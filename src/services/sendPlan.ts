@@ -17,11 +17,11 @@ import type { AssetService } from './assets.js';
 import { isAssetId } from './fileUrl.js';
 import type { HistoryService } from './history.js';
 import { entityOf, parseSpans, type Span } from './postEntities.js';
-import { awaitsPublication, effectChat, journaledParts, paidPlaceProblem, journaledStop, partSettled, unsentRest, unwatched, type AccountFacts, type PartReport, type SendAsOption, type PartStop, type SendOutcome, type SendService } from './send.js';
+import { awaitsPublication, effectChat, journaledParts, offeredStars, paidPlaceProblem, journaledStop, partSettled, unsentRest, unwatched, type AccountFacts, type PartReport, type SendAsOption, type PartStop, type SendOutcome, type SendService } from './send.js';
 import { compileMarkup, MarkupError, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
 import { allowsCaption, checkMediaOptions, companionSpec, defaultPresentation, describeMedia, mediaSpec, named, named as presentation, NO_LENGTH, uploadMinutes } from './sendMedia.js';
 import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, retiredKeyError, liveFor, labelProblem, MAX_TEXT_CONTENT, partError, partsFingerprint, planAttachments, canonicalJson, planDigest, planMessages, requestFingerprint, resolveMoment, senderSpelling,
-  pollContent, repeatSeconds, resolveSchedule, richContent, retainedSince, SEND_CONTRACT, WHEN_ONLINE, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ChecklistSpec, type ContactSpec, type EffectSpec, type ForwardPlan, type StoryPlan, type PollAttachmentRequest, type PollPlace, type PollPlaces, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
+  pollContent, repeatSeconds, resolveSchedule, scheduleMoment, richContent, retainedSince, SEND_CONTRACT, WHEN_ONLINE, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ChecklistSpec, type ContactSpec, type EffectSpec, type ForwardPlan, type StoryPlan, type PollAttachmentRequest, type PollPlace, type PollPlaces, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec, type SuggestSpec,
   type DraftPlan, type PaidPlan, type PartPlan, type PartsPlan, type PrepareRequest, type QuoteSpec, type RichPlan, type SendPlan, type SpecialPlan, type StagedFile, type TextPlan } from './sendPayload.js';
 import { LIVE_FOREVER } from './specialPayload.js';
 import { describeCancellation, type Cancellation } from './sendCancel.js';
@@ -318,6 +318,22 @@ function hostTime(unix: number): string {
   const abs = Math.abs(offset);
   const zone = `${offset > 0 ? '+' : '-'}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`;
   return `, ${utc(unix + offset * 60)} UTC${zone} on the gateway host`;
+}
+
+/**
+ * The lines of a preview of a suggested post: who suggests it to whom, the Stars and who pays them, and when it is published. Null for
+ * any other plan.
+ */
+function suggestLine(plan: SendPlan): string[] | null {
+  const suggest = (plan as { suggest?: SuggestSpec }).suggest;
+  if (!suggest) return null;
+  const when = suggest.at === null ? 'when it is approved' : `at ${utc(suggest.at)} UTC${hostTime(suggest.at)}`;
+  const reader = (plan as { direct?: { reader?: string } }).direct?.reader !== undefined;
+  const stars = suggest.price === 0 ? 'for no Stars'
+    : reader ? `for ${suggest.price} ${suggest.price === 1 ? 'Star' : 'Stars'} the reader pays the channel if they approve it`
+      : `for ${suggest.price} ${suggest.price === 1 ? 'Star' : 'Stars'} this account pays the channel if it approves the post; Telegram passes them to the channel once the post has stood 24 hours, and returns them if it is deleted earlier`;
+  return [`Suggestion: ${reader ? 'the channel suggests this post to the reader of the thread' : 'this account suggests this post to the channel'}, ${stars}. `
+    + `It is a message in the direct messages of the channel until the other side approves it, declines it or answers with other terms; once approved, it is published as a post of the channel ${when}.`];
 }
 
 /** Whether a text written as plain would read as markup: a poll and a checklist send it as its characters. */
@@ -666,6 +682,7 @@ export class SendPlans {
       ...(plan.kind === 'media' ? [`Attachment: ${describeMedia(plan.media)}. ${attached.length > 1 ? 'The files are' : 'The file is'} ${uploaded}`] : []),
       ...(plan.kind === 'album' ? [`Attachments: ${messages.length}, shown in this order. The files are ${uploaded}`, ...plan.items.map((item, index) => `${index + 1}. ${describeMedia(item.media)}`)] : []),
       // The sale price is what readers pay; it is not a cost of sending, which is free in a channel.
+      ...(suggestLine(plan) ?? []),
       ...(plan.kind === 'paid' ? [`Price: a reader pays ${plan.price} Star${plan.price === 1 ? '' : 's'} to open the ${plan.items.length > 1 ? 'files' : 'file'}; until then Telegram shows ${plan.items.length > 1 ? 'them' : 'it'} blurred. `
         + 'Sending the post costs this account no Stars. The gateway does not edit a paid post once it is sent.',
       `Attachments: ${plan.items.length}${plan.items.length > 1 ? ', shown in this order' : ''}. The ${files} ${attached.length > 1 ? 'are' : 'is'} ${uploaded}`,
@@ -1383,6 +1400,9 @@ export class SendPlans {
       silent: request.silent === true, ...(effect ? { effect } : {}), clear_draft: request.clear_draft === true,
       schedule_at: request.schedule ? resolveSchedule(request.schedule, this.deps.now()) : null,
       ...(request.schedule?.repeat !== undefined ? { repeat: repeatSeconds(request.schedule.repeat) } : {}),
+      // A suggested post: the Stars offered and its time, which the other side approves with it.
+      ...(request.suggest !== undefined ? { suggest: { price: request.suggest === true ? 0 : request.suggest.price_stars ?? 0,
+        at: request.suggest === true || request.suggest.at === undefined ? null : scheduleMoment(request.suggest.at, this.deps.now(), 'request_json.suggest.at') } } : {}),
       verify: this.verifyOf(input), max_stars: 0,
     } as const;
     const single = { text: drafts[0]!.text, entities: drafts[0]!.spans };
@@ -1587,18 +1607,21 @@ export class SendPlans {
     if (plan.kind === 'paid' && asked !== undefined) {
       invalid('Sending a paid post costs this account nothing: "price_stars" is what a reader pays to open its files, and "max_stars" the most a request may spend. Omit "max_stars".');
     }
+    // The Stars a reader offers for a suggested post: Telegram takes them when the channel approves it, so they are spent by this request.
+    const offer = offeredStars(plan);
     const hinted = input.direct ? input.direct.stars ?? 0 : Number(chat.meta.stars ?? 0);
-    if (asked === undefined && !(hinted > 0)) return [];
+    if (asked === undefined && !(hinted > 0) && offer === 0) return [];
     const price = input.direct && input.direct.stars !== undefined ? input.direct.stars : await this.deps.send.messagePrice(input.userId, plan, chat);
     const messages = (plan.kind === 'parts' ? plan.parts.flatMap(part => planMessages(part)) : planMessages(plan)).length;
-    const total = price * messages;
+    const total = price * messages + offer;
     // Photos and videos for a channel with "max_stars" may have been meant to be sold: the key that sells them is named.
     const sale = (plan.kind === 'media' || plan.kind === 'album') && paidPlaceProblem(chat) === null ? ' To have readers pay to open the photos and videos of this post, "price_stars" sets their price.' : '';
     if (total === 0) return asked ? [`No Stars: a message to ${input.destination} is free now, so "max_stars" ${asked} spends nothing. Should Telegram ask Stars by the time of confirmation, nothing is sent.${sale}`] : [];
-    const where = `A message to ${input.destination} costs ${price} ${price === 1 ? 'Star' : 'Stars'}`;
+    const where = offer > 0 ? `This suggestion offers ${offer} ${offer === 1 ? 'Star' : 'Stars'} for publishing the post${price > 0 ? `, and a message to ${input.destination} costs ${price}` : ''}`
+      : `A message to ${input.destination} costs ${price} ${price === 1 ? 'Star' : 'Stars'}`;
     const all = messages === 1 ? `${total} in all` : `${messages} messages, ${total} Stars in all`;
     // Telegram queues no paid message, and repeats none.
-    if (plan.schedule_at !== null || plan.repeat !== undefined) invalid(`${where}, and Telegram schedules no paid message. Send it without "schedule".`);
+    if (price > 0 && (plan.schedule_at !== null || plan.repeat !== undefined)) invalid(`${where}, and Telegram schedules no paid message. Send it without "schedule".`);
     const dayMax = this.deps.starsDayMax?.() ?? 0;
     if (dayMax === 0) {
       throw new GatewayError('ACCESS_DENIED', `${where} (${all}), and this gateway spends no Stars: the owner turns that on with TG_MCP_STARS_DAY_MAX, the Stars one account may spend in a UTC day.`);
@@ -1615,12 +1638,23 @@ export class SendPlans {
     if (balance < total) throw new GatewayError('PAYMENT_REQUIRED', `${where} (${all}), and account ${input.accountId} holds ${balance} Stars. The owner tops the balance up in Telegram.`);
     plan.stars = price;
     for (const part of parts) part.stars = price;
+    if (offer > 0) {
+      return [`Stars: this account offers ${offer} for publishing the post; Telegram takes them only if the channel approves it, and they count against today now, `
+        + `whether or not it does.${price > 0 ? ` The message itself costs ${price} more.` : ''} Account ${input.accountId} holds ${balance}. This request may spend at most ${asked} ("max_stars"); `
+        + `today (UTC) the account has spent or reserved ${used} of the ${dayMax} the owner allows.${price > 0 ? ` A price above ${price} at confirmation stops the send.` : ''}`];
+    }
     return [`Stars: ${price} per message to ${input.destination}${messages === 1 ? '' : `, ${messages} messages, ${total} in all`}, paid by account ${input.accountId}, which holds ${balance}. This request may spend at most ${asked} ("max_stars"); `
       + `today (UTC) the account has spent or reserved ${used} of the ${dayMax} the owner allows. A price above ${price} at confirmation stops the send.`];
   }
 
   /** Direct messages whose price a reader pays are refused at once while the owner allows no spending (TG_MCP_STARS_DAY_MAX is 0). */
   private spendingOff(input: PrepareInput): void {
+    // Stars a reader offers for a suggested post are spent as well.
+    const suggest = input.request.suggest;
+    const offer = suggest !== undefined && suggest !== true && input.direct && !input.direct.reader ? suggest.price_stars ?? 0 : 0;
+    if (offer > 0 && (this.deps.starsDayMax?.() ?? 0) === 0) {
+      throw new GatewayError('ACCESS_DENIED', `This suggestion offers ${offer} ${offer === 1 ? 'Star' : 'Stars'}, and this gateway spends no Stars: the owner turns that on with TG_MCP_STARS_DAY_MAX, the Stars one account may spend in a UTC day.`);
+    }
     const price = input.direct?.stars ?? 0;
     if (price > 0 && (this.deps.starsDayMax?.() ?? 0) === 0) {
       throw new GatewayError('ACCESS_DENIED', `A message to ${input.destination} costs ${price} ${price === 1 ? 'Star' : 'Stars'}, and this gateway spends no Stars: the owner turns that on with TG_MCP_STARS_DAY_MAX, the Stars one account may spend in a UTC day.`);
@@ -2113,7 +2147,11 @@ export class SendPlans {
   private settle(intent: IntentRecord, outcome: SendOutcome): void {
     // What the request paid stands in its outcome: Stars Telegram accepted, and Stars of a request whose fate is unknown.
     const stars = this.deps.store.starsOfIntent(intent.id);
-    if (stars.settled + stars.reserved > 0) outcome.result.stars = { spent: stars.settled, ...(stars.reserved ? { unknown: stars.reserved } : {}) };
+    // Stars offered for a suggested post are not spent by the send: Telegram takes them if the post is approved.
+    const unknown = stars.reserved - stars.offered;
+    if (stars.settled + stars.reserved > 0) {
+      outcome.result.stars = { spent: stars.settled, ...(unknown ? { unknown } : {}), ...(stars.offered ? { offered: stars.offered } : {}) };
+    }
     this.deps.store.transition(intent.id, ['executing'], outcome.state, outcome.result);
     // Queue entries are identified by this row until their date has passed, verified or not.
     if (outcome.result.namespace === 'scheduled' && typeof outcome.result.schedule_date === 'number'
@@ -2454,13 +2492,24 @@ function describeParts(state: IntentState, r: Record<string, unknown>): string {
     + `Nothing is sent again or taken back.${advice.length ? ` ${advice.join(' ')}` : ''}`;
 }
 
+/** What a suggested post that was sent waits for: the message is in the direct messages, and no post of the channel exists yet. */
+function suggestionNote(result: Record<string, unknown> | null): string {
+  const suggestion = result?.suggestion as { state?: unknown; payer?: unknown } | undefined;
+  if (suggestion?.state === 'differs') return ' The message did not come back as the suggestion that was approved: tg_get_message shows the terms Telegram stored.';
+  if (!suggestion || suggestion.state !== 'pending') return '';
+  return ` It is a suggestion: the other side approves it, declines it or answers with other terms, and only an approved one becomes a post of the channel. tg_read_history of the direct messages shows its state.`;
+}
+
 /** One line for the agent about a settled intent. */
 export function describeOutcome(state: IntentState, result: Record<string, unknown> | null, nowMs: number): string {
   const said = describeState(state, result, nowMs);
-  const stars = result?.stars as { spent?: unknown; unknown?: unknown } | undefined;
-  if (!stars || typeof stars.spent !== 'number') return said;
+  const stars = result?.stars as { spent?: unknown; unknown?: unknown; offered?: unknown } | undefined;
+  const pending = suggestionNote(result);
+  if (!stars || typeof stars.spent !== 'number') return `${said}${pending}`;
   const unknown = typeof stars.unknown === 'number' && stars.unknown > 0 ? `; ${stars.unknown} more may have been paid and stay counted` : '';
-  return `${said} Stars paid: ${stars.spent}${unknown}.`;
+  const offered = typeof stars.offered === 'number' && stars.offered > 0
+    ? ` Stars offered for the suggested post: ${stars.offered}, which Telegram takes if the channel approves it; they stay counted for the day.` : '';
+  return `${said}${pending} Stars paid: ${stars.spent}${unknown}.${offered}`;
 }
 
 function describeState(state: IntentState, result: Record<string, unknown> | null, nowMs: number): string {

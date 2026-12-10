@@ -130,12 +130,12 @@ describe('the ledger of Stars', () => {
     // The rest of the same request shares its cap: 3 reserved, 3 more is over 5.
     expect(reserve('b', 0, 3, { root: 'a', cap: 5 })).toEqual({ bound: 'cap', used: 3 });
     expect(reserve('b', 0, 2, { root: 'a', cap: 5 })).toBeNull();
-    expect(store.starsOfChain('a')).toEqual({ settled: 0, reserved: 5 });
+    expect(store.starsOfChain('a')).toEqual({ settled: 0, reserved: 5, offered: 0 });
     // Another request has a cap of its own, and the day of the account counts both.
     expect(reserve('c', 0, 4, { dayMax: 8 })).toEqual({ bound: 'day', used: 5 });
     expect(reserve('c', 0, 3, { dayMax: 8 })).toBeNull();
-    expect(store.starsToday('agent')).toEqual({ settled: 0, reserved: 8 });
-    expect(store.starsToday('other')).toEqual({ settled: 0, reserved: 0 });
+    expect(store.starsToday('agent')).toEqual({ settled: 0, reserved: 8, offered: 0 });
+    expect(store.starsToday('other')).toEqual({ settled: 0, reserved: 0, offered: 0 });
   });
 
   it('settles what Telegram accepted, gives back what it refused and keeps the rest reserved', () => {
@@ -144,11 +144,11 @@ describe('the ledger of Stars', () => {
     reserve('a', 2, 4);
     store.settleStars('a', 0);
     store.releaseStars('a', 1);
-    expect(store.starsOfIntent('a')).toEqual({ settled: 2, reserved: 4 });
+    expect(store.starsOfIntent('a')).toEqual({ settled: 2, reserved: 4, offered: 0 });
     // Settled Stars are never given back, and released ones never counted again.
     store.releaseStars('a', 0);
     store.settleStars('a', 1);
-    expect(store.starsOfIntent('a')).toEqual({ settled: 2, reserved: 4 });
+    expect(store.starsOfIntent('a')).toEqual({ settled: 2, reserved: 4, offered: 0 });
     // One step is reserved once.
     expect(() => reserve('a', 2, 1)).toThrow();
     // A released reservation frees its room in the cap and in the day.
@@ -160,12 +160,12 @@ describe('the ledger of Stars', () => {
     clock = Date.UTC(2026, 11, 3, 23, 59, 59);
     reserve('a', 0, 5, { dayMax: 5 });
     clock = Date.UTC(2026, 11, 4, 0, 0, 0);
-    expect(store.starsToday('agent')).toEqual({ settled: 0, reserved: 0 });
+    expect(store.starsToday('agent')).toEqual({ settled: 0, reserved: 0, offered: 0 });
     expect(reserve('b', 0, 5, { dayMax: 5 })).toBeNull();
     clock += 399 * 86_400_000;
     expect(store.pruneStars()).toBe(0);
     clock += 2 * 86_400_000;
     expect(store.pruneStars()).toBe(2);
-    expect(store.starsOfIntent('a')).toEqual({ settled: 0, reserved: 0 });
+    expect(store.starsOfIntent('a')).toEqual({ settled: 0, reserved: 0, offered: 0 });
   });
 });

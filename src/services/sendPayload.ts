@@ -21,7 +21,9 @@ export const SEND_INTENT = 'send_intent';
 export const SEND_CANCEL = 'send_cancel';
 /** Approval kind of marking or adding items of an existing checklist. It carries the items the owner was shown, by ID and title. */
 export const SEND_CHECKLIST = 'send_checklist';
-export const sendOps = ['prepare', 'preview', 'status', 'resume', 'cancel_scheduled', 'checklist', 'capabilities', 'upload_status', 'upload_abort'] as const;
+/** Approval kind of an answer to a post suggested in the direct messages of a channel. */
+export const SEND_SUGGESTION = 'send_suggestion';
+export const sendOps = ['prepare', 'preview', 'status', 'resume', 'cancel_scheduled', 'checklist', 'suggestion', 'capabilities', 'upload_status', 'upload_abort'] as const;
 export type SendOp = typeof sendOps[number];
 export const sendKinds = ['text', 'rich', 'media', 'album', 'poll', 'checklist', 'contact', 'location', 'dice', 'story', 'forward', 'parts', 'draft'] as const;
 export type SendKind = typeof sendKinds[number];
@@ -187,6 +189,7 @@ const BOT_API_NAMES: Record<string, string> = {
   allow_paid_stars: '"max_stars", the most the whole request may spend',
   allow_paid_broadcast: 'nothing: paid broadcasting belongs to bots, and "max_stars" pays for a message that costs Stars',
   star_count: '"price_stars", the price a reader pays to open the photos and videos of a channel post',
+  suggested_post_parameters: '"suggest", such as {"price_stars":10,"at":"1d"}, next to "direct":true',
   chat_id: 'the argument "chat"',
 };
 
@@ -385,6 +388,8 @@ const EFFECT_SHAPE = 'an emoji such as "🎉", or the ID of an effect as a strin
 export const MAX_STARS = 1_000_000;
 const MAX_STARS_SHAPE = `a whole number of Stars, 0 to ${MAX_STARS}: the most this request may spend`;
 const PRICE_SHAPE = `a whole number of Stars, 1 to ${MAX_STARS}: the price a reader pays to open the files`;
+const SUGGEST_SHAPE = 'true, or {"price_stars":N,"at":"2h"}: the Stars offered for publishing the post and when it is to be published, both optional';
+const SUGGEST_PRICE_SHAPE = `a whole number of Stars, 1 to ${MAX_STARS}: what the reader pays the channel for publishing the post`;
 
 const prepareSchema = z.strictObject({
   schema_version: z.literal(SEND_CONTRACT).optional(),
@@ -423,6 +428,10 @@ const prepareSchema = z.strictObject({
   idempotency_key: z.string().min(1).max(96).optional(),
   // The most Stars the whole request may spend on messages that cost Stars; the owner approves it in the preview. Default 0.
   max_stars: z.number({ error: MAX_STARS_SHAPE }).int({ error: MAX_STARS_SHAPE }).min(0, { error: MAX_STARS_SHAPE }).max(MAX_STARS, { error: MAX_STARS_SHAPE }).optional(),
+  // A post suggested to a channel in its direct messages: published only if the other side approves it, for the Stars it names, at its time.
+  suggest: z.union([z.literal(true), z.strictObject({
+    price_stars: z.number({ error: SUGGEST_PRICE_SHAPE }).int({ error: SUGGEST_PRICE_SHAPE }).min(1, { error: SUGGEST_PRICE_SHAPE }).max(MAX_STARS, { error: SUGGEST_PRICE_SHAPE }).optional(),
+    at: z.union([z.string().min(1).max(40), z.number().int().positive()]).optional() }, { error: SUGGEST_SHAPE })], { error: SUGGEST_SHAPE }).optional(),
   // kind=media or album in a channel: one paid post, whose photos and videos a reader opens for this many Stars. Sending it costs nothing.
   price_stars: z.number({ error: PRICE_SHAPE }).int({ error: PRICE_SHAPE }).min(1, { error: PRICE_SHAPE }).max(MAX_STARS, { error: PRICE_SHAPE }).optional(),
   // kind=media
@@ -654,6 +663,8 @@ const EFFECT_IN_PARTS = (where: string): string => `${where}: an effect plays on
 
 /** A paid post is one message of a channel: it is not a part of a request of several. */
 const PAID_IN_PARTS = (where: string): string => `${where}: a paid post is sent with a request of its own, not as a part of several.`;
+/** A suggested post is one message the channel approves or declines: it is not a part of a request of several either. */
+const SUGGEST_IN_PARTS = (where: string): string => `${where}: a suggested post is one message, sent with a request of its own, not as a part of several.`;
 /** Keys that hold for every part of a request of several parts: they stand next to "parts", not inside a part. */
 const SHARED_KEYS = ['silent', 'topic', 'comment_on', 'direct', 'clear_draft', 'verify', 'idempotency_key', 'send_as', 'max_stars'] as const;
 /** Keys of one part, for the message about an unknown one. */
@@ -692,6 +703,7 @@ function readParts(request: PrepareRequest): PrepareRequest {
   const stray = Object.keys(request).find(key => request[key as keyof PrepareRequest] !== undefined && !kept.includes(key));
   if (request.effect !== undefined) invalid(EFFECT_IN_PARTS('request_json.effect'));
   if (request.price_stars !== undefined) invalid(PAID_IN_PARTS('request_json.price_stars'));
+  if (request.suggest !== undefined) invalid(SUGGEST_IN_PARTS('request_json.suggest'));
   if (stray) invalid(`request_json.${writtenKey(stray)} belongs to one part: write it inside the part it applies to.`);
   checkRoute(request);
   const parts = (request.parts as unknown as Array<Record<string, unknown>>).map((written, index): PartRequest => {
@@ -721,6 +733,7 @@ function readParts(request: PrepareRequest): PrepareRequest {
     const about = (['poll_option', 'checklist_item'] as const).find(key => rest[key] !== undefined);
     if (about) invalid(`${where}.${about}: a reply about one answer of a poll or one item of a checklist is sent with a request of its own.`);
     if (rest.price_stars !== undefined) invalid(PAID_IN_PARTS(`${where}.price_stars`));
+    if (rest.suggest !== undefined) invalid(SUGGEST_IN_PARTS(`${where}.suggest`));
     const parsed = inPart(index, () => readRequest(rest, PART_KEYS));
     if (parsed.reply_link !== undefined) invalid(`${where}.reply_to is the ID of a message of the chat, or an earlier part of this request written as {"part":1}.`);
     if (!(partKinds as readonly string[]).includes(parsed.kind!)) invalid(`${where}: a part is a text, a media message or an album.`);
@@ -777,7 +790,11 @@ function checkDirect(request: PrepareRequest): void {
   if (other) invalid(`request_json.direct sends the message to the direct messages of the channel, and "${other}" ${other === 'topic' ? 'names a topic of a forum' : 'to the comments of a post'}. Omit one of them.`);
   if (request.reply_chat !== undefined || request.reply_story !== undefined || request.reply_link !== undefined) invalid('In the direct messages of a channel, "reply_to" is the ID of a message of that conversation.');
   if (request.send_as !== undefined) invalid('In the direct messages of a channel Telegram picks the sender: the channel for an account that manages them, the account itself for a reader. Omit "send_as".');
-  if (request.schedule !== undefined) invalid('This build sends to the direct messages of a channel at once: it schedules none there. Omit "schedule".');
+  if (request.schedule !== undefined) {
+    invalid(request.suggest !== undefined
+      ? 'request_json.schedule: a suggested post is published when the other side approves it, at the time "suggest" names. Write it as "suggest":{"at":"2026-12-20T10:00:00Z"} and omit "schedule".'
+      : 'This build sends to the direct messages of a channel at once: it schedules none there. Omit "schedule".');
+  }
 }
 
 /** Keys of "reply_to" written as an object, for the message about an unknown one. */
@@ -946,6 +963,7 @@ function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequ
   // A quote is a part of the message that is answered; a forward answers none and refuses both keys by its own rule.
   if (kind !== 'forward' && request.quote !== undefined && request.reply_to === undefined && request.reply_link === undefined && request.comment_on === undefined) invalid('request_json.quote is taken from the message this one answers: add "reply_to" with the ID of that message.');
   if (kind !== 'forward' && request.quote_occurrence !== undefined && request.quote === undefined) invalid('request_json.quote_occurrence picks one of several equal places of "quote". Omit it, or add "quote".');
+  checkSuggest(request, kind);
   if ((specialKinds as readonly string[]).includes(kind)) return { ...checkSpecial(request, kind as SpecialKind), kind };
   if (kind === 'forward') return { ...checkForward(request), kind };
   if (kind === 'rich') return { ...checkRich(request), kind };
@@ -996,6 +1014,20 @@ function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequ
   }
   checkPaid(request);
   return { ...request, kind };
+}
+
+/**
+ * A suggested post as Telegram takes it: a text or one file sent to the direct messages of a channel, which the other side approves or
+ * declines. It is published then, at the time it names, so it takes no schedule of its own.
+ */
+function checkSuggest(request: PrepareRequest, kind: string): void {
+  if (request.suggest === undefined) return;
+  if (kind !== 'text' && kind !== 'media') {
+    invalid(`request_json.suggest: a suggested post is a text or one file${kind === 'album' ? ': Telegram takes no album as a suggestion' : ''}. Send ${kind === 'album' ? 'one file' : 'a text or one file'} with "suggest".`);
+  }
+  if (request.direct === undefined) invalid('request_json.suggest: a post is suggested in the direct messages of a channel. Add "direct":true, with the channel as "chat".');
+  const other = (['price_stars', 'ttl_seconds', 'effect', 'comment_on'] as const).find(key => request[key] !== undefined);
+  if (other) invalid(`request_json.${other} does not apply to a suggested post: it becomes an ordinary post of the channel. Omit "${other}" or "suggest".`);
 }
 
 /**
@@ -1061,7 +1093,7 @@ const itemPlaces = z.array(z.number().int().min(1).max(1000)).min(1).max(100);
  * edits it: another title, other words of items named by their places, items removed, and what others may do.
  */
 const checklistOpSchema = z.strictObject({
-  // Left out when "chat" is the link of the message.
+  // The ID of the suggestion in the direct messages; the handler asks for it by name when it is missing.
   message: messageId.optional(),
   done: itemPlaces.optional(),
   undone: itemPlaces.optional(),
@@ -1101,6 +1133,29 @@ export function parseChecklistRequest(json: string | undefined): ChecklistOpRequ
   for (const [index, item] of (request.add ?? []).entries()) {
     const problem = labelProblem(item);
     if (item.trim() === '' || problem) invalid(`request_json.add.${index} is ${problem ?? 'one line of text'}.`);
+  }
+  return request;
+}
+
+const ANSWER_SHAPE = 'expected "approve" or "decline"';
+const suggestionOpSchema = z.strictObject({
+  // Left out when "chat" is the link of the message.
+  message: messageId.optional(),
+  answer: z.enum(['approve', 'decline'], { error: ANSWER_SHAPE }),
+  at: z.union([z.string().min(1).max(40), z.number().int().positive()]).optional(),
+  comment: z.string().min(1).max(1024).optional(),
+  max_stars: z.number({ error: MAX_STARS_SHAPE }).int({ error: MAX_STARS_SHAPE }).min(0, { error: MAX_STARS_SHAPE }).max(MAX_STARS, { error: MAX_STARS_SHAPE }).optional(),
+});
+export type SuggestionOpRequest = z.infer<typeof suggestionOpSchema>;
+
+/** An answer to a suggested post: an approval, with a time where the suggestion names none and the Stars it may spend, or a decline with a comment. */
+export function parseSuggestionRequest(json: string | undefined): SuggestionOpRequest {
+  const request = check(suggestionOpSchema, parseObject(json), 'request_json');
+  if (request.answer === 'decline') {
+    const other = (['at', 'max_stars'] as const).find(key => request[key] !== undefined);
+    if (other) invalid(`request_json.${other} goes with "answer":"approve"; a decline publishes nothing and pays nothing. Omit "${other}".`);
+  } else if (request.comment !== undefined) {
+    invalid('request_json.comment goes with "answer":"decline": the words the other side reads with the decline. Omit "comment".');
   }
   return request;
 }
@@ -1288,6 +1343,11 @@ export interface TextPlan {
   max_stars: number;
   /** Stars Telegram asked for each message when the plan was prepared. Present only where messages cost Stars; a higher price stops the send. */
   stars?: number;
+  /**
+   * A post suggested to the channel in its direct messages: the Stars offered for publishing it (0 for none) and the time it is to be
+   * published (null: when it is approved). Present only for a suggestion.
+   */
+  suggest?: SuggestSpec;
   /** The canonical key of the channel the message is sent as, where Telegram offered it. Present only when the request named one. */
   send_as?: string;
   /**
@@ -1302,6 +1362,7 @@ export interface EffectSpec { id: string; emoji: string; premium: boolean }
 export interface ChecklistItemTarget { position: number; id: number; title: string }
 export interface CommentThread { channel: string; post: number; root: number }
 export interface DirectRoute { channel: string; reader?: string }
+export interface SuggestSpec { price: number; at: number | null }
 /** A quote as approved: the words, where they stand in the answered message in UTF-16 units, their formatting, and the message they were taken from. */
 export interface QuoteSpec {
   text: string;
@@ -1668,6 +1729,8 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
     effect: r.effect === undefined ? undefined : effectSpelling(r.effect),
     // Present only for a paid post, for the same reason.
     price_stars: r.price_stars,
+    // Present only for a suggested post, for the same reason.
+    suggest: r.suggest === undefined ? undefined : r.suggest === true ? {} : { price_stars: r.suggest.price_stars ?? null, at: r.suggest.at ?? null },
     schedule: !r.schedule ? null : { ...(r.schedule.in !== undefined ? { in: delaySeconds(r.schedule.in) } : r.schedule.when_online ? { when_online: true } : { at: resolveSchedule(r.schedule, 0) }),
       // Present only for a request that repeats, so the fingerprint of every other request is what it was.
       ...(r.schedule.repeat !== undefined ? { repeat: repeatSeconds(r.schedule.repeat) } : {}) },

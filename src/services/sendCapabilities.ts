@@ -189,6 +189,15 @@ const RICH_PARTS: Record<string, string> = {
   ].join('\n'),
 };
 
+/** A post suggested in the direct messages of a channel, and the answers to one: served on its own. */
+const SUGGEST = [
+  'suggest, with "direct" and the channel in chat: the message is a post suggested to the channel, published only once the other side approves it. "direct":true suggests it as a reader, "direct":"@reader" as the channel to that reader.',
+  'true, or {"price_stars":N,"at":"1d"}: the Stars offered and the time of publication (a delay such as "1d", a date-time or Unix seconds), both optional. A text or one file; no schedule, album, parts, draft, effect or price_stars.',
+  'Stars a reader offers are spent as paid messages are: max_stars covers them, they count against the day limit now, and Telegram takes them if the channel approves. A counter-offer is a new suggestion with reply_to the old one.',
+  'op=suggestion, chat the channel, request_json {"message":ID,"answer":"approve"} or {"message":ID,"answer":"decline","comment":"..."}: answers a suggestion of the other side. "at" sets a time where it names none; a reader who approves pays its Stars, within "max_stars". As the channel, the profile needs the right to write to the reader.',
+  'Example: {"op":"prepare","chat":"@channel","content":"Our review","request_json":"{\\"direct\\":true,\\"suggest\\":{\\"price_stars\\":10,\\"at\\":\\"1d\\"},\\"max_stars\\":10}"}',
+].join('\n');
+
 /** What a message answers and where it goes besides its chat: served on its own, for a model that needs more than reply_to. */
 const ROUTES = [
   'Reply targets and routes: request_json keys of kind=text, media, album, poll, checklist, contact, location and dice.',
@@ -196,7 +205,7 @@ const ROUTES = [
   'quote: exact words of the answered message, shown above the reply. quote_occurrence: which of several equal places, from 1.',
   'poll_option: N is about answer N of the poll that reply_to names; checklist_item: N about item N of the checklist there. Both count from 1, take no quote, and the preview shows the words.',
   'comment_on: a post ID of the channel in chat. The message goes to the comments of that post, in the discussion group of the channel; reply_to is then a comment there, and without it the message answers the post (poll_option and checklist_item then pick from the post). This profile needs to read the channel and to write to the group; comments count toward the daily limit of replies. With "parts" it stands next to them.',
-  'direct, with the channel in chat: true writes to its direct messages as a reader; "@reader" or a user ID answers that reader\'s thread as the channel (an account that manages them; tg_read_history "direct":"all" lists threads), under the profile\'s right to write to that person. reply_to is a message there. No send_as or schedule; where a message costs Stars, max_stars pays for it.',
+  'direct, with the channel in chat: true writes to its direct messages as a reader; "@reader" or a user ID answers that reader\'s thread as the channel (an account that manages them; tg_read_history "direct":"all" lists threads), under the profile\'s right to write to that person. reply_to is a message there. No send_as or schedule; max_stars pays a price in Stars. Suggested posts: kind "suggest".',
   'topic: a forum topic ID from tg_list_topics. topic, comment_on and direct exclude each other. A story takes none of them, nor quote, poll_option or checklist_item.',
   'At confirmation, and after the upload of files, the gateway reads again a message of another chat, a quote, an answer, an item, a story, the comments of a post and direct messages: one that is gone or changed, or a lost right, stops the request.',
   'A forward takes topic or direct. A draft takes reply_to as a message ID of its chat. A part takes reply_to as a message ID (a comment, with comment_on) or {"part":N}.',
@@ -235,6 +244,7 @@ export function kindReference(kind: string, partsMax: number, urlFiles = true): 
 
 function referenceOf(kind: string, partsMax: number): string {
   if (kind === 'routes') return ROUTES;
+  if (kind === 'suggest' || kind === 'suggestion') return SUGGEST;
   // A paid post is photos or videos with a price: the reference of kind=media describes it.
   if (kind === 'paid' || kind === 'price_stars') return `${PAID_KIND}\n${referenceOf('media', partsMax)}`;
   if (Object.hasOwn(RICH_PARTS, kind)) return RICH_PARTS[kind]!;

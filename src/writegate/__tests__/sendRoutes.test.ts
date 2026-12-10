@@ -440,7 +440,7 @@ describe('a comment in a discussion group that charges its members', () => {
     expect(reply.text).toContain('Stars: 4 per message to');
     expect((await confirm(reply)).structured).toMatchObject({ state: 'verified', stars: { spent: 4 } });
     expect(String((gw.tg.last('messages.SendMessage').request as { allowPaidStars?: unknown }).allowPaidStars)).toBe('4');
-    expect(gw.services.writeGate.sendStore.starsToday('agent')).toEqual({ settled: 4, reserved: 0 });
+    expect(gw.services.writeGate.sendStore.starsToday('agent')).toEqual({ settled: 4, reserved: 0, offered: 0 });
   });
 });
 

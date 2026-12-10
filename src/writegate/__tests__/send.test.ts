@@ -138,7 +138,7 @@ describe('contract and compatibility with the plain tg_send', () => {
       .toContain('"intent_id" belongs to op=preview, op=status, op=resume, op=cancel_scheduled, not to a message to prepare.');
     // Words written as "message", the name MTProto gives them, are content; a number there is the checklist message of op=checklist.
     expect((await agent.call('tg_send', { chat: '@fixture_channel', message: 'Hello' })).text).toContain('The words of a message go in "content" (Markdown), not in "message".');
-    expect((await agent.call('tg_send', { chat: '@fixture_channel', content: 'x', message: 211 })).text).toContain('"message" belongs to op=checklist, not to a message to prepare.');
+    expect((await agent.call('tg_send', { chat: '@fixture_channel', content: 'x', message: 211 })).text).toContain('"message" belongs to op=checklist, op=suggestion, not to a message to prepare.');
     expect((await agent.call('tg_send', { op: 'status', request_json: json({ approval_id: 'ap_0123456789' }) })).text).toContain('Error: NOT_FOUND');
     const shownApproval = /approval_id (ap_[0-9a-f]+)/.exec(formatted.text)![1]!;
     const shownIntent = /intent (in_[0-9a-f]{12})/.exec(formatted.text)![1]!;

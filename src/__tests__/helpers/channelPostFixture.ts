@@ -26,8 +26,11 @@ const channel = rawChannel(500, { username: 'fixture_channel', broadcastMessages
 const directs = rawChannel(710, { broadcast: false, megagroup: true, monoforum: true, linkedMonoforumId: 500n, title: 'Fixture Channel' });
 const reader = rawUser(1300, { username: 'fixture_reader', firstName: 'Reader' });
 const readerPeer = () => new Api.PeerUser({ userId: bigInt(1300) });
-/** The messages of the direct messages: the reader's question. */
-const directPosts = new Map<number, Record<string, unknown>>([[9000, { ...rawMessage(710, 9000, { message: 'Hello! Does release 1.2 export to CSV?' }), fromId: readerPeer(), savedPeerId: readerPeer() }]]);
+/** The messages of the direct messages: a post the reader suggested to the channel for 10 Stars, and the reader's question after it. */
+const directPosts = new Map<number, Record<string, unknown>>([
+  [8999, { ...rawMessage(710, 8999, { message: 'Our review of release 1.2: fast, small and stable.' }), fromId: readerPeer(), savedPeerId: readerPeer(),
+    suggestedPost: new Api.SuggestedPost({ price: new Api.StarsAmount({ amount: bigInt(10), nanos: 0 }) }) }],
+  [9000, { ...rawMessage(710, 9000, { message: 'Hello! Does release 1.2 export to CSV?' }), fromId: readerPeer(), savedPeerId: readerPeer() }]]);
 // The owner opened the conversation with this reader to the profile.
 gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: 'fixture_reader', effect: 'allow' });
 /**
@@ -283,7 +286,9 @@ gw.tg.on('messages.SendMessage', req => {
     const stored = { ...rawMessage(710, id, { out: true, message: req.message, entities: req.entities, silent: req.silent,
       ...(req.replyTo?.replyToMsgId ? { replyTo: { className: 'MessageReplyHeader', replyToMsgId: req.replyTo.replyToMsgId } } : {}),
       fromId: named ? new Api.PeerChannel({ channelId: bigInt(500) }) : new Api.PeerUser({ userId: bigInt(1001) }) }),
-      savedPeerId: named ? new Api.PeerUser({ userId: bigInt(String(named.userId)) }) : new Api.PeerUser({ userId: bigInt(1001) }) };
+      savedPeerId: named ? new Api.PeerUser({ userId: bigInt(String(named.userId)) }) : new Api.PeerUser({ userId: bigInt(1001) }),
+      // A suggested post keeps its terms, waiting for the other side.
+      ...(req.suggestedPost ? { suggestedPost: new Api.SuggestedPost({ price: req.suggestedPost.price, scheduleDate: req.suggestedPost.scheduleDate }) } : {}) };
     directPosts.set(id, stored);
     return { className: 'Updates', updates: [{ className: 'UpdateMessageID', id, randomId: req.randomId }, { className: 'UpdateNewChannelMessage', message: stored }] };
   }
@@ -433,6 +438,13 @@ const todoIn = (id: number): Api.MessageMediaToDo => {
   if (media?.className !== 'MessageMediaToDo') throw new GatewayError('INVALID_ARGUMENT', 'MESSAGE_ID_INVALID', { telegramCode: 'MESSAGE_ID_INVALID' });
   return media;
 };
+// An answer to a suggested post: the suggestion is approved or declined, with its terms.
+gw.tg.on('messages.ToggleSuggestedPostApproval', req => {
+  const held = directPosts.get(req.msgId) as { suggestedPost?: Api.SuggestedPost } | undefined;
+  if (String(req.peer?.channelId) !== '710' || !held?.suggestedPost) throw new GatewayError('INVALID_ARGUMENT', 'Telegram answered MESSAGE_ID_INVALID.', { telegramCode: 'MESSAGE_ID_INVALID' });
+  held.suggestedPost = new Api.SuggestedPost({ price: held.suggestedPost.price, scheduleDate: held.suggestedPost.scheduleDate ?? req.scheduleDate, ...(req.reject ? { rejected: true } : { accepted: true }) });
+  return { className: 'Updates', updates: [], chats: [], users: [] };
+});
 gw.tg.on('messages.ToggleTodoCompleted', req => {
   const media = todoIn(req.msgId);
   const kept = (media.completions ?? []).filter(c => !req.incompleted.includes(c.id) && !req.completed.includes(c.id));

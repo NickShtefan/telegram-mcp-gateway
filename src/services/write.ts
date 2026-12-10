@@ -554,6 +554,16 @@ export class WriteService {
   }
 
   /**
+   * What Telegram takes for a suggested post from this account: the Stars offered, and how far ahead its time of publication lies, in
+   * seconds. Telegram's documented defaults apply to a missing key.
+   */
+  async suggestLimits(accountId: string, expectedTelegramUserId: string, read?: Api.help.TypeAppConfig): Promise<{ min: number; max: number; soonest: number; latest: number }> {
+    const app = read ?? await this.appConfig(accountId, expectedTelegramUserId);
+    return { min: appInteger(app, 'stars_suggested_post_amount_min', 5), max: appInteger(app, 'stars_suggested_post_amount_max', 100_000),
+      soonest: appInteger(app, 'stars_suggested_post_future_min', 300), latest: appInteger(app, 'stars_suggested_post_future_max', 2_678_400) };
+  }
+
+  /**
    * Limits of polls and checklists and the dice Telegram rolls for this account, from its configuration. Telegram's documented
    * defaults apply to a missing key. A key that holds something else than a number gives null, so that it
    * refuses only a request that depends on it.

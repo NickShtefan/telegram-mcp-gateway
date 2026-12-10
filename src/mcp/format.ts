@@ -367,6 +367,28 @@ function partOf(m: MessageDto, part: NonNullable<MessageDto['replyToPart']>, opt
   return place >= 0 ? `item ${place + 1} of its checklist` : 'an item of its checklist';
 }
 
+/** A suggested post: its terms and whether the other side answered. */
+function suggestionTag(s: NonNullable<MessageDto['suggestion']>): string {
+  const price = s.stars === null ? 'a price in TON' : s.stars === 0 ? 'no Stars' : `${s.stars} ${s.stars === 1 ? 'Star' : 'Stars'}`;
+  const when = s.at === null ? 'when approved' : `at ${formatDate(s.at)}`;
+  return `suggested post: ${price}, published ${when}, ${s.state === 'pending' ? 'waiting for an answer' : s.state}`;
+}
+
+/** A service message about a suggested post; the comment of a decline is content of the chat and is shown under the header. */
+function suggestionEventTag(e: NonNullable<MessageDto['suggestionEvent']>): string {
+  const stars = (count: number | null | undefined): string => (count === null ? ' in TON' : count === undefined || count === 0 ? '' : ` for ${count} ${count === 1 ? 'Star' : 'Stars'}`);
+  switch (e.kind) {
+    case 'approved':
+      return `suggestion approved${stars(e.stars)}${e.at !== undefined ? `, published at ${formatDate(e.at)}` : ''}${e.balanceTooLow ? '; the payer lacks the Stars, so it waits' : ''}`;
+    case 'declined':
+      return `suggestion declined${e.comment ? ', with a comment' : ''}`;
+    case 'paid':
+      return `suggestion paid${stars(e.stars)}`;
+    default:
+      return `suggestion refunded${e.byPayer ? ' at the payer\'s request' : ''}`;
+  }
+}
+
 /** Message header line containing everything except the text. */
 function formatHeader(m: MessageDto, options: FormatOptions): string {
   const parts: string[] = [`#${m.id} ${headerDate(m.date, options.timeOnly)}`];
@@ -391,8 +413,12 @@ function formatHeader(m: MessageDto, options: FormatOptions): string {
   if (options.mode === 'brief' && buttonCount(m) > 0) parts.push(`buttons ${buttonCount(m)}`);
   if (m.pinned) parts.push('pinned');
   if (m.effect) parts.push(`effect ${m.effect}`);
+  if (m.suggestion) parts.push(suggestionTag(m.suggestion));
+  if (m.paidSuggestion) parts.push(`published from a suggestion paid in ${m.paidSuggestion === 'ton' ? 'TON' : 'Stars'}`);
+  if (m.suggestionEvent) parts.push(suggestionEventTag(m.suggestionEvent));
   if (m.editDate !== null) parts.push('edited');
-  if (m.service) parts.push(`service: ${m.service.replace(/^MessageAction/, '')}`);
+  // A service message about a suggested post says what it means above: its action name adds nothing.
+  if (m.service && !m.suggestionEvent) parts.push(`service: ${m.service.replace(/^MessageAction/, '')}`);
   const link = options.linkFor?.(m);
   if (link) parts.push(link);
   return parts.join(' | ');
@@ -403,13 +429,15 @@ export function formatMessage(m: MessageDto, options: FormatOptions): string {
     // A description written above a poll is said to be there: on the one line of a message, its words could pass for the answers.
     const described = m.media?.poll && sanitizeText(m.text).trim() ? ' with a description' : '';
     const media = m.media ? ` [${m.media.kind}${described}]` : m.rich ? ' [rich]' : '';
+    // A suggested post, and a service message about one, say so in short: either could pass for a plain message otherwise.
+    const suggested = m.suggestion ? ` [${suggestionTag(m.suggestion)}]` : m.suggestionEvent ? ` [${suggestionEventTag(m.suggestionEvent)}]` : '';
     // A rich message is its document: its first words stand for it. So do the title of a checklist and the question of a poll.
     const words = (m.media?.poll ? m.media.poll.question : (m.rich ? m.rich.title : m.text) || m.media?.checklist?.title) ?? '';
     const snippet = words ? ' ' + options.envelope.inline(words, COMPACT_SNIPPET_CHARS).slice(2) : '';
     // Who wrote it, where a chat has several authors: a group read in short is a conversation.
     const shown = typeof options.showAuthor === 'function' ? options.showAuthor(m) : options.showAuthor !== false;
     const author = shown ? ` ${formatAuthor(m.author, m.out)}:` : '';
-    return `> #${m.id} ${headerDate(m.date, options.timeOnly)}${author}${media}${snippet}`;
+    return `> #${m.id} ${headerDate(m.date, options.timeOnly)}${author}${media}${suggested}${snippet}`;
   }
   const header = formatHeader(m, options);
   const checklist = m.media?.checklist;
@@ -421,7 +449,8 @@ export function formatMessage(m: MessageDto, options: FormatOptions): string {
     const chars = options.briefChars ?? DEFAULT_BRIEF_CHARS;
     const description = poll && sanitizeText(m.text).trim() ? `\ndescription:\n${options.envelope.inline(m.text, chars)}` : '';
     const brief = (poll ? poll.question : (m.rich ? m.rich.title : m.text) || checklist?.title) ?? '';
-    return brief ? `${header}\n${options.envelope.inline(brief, chars)}${description}` : header + description;
+    const declined = m.suggestionEvent?.comment ? `\ncomment:\n${options.envelope.inline(m.suggestionEvent.comment, chars)}` : '';
+    return brief ? `${header}\n${options.envelope.inline(brief, chars)}${description}` : header + description + declined;
   }
   // Hidden links and buttons appear only in full mode; brief mode keeps to the header and a line of text.
   const base = options.maxTextChars ?? DEFAULT_MAX_TEXT_CHARS;
@@ -436,6 +465,8 @@ export function formatMessage(m: MessageDto, options: FormatOptions): string {
     poll && sanitizeText(m.text).trim() ? `description:\n${options.envelope.block(m.text, base)}${shown(m.text) > base ? textCut(base, shown(m.text)) : ''}` : '',
     contact?.vcard ? `vCard:\n${options.envelope.block(contact.vcard, VCARD_MAX_CHARS)}${shown(contact.vcard) > VCARD_MAX_CHARS ? `\n(vCard cut at ${VCARD_MAX_CHARS} of ${shown(contact.vcard)} chars)` : ''}` : '',
     m.rich ? formatRich(m.rich, options.richElsewhere?.(m) ?? true) : '', formatHiddenLinks(m), formatButtons(m),
+    // The comment of a declined suggestion is words of the one who declined it.
+    m.suggestionEvent?.comment ? `comment:\n${options.envelope.inline(m.suggestionEvent.comment, QUOTE_MAX_CHARS)}` : '',
   ].filter(Boolean).map(line => `\n${line}`).join('');
   // The words a reply quotes come before it, as Telegram shows them. Words Telegram attached by itself are no quote of the author.
   const head = m.quote

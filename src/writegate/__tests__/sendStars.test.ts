@@ -156,7 +156,7 @@ describe('a message that costs Stars', () => {
     expect(await refused({ max_stars: -1 })).toContain('max_stars');
     expect(await refused({ max_stars: 1.5 })).toContain('max_stars');
     expect(sends()).toHaveLength(0);
-    expect(ledger()).toEqual({ settled: 0, reserved: 0 });
+    expect(ledger()).toEqual({ settled: 0, reserved: 0, offered: 0 });
   });
 
   it('is refused when the day of the account has no room, when the account holds too few Stars, and when it is scheduled', async () => {
@@ -182,7 +182,7 @@ describe('a message that costs Stars', () => {
     expect(done.structured).toMatchObject({ state: 'verified', stars: { spent: 2 } });
     expect(done.text).toContain('Stars paid: 2.');
     expect(String(paid())).toBe('2');
-    expect(ledger()).toEqual({ settled: 2, reserved: 0 });
+    expect(ledger()).toEqual({ settled: 2, reserved: 0, offered: 0 });
     // The status of the request says the same.
     const status = await agent.call('tg_send', { op: 'status', intent_id: done.structured!.intent_id });
     expect(status.text).toContain('Stars paid: 2.');
@@ -206,7 +206,7 @@ describe('a message that costs Stars', () => {
     const stopped = await confirm(rose);
     expect(stopped.text).toContain('A message here costs 3 Stars now, 2 when the owner approved it. Nothing was sent. Prepare the request again with "max_stars" to approve the price.');
     expect(sends()).toHaveLength(0);
-    expect(ledger()).toEqual({ settled: 0, reserved: 0 });
+    expect(ledger()).toEqual({ settled: 0, reserved: 0, offered: 0 });
     annAsks = 2;
     const fell = await prepare('Hello again', { max_stars: 5 });
     annAsks = 1;
@@ -218,7 +218,7 @@ describe('a message that costs Stars', () => {
     const sent = await confirm(free);
     expect(sent.structured!.stars).toBeUndefined();
     expect(paid()).toBeUndefined();
-    expect(ledger()).toEqual({ settled: 1, reserved: 0 });
+    expect(ledger()).toEqual({ settled: 1, reserved: 0, offered: 0 });
   });
 
   it('gives the reserved Stars back when Telegram refuses, and keeps them when the outcome is unknown', async () => {
@@ -226,10 +226,10 @@ describe('a message that costs Stars', () => {
     refusal = 'ALLOW_PAYMENT_REQUIRED_4';
     const refusedSend = await confirm(asked);
     expect(refusedSend.text).toContain('Telegram asks 4 Stars per message here, more than the 2 the owner approved. Nothing was sent. Prepare the request again with "max_stars" to approve the price');
-    expect(ledger()).toEqual({ settled: 0, reserved: 0 });
+    expect(ledger()).toEqual({ settled: 0, reserved: 0, offered: 0 });
     refusal = 'BALANCE_TOO_LOW';
     expect((await confirm(await prepare('Hello 2', { max_stars: 5 }))).text).toContain('The account holds too few Stars for this send. Nothing was sent.');
-    expect(ledger()).toEqual({ settled: 0, reserved: 0 });
+    expect(ledger()).toEqual({ settled: 0, reserved: 0, offered: 0 });
     refusal = undefined;
     lost = true;
     const third = await prepare('Hello 3', { max_stars: 5 });
@@ -239,7 +239,7 @@ describe('a message that costs Stars', () => {
     expect(status.structured).toMatchObject({ state: 'unknown', stars: { spent: 0, unknown: 2 } });
     expect(status.text).toContain('Stars paid: 0; 2 more may have been paid and stay counted.');
     // Stars that may have been paid count against the day.
-    expect(ledger()).toEqual({ settled: 0, reserved: 2 });
+    expect(ledger()).toEqual({ settled: 0, reserved: 2, offered: 0 });
   });
 
   it('shares the cap among the parts of a request and with the rest that resumes it, at the price of the moment', async () => {
@@ -252,7 +252,7 @@ describe('a message that costs Stars', () => {
     expect(stopped.structured).toMatchObject({ state: 'partial', stars: { spent: 2 } });
     expect(gw.tg.callsOf('messages.SendMessage').map(call => String((call.request as { allowPaidStars?: unknown }).allowPaidStars))).toEqual(['2', '2']);
     // The refused part paid nothing: its reservation was given back.
-    expect(ledger()).toEqual({ settled: 2, reserved: 0 });
+    expect(ledger()).toEqual({ settled: 2, reserved: 0, offered: 0 });
     refuseText = undefined;
     const resume = () => agent.call('tg_send', { op: 'resume', request_json: json({ intent_id: root }) });
     // At a higher price the rest costs more than the cap has left: it goes as a new request.
@@ -271,7 +271,7 @@ describe('a message that costs Stars', () => {
     const again = await resume();
     expect(again.text).toContain('Stars: 1 per message to @ann_user (user, ID 42) now (2 when the request was approved), 1 message');
     expect((await confirm(again)).structured).toMatchObject({ state: 'verified', stars: { spent: 1 } });
-    expect(ledger()).toEqual({ settled: 3, reserved: 0 });
+    expect(ledger()).toEqual({ settled: 3, reserved: 0, offered: 0 });
   });
 
   it('turns a free request of several parts that met a price into a new request with "max_stars"', async () => {
@@ -325,14 +325,14 @@ describe('a message that costs Stars', () => {
     });
     await confirm(await prepare('Hello', { max_stars: 2 }));
     expect(sends()).toHaveLength(0);
-    expect(ledger()).toEqual({ settled: 0, reserved: 0 });
+    expect(ledger()).toEqual({ settled: 0, reserved: 0, offered: 0 });
     spy.mockRestore();
     // Telegram accepted it, and the record of the payment could not be written: the Stars stay counted.
     vi.spyOn(store, 'settleStars').mockImplementation(() => { throw new Error('disk full'); });
     const done = await confirm(await prepare('Hello again', { max_stars: 2 }));
     expect(done.structured).toMatchObject({ state: 'verified', stars: { spent: 0, unknown: 2 } });
     expect(done.text).toContain('Stars paid: 0; 2 more may have been paid and stay counted.');
-    expect(ledger()).toEqual({ settled: 0, reserved: 2 });
+    expect(ledger()).toEqual({ settled: 0, reserved: 2, offered: 0 });
   });
 
   it('stops the parts after one that the day has no room for', async () => {
@@ -343,14 +343,14 @@ describe('a message that costs Stars', () => {
     expect(stopped.structured).toMatchObject({ state: 'partial', stars: { spent: 2 } });
     expect(stopped.text).toContain('Part 2: This send costs 2 Stars, and the account has spent or reserved 2 of the 3 the owner allows it in a UTC day (TG_MCP_STARS_DAY_MAX). Nothing was sent (ACCESS_DENIED).');
     expect(gw.tg.callsOf('messages.SendMessage')).toHaveLength(1);
-    expect(ledger()).toEqual({ settled: 2, reserved: 0 });
+    expect(ledger()).toEqual({ settled: 2, reserved: 0, offered: 0 });
   });
 
   it('counts the Stars of every request against the day of the account', async () => {
     gw.config.starsDayMax = 5;
     await confirm(await prepare('One', { max_stars: 2 }));
     await confirm(await prepare('Two', { max_stars: 2 }));
-    expect(ledger()).toEqual({ settled: 4, reserved: 0 });
+    expect(ledger()).toEqual({ settled: 4, reserved: 0, offered: 0 });
     expect(await refused({ max_stars: 2 })).toContain('has 1 of the 5 Stars the owner allows it in a UTC day left');
     // Two approvals made before the day filled: the one confirmed second finds no room and sends nothing.
     gw.config.starsDayMax = 7;
@@ -359,7 +359,7 @@ describe('a message that costs Stars', () => {
     await confirm(first);
     const late = await confirm(second);
     expect(late.text).toContain('This send costs 2 Stars, and the account has spent or reserved 6 of the 7 the owner allows it in a UTC day (TG_MCP_STARS_DAY_MAX). Nothing was sent.');
-    expect(ledger()).toEqual({ settled: 6, reserved: 0 });
+    expect(ledger()).toEqual({ settled: 6, reserved: 0, offered: 0 });
     // The owner turning spending off stops an approval made before.
     clock += 1000;
     gw.config.starsDayMax = 20;
@@ -370,7 +370,7 @@ describe('a message that costs Stars', () => {
     // The next UTC day starts empty.
     clock = Date.UTC(2026, 11, 11, 0, 0, 1);
     expect((await confirm(await prepare('Five', { max_stars: 2 }))).structured).toMatchObject({ stars: { spent: 2 } });
-    expect(ledger()).toEqual({ settled: 2, reserved: 0 });
+    expect(ledger()).toEqual({ settled: 2, reserved: 0, offered: 0 });
   });
 
   it('charges a member of a group that asks for Stars, and not its admin', async () => {

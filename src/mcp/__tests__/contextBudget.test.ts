@@ -150,6 +150,9 @@ describe('context cost of connecting to the gateway', () => {
     // Reply targets beyond a message of the chat have a reference of their own, fetched only by a session that needs one.
     expect(index.text).not.toContain('comment_on: a post ID');
     expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"routes"}' })).text)).toBeLessThanOrEqual(2_500);
+    // A suggested post has a reference of its own, fetched only by a session that suggests or answers one.
+    expect(index.text).not.toContain('op=suggestion');
+    expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"suggest"}' })).text)).toBeLessThanOrEqual(1_400);
     // A rich message has a reference of its own in Markdown, fetched only by a session that sends one; its JSON blocks and its HTML
     // are fetched apart, by a session that writes it that way.
     expect(index.text).not.toContain('kind=rich:');

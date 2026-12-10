@@ -26,7 +26,7 @@ import { MANAGE_KINDS, type ManageKind } from '../../services/messageActions.js'
 import { confirmNote } from './writeNote.js';
 import { prepareJoin, preparePress, prepareReact, tgManage } from './manage.js';
 import { accountArg, chatArg, chatLabel, locateMessage } from './shared.js';
-import { botApiHint, REQUEST_KEYS, SCHEDULE_KEYS, SEND_CANCEL, SEND_CHECKLIST, SEND_CONTRACT, SEND_INTENT, sendOps } from '../../services/sendPayload.js';
+import { botApiHint, REQUEST_KEYS, SCHEDULE_KEYS, SEND_CANCEL, SEND_CHECKLIST, SEND_CONTRACT, SEND_INTENT, SEND_SUGGESTION, sendOps } from '../../services/sendPayload.js';
 import { cancelApprovalResult, sendApprovalResult, structuredSend, withSettings } from './send.js';
 
 const STATE_TEXT: Record<ApprovalRecord['state'], string> = {
@@ -38,11 +38,14 @@ const STATE_TEXT: Record<ApprovalRecord['state'], string> = {
   failed: 'failed',
 };
 
-/** The fields of a change of a checklist, for the caller of op=checklist that asked for them with response_format=structured. */
+/**
+ * The fields of a change of a checklist or of an answer to a suggested post, for the caller of op=checklist or op=suggestion that asked
+ * for them with response_format=structured.
+ */
 function checklistFields(before: ApprovalRecord, record: ApprovalRecord): { structuredContent?: Record<string, unknown> } {
-  if (before.kind !== SEND_CHECKLIST || before.payload.structured !== true) return {};
+  if ((before.kind !== SEND_CHECKLIST && before.kind !== SEND_SUGGESTION) || before.payload.structured !== true) return {};
   const { summary: _summary, ...data } = record.result ?? {};
-  return { structuredContent: { operation: 'checklist', contract_version: SEND_CONTRACT, approval_id: record.id, state: record.state, ...data } };
+  return { structuredContent: { operation: before.kind === SEND_SUGGESTION ? 'suggestion' : 'checklist', contract_version: SEND_CONTRACT, approval_id: record.id, state: record.state, ...data } };
 }
 
 function outcomeOf(approval: ApprovalRecord): string {
@@ -161,6 +164,7 @@ const OP_KEYS: Partial<Record<(typeof sendOps)[number], readonly string[]>> = {
   resume: ['intent_id', 'approval_id'],
   cancel_scheduled: ['intent_id', 'approval_id', 'entries', 'page'],
   checklist: ['message', 'done', 'undone', 'add', 'title', 'edit', 'remove', 'others_can_mark', 'others_can_add'],
+  suggestion: ['message', 'answer', 'at', 'comment', 'max_stars'],
   upload_status: ['asset_id'],
   upload_abort: ['asset_id'],
 };
@@ -216,7 +220,12 @@ const tgSend = defineTool({
     if (typeof passed.message === 'string') throw new GatewayError('INVALID_ARGUMENT', 'The words of a message go in "content" (Markdown), not in "message".');
     if (misplaced.length) {
       const ops = (key: string) => Object.entries(OP_KEYS).filter(([, keys]) => keys.includes(key)).map(([name]) => `op=${name}`).join(', ');
-      throw new GatewayError('INVALID_ARGUMENT', misplaced.map(key => `"${key}" belongs to ${ops(key)}, not to a message to prepare.`).join(' '));
+      // Keys of an answer to a suggested post that a message to prepare could seem to take: what such a message takes instead is said.
+      const instead: Record<string, string> = {
+        at: ' A message sent later takes "schedule" in request_json, such as {"schedule":"2h"}.',
+        comment: ' A comment under a channel post is a message whose "chat" is the t.me link of the post, or request_json "comment_on".',
+      };
+      throw new GatewayError('INVALID_ARGUMENT', misplaced.map(key => `"${key}" belongs to ${ops(key)}, not to a message to prepare.${instead[key] ?? ''}`).join(' '));
     }
     const settings = passed;
     if (plain !== undefined && content !== undefined) throw new GatewayError('INVALID_ARGUMENT', 'Pass the message once: "content" (Markdown) or "text" (plain).');

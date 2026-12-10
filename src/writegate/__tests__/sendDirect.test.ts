@@ -312,7 +312,7 @@ describe('a reader pays for the direct messages of a channel', () => {
     expect(album.text).toContain('2 messages, 6 in all');
     expect((await confirm(album)).structured).toMatchObject({ state: 'verified', stars: { spent: 6 } });
     expect(paid('messages.SendMultiMedia')).toBe('6');
-    expect(gw.services.writeGate.sendStore.starsToday('agent')).toEqual({ settled: 12, reserved: 0 });
+    expect(gw.services.writeGate.sendStore.starsToday('agent')).toEqual({ settled: 12, reserved: 0, offered: 0 });
   });
 
   it('stops when the price rose after the approval, and refuses at once while the owner allows no spending', async () => {
@@ -322,7 +322,7 @@ describe('a reader pays for the direct messages of a channel', () => {
     expect(sends()).toHaveLength(0);
     gw.config.starsDayMax = 0;
     expect(await refusal({ direct: true, max_stars: 5 })).toContain('costs 5 Stars, and this gateway spends no Stars: the owner turns that on with TG_MCP_STARS_DAY_MAX');
-    expect(gw.services.writeGate.sendStore.starsToday('agent')).toEqual({ settled: 0, reserved: 0 });
+    expect(gw.services.writeGate.sendStore.starsToday('agent')).toEqual({ settled: 0, reserved: 0, offered: 0 });
   });
 });
 
