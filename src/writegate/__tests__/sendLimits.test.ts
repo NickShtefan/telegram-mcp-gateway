@@ -1,8 +1,10 @@
+import { createHash, randomBytes } from 'node:crypto';
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { rawChannel } from '../../__tests__/helpers/fakeTg.js';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
+import { png } from '../../__tests__/helpers/mediaFiles.js';
 
 /** The limits of a message at their exact edges: the last size accepted and the first one refused, at preparation and at confirmation. */
 const CHANNEL = 500;
@@ -15,6 +17,10 @@ let agent: TestClient;
 let posts: Map<number, Api.Message>;
 let nextId: number;
 let config: Array<{ key: string; value: Api.TypeJSONValue }>;
+/** What help.getConfig names for the account: the length of one message, and of a caption where the app configuration names none. */
+let messageMax: number;
+let captionMax: number;
+let premium: boolean;
 
 const channel = () => rawChannel(CHANNEL, { username: 'fixture_channel', title: 'Fixture Channel' });
 const channelPeer = () => new Api.PeerChannel({ channelId: bigInt(CHANNEL) });
@@ -36,13 +42,16 @@ beforeEach(async () => {
   posts = new Map();
   nextId = 100;
   config = [{ key: 'rich_message_posting', value: new Api.JsonString({ value: 'premium' }) }];
+  messageMax = 4096;
+  captionMax = 1024;
+  premium = true;
   gw = makeTestGateway({ now: () => START });
   gw.config.toolsets = ALL;
   agent = await gw.client('user_a', ALL, { structuredSends: true });
   gw.tg.on('contacts.ResolveUsername', () => ({ peer: { className: 'PeerChannel', channelId: BigInt(CHANNEL) }, chats: [channel()], users: [] }));
-  gw.tg.on('help.GetConfig', () => ({ messageLengthMax: 4096, captionLengthMax: 1024 }));
+  gw.tg.on('help.GetConfig', () => ({ messageLengthMax: messageMax, captionLengthMax: captionMax }));
   gw.tg.on('help.GetAppConfig', () => new Api.help.AppConfig({ hash: 0, config: new Api.JsonObject({ value: config.map(e => new Api.JsonObjectValue(e)) }) }));
-  gw.tg.on('users.GetUsers', () => [{ className: 'User', id: bigInt(1001), premium: true }]);
+  gw.tg.on('users.GetUsers', () => [{ className: 'User', id: bigInt(1001), premium }]);
   gw.tg.on('channels.GetParticipant', () => ({ participant: { className: 'ChannelParticipantCreator' } }));
   gw.tg.on('messages.SendMessage', req => deliver(req));
   gw.tg.on('channels.GetMessages', (req: { id: Array<{ id: number }> }) => ({ messages: req.id.flatMap(i => (posts.has(i.id) ? [posts.get(i.id)!] : [])), chats: [channel()], users: [] }));
@@ -128,15 +137,17 @@ describe('the limits of a rich message at their edges', () => {
 });
 
 describe('the limits of a classic text at their edges', () => {
-  it('takes content of exactly 32,768 characters and holds its text to the message limit of the account', async () => {
+  it('takes content of exactly 32,768 characters and holds its text to the message limit of the account, at confirmation too', async () => {
+    // The account's limit for one message is the one help.getConfig names for it, here not Telegram's usual 4096.
+    messageMax = 3000;
     // The bound of 32,768 is on what was written, markup and the whitespace Telegram drops included.
-    const written = 'x'.repeat(4096) + ' '.repeat(32_768 - 4096);
+    const written = 'x'.repeat(3000) + ' '.repeat(32_768 - 3000);
     const full = await accepted(prepare(written, { format: 'plain' }));
     expect(full.text).toContain('Note: Whitespace at the start or end was dropped: Telegram does not keep it.');
-    expect(full.text).toContain('Text, 4096 characters, no formatting.');
+    expect(full.text).toContain('Text, 3000 characters, no formatting.');
     expect(await refused(prepare(written + ' ', { format: 'plain' }))).toContain('content is 32769 characters; a text message with its markup fits in 32768.');
-    // The text itself is held to the limit of one message of the account: 4096 is taken, 4097 is not.
-    expect(await refused(prepare('x'.repeat(4097), { format: 'plain' }))).toContain("The text is 4097 characters; this account's limit for one message is 4096.");
+    // The text itself is held to the limit of one message of the account: 3000 is taken, 3001 is not.
+    expect(await refused(prepare('x'.repeat(3001), { format: 'plain' }))).toContain("The text is 3001 characters; this account's limit for one message is 3000.");
     // Markup counts toward the 32,768 and not toward the text: a link whose address fills the content is a text of one word.
     const address = `${LINK}?q=`;
     const link = (length: number) => `[a](${address}${'p'.repeat(length - address.length - 5)})`;
@@ -147,7 +158,50 @@ describe('the limits of a classic text at their edges', () => {
 
     const done = await confirm(full);
     expect(done.text).toContain('verified');
-    expect(gw.tg.last('messages.SendMessage').request.message).toBe('x'.repeat(4096));
+    expect(gw.tg.last('messages.SendMessage').request.message).toBe('x'.repeat(3000));
+
+    // The limit is read again at confirmation: a text the account's limit of that moment no longer takes is not sent.
+    const later = await accepted(prepare('y'.repeat(3000), { format: 'plain' }));
+    messageMax = 2999;
+    expect(await refused(confirm(later))).toContain("The text is 3000 characters; this account's limit for one message is 2999.");
+    expect(sends()).toHaveLength(1);
+    expect((await confirm(await accepted(prepare('z'.repeat(2999), { format: 'plain' })))).text).toContain('verified');
+    expect(sends()).toHaveLength(2);
+  });
+
+  it('holds a caption to the caption limit of the account, without and with Premium, before approval and at confirmation', async () => {
+    const data = Buffer.concat([png(100, 100), randomBytes(500)]);
+    const assets = gw.services.writeGate.assets;
+    const asset = (await assets.begin('user_a', 'agent', { filename: 'p.png', bytes: data.length, sha256: createHash('sha256').update(data).digest('hex') })).record.id;
+    await assets.append('user_a', asset, 0, data);
+    await assets.finalize('user_a', asset);
+    const withCaption = (caption: string) => prepare(caption, { media: asset });
+    const tooLongCaption = (length: number, limit: number) => `The caption is ${length} characters; this account's caption limit is ${limit}.`;
+    const nothingLeft = () => {
+      expect(gw.tg.calls.filter(call => call.className.startsWith('upload.') || call.className === 'messages.SendMedia')).toHaveLength(0);
+    };
+    premium = false;
+    // Where the app configuration names no caption limit, the one of help.getConfig holds, here not Telegram's usual 1024.
+    captionMax = 900;
+    await accepted(withCaption('a'.repeat(900)));
+    expect(await refused(withCaption('a'.repeat(901)))).toContain(tooLongCaption(901, 900));
+    // The app configuration names one limit without Premium and one with it.
+    config.push({ key: 'caption_length_limit_default', value: number(300) }, { key: 'caption_length_limit_premium', value: number(600) });
+    const plain = await accepted(withCaption('b'.repeat(300)));
+    expect(await refused(withCaption('b'.repeat(301)))).toContain(tooLongCaption(301, 300));
+    premium = true;
+    const longer = await accepted(withCaption('c'.repeat(600)));
+    expect(await refused(withCaption('c'.repeat(601)))).toContain(tooLongCaption(601, 600));
+    nothingLeft();
+
+    // At confirmation the limit of that moment holds: without Premium any more, the longer caption is not sent, and nothing is uploaded for it.
+    premium = false;
+    expect(await refused(confirm(longer))).toContain(tooLongCaption(600, 300));
+    // A lower limit in the configuration stops a caption approved under the higher one.
+    config[config.length - 2] = { key: 'caption_length_limit_default', value: number(299) };
+    expect(await refused(confirm(plain))).toContain(tooLongCaption(300, 299));
+    nothingLeft();
+    expect(gw.services.writeGate.store.writesSince('agent', 'send', 0)).toBe(0);
   });
 
   it('sends two explicit links to one address at different places, and refuses a range given twice or ranges that cross', async () => {

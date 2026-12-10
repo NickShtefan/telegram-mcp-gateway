@@ -1,3 +1,5 @@
+import bigInt from 'big-integer';
+import { Api } from 'teleproto';
 import { describe, expect, it, vi } from 'vitest';
 import { randomToken, safeEqualHex, seal, sha256Hex, unseal } from '../crypto.js';
 import { createLogger, parseLogLevel, redactFields } from '../log.js';
@@ -78,7 +80,7 @@ describe('log', () => {
         className: 'messages.SendMedia',
         message: 'private words of the owner',
         media: { id: { id: 9001n, accessHash: 77777777777n, fileReference }, caption: 'more private words' },
-        entities: [{ className: 'MessageEntityTextUrl', url: 'https://a.example/', text: 'private link words' }],
+        entities: [{ className: 'MessageEntityTextUrl', url: 'https://private.example/link', text: 'private link words' }],
         peer: { className: 'InputPeerUser', userId: 42n, access_hash: '88888888888' },
       },
       account: { id: 'agent', auth: { session: '1BQANOTAREALSESSIONSTRING==', apiHash: 'abcdef0123456789' } },
@@ -91,8 +93,8 @@ describe('log', () => {
     }
     expect(written).toHaveLength(1);
     const line = written[0]!;
-    for (const secret of ['private words', 'more private words', 'private link words', '77777777777', '88888888888', '1BQANOTAREALSESSIONSTRING', 'abcdef0123456789',
-      'file-reference-bytes', fileReference.toString('base64'), JSON.stringify([...fileReference]).slice(1, -1), 'raw-part-bytes', '"data":[']) {
+    for (const secret of ['private words', 'more private words', 'private link words', 'private.example', '77777777777', '88888888888', '1BQANOTAREALSESSIONSTRING',
+      'abcdef0123456789', 'file-reference-bytes', fileReference.toString('base64'), JSON.stringify([...fileReference]).slice(1, -1), 'raw-part-bytes', '"data":[']) {
       expect(line, secret).not.toContain(secret);
     }
     // The rest of the line keeps its form: time, level, tag, message, then the fields as JSON.
@@ -101,10 +103,87 @@ describe('log', () => {
     expect(logged).toMatchObject({
       intent: 'in_0123456789ab',
       request: { className: 'messages.SendMedia', message: '[redacted]', media: { id: { id: '9001', accessHash: '[redacted]', fileReference: '[redacted]' }, caption: '[redacted]' },
-        entities: [{ className: 'MessageEntityTextUrl', url: 'https://a.example/', text: '[redacted]' }], peer: { className: 'InputPeerUser', userId: '42', access_hash: '[redacted]' } },
+        entities: [{ className: 'MessageEntityTextUrl', url: '[redacted]', text: '[redacted]' }], peer: { className: 'InputPeerUser', userId: '42', access_hash: '[redacted]' } },
       account: { id: 'agent', auth: { session: '[redacted]', apiHash: '[redacted]' } },
       parts: [{ bytes: '[4 bytes]' }, '[14 bytes]'],
     });
+  });
+
+  it('replaces every kind of key and every form of words when nested, and keeps names that only end in "key"', () => {
+    const nested = {
+      encryptionKey: 'S-enc', privateKey: 'S-priv', authKey: 'S-auth', masterKey: 'S-master', signing_key: 'S-sign', accessKey: 'S-access', secretKey: 'S-secret',
+      api_key: 'S-api', key: 'S-key', cookie: 'S-cookie', Cookie: 'S-cookie2', phoneCode: 'S-code', phone_code_hash: 'S-codehash',
+      phone: 'S-phone', phoneNumber: 'S-number', phone_number: 'S-number2', email: 'S-mail', source: 'S-formula', html: 'S-html', fileName: 'S-name', file_name: 'S-name2',
+      url: 'S-url', quoteText: 'S-quote', caption: 'S-caption',
+      // Words in another form than a plain string: an array of them, or a String object, which would otherwise print character by character.
+      text: ['S-array'], message: new String('S-boxed'),
+      // A number under a content name is an ID, and an object under it is followed.
+      content: 7, quote: { text: 'S-inner', offset: 3 },
+      peerKey: 'u42', chatKey: '-100500', idempotencyKey: 'k1:digest', scopeKey: 'write', keyboard: 'kept',
+    };
+    const out = redactFields({ nested }).nested as Record<string, unknown>;
+    expect(JSON.stringify(out)).not.toMatch(/S-/);
+    expect(out).toMatchObject({ content: 7, quote: { text: '[redacted]', offset: 3 }, peerKey: 'u42', chatKey: '-100500', idempotencyKey: 'k1:digest', scopeKey: 'write', keyboard: 'kept' });
+    for (const name of ['encryptionKey', 'privateKey', 'authKey', 'masterKey', 'signing_key', 'accessKey', 'secretKey', 'api_key', 'key', 'cookie', 'Cookie', 'phoneCode',
+      'phone_code_hash', 'phone', 'phoneNumber', 'phone_number', 'email', 'source', 'html', 'fileName', 'file_name', 'url', 'quoteText', 'caption', 'text', 'message']) {
+      expect(out[name], name).toBe('[redacted]');
+    }
+    // Secret names are replaced at the top level too; the words and personal data of a caller's own field are its choice.
+    expect(redactFields({ cookie: 'c', encryptionKey: 'k', phoneCode: '12345', peerKey: 'u42', url: 'https://example.org/', phone: '15550001' }))
+      .toEqual({ cookie: '[redacted]', encryptionKey: '[redacted]', phoneCode: '[redacted]', peerKey: 'u42', url: 'https://example.org/', phone: '15550001' });
+  });
+
+  it('writes real Telegram objects without their words, hashes, phone numbers or file references, and with their deep IDs', () => {
+    const fileReference = Buffer.from('tl-file-reference');
+    const request = new Api.messages.SendMedia({
+      peer: new Api.InputPeerChannel({ channelId: bigInt(500), accessHash: bigInt('9123456789') }),
+      media: new Api.InputMediaPhoto({ id: new Api.InputPhoto({ id: bigInt('5000000001'), accessHash: bigInt('9223456789'), fileReference }) }),
+      message: 'caption words of the owner',
+      entities: [new Api.MessageEntityTextUrl({ offset: 0, length: 7, url: 'https://words.example/' })],
+      randomId: bigInt('4000000001'),
+    });
+    const photo = new Api.Photo({ id: bigInt('6000000001'), accessHash: bigInt('9323456789'), fileReference, date: 1, dcId: 2, sizes: [new Api.PhotoSize({ type: 'x', w: 800, h: 600, size: 1000 })] });
+    // A message as Telegram returns it. The types of teleproto do not name its rich message, which the library parses.
+    const message = new Api.Message({
+      id: 100, peerId: new Api.PeerChannel({ channelId: bigInt(500) }), date: 1, message: 'message words of the owner',
+      entities: [new Api.MessageEntityBold({ offset: 0, length: 7 }), new Api.MessageEntityTextUrl({ offset: 8, length: 5, url: 'https://words.example/' })],
+      media: new Api.MessageMediaPhoto({ photo }),
+      richMessage: new Api.RichMessage({ blocks: [
+        new Api.PageBlockMath({ source: 'formula words' }),
+        new Api.PageBlockParagraph({ text: new Api.TextConcat({ texts: [new Api.TextBold({ text: new Api.TextPlain({ text: 'rich words' }) }),
+          new Api.TextEmail({ text: new Api.TextPlain({ text: 'mail words' }), email: 'owner@words.example' }), new Api.TextPhone({ text: new Api.TextPlain({ text: 'call' }), phone: '+15550001' }),
+          new Api.TextMath({ source: 'inline formula words' })] }) }),
+        new Api.PageBlockEmbed({ html: '<p>embedded words</p>', caption: new Api.PageCaption({ text: new Api.TextPlain({ text: 'embed caption words' }), credit: new Api.TextEmpty() }) }),
+      ], photos: [], documents: [] }),
+    } as unknown as ConstructorParameters<typeof Api.Message>[0]);
+    const updates = new Api.Updates({
+      updates: [new Api.UpdateNewChannelMessage({ message, pts: 1, ptsCount: 1 })],
+      users: [new Api.User({ id: bigInt(42), accessHash: bigInt('9423456789'), firstName: 'Ann', phone: '15550002' })],
+      chats: [new Api.Channel({ id: bigInt(500), accessHash: bigInt('9523456789'), title: 'Fixture', photo: new Api.ChatPhotoEmpty(), date: 1 })], date: 1, seq: 0,
+    });
+    const file = new Api.Document({ id: bigInt('7000000001'), accessHash: bigInt('9623456789'), fileReference, date: 1, mimeType: 'application/pdf', size: bigInt(10), dcId: 2,
+      attributes: [new Api.DocumentAttributeFilename({ fileName: 'private-name.pdf' })] });
+    const lines: string[] = [];
+    createLogger('t', { level: 'info', write: l => lines.push(l) }).warn('telegram objects', { request, updates, file });
+    const line = lines[0]!;
+    for (const secret of ['words', '9123456789', '9223456789', '9323456789', '9423456789', '9523456789', '9623456789', '15550001', '15550002', 'tl-file-reference',
+      fileReference.toString('base64'), JSON.stringify([...fileReference]).slice(1, -1), 'private-name', '_client', 'originalArgs', '[too deep]']) {
+      expect(line, secret).not.toContain(secret);
+    }
+    const logged = JSON.parse(line.slice(line.indexOf('{')));
+    // A Telegram object is written as its fields, IDs included, however deep they lie.
+    expect(logged.request).toMatchObject({ className: 'messages.SendMedia', message: '[redacted]', randomId: '4000000001',
+      media: { className: 'InputMediaPhoto', id: { className: 'InputPhoto', id: '5000000001', accessHash: '[redacted]', fileReference: '[redacted]' } },
+      entities: [{ className: 'MessageEntityTextUrl', offset: 0, length: 7, url: '[redacted]' }] });
+    const sent = logged.updates.updates[0].message;
+    expect(sent).toMatchObject({ className: 'Message', id: 100, message: '[redacted]', media: { photo: { id: '6000000001', accessHash: '[redacted]', fileReference: '[redacted]', sizes: [{ type: 'x', w: 800 }] } } });
+    expect(sent.entities).toEqual([{ className: 'MessageEntityBold', offset: 0, length: 7 }, { className: 'MessageEntityTextUrl', offset: 8, length: 5, url: '[redacted]' }]);
+    expect(sent.richMessage.blocks[0]).toEqual({ className: 'PageBlockMath', source: '[redacted]' });
+    expect(sent.richMessage.blocks[1].text.texts.map((text: { className: string }) => text.className)).toEqual(['TextBold', 'TextEmail', 'TextPhone', 'TextMath']);
+    expect(sent.richMessage.blocks[1].text.texts[0]).toEqual({ className: 'TextBold', text: { className: 'TextPlain', text: '[redacted]' } });
+    expect(sent.richMessage.blocks[2]).toMatchObject({ className: 'PageBlockEmbed', html: '[redacted]' });
+    expect(logged.updates.users[0]).toMatchObject({ className: 'User', id: '42', firstName: 'Ann', phone: '[redacted]', accessHash: '[redacted]' });
+    expect(logged.file.attributes).toEqual([{ className: 'DocumentAttributeFilename', fileName: '[redacted]' }]);
   });
 
   it('redacts nested fields to a bounded depth, survives cycles and keeps the top level as it was', () => {
