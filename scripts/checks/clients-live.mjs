@@ -33,7 +33,10 @@ import { MIGRATIONS } from '../../dist/storage/migrations.js';
 import { openStorage } from '../../dist/storage/sqlite.js';
 import { startHttpServer } from '../../dist/transport/http.js';
 
-const [sha, which, logArg] = process.argv.slice(2);
+const [sha, which, ...rest] = process.argv.slice(2);
+/** --read-back reads the posts of the last run of this client again, when only its reading back failed, and sends nothing. */
+const readBack = rest.includes('--read-back');
+const logArg = rest.find(arg => arg !== '--read-back');
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const root = join(homedir(), '.tg-mcp-live');
 const state = join(root, 'state');
@@ -129,7 +132,7 @@ const firstDifference = (sent, stored, path = 'blocks') => {
 };
 
 process.umask(0o077);
-check(process.getuid && /^[a-f0-9]{40}$/.test(sha ?? '') && ['claude', 'codex'].includes(which ?? ''), 'Usage: node scripts/checks/clients-live.mjs FULL_COMMIT_SHA claude|codex [log directory]');
+check(process.getuid && /^[a-f0-9]{40}$/.test(sha ?? '') && ['claude', 'codex'].includes(which ?? ''), 'Usage: node scripts/checks/clients-live.mjs FULL_COMMIT_SHA claude|codex [log directory] [--read-back]');
 const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
 const dirty = spawnSync('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
 check(head === sha && dirty === '', 'Build and run exactly the named commit: HEAD is ' + head + (dirty ? ' with changes' : '') + '.');
@@ -251,6 +254,22 @@ try {
   storage.users.update(clientUser, { managedWrites: true });
   http = await startHttpServer({ services, host: '127.0.0.1', port: 0, toolsets: ['core', 'write'], version: 'live-' + sha.slice(0, 7), log: runtime.log });
   const url = `http://127.0.0.1:${http.port}/mcp`;
+  // A tool called by the harness itself, as the owner would.
+  const ask = async (tool, args) => {
+    const client = new Client({ name: 'clients-live', version: '1' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${token}`, Connection: 'close' } } }));
+    try { const reply = await client.callTool({ name: tool, arguments: args }); return String(reply.content?.map(part => part.text ?? '').join('\n') ?? ''); } finally { await client.close(); }
+  };
+
+  if (readBack) {
+    // The posts were sent and the gateway verified them; only the harness's own reading back is done again, with every write refused.
+    const earlier = JSON.parse(readFileSync(receiptPath, 'utf8'));
+    check(earlier.client === which && earlier.failed_at === 'read_back' && earlier.sent?.length === 3, 'The last run of ' + which + ' did not fail at reading back.');
+    Object.assign(receipt, { marker: earlier.marker, posts: earlier.posts, posts_sha: earlier.sha, calls: earlier.calls, approvals: earlier.approvals,
+      results: earlier.results, sent: earlier.sent, read_back_only: true });
+    const kindOf = { 'messages.SendMedia': 'photo', 'messages.SendMultiMedia': 'album', 'messages.SendMessage': 'rich' };
+    for (const entry of earlier.sent) sentKinds.add(kindOf[entry.method]);
+  } else {
 
   // The files: two photos for the album and one for the photo post, staged by the helper; the rich post's picture staged by --rich.
   receipt.stage = 'staging';
@@ -350,12 +369,7 @@ try {
   writeFileSync(join(logs, `${which}-answer2.txt`), confirmed, { mode: 0o600 });
   confirming = false;
 
-  // What the gateway says of each approval, asked by the harness as the owner would.
-  const ask = async (tool, args) => {
-    const client = new Client({ name: 'clients-live', version: '1' });
-    await client.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${token}`, Connection: 'close' } } }));
-    try { const reply = await client.callTool({ name: tool, arguments: args }); return String(reply.content?.map(part => part.text ?? '').join('\n') ?? ''); } finally { await client.close(); }
-  };
+  // What the gateway says of each approval.
   receipt.stage = 'read_back';
   receipt.results = {};
   for (const kind of ['photo', 'album', 'rich']) {
@@ -368,13 +382,19 @@ try {
     const ids = [...status.matchAll(/t\.me\/devwip\/(\d+)/g)].map(match => Number(match[1]));
     receipt.results[kind] = { status: status.replace(/\s+/g, ' ').slice(0, 600), ids, links: ids.map(id => 'https://t.me/devwip/' + id) };
   }
+  }
+  receipt.stage = 'read_back';
   check(sentKinds.size === 3, 'Not every consented post was sent: ' + JSON.stringify([...sentKinds]));
   const sentIds = receipt.sent.flatMap(entry => entry.ids);
   receipt.message_ids = sentIds;
   receipt.links = sentIds.map(id => 'https://t.me/devwip/' + id);
-  for (const id of sentIds) {
-    const shown = await ask('tg_get_message', { account: premiumId, chat: channel.handle, id });
-    check(shown.includes(marker), 'tg_get_message does not show post ' + id + ' with the marker of the run: ' + shown.slice(0, 400));
+  // Each post carries the marker of its run on its first message; Telegram puts the caption of an album on its first photo alone.
+  for (const entry of receipt.sent) {
+    for (const [index, id] of entry.ids.entries()) {
+      const shown = await ask('tg_get_message', { account: premiumId, chat: channel.handle, id });
+      if (index === 0) check(shown.includes(receipt.marker), 'tg_get_message does not show post ' + id + ' with the marker of the run: ' + shown.slice(0, 400));
+      else check(entry.method === 'messages.SendMultiMedia' && /\[album photo\]/.test(shown), 'Post ' + id + ' is not a photo of the album: ' + shown.slice(0, 400));
+    }
   }
   check(!receipt.refused_by_guard, 'The harness refused a request: ' + JSON.stringify(receipt.refused_by_guard));
   receipt.stage = 'verified';
