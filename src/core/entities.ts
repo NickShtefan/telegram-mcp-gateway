@@ -40,6 +40,8 @@ interface ApiEntityLike {
   fake?: boolean;
   verified?: boolean;
   participantsCount?: number | null;
+  /** Stars a message to this person or group costs, as Telegram states it on the record. */
+  sendPaidMessagesStars?: unknown;
 }
 
 function idToBigInt(value: unknown): bigint | null {
@@ -82,7 +84,8 @@ export function entityFromApi(obj: unknown): EntityInfo | null {
         accessHash: hash,
         username: pickUsername(e),
         title: name || null,
-        meta: e.min ? {} : { bot: e.bot === true, deleted: e.deleted === true },
+        // A person who asks Stars for messages says so on the record Telegram hands out: the gateway then reads the price afresh.
+        meta: e.min ? {} : { bot: e.bot === true, deleted: e.deleted === true, ...(paidStars(e.sendPaidMessagesStars) ? { stars: paidStars(e.sendPaidMessagesStars) } : {}) },
       };
     }
     case 'Chat':
@@ -117,6 +120,8 @@ export function entityFromApi(obj: unknown): EntityInfo | null {
               scam: e.scam === true || e.fake === true,
               verified: e.verified === true,
               participants: e.participantsCount ?? null,
+              // A group that asks Stars for messages: the gateway reads the price afresh before it prepares one.
+              ...(paidStars(e.sendPaidMessagesStars) ? { stars: paidStars(e.sendPaidMessagesStars) } : {}),
             },
       };
     case 'ChannelForbidden':
@@ -187,6 +192,12 @@ function requireHash(handle: PeerHandle): string {
     );
   }
   return handle.accessHash;
+}
+
+/** Stars a record says a message costs, or 0. */
+function paidStars(value: unknown): number {
+  const stars = value === undefined || value === null ? 0 : Number(String(value));
+  return Number.isSafeInteger(stars) && stars > 0 ? stars : 0;
 }
 
 export function toInputPeer(handle: PeerHandle): Api.TypeInputPeer {

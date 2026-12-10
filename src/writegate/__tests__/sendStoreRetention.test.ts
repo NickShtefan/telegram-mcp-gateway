@@ -120,3 +120,52 @@ describe('a client key looked up in any namespace', () => {
     expect(store.byBareKey('user_a', 'agent', CHAT, `auto-${serial}`, 'request-A')).toBeNull();
   });
 });
+
+describe('the ledger of Stars', () => {
+  const reserve = (intentId: string, step: number, stars: number, bounds: { root?: string; cap?: number; dayMax?: number } = {}) =>
+    store.reserveStars({ intentId, step, rootId: bounds.root ?? intentId, accountId: 'agent', stars, cap: bounds.cap ?? 100, dayMax: bounds.dayMax ?? 100 });
+
+  it('keeps a chain of requests to its cap and the account to its day, counting what is reserved', () => {
+    expect(reserve('a', 0, 3, { cap: 5 })).toBeNull();
+    // The rest of the same request shares its cap: 3 reserved, 3 more is over 5.
+    expect(reserve('b', 0, 3, { root: 'a', cap: 5 })).toEqual({ bound: 'cap', used: 3 });
+    expect(reserve('b', 0, 2, { root: 'a', cap: 5 })).toBeNull();
+    expect(store.starsOfChain('a')).toEqual({ settled: 0, reserved: 5 });
+    // Another request has a cap of its own, and the day of the account counts both.
+    expect(reserve('c', 0, 4, { dayMax: 8 })).toEqual({ bound: 'day', used: 5 });
+    expect(reserve('c', 0, 3, { dayMax: 8 })).toBeNull();
+    expect(store.starsToday('agent')).toEqual({ settled: 0, reserved: 8 });
+    expect(store.starsToday('other')).toEqual({ settled: 0, reserved: 0 });
+  });
+
+  it('settles what Telegram accepted, gives back what it refused and keeps the rest reserved', () => {
+    reserve('a', 0, 2);
+    reserve('a', 1, 3);
+    reserve('a', 2, 4);
+    store.settleStars('a', 0);
+    store.releaseStars('a', 1);
+    expect(store.starsOfIntent('a')).toEqual({ settled: 2, reserved: 4 });
+    // Settled Stars are never given back, and released ones never counted again.
+    store.releaseStars('a', 0);
+    store.settleStars('a', 1);
+    expect(store.starsOfIntent('a')).toEqual({ settled: 2, reserved: 4 });
+    // One step is reserved once.
+    expect(() => reserve('a', 2, 1)).toThrow();
+    // A released reservation frees its room in the cap and in the day.
+    expect(reserve('b', 0, 94, { root: 'a', cap: 100 })).toBeNull();
+    expect(reserve('b', 1, 1, { root: 'a', cap: 100 })).toEqual({ bound: 'cap', used: 100 });
+  });
+
+  it('counts each UTC day apart and forgets days long past', () => {
+    clock = Date.UTC(2026, 11, 3, 23, 59, 59);
+    reserve('a', 0, 5, { dayMax: 5 });
+    clock = Date.UTC(2026, 11, 4, 0, 0, 0);
+    expect(store.starsToday('agent')).toEqual({ settled: 0, reserved: 0 });
+    expect(reserve('b', 0, 5, { dayMax: 5 })).toBeNull();
+    clock += 399 * 86_400_000;
+    expect(store.pruneStars()).toBe(0);
+    clock += 2 * 86_400_000;
+    expect(store.pruneStars()).toBe(2);
+    expect(store.starsOfIntent('a')).toEqual({ settled: 0, reserved: 0 });
+  });
+});

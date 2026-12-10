@@ -207,10 +207,11 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     chat: (userId, accountId, chatKey, action) => chatOf({ userId }, accountId, chatKey, action),
     mentionUser: (accountId, id) => storage.entities.get(accountId, id),
     minLeadSeconds: runtime.config.scheduleMinLeadSeconds ?? DEFAULT_SCHEDULE_LEAD_SECONDS, log: log.child('send'),
+    starsDayMax: () => runtime.config.starsDayMax ?? 0,
     queueJournaled: (accountId, telegramUserId, chatKey, since) => queuePublished.replay(accountId, telegramUserId, chatKey, since) });
   // Assigned below: both need what the other one knows, and neither is used before both exist.
   let sendCancel!: SendCancel;
-  const sendPlans = new SendPlans({ healCancellation: (userId, intentId) => sendCancel.heal(userId, intentId), partsMax: runtime.config.sendPartsMax ?? DEFAULT_PARTS_MAX, urlFiles: () => runtime.config.urlFiles === true, send, store: sendStore, approvals, tg: runtime.tg, history: deps.history, now, log: log.child('send'),
+  const sendPlans = new SendPlans({ healCancellation: (userId, intentId) => sendCancel.heal(userId, intentId), partsMax: runtime.config.sendPartsMax ?? DEFAULT_PARTS_MAX, urlFiles: () => runtime.config.urlFiles === true, starsDayMax: () => runtime.config.starsDayMax ?? 0, send, store: sendStore, approvals, tg: runtime.tg, history: deps.history, now, log: log.child('send'),
     transaction: fn => storage.transaction(fn),
     hasAccount: (userId, accountId) => storage.accounts.hasAccess(userId, accountId),
     holdAssets: (intentId, assetIds) => assetStore.hold(intentId, assetIds), assets, ...(deps.openUrl ? { openUrl: deps.openUrl } : {}), ...(deps.audit ? { audit: deps.audit } : {}),

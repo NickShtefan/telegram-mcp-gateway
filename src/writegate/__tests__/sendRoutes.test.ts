@@ -37,9 +37,12 @@ let alter: (message: Api.Message) => void;
 let handleOwner: number;
 /** Whether the group OTHER protects its content, as its owner can switch on at any moment. */
 let otherProtected = false;
+/** What the discussion group charges a member per message. */
+let groupStars = 0;
 
 const channel = (id = CHANNEL) => rawChannel(id, { username: 'fixture_channel', title: id === CHANNEL ? 'Fixture Channel' : 'New owner of the handle' });
-const group = (id = GROUP) => rawChannel(id, { broadcast: false, megagroup: true, title: id === GROUP ? 'Fixture Channel chat' : 'Other group', ...(id === OTHER ? { username: 'other_group', noforwards: otherProtected } : { username: 'fixture_group' }) });
+const group = (id = GROUP) => rawChannel(id, { broadcast: false, megagroup: true, title: id === GROUP ? 'Fixture Channel chat' : 'Other group', ...(id === OTHER ? { username: 'other_group', noforwards: otherProtected } : { username: 'fixture_group' }),
+  ...(id === GROUP && groupStars > 0 ? { sendPaidMessagesStars: BigInt(groupStars) } : {}) });
 const ann = () => rawUser(ANN, { username: 'ann_user', firstName: 'Ann' });
 const json = (value: unknown) => JSON.stringify(value);
 const sends = () => ['messages.SendMessage', 'messages.SendMedia', 'messages.SendMultiMedia'].flatMap(name => gw.tg.callsOf(name));
@@ -102,6 +105,7 @@ beforeEach(async () => {
   alter = () => undefined;
   handleOwner = CHANNEL;
   otherProtected = false;
+  groupStars = 0;
   gw = makeTestGateway({ now: () => clock });
   gw.config.toolsets = ALL;
   agent = await gw.client('user_a', ALL, { structuredSends: true });
@@ -423,6 +427,20 @@ describe('a comment on a channel post', () => {
     expect(replies[2]).toMatchObject({ replyToMsgId: 3100, topMsgId: ROOT });
     // One look at the thread at confirmation serves every part.
     expect(gw.tg.callsOf('messages.GetDiscussionMessage')).toHaveLength(2);
+  });
+});
+
+describe('a comment in a discussion group that charges its members', () => {
+  it('pays the price of the group, within "max_stars"', async () => {
+    groupStars = 4;
+    gw.config.starsDayMax = 10;
+    gw.tg.on('payments.GetStarsStatus', () => ({ className: 'payments.StarsStatus', balance: { className: 'StarsAmount', amount: BigInt(9), nanos: 0 }, chats: [], users: [] }));
+    expect(await refusal({ comment_on: POST, max_stars: 3 })).toContain('costs 4 Stars (4 in all). Add "max_stars":4 to request_json, which says 3');
+    const reply = await prepare('A paid comment.', { comment_on: POST, max_stars: 4 });
+    expect(reply.text).toContain('Stars: 4 per message to');
+    expect((await confirm(reply)).structured).toMatchObject({ state: 'verified', stars: { spent: 4 } });
+    expect(String((gw.tg.last('messages.SendMessage').request as { allowPaidStars?: unknown }).allowPaidStars)).toBe('4');
+    expect(gw.services.writeGate.sendStore.starsToday('agent')).toEqual({ settled: 4, reserved: 0 });
   });
 });
 

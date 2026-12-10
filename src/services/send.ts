@@ -52,6 +52,8 @@ export interface SendDeps {
   now(): number;
   /** Seconds a schedule date must still be ahead when the send request leaves. */
   minLeadSeconds: number;
+  /** Stars one account may spend in a UTC day (owner setting TG_MCP_STARS_DAY_MAX), read when a request leaves. 0 spends none. */
+  starsDayMax?(): number;
   /**
    * A request sent at `since` journaled queue entries of messages Telegram publishes itself later: what Telegram said of them a moment
    * earlier, after that request was sent, applies now.
@@ -419,6 +421,37 @@ export function planDifferences(plan: SinglePlan, message: Delivered, namespace:
 }
 
 /** Telegram plays a message effect only in a private chat: with a person, a bot or the account's own Saved Messages. */
+/**
+ * How a request that a price stopped is approved again: the rest of a request of several parts is prepared again from the request it
+ * continues, and a request of several parts, of which some may be in the chat, prepares its rest with op=resume; both read the price of
+ * the moment. Any other request is prepared again.
+ */
+export function priceAdvice(plan: unknown): string {
+  const { kind, resumes } = (plan ?? {}) as { kind?: unknown; resumes?: { intent_id?: unknown } };
+  if (typeof resumes?.intent_id === 'string') return `op=resume with intent ${resumes.intent_id} prepares the unsent parts again at the price of the moment, within what "max_stars" has left`;
+  return kind === 'parts' ? 'op=resume prepares the unsent parts at the price of the moment, within what "max_stars" has left; if no part was sent, prepare the request again with "max_stars"'
+    : 'Prepare the request again with "max_stars" to approve the price';
+}
+
+/** What a refusal about Stars means for the request: its price, or the balance of the account, and what the owner or the model does next. */
+function paidHint(telegramCode: string | undefined, plan: SendPlan, whole: unknown, dayMax: number): string | undefined {
+  const price = telegramCode ? /^ALLOW_PAYMENT_REQUIRED(?:_(\d+))?$/.exec(telegramCode) : null;
+  if (price) {
+    const asked = price[1] ? Number(price[1]) : null;
+    const more = asked !== null && plan.stars && asked > plan.stars ? `, more than the ${plan.stars} the owner approved` : '';
+    const next = dayMax === 0 ? 'This gateway spends no Stars: the owner turns that on with TG_MCP_STARS_DAY_MAX' : priceAdvice(whole);
+    return `Telegram asks ${asked !== null ? `${asked} Stars per message` : 'Stars for messages'} here${more}. Nothing was sent. ${next}`;
+  }
+  if (telegramCode === 'BALANCE_TOO_LOW') return 'The account holds too few Stars for this send. Nothing was sent. The owner tops the balance up in Telegram';
+  return undefined;
+}
+
+/** Whole Stars of a Telegram amount, 0 for anything that is not one. */
+function wholeStars(value: unknown): number {
+  const stars = value === undefined || value === null ? 0 : Number(String(value));
+  return Number.isSafeInteger(stars) && stars > 0 ? stars : 0;
+}
+
 export function effectChat(chat: Pick<EntityRecord, 'kind'>): void {
   if (chat.kind !== 'user') {
     throw new GatewayError('INVALID_ARGUMENT', 'Telegram plays a message effect only in a private chat: with a person, a bot or Saved Messages, not in a group or channel (EFFECT_CHAT_INVALID). Omit "effect".');
@@ -775,7 +808,7 @@ export class SendService {
     }
   }
 
-  private async assertDirect(userId: string, plan: Pick<SendPlan, 'account' | 'telegram_user_id' | 'chat'> & { direct: DirectRoute }): Promise<void> {
+  private async assertDirect(userId: string, plan: Pick<SendPlan, 'account' | 'telegram_user_id' | 'chat' | 'stars'> & { direct: DirectRoute }): Promise<void> {
     const { direct } = plan;
     const options = { expectedTelegramUserId: plan.telegram_user_id };
     const facts = await this.deps.direct.of(plan.account, this.deps.chat(userId, plan.account, direct.channel, 'read'), 'write', options);
@@ -784,13 +817,98 @@ export class SendService {
     }
     if (direct.reader === undefined) {
       if (facts.manages) throw new GatewayError('EDIT_CONFLICT', 'The account now manages the direct messages of this channel: it would answer as the channel, not write as a reader. Prepare the request again.');
-      if (facts.stars > 0) throw new GatewayError('WRITE_FORBIDDEN', `A message to the direct messages of this channel costs ${facts.stars} Stars now, and this build sends no paid messages. Nothing was sent.`);
+      // A price above the approved one stops the send here; the price of the moment the request leaves is checked again then.
+      if (facts.stars > (plan.stars ?? 0)) {
+        throw new GatewayError('PAYMENT_REQUIRED', `A message to the direct messages of this channel costs ${facts.stars} Stars now, ${plan.stars ?? 0} when the owner approved it. Nothing was sent. ${priceAdvice(plan)}.`);
+      }
       return;
     }
     if (!facts.manages) throw new GatewayError('WRITE_FORBIDDEN', 'The account no longer manages the direct messages of this channel, so it cannot answer a reader there. Nothing was sent.');
     if (!await this.deps.direct.hasThread(plan.account, facts.monoforum, this.deps.chat(userId, plan.account, direct.reader, 'write'), options)) {
       throw new GatewayError('MESSAGE_NOT_FOUND', 'The thread of this reader is no longer in the direct messages of the channel. Nothing was sent.');
     }
+  }
+
+  /**
+   * Stars Telegram asks of the account for one message to the destination of the plan, read afresh. A reader of the direct messages of a
+   * channel pays their price, an account that manages them nothing; a person charges by the requirements Telegram reports for writing
+   * to them; a group by its price, which its admins do not pay. Everything else is free.
+   */
+  async messagePrice(userId: string, plan: Pick<SendPlan, 'account' | 'telegram_user_id' | 'chat'> & { direct?: DirectRoute }, chat: EntityRecord, call: TgCallOptions = {}): Promise<number> {
+    const options = { ...call, expectedTelegramUserId: plan.telegram_user_id };
+    if (plan.direct) {
+      if (plan.direct.reader !== undefined) return 0;
+      const facts = await this.deps.direct.of(plan.account, this.deps.chat(userId, plan.account, plan.direct.channel, 'read'), 'write', options);
+      return facts.manages ? 0 : facts.stars;
+    }
+    if (chat.kind === 'user') {
+      if (parsePeerKey(chat.peerKey).id.toString() === plan.telegram_user_id) return 0;
+      const found = await this.deps.tg.invoke(plan.account, new Api.users.GetRequirementsToContact({ id: [toInputUser(chat)] }), options);
+      const requirement = found[0];
+      return requirement?.className === 'RequirementToContactPaidMessages' ? wholeStars(requirement.starsAmount) : 0;
+    }
+    if (chat.kind === 'channel' && chat.meta.broadcast !== true) {
+      const group = await this.shown(plan, chat, call);
+      if (group?.className !== 'Channel') return 0;
+      return group.creator === true || group.adminRights ? 0 : wholeStars(group.sendPaidMessagesStars);
+    }
+    return 0;
+  }
+
+  /** Stars the account holds now, whole ones. */
+  async starsBalance(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>): Promise<number> {
+    const status = await this.deps.tg.invoke(plan.account, new Api.payments.GetStarsStatus({ peer: new Api.InputPeerSelf() }), { expectedTelegramUserId: plan.telegram_user_id });
+    return status.balance.className === 'StarsAmount' ? wholeStars(status.balance.amount) : 0;
+  }
+
+  /** The first request of the chain that `intent` continues: resumed requests share its cap of Stars. */
+  private starsRoot(intent: IntentRecord): IntentRecord {
+    let root = intent;
+    for (let hops = 0; hops < 64; hops++) {
+      const before = (root.plan as { resumes?: { intent_id?: unknown } } | null)?.resumes?.intent_id;
+      const found = typeof before === 'string' ? this.deps.store.get(before) : null;
+      if (!found) break;
+      root = found;
+    }
+    return root;
+  }
+
+  /**
+   * Before a request that costs Stars leaves: the price is read again, and a price above the approved one stops it. Returns the Stars of
+   * its messages and the reservation to write with the record that the request is leaving, or null for a free request. The reservation
+   * keeps to the cap of the request and the day of the account; once written, the request carries exactly those Stars.
+   */
+  private async payFor(intent: IntentRecord, plan: RequestPlan, steps: StepRecord[], request: SendRequest, waits: boolean): Promise<{ stars: number; reserve(): GatewayError | null } | null> {
+    const approved = plan.stars ?? 0;
+    if (approved === 0) return null;
+    const chat = this.deps.chat(intent.userId, plan.account, plan.chat, 'write');
+    // The price is read as the request leaves, under the same wait for a busy account: a plan is not cut in two for it.
+    const price = await this.messagePrice(intent.userId, plan, chat, waits ? { waitBudgetMs: SEND_AFTER_UPLOAD_WAIT_MS } : {});
+    if (price > approved) {
+      throw new GatewayError('PAYMENT_REQUIRED', `A message here costs ${price} Stars now, ${approved} when the owner approved it. Nothing was sent. ${priceAdvice(intent.plan)}.`);
+    }
+    const stars = price * steps.length;
+    if (stars === 0) return null;
+    const root = this.starsRoot(intent);
+    const named = Number((root.plan as { max_stars?: unknown } | null)?.max_stars ?? plan.max_stars);
+    const cap = Number.isSafeInteger(named) && named >= 0 ? named : 0;
+    const dayMax = this.deps.starsDayMax?.() ?? 0;
+    // The owner may have turned spending off since the approval.
+    if (dayMax === 0) throw new GatewayError('ACCESS_DENIED', `This send costs ${stars} Stars, and this gateway spends no Stars now (owner setting TG_MCP_STARS_DAY_MAX). Nothing was sent.`);
+    return {
+      stars,
+      reserve: () => {
+        const refused = this.deps.store.reserveStars({ intentId: intent.id, step: steps[0]!.step, rootId: root.id, accountId: intent.accountId, stars, cap, dayMax });
+        if (refused?.bound === 'cap') {
+          return new GatewayError('PAYMENT_REQUIRED', `This send costs ${stars} Stars, and ${refused.used} of the ${cap} the owner approved for the request ("max_stars") are spent or reserved. Nothing was sent.`);
+        }
+        if (refused?.bound === 'day') {
+          return new GatewayError('ACCESS_DENIED', `This send costs ${stars} Stars, and the account has spent or reserved ${refused.used} of the ${dayMax} the owner allows it in a UTC day (TG_MCP_STARS_DAY_MAX). Nothing was sent.`);
+        }
+        (request as { allowPaidStars?: bigInt.BigInteger }).allowPaidStars = bigInt(stars);
+        return null;
+      },
+    };
   }
 
   /** Messages of a chat by ID. One call reads up to a page of them; only a very large request needs more than one. */
@@ -866,8 +984,8 @@ export class SendService {
   }
 
   /** A group or channel as Telegram shows it to the account now, or undefined when it shows none. */
-  private async shown(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord): Promise<Api.Channel | Api.Chat | undefined> {
-    const options = { expectedTelegramUserId: plan.telegram_user_id };
+  private async shown(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord, call: TgCallOptions = {}): Promise<Api.Channel | Api.Chat | undefined> {
+    const options = { ...call, expectedTelegramUserId: plan.telegram_user_id };
     const id = parsePeerKey(chat.peerKey).id.toString();
     const found = chat.kind === 'channel'
       ? await this.deps.tg.invoke(plan.account, new Api.channels.GetChannels({ id: [toInputChannel(chat)] }), options)
@@ -1689,7 +1807,7 @@ export class SendService {
     if (!isGatewayError(err)) this.deps.log.error('a send failed before submission', { intent: intent.id, error: (err as Error)?.stack ?? String(err) });
     const raw = isGatewayError(err) ? err : new GatewayError('UNAVAILABLE', 'The gateway could not prepare the request (details are in its log). Nothing was sent.');
     // A refusal of a poll, checklist, contact, location or dice whose Telegram code says little is answered with what it means for the request.
-    const hint = effectHint(raw.telegramCode, plan) ?? scheduleHint(raw.telegramCode, plan) ?? (plan.kind === 'poll' || plan.kind === 'checklist' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' || plan.kind === 'story' ? specialHint(raw.telegramCode, plan.kind)
+    const hint = paidHint(raw.telegramCode, plan, intent.plan, this.deps.starsDayMax?.() ?? 0) ?? effectHint(raw.telegramCode, plan) ?? scheduleHint(raw.telegramCode, plan) ?? (plan.kind === 'poll' || plan.kind === 'checklist' || plan.kind === 'contact' || plan.kind === 'location' || plan.kind === 'dice' || plan.kind === 'story' ? specialHint(raw.telegramCode, plan.kind)
       : plan.kind === 'forward' ? forwardHint(raw.telegramCode) : plan.kind === 'rich' ? richHint(raw.telegramCode) : undefined) ?? (plan.quote ? quoteHint(raw.telegramCode) : undefined);
     const error = hint ? new GatewayError(raw.code, `${hint} (Telegram: ${raw.telegramCode})`, { telegramCode: raw.telegramCode, retryAfter: raw.retryAfter }) : raw;
     this.mark(intent, steps, { state: 'not_sent', evidence: { code: error.code, telegram_code: error.telegramCode ?? null, ...(error.retryAfter !== undefined ? { retry_after: error.retryAfter } : {}),
@@ -1705,8 +1823,18 @@ export class SendService {
    */
   private async submit(intent: IntentRecord, plan: RequestPlan, steps: StepRecord[], request: SendRequest, waits: boolean, before?: () => void): Promise<{ evidence: Evidence[]; reply: unknown } | SendOutcome> {
     const { store } = this.deps;
-    // From here the request may reach Telegram: this record must exist before the network call.
-    this.mark(intent, steps, { state: 'submitting' });
+    // Stars are reserved before the request may reach Telegram, and the request carries no more than that.
+    let cost: Awaited<ReturnType<SendService['payFor']>>;
+    try { cost = await this.payFor(intent, plan, steps, request, waits); } catch (err) { return this.refused(intent, plan, steps, err); }
+    const stars = cost?.stars ?? 0;
+    // From here the request may reach Telegram: this record must exist before the network call. The reservation is written with it,
+    // so a request recorded as leaving always holds its Stars, and one that never left holds none.
+    const bound = store.atomically(() => {
+      const refusal = cost ? cost.reserve() : null;
+      if (!refusal) this.mark(intent, steps, { state: 'submitting' });
+      return refusal;
+    });
+    if (bound) return this.refused(intent, plan, steps, bound);
     let reply: unknown;
     // Telegram's word of an entry this request leaves in the queue comes after this moment, never before it.
     const sentAt = this.deps.now();
@@ -1741,10 +1869,25 @@ export class SendService {
           patch: { state: 'unknown' as const, evidence: { ...(step.evidence ?? {}), code: isGatewayError(err) ? err.code : 'UNAVAILABLE', duplicate } } })));
         // The messages may be in the chat: count them against the daily limits as if they were.
         for (const _step of steps) this.journalWrite(intent, plan, null);
+        // What was reserved stays reserved: the Stars may have been paid.
         return { state: 'unknown', result: { code: isGatewayError(err) ? err.code : 'UNAVAILABLE',
           message: duplicate ? 'Telegram reports this request ID as already used, without returning the message.' : 'Telegram did not return a definitive result.' } };
       }
+      // Telegram refused the request: nothing was paid.
+      if (stars) {
+        try { store.releaseStars(intent.id, steps[0]!.step); } catch (failed) {
+          // The reservation still counts the Stars: the record errs on the side of what was spent, and the refusal stays a refusal.
+          this.deps.log.error('could not release the Stars of a refused send', { intent: intent.id, error: (failed as Error).message });
+        }
+      }
       return this.refused(intent, plan, steps, err);
+    }
+    // Telegram accepted the request, and with it the payment.
+    if (stars) {
+      try { store.settleStars(intent.id, steps[0]!.step); } catch (err) {
+        // The reservation still counts the Stars, against the request and the day: the record errs on the side of what was spent.
+        this.deps.log.error('could not settle the Stars of a send', { intent: intent.id, error: (err as Error).message });
+      }
     }
 
     const evidence = steps.map(step => sendEvidence(reply, step.randomId, plan.schedule_at !== null));

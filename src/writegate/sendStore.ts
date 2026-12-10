@@ -78,6 +78,20 @@ export interface StepRecord {
 export type NewIntent = Pick<IntentRecord, 'id' | 'userId' | 'accountId' | 'telegramUserId' | 'chatKey' | 'kind' | 'contract'
   | 'digest' | 'requestDigest' | 'idemKey' | 'idemAuto' | 'expiresAt'> & { plan: Record<string, unknown>; preview: string[]; randomIds: string[][] };
 
+/** The UTC day a reservation of Stars counts in, as the owner's day limit counts days. */
+export function starsDay(ts: number): string {
+  return new Date(ts).toISOString().slice(0, 10);
+}
+
+/** Days the ledger of Stars is kept: long past any day limit, any resume of a request and any question of the owner about it. */
+export const STARS_KEPT_DAYS = 400;
+
+/** What a chain of requests, or an account in a day, has spent: accepted by Telegram, and possibly spent by a request of unknown fate. */
+export interface StarsUse {
+  settled: number;
+  reserved: number;
+}
+
 export class SendStore {
   constructor(private readonly db: SqliteStorage, private readonly now: () => number = () => Date.now()) {}
 
@@ -347,6 +361,71 @@ export class SendStore {
       `DELETE FROM send_intents WHERE state NOT IN ('prepared', 'executing') AND NOT (state IN ('unknown', 'partial') AND kind != 'draft')
          AND created_at < ? AND (keep_until IS NULL OR keep_until < ?)`,
     ).run(olderThanTs, this.now()).changes);
+  }
+
+  /** Runs `fn` in one transaction of the store: what it writes is written whole or not at all. */
+  atomically<T>(fn: () => T): T {
+    return this.db.transaction(fn);
+  }
+
+  /**
+   * Reserve the Stars of one step before its request leaves, in one transaction with the checks: the chain of requests that began with
+   * `rootId` keeps to `cap`, and the account to `dayMax` in the UTC day, counting what is settled and what is still reserved. Returns
+   * the bound that refuses it, with what was already used against it, or null once the reservation is written.
+   */
+  reserveStars(input: { intentId: string; step: number; rootId: string; accountId: string; stars: number; cap: number; dayMax: number }):
+    { bound: 'cap' | 'day'; used: number } | null {
+    const now = this.now();
+    const day = starsDay(now);
+    return this.db.transaction(() => {
+      const chain = this.starsSum('root_id = ?', [input.rootId]);
+      if (chain + input.stars > input.cap) return { bound: 'cap' as const, used: chain };
+      const today = this.starsSum('account_id = ? AND day = ?', [input.accountId, day]);
+      if (today + input.stars > input.dayMax) return { bound: 'day' as const, used: today };
+      this.db.prepare(`INSERT INTO send_stars (intent_id, step, root_id, account_id, day, stars, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'reserved', ?, ?)`)
+        .run(input.intentId, input.step, input.rootId, input.accountId, day, input.stars, now, now);
+      return null;
+    });
+  }
+
+  private starsSum(where: string, params: string[]): number {
+    return num((this.db.prepare(`SELECT COALESCE(SUM(stars), 0) AS n FROM send_stars WHERE ${where} AND state != 'released'`).get(...params) as Row).n);
+  }
+
+  /** Telegram accepted the request of the step: what it reserved was spent. */
+  settleStars(intentId: string, step: number): void {
+    this.db.prepare(`UPDATE send_stars SET state = 'settled', updated_at = ? WHERE intent_id = ? AND step = ? AND state = 'reserved'`).run(this.now(), intentId, step);
+  }
+
+  /** Telegram refused the request of the step: nothing was spent. A request of unknown fate is never released. */
+  releaseStars(intentId: string, step: number): void {
+    this.db.prepare(`UPDATE send_stars SET state = 'released', updated_at = ? WHERE intent_id = ? AND step = ? AND state = 'reserved'`).run(this.now(), intentId, step);
+  }
+
+  /** What the chain of requests that began with `rootId` has spent and may have spent. */
+  starsOfChain(rootId: string): StarsUse {
+    return this.starsUse('root_id = ?', [rootId]);
+  }
+
+  /** What one request has spent and may have spent. */
+  starsOfIntent(intentId: string): StarsUse {
+    return this.starsUse('intent_id = ?', [intentId]);
+  }
+
+  /** What the account has spent and may have spent in the UTC day of now. */
+  starsToday(accountId: string): StarsUse {
+    return this.starsUse('account_id = ? AND day = ?', [accountId, starsDay(this.now())]);
+  }
+
+  private starsUse(where: string, params: string[]): StarsUse {
+    const row = this.db.prepare(`SELECT COALESCE(SUM(CASE WHEN state = 'settled' THEN stars END), 0) AS settled,
+      COALESCE(SUM(CASE WHEN state = 'reserved' THEN stars END), 0) AS reserved FROM send_stars WHERE ${where}`).get(...params) as Row;
+    return { settled: num(row.settled), reserved: num(row.reserved) };
+  }
+
+  /** Forget the ledger of days long past. */
+  pruneStars(): number {
+    return num(this.db.prepare('DELETE FROM send_stars WHERE day < ?').run(starsDay(this.now() - STARS_KEPT_DAYS * 86_400_000)).changes);
   }
 
   /** Compact rows currently held, for the advertised quota. */

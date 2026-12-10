@@ -74,7 +74,7 @@ async function openThread(ctx: ToolContext, ref: string, accountId: string, post
  * to the supergroup that holds them. `true` writes there as a reader. A reader named instead is answered in that reader's thread, as
  * the channel, by an account that manages them; the thread is a conversation with a person and is opened as a private chat is.
  */
-async function openDirect(ctx: ToolContext, ref: string, accountId: string, written: true | string | number): Promise<{ monoforum: EntityRecord; channel: EntityRecord; reader?: EntityRecord; label: string }> {
+async function openDirect(ctx: ToolContext, ref: string, accountId: string, written: true | string | number): Promise<{ monoforum: EntityRecord; channel: EntityRecord; reader?: EntityRecord; label: string; stars?: number }> {
   const channel = await openReadable(ctx, ref, accountId, id => `"chat" is the channel whose direct messages the message goes to, not a link to message ${id}. Give the channel as "chat".`);
   if (channel.kind !== 'channel' || channel.meta.broadcast !== true) invalid('request_json.direct goes to the direct messages of a channel: "chat" names the channel.');
   const facts = await ctx.services.direct.of(accountId, channel, 'write');
@@ -83,9 +83,8 @@ async function openDirect(ctx: ToolContext, ref: string, accountId: string, writ
     if (facts.manages) {
       invalid(`This account manages ${where}: it answers a reader there, as the channel. Name the reader: {"direct":"@reader"} or the user ID. tg_read_history with "direct":"all" lists the threads of readers.`);
     }
-    // A reader pays the channel for each message where it asks for Stars; the gateway spends none.
-    if (facts.stars > 0) throw new GatewayError('WRITE_FORBIDDEN', `A message to ${where} costs ${facts.stars} Stars, and this build sends no paid messages.`);
-    return { monoforum: facts.monoforum, channel, label: where };
+    // A reader pays the channel for each message where it asks for Stars: the plan says how much, within what the request allows.
+    return { monoforum: facts.monoforum, channel, label: where, stars: facts.stars };
   }
   if (!facts.manages) throw new GatewayError('WRITE_FORBIDDEN', `This account does not manage ${where}: it writes there as a reader, with {"direct":true}.`);
   const reader = (await ctx.services.resolver.resolve(accountId, String(written), { refreshUsername: true })).chat;
@@ -188,6 +187,8 @@ function intentOutput(operation: SendOp, intent: IntentRecord, lead: string, now
       ...(Array.isArray(result.links) ? { links: result.links } : {}),
       ...(Array.isArray(result.differences) ? { differences: result.differences } : {}),
       ...(typeof result.dice_value === 'number' ? { dice_value: result.dice_value } : {}),
+      // Stars the request paid, and Stars a request whose outcome is unknown may have paid.
+      ...(result.stars && typeof result.stars === 'object' ? { stars: result.stars } : {}),
       ...(intent.state === 'not_sent' && typeof result.code === 'string' ? { code: result.code } : {}),
       ...(intent.state === 'not_sent' && typeof result.retry_after === 'number' ? { retry_after: result.retry_after } : {}),
     }),
@@ -367,6 +368,10 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
         .map(option => send.senderLabel(accountId, option.peerKey, chat.peerKey, option.premium)) }),
       // The direct messages of a channel, for the references that take them.
       ...(broadcast && (kind === undefined || kind === 'text' || kind === 'routes') ? { direct: await directFacts(ctx, accountId, chat) } : {}),
+      // The price is read where the record of the chat says messages cost Stars; it is a hint, as the senders are: a reading that fails
+      // leaves the price out, not the reference. A draft is never paid for.
+      ...(kind === 'draft' ? {} : { spending: { price: Number(chat.meta.stars ?? 0) > 0 ? await send.messagePrice(userId, { ...identity, chat: chat.peerKey }, chat).catch(() => null) : null,
+        dayMax: sendPlans.starsDayMax, usedToday: (({ settled, reserved }) => settled + reserved)(sendPlans.starsToday(accountId)) } }),
     }));
     return { accountId, peerKey: chat.peerKey, text: parts.join('\n'), structuredContent: markers('capabilities') };
   }
@@ -401,7 +406,7 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
       ...(source ? { source: { chat: source, describe: destinationLabel } } : {}),
       ...(replyChat ? { replyChat: { chat: replyChat, label: destinationLabel(replyChat) } } : {}),
       ...(thread ? { thread: { channel: thread.channel, post: request.comment_on!, root: thread.root, label: destinationLabel(thread.channel) } } : {}),
-      ...(direct ? { direct: { channel: direct.channel, ...(direct.reader ? { reader: direct.reader } : {}) } } : {}),
+      ...(direct ? { direct: { channel: direct.channel, ...(direct.reader ? { reader: direct.reader } : {}), ...(direct.stars !== undefined ? { stars: direct.stars } : {}) } } : {}),
       ...(ctx.signal ? { signal: ctx.signal } : {}) });
     if (prepared.fresh) return pageOutput('prepare', prepared.page);
     const sent = DELIVERED.includes(prepared.intent.state) || prepared.intent.state === 'unknown';

@@ -1100,7 +1100,7 @@ describe('capabilities on demand', () => {
     expect(facts.text).toContain('Read-back: available (gateway scopes).');
     expect(facts.text).toContain('Text limit: 4096 characters per message (Telegram configuration of this account).');
     expect(facts.text).toContain('Scheduling: from 30 seconds ahead (gateway setting) up to 367 days ahead (Telegram).');
-    expect(facts.text).toContain('Spending: 0 Stars.');
+    expect(facts.text).toContain('Spending: none, this gateway spends no Stars (owner setting TG_MCP_STARS_DAY_MAX).');
     writePrivateMode(gw.storage, 'user_a', 'agent', 'send');
     const person = await agent.call('tg_send', { op: 'capabilities', chat: '@ann_user' });
     expect(person.text).toContain('Read-back: unavailable, this profile cannot read the chat, so Telegram\'s receipt alone is checked (gateway scopes).');

@@ -74,9 +74,10 @@ export interface PrepareInput {
   thread?: { channel: EntityRecord; post: number; root: number; label: string };
   /**
    * The direct messages of a channel the message goes to: `chat` is then the supergroup that holds them. `reader` is the person whose
-   * thread an account that manages them answers, as the channel; without it the account writes there as a reader.
+   * thread an account that manages them answers, as the channel; without it the account writes there as a reader, and `stars` is the
+   * price of a message there, read with them.
    */
-  direct?: { channel: EntityRecord; reader?: EntityRecord };
+  direct?: { channel: EntityRecord; reader?: EntityRecord; stars?: number };
   /** Stops when the client gives up the call: the downloads of files named by URL end then, and free their places. */
   signal?: AbortSignal;
 }
@@ -134,6 +135,8 @@ export interface SendPlansDeps {
   assets: Pick<AssetService, 'begin' | 'append' | 'finalize' | 'abort' | 'policy'>;
   /** Whether a request may name a file by an https URL for the daemon to download: an owner setting (TG_MCP_URL_FILES), off by default. */
   urlFiles(): boolean;
+  /** Stars one account may spend in a UTC day (owner setting TG_MCP_STARS_DAY_MAX). 0, or absent, spends none. */
+  starsDayMax?(): number;
   /** Opens the connection of a download of a file a request names by URL. Tests replace it. */
   openUrl?: OpenUrl;
   /** Records a download in the audit journal, as the upload ingress records what it stages. */
@@ -443,6 +446,12 @@ export class SendPlans {
   get partsMax(): number { return this.deps.partsMax; }
   /** Whether the owner lets a request name a file by URL. */
   get urlFiles(): boolean { return this.deps.urlFiles(); }
+
+  /** Stars one account may spend in a UTC day (owner setting TG_MCP_STARS_DAY_MAX); 0 spends none. */
+  get starsDayMax(): number { return this.deps.starsDayMax?.() ?? 0; }
+
+  /** What the account has spent and reserved today (UTC). */
+  starsToday(accountId: string): { settled: number; reserved: number } { return this.deps.store.starsToday(accountId); }
   /** Outcomes computed in this process, by approval: the caller's reply does not depend on storage surviving. */
   private readonly outcomes = new Map<string, SendOutcome>();
   /** How long a confirming call waits for its plan before it reports progress instead of the outcome. */
@@ -1540,6 +1549,127 @@ export class SendPlans {
   }
 
   /** The parts of a request as requests of their own: each with its text, and with the options that hold for every part. */
+  /**
+   * What the request may spend. The price Telegram asks per message is read where the request names "max_stars", where the record of
+   * the chat says its messages cost Stars, and for the direct messages of a channel, whose price was read with them; elsewhere the
+   * message is free, and should Telegram ask Stars after all, it refuses the send and nothing is paid. A request that costs Stars is
+   * refused unless the owner allows spending, the request names enough, the day of the account has room and the account holds the
+   * Stars. Sets the price and the cap on the plan; returns the note of the preview.
+   */
+  private async costOf(input: PrepareInput, plan: SendPlan, chat: EntityRecord): Promise<string[]> {
+    const asked = input.request.max_stars;
+    const parts = plan.kind === 'parts' ? plan.parts : [];
+    plan.max_stars = asked ?? 0;
+    for (const part of parts) part.max_stars = plan.max_stars;
+    if (plan.kind === 'draft') {
+      if (asked !== undefined) invalid('A draft is saved in the input field, not sent: it costs nothing. Omit "max_stars".');
+      return [];
+    }
+    const hinted = input.direct ? input.direct.stars ?? 0 : Number(chat.meta.stars ?? 0);
+    if (asked === undefined && !(hinted > 0)) return [];
+    const price = input.direct && input.direct.stars !== undefined ? input.direct.stars : await this.deps.send.messagePrice(input.userId, plan, chat);
+    const messages = (plan.kind === 'parts' ? plan.parts.flatMap(part => planMessages(part)) : planMessages(plan)).length;
+    const total = price * messages;
+    if (total === 0) return asked ? [`No Stars: a message to ${input.destination} is free now, so "max_stars" ${asked} spends nothing. Should Telegram ask Stars by the time of confirmation, nothing is sent.`] : [];
+    const where = `A message to ${input.destination} costs ${price} ${price === 1 ? 'Star' : 'Stars'}`;
+    const all = messages === 1 ? `${total} in all` : `${messages} messages, ${total} Stars in all`;
+    // Telegram queues no paid message, and repeats none.
+    if (plan.schedule_at !== null || plan.repeat !== undefined) invalid(`${where}, and Telegram schedules no paid message. Send it without "schedule".`);
+    const dayMax = this.deps.starsDayMax?.() ?? 0;
+    if (dayMax === 0) {
+      throw new GatewayError('ACCESS_DENIED', `${where} (${all}), and this gateway spends no Stars: the owner turns that on with TG_MCP_STARS_DAY_MAX, the Stars one account may spend in a UTC day.`);
+    }
+    if (asked === undefined || asked < total) {
+      invalid(`${where} (${all}). Add "max_stars":${total} to request_json${asked === undefined ? '' : `, which says ${asked}`}: the most this request may spend, which the owner approves in the preview.`);
+    }
+    const today = this.deps.store.starsToday(input.accountId);
+    const used = today.settled + today.reserved;
+    if (used + total > dayMax) {
+      throw new GatewayError('ACCESS_DENIED', `${where} (${all}), and account ${input.accountId} has ${Math.max(0, dayMax - used)} of the ${dayMax} Stars the owner allows it in a UTC day left (TG_MCP_STARS_DAY_MAX).`);
+    }
+    const balance = await this.deps.send.starsBalance(plan);
+    if (balance < total) throw new GatewayError('PAYMENT_REQUIRED', `${where} (${all}), and account ${input.accountId} holds ${balance} Stars. The owner tops the balance up in Telegram.`);
+    plan.stars = price;
+    for (const part of parts) part.stars = price;
+    return [`Stars: ${price} per message to ${input.destination}${messages === 1 ? '' : `, ${messages} messages, ${total} in all`}, paid by account ${input.accountId}, which holds ${balance}. This request may spend at most ${asked} ("max_stars"); `
+      + `today (UTC) the account has spent or reserved ${used} of the ${dayMax} the owner allows. A price above ${price} at confirmation stops the send.`];
+  }
+
+  /** Direct messages whose price a reader pays are refused at once while the owner allows no spending (TG_MCP_STARS_DAY_MAX is 0). */
+  private spendingOff(input: PrepareInput): void {
+    const price = input.direct?.stars ?? 0;
+    if (price > 0 && (this.deps.starsDayMax?.() ?? 0) === 0) {
+      throw new GatewayError('ACCESS_DENIED', `A message to ${input.destination} costs ${price} ${price === 1 ? 'Star' : 'Stars'}, and this gateway spends no Stars: the owner turns that on with TG_MCP_STARS_DAY_MAX, the Stars one account may spend in a UTC day.`);
+    }
+  }
+
+  /**
+   * A request that names "max_stars" and repeats one still waiting for approval under another cap is not answered with that one: its
+   * preview states another cost, or none.
+   */
+  private sameCap(found: IntentRecord, request: PrepareRequest): void {
+    if (request.max_stars === undefined || found.state !== 'prepared') return;
+    const named = Number((found.plan as { max_stars?: unknown } | null)?.max_stars ?? 0);
+    if (named === request.max_stars) return;
+    throw new GatewayError('IDEMPOTENCY_CONFLICT', `This request repeats intent ${found.id}, which waits for approval with "max_stars" ${named}${named === 0 ? ', with no Stars in its preview' : ''}. `
+      + 'Reject that one (tg_confirm with action=reject), then prepare again; or add a new "idempotency_key".');
+  }
+
+  /**
+   * What the rest of a request of several parts may spend. The price is read again where the request approved one, named "max_stars",
+   * goes to a chat whose record shows a price or to direct messages a reader pays for, or stopped for a price. The rest spends from what the cap of the request has
+   * left, and is checked against the owner's switch, the day of the account and its balance as a new request is. Sets the price on the
+   * plan of the rest; returns the note of its preview.
+   */
+  private async restCost(userId: string, intentId: string, plan: PartsPlan, next: SendPlan, chat: EntityRecord, destination: string, stoppedByPrice: boolean): Promise<string[]> {
+    const rest = next.kind === 'parts' ? next.parts : [next as PartPlan];
+    const reader = next.direct !== undefined && next.direct.reader === undefined;
+    if (!((plan.stars ?? 0) > 0 || plan.max_stars > 0 || Number(chat.meta.stars ?? 0) > 0 || reader || stoppedByPrice)) return [];
+    const price = await this.deps.send.messagePrice(userId, next, chat);
+    const set = (stars: number) => { next.stars = stars; for (const part of rest) part.stars = stars; };
+    const messages = rest.flatMap(part => planMessages(part)).length;
+    const total = price * messages;
+    if (total === 0) {
+      if (!(plan.stars ?? 0)) return [];
+      set(0);
+      return [`Stars: a message to ${destination} is free now: the rest spends nothing.`];
+    }
+    const where = `The rest of intent ${intentId} costs ${total} Stars (${price} per message, ${messages} ${messages === 1 ? 'message' : 'messages'})`;
+    const dayMax = this.deps.starsDayMax?.() ?? 0;
+    if (dayMax === 0) throw new GatewayError('ACCESS_DENIED', `${where}, and this gateway spends no Stars: the owner turns that on with TG_MCP_STARS_DAY_MAX, the Stars one account may spend in a UTC day.`);
+    const root = this.chainRoot(intentId);
+    const named = Number((this.deps.store.get(root)?.plan as { max_stars?: unknown } | null | undefined)?.max_stars ?? plan.max_stars);
+    const cap = Number.isSafeInteger(named) && named >= 0 ? named : 0;
+    const paid = this.deps.store.starsOfChain(root);
+    const left = Math.max(0, cap - paid.settled - paid.reserved);
+    if (total > left) {
+      invalid(`${where}, and the request has ${left} of its "max_stars" ${cap} left. Send the unsent parts as a new request with "max_stars":${total}.`);
+    }
+    const today = this.deps.store.starsToday(next.account);
+    const used = today.settled + today.reserved;
+    if (used + total > dayMax) {
+      throw new GatewayError('ACCESS_DENIED', `${where}, and account ${next.account} has ${Math.max(0, dayMax - used)} of the ${dayMax} Stars the owner allows it in a UTC day left (TG_MCP_STARS_DAY_MAX).`);
+    }
+    const balance = await this.deps.send.starsBalance(next);
+    if (balance < total) throw new GatewayError('PAYMENT_REQUIRED', `${where}, and account ${next.account} holds ${balance} Stars. The owner tops the balance up in Telegram.`);
+    set(price);
+    const then = plan.stars && plan.stars !== price ? ` (${plan.stars} when the request was approved)` : '';
+    return [`Stars: ${price} per message to ${destination} now${then}, ${messages === 1 ? '1 message' : `${messages} messages, ${total} in all`}, paid by account ${next.account}, which holds ${balance}. `
+      + `Of the ${cap} the request may spend ("max_stars"), ${paid.settled} are paid${paid.reserved ? ` and ${paid.reserved} reserved by a request whose outcome is unknown` : ''}: this rest may spend the ${left} left; `
+      + `today (UTC) the account has spent or reserved ${used} of the ${dayMax} the owner allows. A price above ${price} at confirmation stops it.`];
+  }
+
+  /** The first request of the chain of resumed requests that `intentId` belongs to: they share its cap of Stars. */
+  private chainRoot(intentId: string): string {
+    let id = intentId;
+    for (let hops = 0; hops < 64; hops++) {
+      const before = (this.deps.store.get(id)?.plan as { resumes?: { intent_id?: unknown } } | null | undefined)?.resumes?.intent_id;
+      if (typeof before !== 'string') break;
+      id = before;
+    }
+    return id;
+  }
+
   private pieces(input: PrepareInput): PrepareInput[] {
     const { request } = input;
     this.assertPartsLimit(request.parts!.length, 'This request has', 'Send the rest with a second request.');
@@ -1594,6 +1724,8 @@ export class SendPlans {
         });
       }));
     }
+    // Direct messages that cost a reader Stars are refused before anything is downloaded while the owner allows no spending.
+    if (refs.length) this.spendingOff(input);
     const fetched = await this.fetchFiles(input, refs);
     if (fetched.staged.size) {
       // An asset the request names itself needs no explanation.
@@ -1613,7 +1745,11 @@ export class SendPlans {
     // A repeated request is answered from the record before any Telegram call and before checks
     // that only make sense for a new plan, such as a schedule time that has since passed.
     const earlier = this.deps.transaction(() => this.existing(input, chat.peerKey, fingerprint));
-    if (earlier.found) return { fresh: false, intent: this.withRest(earlier.found), steps: store.steps(earlier.found.id) };
+    if (earlier.found) {
+      this.sameCap(earlier.found, request);
+      return { fresh: false, intent: this.withRest(earlier.found), steps: store.steps(earlier.found.id) };
+    }
+    this.spendingOff(input);
 
     const planned: Planned[] = [];
     // What the checks of one part read of the account and the chat serves the parts after it.
@@ -1639,21 +1775,26 @@ export class SendPlans {
       ...(planned[0]!.plan.direct !== undefined ? { direct: planned[0]!.plan.direct } : {}),
       parts: planned.map(part => part.plan as PartPlan), answers: request.parts!.map(part => part.reply_part ?? null),
     } satisfies PartsPlan;
+    // What the request may spend is part of the plan the owner approves.
+    const cost = await this.costOf(input, plan, chat);
     const files = planAttachments(plan);
     const digest = planDigest(plan);
     const now = this.deps.now();
     // Lookup and insert are one synchronous transaction: two identical requests cannot both create an intent.
     const { intent, fresh } = this.deps.transaction(() => {
       const again = this.existing(input, plan.chat, fingerprint);
-      if (again.found) return { intent: this.withRest(again.found), fresh: false };
+      if (again.found) {
+        this.sameCap(again.found, request);
+        return { intent: this.withRest(again.found), fresh: false };
+      }
       if (again.replace) store.remove(again.replace);
       this.assertQuota(input.userId);
       const id = `in_${randomBytes(6).toString('hex')}`;
       const created = store.create({
         id, userId: input.userId, accountId: plan.account, telegramUserId, chatKey: plan.chat, kind: plan.kind, contract: plan.contract,
         digest, requestDigest: fingerprint, idemKey: again.key, idemAuto: again.auto, expiresAt: now + this.deps.approvals.ttl,
-        plan: plan as unknown as Record<string, unknown>, preview: plan.kind === 'parts' ? this.partsPreview(plan, id, digest, prepared, [...fetched.notes, ...general], planned)
-          : this.previewPages(plan, id, digest, prepared, [...fetched.notes, ...planned[0]!.notes], planned[0]!.sources, planned[0]!.quoted),
+        plan: plan as unknown as Record<string, unknown>, preview: plan.kind === 'parts' ? this.partsPreview(plan, id, digest, prepared, [...cost, ...fetched.notes, ...general], planned)
+          : this.previewPages(plan, id, digest, prepared, [...cost, ...fetched.notes, ...planned[0]!.notes], planned[0]!.sources, planned[0]!.quoted),
         // One request ID per message, chosen once, before any network attempt, and reused by every later observation.
         // Each request of the plan is a step of the journal: one, or one per part.
         randomIds: (plan.kind === 'parts' ? plan.parts : [plan]).map(part => planMessages(part).map(() => randomBytes(8).readBigInt64BE().toString())),
@@ -1793,7 +1934,6 @@ export class SendPlans {
     const about = `This sends the unsent rest of intent ${intentId}: ${bound.length === 1 ? `its part ${from + 1}` : `its parts ${from + 1} to ${plan.parts.length}`} of ${plan.parts.length}, as approved then. `
       + `Sent before, and not sent again: ${earlier.map(report => (report.processing_done === true ? `part ${report.part} a video whose queue entry is gone without Telegram telling the gateway which post it became` : partIds(report))).join('; ')}.`
       + `${bound.length > 1 ? ` Here part 1 is part ${from + 1} of that request.` : ''}${state}`;
-    const digest = planDigest(next);
     const now = this.deps.now();
     const channel = next.thread ? send.readableChat(userId, next.account, next.thread.channel) : null;
     // The rest goes to the same direct messages, under the rights the profile has now.
@@ -1802,6 +1942,10 @@ export class SendPlans {
     const directLabel = direct ? `${direct.reader ? `the thread of ${describe(direct.reader)} in ` : ''}the direct messages of ${describe(direct.channel)}` : null;
     const input: PrepareInput = { userId, accountId: root.accountId, chat, destination: directLabel ?? describe(chat), content: undefined, request: {},
       ...(next.thread && channel ? { thread: { channel, post: next.thread.post, root: next.thread.root, label: describe(channel) } } : {}) };
+    // The rest is paid at the price of the moment, from what the request may still spend: a new approval gives back nothing that was
+    // paid, or that may have been.
+    const cost = await this.restCost(userId, intentId, plan, next, chat, input.destination, (root.result?.stopped as { code?: unknown } | undefined)?.code === 'PAYMENT_REQUIRED');
+    const digest = planDigest(next);
     const result = this.deps.transaction((): PrepareResult | { intent: IntentRecord } => {
       // Nothing may have taken the rest, or changed what is known of the parts, while the chat was read.
       const current = store.get(intentId);
@@ -1817,8 +1961,8 @@ export class SendPlans {
         id, userId, accountId: next.account, telegramUserId: next.telegram_user_id, chatKey: next.chat, kind: next.kind, contract: next.contract,
         digest, requestDigest: fingerprint, idemKey: autoKey(fingerprint, now, randomBytes(6).toString('hex')), idemAuto: true, expiresAt: now + this.deps.approvals.ttl,
         plan: next as unknown as Record<string, unknown>,
-        preview: next.kind === 'parts' ? this.partsPreview(next, id, digest, input, [about, ...general], planned)
-          : this.previewPages(next, id, digest, input, [about, ...planned[0]!.notes], [], planned[0]!.quoted),
+        preview: next.kind === 'parts' ? this.partsPreview(next, id, digest, input, [about, ...cost, ...general], planned)
+          : this.previewPages(next, id, digest, input, [about, ...cost, ...planned[0]!.notes], [], planned[0]!.quoted),
         // The request IDs chosen when the parts were first approved: should one have arrived after all, Telegram reports it as a repeat.
         randomIds: bound.map((_, index) => found.steps.filter(step => step.step === from + index).map(step => step.randomId)),
       });
@@ -1940,6 +2084,9 @@ export class SendPlans {
   // ---------- execution ----------
 
   private settle(intent: IntentRecord, outcome: SendOutcome): void {
+    // What the request paid stands in its outcome: Stars Telegram accepted, and Stars of a request whose fate is unknown.
+    const stars = this.deps.store.starsOfIntent(intent.id);
+    if (stars.settled + stars.reserved > 0) outcome.result.stars = { spent: stars.settled, ...(stars.reserved ? { unknown: stars.reserved } : {}) };
     this.deps.store.transition(intent.id, ['executing'], outcome.state, outcome.result);
     // Queue entries are identified by this row until their date has passed, verified or not.
     if (outcome.result.namespace === 'scheduled' && typeof outcome.result.schedule_date === 'number'
@@ -2156,6 +2303,7 @@ export class SendPlans {
     this.deps.store.expire();
     this.deps.store.pruneContent(now - CONTENT_RETENTION_MS);
     this.deps.store.pruneTombstones(retainedSince(now));
+    this.deps.store.pruneStars();
   }
 }
 
@@ -2281,6 +2429,14 @@ function describeParts(state: IntentState, r: Record<string, unknown>): string {
 
 /** One line for the agent about a settled intent. */
 export function describeOutcome(state: IntentState, result: Record<string, unknown> | null, nowMs: number): string {
+  const said = describeState(state, result, nowMs);
+  const stars = result?.stars as { spent?: unknown; unknown?: unknown } | undefined;
+  if (!stars || typeof stars.spent !== 'number') return said;
+  const unknown = typeof stars.unknown === 'number' && stars.unknown > 0 ? `; ${stars.unknown} more may have been paid and stay counted` : '';
+  return `${said} Stars paid: ${stars.spent}${unknown}.`;
+}
+
+function describeState(state: IntentState, result: Record<string, unknown> | null, nowMs: number): string {
   const r = result ?? {};
   if (r.draft === true) return describeDraft(state, r);
   // What was confirmed last is what is true of the queue now: an entry that was cancelled or published is not waiting any more.
@@ -2358,7 +2514,10 @@ export function outcomeError(state: IntentState, result: Record<string, unknown>
     });
   }
   if (state === 'unknown') {
-    return new GatewayError('UNAVAILABLE', `${String(r.message ?? 'Telegram did not return a definitive result.')} Check the chat before preparing this content again; the gateway will not resend it.`, { outcomeUnknown: true });
+    // Stars that may have been paid count against what the request and the day of the account may spend until the chat says otherwise.
+    const stars = r.stars as { spent?: unknown; unknown?: unknown } | undefined;
+    const paid = stars && typeof stars.unknown === 'number' && stars.unknown > 0 ? ` It may have paid ${stars.unknown} Stars, which stay counted against "max_stars" and the day of the account.` : '';
+    return new GatewayError('UNAVAILABLE', `${String(r.message ?? 'Telegram did not return a definitive result.')}${paid} Check the chat before preparing this content again; the gateway will not resend it.`, { outcomeUnknown: true });
   }
   return undefined;
 }
