@@ -328,11 +328,13 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
 
   if (args.op === 'capabilities') {
     if (args.content !== undefined) invalid('op=capabilities takes no content.');
-    const { kind } = parseCapabilitiesRequest(args.request_json);
+    const asked = parseCapabilitiesRequest(args.request_json).kind;
+    // A paid post is photos or videos with a price: its reference and the facts of the chat are those of kind=media.
+    const kind = asked === 'paid' || asked === 'price_stars' ? 'media' : asked;
     // The JSON blocks and the HTML of a rich message are a rich message too: with a chat they carry its limits.
     const rich = kind === 'rich' || kind === 'rich_json' || kind === 'rich_html';
     // Without a kind: the index, with a call of each kind; the reference of one kind holds the rest of its keys.
-    const parts = [kind ? kindReference(kind, sendPlans.partsMax, sendPlans.urlFiles) : capabilitiesIndex(sendPlans.urlFiles)];
+    const parts = [asked ? kindReference(asked, sendPlans.partsMax, sendPlans.urlFiles) : capabilitiesIndex(sendPlans.urlFiles)];
     if (args.chat === undefined) return { text: parts.join('\n'), structuredContent: markers('capabilities') };
     const accountId = ctx.account(args.account);
     const { chat } = await ctx.openChat(args.chat, accountId, 'write');
@@ -368,6 +370,9 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
         .map(option => send.senderLabel(accountId, option.peerKey, chat.peerKey, option.premium)) }),
       // The direct messages of a channel, for the references that take them.
       ...(broadcast && (kind === undefined || kind === 'text' || kind === 'routes') ? { direct: await directFacts(ctx, accountId, chat) } : {}),
+      // Whether the channel takes paid posts is a hint, as the senders are: a reading that fails leaves the line out.
+      ...(broadcast && (kind === 'media' || kind === 'album') ? { paid: { allowed: await send.paidPosts(identity, chat).catch(() => null),
+        max: limits ? await write.paidPostMax(accountId, identity.telegram_user_id, limits.app).catch(() => null) : null } } : {}),
       // The price is read where the record of the chat says messages cost Stars; it is a hint, as the senders are: a reading that fails
       // leaves the price out, not the reference. A draft is never paid for.
       ...(kind === 'draft' ? {} : { spending: { price: Number(chat.meta.stars ?? 0) > 0 ? await send.messagePrice(userId, { ...identity, chat: chat.peerKey }, chat).catch(() => null) : null,

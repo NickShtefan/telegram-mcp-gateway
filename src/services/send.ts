@@ -22,7 +22,7 @@ import { entityFingerprints } from './linkEdit.js';
 import { messageLink } from './links.js';
 import type { AssetService } from './assets.js';
 import { checkSpans, coverageEntities, describeEntity, entityOf, isAutomatic, type Span } from './postEntities.js';
-import { allowsCaption, heldMedia, mediaDifferences, named, PART_BYTES, uploadedMedia, uploadMinutes, uploadParts, type HeldCompanions, type StoredCompanions } from './sendMedia.js';
+import { allowsCaption, heldMedia, mediaDifferences, named, paidDifferences, PART_BYTES, uploadedMedia, uploadMinutes, uploadParts, type HeldCompanions, type StoredCompanions } from './sendMedia.js';
 import { forwardDifferences, forwardHint, sourceMessage, storyContent, type ForwardedMessage, type SourceMessage } from './sendForward.js';
 import { seriesDigest, type QueueMessage } from './queueEntry.js';
 import { quoteDifferences, quoteHint, sourceDigest } from './sendQuote.js';
@@ -31,7 +31,7 @@ import { discussionRoot } from './comments.js';
 import type { DirectService } from './direct.js';
 import { answeredDigest, protectedAnswer, sameChecklistItem, samePollOption } from './sendRoute.js';
 import { inputRichMessage, quoteRichText, readRich, RICH_VERSION, richDifferences, richHint, stableJson, richLimitProblem, richLimits, richStats, withFiles, type HeldRichFile, type RichFileKind, type RichLimits } from './richMessage.js';
-import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, WHEN_ONLINE, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, effectSpelling, type EffectSpec, type StoryPlan, type StorySpec, type DirectRoute, type ForwardItem, type ForwardPlan, type MediaPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
+import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, WHEN_ONLINE, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, effectSpelling, type EffectSpec, type StoryPlan, type StorySpec, type DirectRoute, type ForwardItem, type ForwardPlan, type MediaPlan, type PaidPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
 import { assertOpens, checkSpecial, listedDice, pollFilePlaces, pollFileProblem, specialDifferences, specialHint, specialMedia, storedId, uploadTimeProblem, type PollFileIds, type PollFiles, type SpecialLimits } from './sendSpecial.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
 import type { WriteService } from './write.js';
@@ -370,7 +370,7 @@ function itemPlan(plan: AlbumPlan, index: number): MediaPlan {
  * What the gateway journals on a step before its message is sent, besides the progress of the upload: the photos and documents
  * Telegram stored for the files of a poll, and for the cover of a video or the moving part of a Live Photo.
  */
-interface StepNotes { poll_files?: PollFileIds; companions?: StoredCompanions; rich_files?: Array<string | null> }
+interface StepNotes { poll_files?: PollFileIds; companions?: StoredCompanions; rich_files?: Array<string | null>; paid_files?: Array<string | null> }
 
 /** Rights a group can take from a member, as Telegram names them in the banned rights of a chat. */
 type GroupRight = 'sendPolls' | 'sendPhotos' | 'sendVideos' | 'sendGifs' | 'sendAudios' | 'sendDocs' | 'sendStickers';
@@ -401,6 +401,9 @@ export function planDifferences(plan: SinglePlan, message: Delivered, namespace:
   if (plan.kind === 'media') {
     diff.push(...mediaDifferences(plan.media, media, kept?.companions ?? {}));
     if ((message.invertMedia === true) !== plan.caption_above) diff.push('caption_position');
+  } else if (plan.kind === 'paid') {
+    diff.push(...paidDifferences(plan, media, kept?.paid_files ?? []));
+    if ((message.invertMedia === true) !== plan.caption_above) diff.push('caption_position');
   } else if (plan.kind !== 'text') {
     diff.push(...specialDifferences(plan, media, plan.kind === 'poll' ? plan.poll.solution_entities.map(entityOf) : [], manualEntities, kept?.poll_files ?? null));
   } else if (!plan.link_preview) {
@@ -418,6 +421,13 @@ export function planDifferences(plan: SinglePlan, message: Delivered, namespace:
   }
   diff.push(...deliveryDifferences(plan, message, namespace));
   return diff;
+}
+
+/** Why a paid post cannot go to this chat, or null: Telegram sells photos and videos in the posts of a channel only. */
+export function paidPlaceProblem(chat: EntityRecord): string | null {
+  if (chat.kind === 'channel' && chat.meta.broadcast === true) return null;
+  const place = chat.kind === 'user' ? 'a private chat' : chat.kind === 'channel' && chat.meta.monoforum === true ? 'the direct messages of a channel' : 'a group';
+  return `Telegram sells photos and videos in the posts of a channel, and this message goes to ${place}. Omit "price_stars" to send the files as they are.`;
 }
 
 /** Telegram plays a message effect only in a private chat: with a person, a bot or the account's own Saved Messages. */
@@ -949,6 +959,40 @@ export class SendService {
     }
   }
 
+  /** Whether Telegram lets the account post paid photos and videos in this channel now, read afresh each time; null where the chat is no channel. */
+  async paidPosts(plan: Pick<SendPlan, 'account' | 'telegram_user_id'>, chat: EntityRecord, options: TgCallOptions = {}): Promise<boolean | null> {
+    if (chat.kind !== 'channel' || chat.meta.broadcast !== true) return null;
+    const full = await this.deps.tg.invoke(plan.account, new Api.channels.GetFullChannel({ channel: toInputChannel(chat) }), { ...options, expectedTelegramUserId: plan.telegram_user_id });
+    return full.fullChat.className === 'ChannelFull' && full.fullChat.paidMediaAllowed === true;
+  }
+
+  /**
+   * A paid post goes to a channel where Telegram allows one, at a price within Telegram's limit for the account, with the approved files
+   * and a caption within the caption limit. Read before approval and again at confirmation.
+   */
+  private async assertPaid(userId: string, plan: PaidPlan, chat: EntityRecord, app: Api.help.TypeAppConfig | undefined, facts?: AccountFacts): Promise<void> {
+    const refused = paidPlaceProblem(chat);
+    if (refused) throw new GatewayError('INVALID_ARGUMENT', refused);
+    const limits = facts?.media ?? await this.deps.write.mediaLimits(plan.account, plan.telegram_user_id, app);
+    if (facts) Object.assign(facts, { media: limits, app: limits.app });
+    const max = await this.deps.write.paidPostMax(plan.account, plan.telegram_user_id, limits.app);
+    if (plan.price > max) throw new GatewayError('INVALID_ARGUMENT', `Readers pay at most ${max} Stars for a paid post (Telegram's limit for this account), and "price_stars" is ${plan.price}.`);
+    const length = [...plan.text].length;
+    if (length > limits.caption) throw new GatewayError('INVALID_ARGUMENT', `The caption is ${length} characters; this account's caption limit is ${limits.caption}.`);
+    // The staged bytes must still be the approved ones, and still held for this profile and account.
+    const staged = this.deps.assets.resolve(userId, plan.account, plan.items.map(item => item.asset));
+    for (const [index, item] of plan.items.entries()) {
+      const where = plan.items.length > 1 ? `Item ${index + 1}: ` : '';
+      if (staged[index]!.sha256 !== item.sha256 || staged[index]!.bytes !== item.bytes) throw new GatewayError('EDIT_CONFLICT', `${where}The staged file is not the approved one. Prepare the request again.`);
+      if (Math.ceil(item.bytes / PART_BYTES) > limits.parts) {
+        throw new GatewayError('INVALID_ARGUMENT', `${where}The file has ${item.bytes} bytes; this account may upload up to ${limits.parts * PART_BYTES} bytes${limits.premium ? '' : ' (Telegram Premium doubles that)'}.`);
+      }
+    }
+    if (!await this.paidPosts(plan, chat)) {
+      throw new GatewayError('WRITE_FORBIDDEN', 'Telegram does not allow paid photos and videos in this channel now. Send the files without "price_stars", or ask the owner to check the channel in Telegram.');
+    }
+  }
+
   /**
    * Whether the account may send a poll to a group, or null where no such right exists: a private chat, and a
    * channel, which the posting right covers. A group may forbid polls to its members. Its creator and admins send
@@ -1215,6 +1259,8 @@ export class SendService {
           }
         }
       }
+    } else if (plan.kind === 'paid') {
+      await this.assertPaid(userId, plan, chat, app ?? facts?.app, facts);
     } else if (plan.kind !== 'media' && plan.kind !== 'album') {
       const places = plan.kind === 'poll' ? pollFilePlaces(plan.poll) : [];
       // The description of a poll is the text of a message that carries media: Telegram bounds it like a caption, and the files by the
@@ -1407,8 +1453,8 @@ export class SendService {
   }
 
   private request(userId: string, plan: SinglePlan, chat: EntityRecord, randomId: string, file?: Api.TypeInputFile, pollFiles?: PollFiles, companions?: HeldCompanions,
-    richFiles: HeldRichFile[] = []): Api.messages.SendMessage | Api.messages.SendMedia {
-    if (!['text', 'rich', 'media', 'poll', 'checklist', 'contact', 'location', 'dice', 'story'].includes(plan.kind)) throw new GatewayError('INVALID_ARGUMENT', `A plan of kind ${plan.kind} is not sent as a message.`);
+    richFiles: HeldRichFile[] = [], paidFiles: Api.TypeInputMedia[] = []): Api.messages.SendMessage | Api.messages.SendMedia {
+    if (!['text', 'rich', 'media', 'paid', 'poll', 'checklist', 'contact', 'location', 'dice', 'story'].includes(plan.kind)) throw new GatewayError('INVALID_ARGUMENT', `A plan of kind ${plan.kind} is not sent as a message.`);
     if (plan.kind === 'rich') {
       return new Api.messages.SendMessage({ peer: toInputPeer(chat), message: '', randomId: bigInt(randomId), silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined,
         effect: effectId(plan), replyTo: this.replyTo(plan, userId), scheduleDate: plan.schedule_at ?? undefined, scheduleRepeatPeriod: plan.repeat, richMessage: inputRichMessage(plan.rich, id => this.richUser(plan.account, id), richFiles) });
@@ -1421,6 +1467,11 @@ export class SendService {
     };
     if (plan.kind === 'media') {
       return new Api.messages.SendMedia({ ...common, media: uploadedMedia(plan.media, file!, companions), invertMedia: plan.caption_above || undefined });
+    }
+    // A paid post names the files Telegram stored for it, in their order, with the price a reader pays to open them.
+    if (plan.kind === 'paid') {
+      return new Api.messages.SendMedia({ ...common, invertMedia: plan.caption_above || undefined,
+        media: new Api.InputMediaPaidMedia({ starsAmount: bigInt(plan.price), extendedMedia: paidFiles }) });
     }
     // A story is named by its poster, read under the read rights of the profile, and its ID there.
     if (plan.kind === 'story') return new Api.messages.SendMedia({ ...common, media: new Api.InputMediaStory({ peer: toInputPeer(this.posterOf(userId, plan)), id: plan.story.id }) });
@@ -1543,6 +1594,18 @@ export class SendService {
       }
       journal(0, { rich_files: ids });
       return this.request(intent.userId, plan, chat, steps[0]!.randomId, undefined, undefined, undefined, held);
+    }
+    if (plan.kind === 'paid') {
+      // The files of a paid post are stored first, in their order: the post names each by the photo or video Telegram made of it.
+      const held: Api.TypeInputMedia[] = [];
+      const ids: Array<string | null> = [];
+      for (const [index, item] of plan.items.entries()) {
+        const kept = await hold(item, plan.items.length > 1 ? `Item ${index + 1} of the paid post` : 'The file of the paid post');
+        held.push(kept.input);
+        ids.push(kept.id);
+      }
+      journal(0, { paid_files: ids });
+      return this.request(intent.userId, plan, chat, steps[0]!.randomId, undefined, undefined, undefined, [], held);
     }
     if (plan.kind !== 'album') throw new GatewayError('UNAVAILABLE', 'This kind of message takes no file.');
     const held: Api.TypeInputMedia[] = [];

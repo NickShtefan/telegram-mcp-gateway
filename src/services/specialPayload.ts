@@ -165,10 +165,17 @@ export function richEditRefusal(scheduled: boolean): string {
   return scheduled ? RICH_QUEUE_REFUSAL : RICH_EDIT_REFUSAL;
 }
 
+/** Every editor refuses a paid post: a published one is deleted as a post, an entry of the schedule queue is removed from the queue. */
+export function paidEditRefusal(scheduled: boolean): string {
+  return scheduled
+    ? 'A paid post is not edited by the gateway. A corrected one is scheduled with tg_send and "price_stars"; tg_send op=cancel_scheduled with chat and {"entries":[id]} removes this queue entry.'
+    : 'A paid post is not edited by the gateway: a change could alter what readers already paid for. A corrected post is sent with tg_send and "price_stars"; tg_manage op=delete removes this one.';
+}
+
 export function specialRefusal(post: PublishedPost, scheduled = false) {
   if (post.replyMarkup) return 'This edit cannot preserve the existing keyboard. Keyboard changes require edit_keyboard and its own preview.';
   const type = post.media?.className;
-  if (type === 'MessageMediaPaidMedia') return 'Paid media cannot be edited without changing access or payment terms.';
+  if (type === 'MessageMediaPaidMedia') return paidEditRefusal(scheduled);
   if (type === 'MessageMediaToDo') return 'A checklist is changed by tg_send op=checklist: "chat" as the link of the message, and request_json such as {"edit":{"2":"new words"}}, {"remove":[3]}, {"done":[1]} or {"add":["item"]}.';
   if (type === 'MessageMediaPoll') return 'Use close_poll to close a poll or quiz. Changes to its question, answers and votes are unsupported.';
   if (post.richMessage) return richEditRefusal(scheduled);

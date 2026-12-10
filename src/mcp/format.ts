@@ -173,9 +173,19 @@ function formatMediaTag(media: MediaDto | null, grouped: boolean, now: number): 
     case 'story':
       // The poster is named by its chat ID: tg_send kind=story takes it as "from", with the story ID as "id".
       return media.story ? `[story ${media.story.id} of chat ${media.story.peerKey}]` : '[story]';
+    case 'paid':
+      return media.paid ? paidTag(media.paid) : '[paid post]';
     default:
       return '[media]';
   }
+}
+
+/** A paid post: what its files are, their price, and whether this account sees them or only a blurred preview. */
+function paidTag(paid: NonNullable<MediaDto['paid']>): string {
+  const counts = new Map<string, number>();
+  for (const item of paid.items) counts.set(item, (counts.get(item) ?? 0) + 1);
+  const files = [...counts].map(([kind, count]) => `${count} ${kind === 'other' ? 'file' : kind}${count === 1 ? '' : 's'}`).join(', ');
+  return `[paid post${files ? `: ${files}` : ''}, ${paid.stars} Star${paid.stars === 1 ? '' : 's'} to open, ${paid.open ? 'open to this account' : 'not bought'}]`;
 }
 
 function pollTag(poll: PollDto, now: number): string {

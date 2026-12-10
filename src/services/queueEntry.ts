@@ -74,10 +74,31 @@ export function seriesDigest(message: QueueMessage): string {
   return sha256Hex(canonicalJson(kept));
 }
 
+/** The files of a paid post and what Telegram tells about each: whole, as the account that posted it sees them, or blurred, as a reader does. */
+interface PaidMedia {
+  starsAmount?: unknown;
+  extendedMedia?: Array<{ className?: string; media?: unknown; w?: number; h?: number; videoDuration?: number | null }> | null;
+}
+
+/** A paid post: what a reader pays to open it, and each of its files in order. */
+function paidAttached(media: PaidMedia): { word: string; facts: string[] } {
+  const items = media.extendedMedia ?? [];
+  const stars = Number(String(media.starsAmount ?? 0));
+  return { word: 'paid post', facts: [`a reader pays ${stars} Star${stars === 1 ? '' : 's'} to open ${items.length === 1 ? 'its file' : `its ${items.length} files`}`,
+    ...items.map((item, index) => {
+      if (item.className !== 'MessageExtendedMedia') {
+        return `file ${index + 1}: a ${typeof item.videoDuration === 'number' ? 'video' : 'photo'} shown blurred${item.w && item.h ? ` (${item.w}x${item.h})` : ''}`;
+      }
+      const read = attachmentOf(item.media as Parameters<typeof attachmentOf>[0]);
+      return `file ${index + 1}: ${'unshown' in read ? read.unshown : `${read.word ?? 'nothing'}${read.facts.length ? ` (${read.facts.join(', ')})` : ''}`}`;
+    })] };
+}
+
 /** What is attached and everything there is to say about it. Files of a poll are named besides its question and answers. */
 function attached(message: QueueMessage): { word: string | null; facts: string[] } {
   const media = message.media as (NonNullable<QueueMessage['media']> & { attachedMedia?: unknown; results?: Record<string, unknown> | null }) | null | undefined;
   if (message.richMessage !== undefined && message.richMessage !== null) return { word: 'rich message', facts: readRich(message.richMessage) ? [] : ['its content cannot be shown by this build'] };
+  if (media?.className === 'MessageMediaPaidMedia') return paidAttached(media as unknown as PaidMedia);
   const read = attachmentOf(media);
   if (!('unshown' in read)) return read;
   if (media?.className !== 'MessageMediaPoll') return { word: read.unshown, facts: ['its content cannot be shown by this build'] };

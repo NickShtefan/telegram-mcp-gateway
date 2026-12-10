@@ -186,6 +186,7 @@ const BOT_API_NAMES: Record<string, string> = {
   message_effect_id: '"effect", an emoji',
   allow_paid_stars: '"max_stars", the most the whole request may spend',
   allow_paid_broadcast: 'nothing: paid broadcasting belongs to bots, and "max_stars" pays for a message that costs Stars',
+  star_count: '"price_stars", the price a reader pays to open the photos and videos of a channel post',
   chat_id: 'the argument "chat"',
 };
 
@@ -383,6 +384,7 @@ const EFFECT_SHAPE = 'an emoji such as "🎉", or the ID of an effect as a strin
 /** The most Stars one request may name: far above any real price, low enough to stay an exact number. */
 export const MAX_STARS = 1_000_000;
 const MAX_STARS_SHAPE = `a whole number of Stars, 0 to ${MAX_STARS}: the most this request may spend`;
+const PRICE_SHAPE = `a whole number of Stars, 1 to ${MAX_STARS}: the price a reader pays to open the files`;
 
 const prepareSchema = z.strictObject({
   schema_version: z.literal(SEND_CONTRACT).optional(),
@@ -421,6 +423,8 @@ const prepareSchema = z.strictObject({
   idempotency_key: z.string().min(1).max(96).optional(),
   // The most Stars the whole request may spend on messages that cost Stars; the owner approves it in the preview. Default 0.
   max_stars: z.number({ error: MAX_STARS_SHAPE }).int({ error: MAX_STARS_SHAPE }).min(0, { error: MAX_STARS_SHAPE }).max(MAX_STARS, { error: MAX_STARS_SHAPE }).optional(),
+  // kind=media or album in a channel: one paid post, whose photos and videos a reader opens for this many Stars. Sending it costs nothing.
+  price_stars: z.number({ error: PRICE_SHAPE }).int({ error: PRICE_SHAPE }).min(1, { error: PRICE_SHAPE }).max(MAX_STARS, { error: PRICE_SHAPE }).optional(),
   // kind=media
   media: assetId.optional(),
   as: z.enum(mediaPresentations).optional(),
@@ -463,7 +467,7 @@ export type PrepareRequest = Omit<WrittenRequest, 'reply_to'> & { reply_to?: num
 export interface PartRequest { text?: string; reply_part?: number; request: PrepareRequest }
 /** Options of one attachment: the keys a media request and an album item share. */
 export type MediaOptions = Pick<PrepareRequest, 'spoiler' | 'caption_above' | 'filename' | 'mime' | 'title' | 'performer' | 'width' | 'height' | 'duration' | 'ttl_seconds' | 'cover' | 'motion' | 'start_at'> & { as?: MediaPresentation };
-const MEDIA_KEYS = ['media', 'as', 'spoiler', 'caption_above', 'filename', 'mime', 'title', 'performer', 'width', 'height', 'duration', 'ttl_seconds', ...COMPANION_KEYS] as const;
+const MEDIA_KEYS = ['media', 'as', 'spoiler', 'caption_above', 'filename', 'mime', 'title', 'performer', 'width', 'height', 'duration', 'ttl_seconds', ...COMPANION_KEYS, 'price_stars'] as const;
 /** Kinds that carry no file and no text of their own: a key of the same name holds what they send. */
 export const specialKinds = ['poll', 'checklist', 'contact', 'location', 'dice', 'story'] as const;
 export type SpecialKind = typeof specialKinds[number];
@@ -648,6 +652,8 @@ function checkForward(request: PrepareRequest): PrepareRequest {
 /** Said of an effect in a request of several parts. */
 const EFFECT_IN_PARTS = (where: string): string => `${where}: an effect plays on one message, and a request of several parts takes none. Send the message with the effect with a request of its own.`;
 
+/** A paid post is one message of a channel: it is not a part of a request of several. */
+const PAID_IN_PARTS = (where: string): string => `${where}: a paid post is sent with a request of its own, not as a part of several.`;
 /** Keys that hold for every part of a request of several parts: they stand next to "parts", not inside a part. */
 const SHARED_KEYS = ['silent', 'topic', 'comment_on', 'direct', 'clear_draft', 'verify', 'idempotency_key', 'send_as', 'max_stars'] as const;
 /** Keys of one part, for the message about an unknown one. */
@@ -685,6 +691,7 @@ function readParts(request: PrepareRequest): PrepareRequest {
   const kept: string[] = ['schema_version', 'kind', 'parts', ...SHARED_KEYS];
   const stray = Object.keys(request).find(key => request[key as keyof PrepareRequest] !== undefined && !kept.includes(key));
   if (request.effect !== undefined) invalid(EFFECT_IN_PARTS('request_json.effect'));
+  if (request.price_stars !== undefined) invalid(PAID_IN_PARTS('request_json.price_stars'));
   if (stray) invalid(`request_json.${writtenKey(stray)} belongs to one part: write it inside the part it applies to.`);
   checkRoute(request);
   const parts = (request.parts as unknown as Array<Record<string, unknown>>).map((written, index): PartRequest => {
@@ -713,6 +720,7 @@ function readParts(request: PrepareRequest): PrepareRequest {
     } else if (answered !== undefined) rest.reply_to = answered;
     const about = (['poll_option', 'checklist_item'] as const).find(key => rest[key] !== undefined);
     if (about) invalid(`${where}.${about}: a reply about one answer of a poll or one item of a checklist is sent with a request of its own.`);
+    if (rest.price_stars !== undefined) invalid(PAID_IN_PARTS(`${where}.price_stars`));
     const parsed = inPart(index, () => readRequest(rest, PART_KEYS));
     if (parsed.reply_link !== undefined) invalid(`${where}.reply_to is the ID of a message of the chat, or an earlier part of this request written as {"part":1}.`);
     if (!(partKinds as readonly string[]).includes(parsed.kind!)) invalid(`${where}: a part is a text, a media message or an album.`);
@@ -868,8 +876,13 @@ export function parsePrepareRequest(json: string | undefined, chatLink?: { link:
     if (Array.isArray(raw.parts) || raw.kind === 'parts') invalid(`"chat" is a link to message ${chatLink.messageId}: a request of several parts goes to the chat itself. Give the chat as "chat", and "reply_to" inside the part that answers it.`);
     raw.reply_to = chatLink.link;
   }
+  // A paid post is written as photos or videos with a price, not as a kind of its own.
+  if (raw.kind === 'paid') invalid(PAID_KIND);
   return readRequest(raw);
 }
+
+/** What a paid post is written as, for a request or a reference that names it as a kind. */
+export const PAID_KIND = 'A paid post is "kind":"media" or "album" with "price_stars", such as {"media":"as_...","price_stars":25}: op=capabilities with {"kind":"media"} describes it.';
 
 /** The source chat and the ID of a message named by its link, as reads print it; null for anything else. */
 function messageOfLink(link: string): { chat: string; id: number } | null {
@@ -942,6 +955,7 @@ function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequ
   }
   if (kind === 'text') {
     const stray = [...MEDIA_KEYS, 'album' as const].find(key => request[key] !== undefined);
+    if (stray === 'price_stars') invalid('request_json.price_stars is the price of the photos and videos of a channel post: it goes with "media" or "album".');
     if (stray) invalid(`request_json.${stray} belongs to "kind":"${stray === 'album' ? 'album' : 'media'}".`);
     return { ...request, kind };
   }
@@ -953,6 +967,7 @@ function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequ
     const twice = sameAssetTwice(request);
     if (twice) invalid(`request_json names ${fileNamed(twice.asset)} twice: ${twice.roles} are two ${isAssetId(twice.asset) ? 'staged ' : ''}files.`);
     if (request.ttl_seconds !== undefined && request.schedule) invalid('Self-destructing media cannot be scheduled.');
+    checkPaid(request);
     return { ...request, kind };
   }
   if (request.album === undefined) invalid(`"kind":"album" needs "album": ${ALBUM_MIN} to ${ALBUM_MAX} asset IDs, or objects such as {"media":"as_...","caption":"..."}.`);
@@ -979,7 +994,27 @@ function readRequest(raw: Record<string, unknown>, keys?: string[]): PrepareRequ
     // The caption of the first item may be written in content, so its ranges may stand without a caption here.
     if (item.entities && item.caption === undefined && index > 0) invalid(`request_json.album.${index}.entities needs a "caption" in the same item.`);
   }
+  checkPaid(request);
   return { ...request, kind };
+}
+
+/**
+ * A paid post as Telegram takes it: one message whose plain photos and videos stay hidden until a reader pays, with one caption.
+ * Whether the files are photos and videos, and whether the chat sells them, is judged once the files and the chat are known.
+ */
+function checkPaid(request: PrepareRequest): void {
+  if (request.price_stars === undefined) return;
+  if (request.ttl_seconds !== undefined) invalid('A paid post stays until it is deleted: it takes no ttl_seconds. Omit "ttl_seconds" or "price_stars".');
+  const items: Array<Record<string, unknown>> = request.album ?? [request];
+  for (const [index, item] of items.entries()) {
+    const where = request.album ? `request_json.album.${index}` : 'request_json';
+    if (item.spoiler === true) invalid(`${where}.spoiler: the files of a paid post stay hidden until a reader pays, so they take no spoiler. Omit it.`);
+    const companion = COMPANION_KEYS.find(key => item[key] !== undefined);
+    if (companion) invalid(`${where}.${companion}: a paid post holds plain photos and videos, without a cover, a start time or the moving part of a Live Photo. Omit it.`);
+    if (request.album && index > 0 && (item.caption !== undefined || item.entities !== undefined)) {
+      invalid(`${where}.caption: a paid post is one message with one caption. Give it in content or on the first item.`);
+    }
+  }
 }
 
 const lookupSchema = z.strictObject({
@@ -1325,6 +1360,18 @@ export interface AlbumPlan extends Omit<TextPlan, 'kind' | 'link_preview' | 'tex
   items: AlbumItem[];
   caption_above: boolean;
 }
+/**
+ * One post of a channel whose photos and videos a reader opens for a price in Stars. It is one message with one caption (`text`,
+ * `entities`), whatever the number of files; the price is what readers pay, and sending it costs nothing.
+ */
+export interface PaidPlan extends Omit<TextPlan, 'kind' | 'link_preview'> {
+  kind: 'paid';
+  /** Photos and videos, in the order Telegram shows them. */
+  items: MediaSpec[];
+  caption_above: boolean;
+  /** Stars a reader pays to open the files. */
+  price: number;
+}
 /** A poll or quiz as approved. Answers are identified by their position; `correct` holds positions counted from 0. */
 export interface PollSpec {
   question: string;
@@ -1496,7 +1543,7 @@ export interface DraftPlan extends Omit<TextPlan, 'kind' | 'link_preview'> {
   replaces: DraftView | null;
 }
 
-export type SendPlan = TextPlan | RichPlan | MediaPlan | AlbumPlan | SpecialPlan | ForwardPlan | PartsPlan | DraftPlan;
+export type SendPlan = TextPlan | RichPlan | MediaPlan | AlbumPlan | PaidPlan | SpecialPlan | ForwardPlan | PartsPlan | DraftPlan;
 
 /** The messages a plan creates, in order: one for text and media, one per item for an album. */
 export function planMessages(plan: SendPlan): Array<{ text: string; entities: Span[]; media: MediaSpec | null }> {
@@ -1514,6 +1561,7 @@ export function planAttachments(plan: SendPlan): MediaSpec[] {
   if (plan.kind === 'parts') return plan.parts.flatMap(planAttachments);
   if (plan.kind === 'media') return withCompanions(plan.media);
   if (plan.kind === 'album') return plan.items.flatMap(item => withCompanions(item.media));
+  if (plan.kind === 'paid') return plan.items;
   if (plan.kind === 'poll') return [plan.poll.media, plan.poll.solution_media, ...(plan.poll.answer_media ?? [])].filter((file): file is MediaSpec => !!file);
   // A file of a rich message that stands in several places is uploaded once for each presentation it has.
   if (plan.kind === 'rich') return (plan.files ?? []).filter((file, index, all) => all.findIndex(other => other.asset === file.asset && other.as === file.as) === index);
@@ -1552,6 +1600,7 @@ function planContent(plan: SendPlan): unknown {
   if (plan.kind === 'poll') return { ...plan, poll: pollContent(plan.poll) };
   if (plan.kind === 'media') return { ...plan, media: content(plan.media) };
   if (plan.kind === 'album') return { ...plan, items: plan.items.map(item => ({ ...item, media: content(item.media) })) };
+  if (plan.kind === 'paid') return { ...plan, items: plan.items.map(content) };
   if (plan.kind === 'parts') return { ...plan, parts: plan.parts.map(planContent) };
   if (plan.kind === 'rich' && plan.files) return { ...plan, rich: richContent(plan.rich, plan.files), files: plan.files.map(content) };
   return plan;
@@ -1617,6 +1666,8 @@ export function requestFingerprint(input: { account: string; telegramUserId: str
     send_as: r.send_as === undefined ? undefined : senderSpelling(r.send_as),
     // Present only for a request with an effect, for the same reason.
     effect: r.effect === undefined ? undefined : effectSpelling(r.effect),
+    // Present only for a paid post, for the same reason.
+    price_stars: r.price_stars,
     schedule: !r.schedule ? null : { ...(r.schedule.in !== undefined ? { in: delaySeconds(r.schedule.in) } : r.schedule.when_online ? { when_online: true } : { at: resolveSchedule(r.schedule, 0) }),
       // Present only for a request that repeats, so the fingerprint of every other request is what it was.
       ...(r.schedule.repeat !== undefined ? { repeat: repeatSeconds(r.schedule.repeat) } : {}) },

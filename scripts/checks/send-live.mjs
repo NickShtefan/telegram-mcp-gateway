@@ -35,7 +35,7 @@ import { MIGRATIONS } from '../../dist/storage/migrations.js';
 import { openStorage } from '../../dist/storage/sqlite.js';
 
 const [sha, only = ''] = process.argv.slice(2);
-const SECTIONS = ['text', 'media', 'album', 'special', 'parts', 'draft', 'forward', 'send_as', 'routes', 'checklist', 'direct', 'rich', 'schedule'];
+const SECTIONS = ['text', 'media', 'paid', 'album', 'special', 'parts', 'draft', 'forward', 'send_as', 'routes', 'checklist', 'direct', 'rich', 'schedule'];
 const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audio_mp3', 'video_mp4', 'video_cover', 'live_photo', 'video_soundless', 'animation_mp4', 'voice_opus',
   'poll_regular', 'poll_quiz', 'poll_options', 'poll_quiz_multiple', 'poll_hidden', 'poll_described', 'poll_files', 'poll_other_files', 'quiz_file', 'quiz_file_only', 'contact', 'location_venue', 'location_point', 'dice'];
 /** Rows of a section that can also run on their own. */
@@ -52,7 +52,7 @@ const accountId = 'devwip_test';
 /** The Premium test account the owner logged in to this profile; it owns the discussion group and speaks there as the channel or as the group. */
 const premiumId = 'devwip_premium';
 const userId = 'live_owner';
-const scenario = 'send-text-media-album-special-parts-forward-sendas-routes-checklist-direct-rich-v22';
+const scenario = 'send-text-media-paid-album-special-parts-forward-sendas-routes-checklist-direct-rich-v23';
 const consent = { policy: 'devwip-channel-tests-v3', repository: 'NickShtefan/telegram-mcp-gateway', scope: 'channel-content-live-tests' };
 // A run that only reads the limits keeps the record of the last run that published.
 const receiptPath = join(state, only === 'limits' ? 'send-limits.json' : 'send-result.json');
@@ -169,6 +169,8 @@ check(!existsSync(journalPath), 'A previous run was interrupted. Inspect ' + jou
 let runtime, storage, lock, services, server, sdk;
 /** The owner's rule this run adds for the thread of the test account in the direct messages, removed again whatever happens. */
 let addedRule = null;
+/** Whether the profile let the gateway write before this run turned it on: put back whatever happens. */
+let hadWrites = null;
 const receipt = { sha, scenario, sections: selected, channel, stage: 'starting', rows: [] };
 const versionBefore = schemaVersion();
 try {
@@ -187,9 +189,11 @@ try {
     premium: { accountId: premiumId, telegramUserId: premium.tgUserId }, scope: consent.scope }), 'The standing consent does not match these accounts, the channel and the discussion group.');
   /** The account that speaks: the Premium account only inside the rows that need it. */
   let speaker = accountId;
+  /** The account the shared publishing rows prepare their requests for: the Premium account, which owns the channel, only in the paid rows. */
+  let poster = accountId;
   const actorOf = id => (id === premiumId ? premium : actor);
   check(storage.users.get(userId), 'The live-test gateway user is missing. Run the profile setup first.');
-  const hadWrites = storage.users.get(userId).managedWrites === true;
+  hadWrites = storage.users.get(userId).managedWrites === true;
   storage.users.update(userId, { managedWrites: true });
 
   runtime = createRuntime(config, { storage, sessionSecret: secret, log: createLogger('send-live', { level: 'warn' }) });
@@ -382,16 +386,16 @@ try {
   check(Number.isSafeInteger(clock.date) && Math.abs(clock.date - Date.now() / 1000) < 180, 'Telegram time and the local clock differ.');
   const marker = randomBytes(6).toString('hex');
   const tag = '[PR-LIVE ' + marker + ']';
-  const send = (content, request) => ({ op: 'prepare', account: accountId, chat: channel.handle, ...(content === '' ? {} : { content }), request_json: JSON.stringify(request) });
+  const send = (content, request) => ({ op: 'prepare', account: poster, chat: channel.handle, ...(content === '' ? {} : { content }), request_json: JSON.stringify(request) });
 
   /** Prepare, show the preview on stdout, confirm under the standing consent and return the outcome. */
   async function publish(row, content, request, expectText, method = 'messages.SendMessage', extra = () => true, upload = false, keepJournal = false) {
     receipt.stage = row;
-    await room();
+    await room(poster);
     const prepared = await ok('tg_send', send(content, request));
-    check(prepared.data.operation === 'prepare' && prepared.data.contract_version === 1 && prepared.data.kind === (request.album ? 'album' : request.media ? 'media' : ['poll', 'contact', 'location', 'dice', 'forward'].find(kind => request[kind] !== undefined) ?? 'text') && prepared.data.approval_id,
+    check(prepared.data.operation === 'prepare' && prepared.data.contract_version === 1 && prepared.data.kind === (request.price_stars !== undefined ? 'paid' : request.album ? 'album' : request.media ? 'media' : ['poll', 'contact', 'location', 'dice', 'forward'].find(kind => request[kind] !== undefined) ?? 'text') && prepared.data.approval_id,
       row + ': the preparation lacks the contract markers or its approval.');
-    check(prepared.text.includes('To: ' + channel.handle + ' (channel, ID ' + channel.id + ')') && prepared.text.includes('Telegram ID ' + actor.tgUserId),
+    check(prepared.text.includes('To: ' + channel.handle + ' (channel, ID ' + channel.id + ')') && prepared.text.includes('Telegram ID ' + actorOf(poster).tgUserId),
       row + ': the preview names another destination or sender.');
     console.log(JSON.stringify({ row, intent: prepared.data.intent_id, digest: prepared.data.digest, preview_bytes: Buffer.byteLength(prepared.text), authorization: consent.policy }));
     save(journalPath, { sha, marker, row, intent_id: prepared.data.intent_id });
@@ -402,7 +406,7 @@ try {
     // A row that leaves an entry in the schedule queue keeps the journal until it has removed the entry: an interrupted run is then noticed.
     if (!keepJournal) unlinkSync(journalPath);
     // A refusal answers as an error without a state: the record says whether anything was sent.
-    const recorded = done.data.state ?? (await call('tg_send', { op: 'status', account: accountId, request_json: JSON.stringify({ intent_id: prepared.data.intent_id }) })).data.state;
+    const recorded = done.data.state ?? (await call('tg_send', { op: 'status', account: poster, request_json: JSON.stringify({ intent_id: prepared.data.intent_id }) })).data.state;
     const result = { row, state: recorded ?? 'error', message_id: done.data.message_id ?? null, namespace: done.data.namespace ?? null,
       link: done.data.link ?? null, differences: done.data.differences ?? null, ...(done.data.message_ids ? { message_ids: done.data.message_ids, links: done.data.links ?? null } : {}),
       ...(done.data.dice_value !== undefined ? { dice_value: done.data.dice_value } : {}), ...(done.error ? { error: done.text.replace(/\s+/g, ' ').slice(0, 300) } : {}) };
@@ -418,22 +422,22 @@ try {
   async function cancelQueued(row, intentId, ids, ours, shows) {
     receipt.stage = row;
     save(journalPath, { sha, marker, row, scheduled_ids: ids });
-    const target = toInputPeer(storage.entities.get(accountId, channel.id));
+    const target = toInputPeer(storage.entities.get(poster, channel.id));
     const waiting = async () => {
-      const read = await tg.invoke(accountId, new Api.messages.GetScheduledMessages({ peer: target, id: ids }));
+      const read = await tg.invoke(poster, new Api.messages.GetScheduledMessages({ peer: target, id: ids }));
       return (read.messages ?? []).filter(m => m.className === 'Message' && ids.includes(m.id) && peerKeyOfPeer(m.peerId) === channel.id);
     };
     let failed = null;
     let cancelled = null;
     removal = null;
     try {
-      const asked = await ok('tg_send', { op: 'cancel_scheduled', account: accountId, request_json: JSON.stringify({ intent_id: intentId }) });
+      const asked = await ok('tg_send', { op: 'cancel_scheduled', account: poster, request_json: JSON.stringify({ intent_id: intentId }) });
       check(asked.data.operation === 'cancel_scheduled' && asked.data.intent_id === intentId && JSON.stringify(asked.data.entries) === JSON.stringify(ids) && asked.data.approval_id,
         row + ': the preparation does not name exactly the queued entries.');
       check(asked.text.includes('Chat: ' + channel.handle + ' (channel, ID ' + channel.id + ')') && ids.every(id => asked.text.includes(' entry ' + id + ': ')) && shows.every(text => asked.text.includes(text)),
         row + ': the preview does not show the chat and every entry.');
       check(!asked.text.includes('not as it was approved'), row + ': the preview says that an entry is not as it was approved.');
-      await room();
+      await room(poster);
       permit('messages.DeleteScheduledMessages', r => JSON.stringify(r.id) === JSON.stringify(ids));
       cancelled = await call('tg_confirm', { approval_id: asked.data.approval_id });
       check(!permitted, row + ': no removal was sent.');
@@ -442,12 +446,12 @@ try {
     const left = (await waiting()).filter(ours).map(m => m.id);
     if (left.length) {
       permit('messages.DeleteScheduledMessages', r => JSON.stringify(r.id) === JSON.stringify(left));
-      await tg.invoke(accountId, new Api.messages.DeleteScheduledMessages({ peer: target, id: left }), { write: true, singleAttempt: true });
+      await tg.invoke(poster, new Api.messages.DeleteScheduledMessages({ peer: target, id: left }), { write: true, singleAttempt: true });
       receipt.rows.push({ row: row + '_fallback', removed: left.length });
     }
     check((await waiting()).length === 0, row + ': an entry is still in the queue.');
     unlinkSync(journalPath);
-    const settled = await ok('tg_send', { op: 'status', account: accountId, request_json: JSON.stringify({ intent_id: intentId }) });
+    const settled = await ok('tg_send', { op: 'status', account: poster, request_json: JSON.stringify({ intent_id: intentId }) });
     receipt.rows.push({ row, state: settled.data.state, namespace: 'scheduled', cancelled_ids: ids, cancellation: settled.data.cancellation ?? null, reply: removal, text: (cancelled?.text ?? '').replace(/\s+/g, ' ').slice(0, 200) });
     save(receiptPath, receipt);
     if (failed) throw failed;
@@ -456,7 +460,7 @@ try {
     check(!cancelled.error && cancelled.text.startsWith('Done: ') && cancelled.data.state === 'cancelled' && settled.data.state === 'cancelled' && JSON.stringify(known?.cancelled) === JSON.stringify(ids)
       && known.published.length === 0 && known.unclear.length === 0 && known.untouched.length === 0, row + ' was not reported as cancelled: ' + cancelled.text.slice(0, 300));
     // Once more: nothing is left to cancel, and nothing is sent.
-    check((await call('tg_send', { op: 'cancel_scheduled', account: accountId, request_json: JSON.stringify({ intent_id: intentId }) })).text.includes('Nothing is left to cancel.'), row + ': a cancelled request could be cancelled again.');
+    check((await call('tg_send', { op: 'cancel_scheduled', account: poster, request_json: JSON.stringify({ intent_id: intentId }) })).text.includes('Nothing is left to cancel.'), row + ': a cancelled request could be cancelled again.');
   }
 
   /** Posts of this run that a later row forwards. */
@@ -467,8 +471,9 @@ try {
   const reference = await ok('tg_send', { op: 'capabilities', account: accountId, chat: channel.handle, request_json: '{"kind":"text"}' });
   // The direct messages of the channel need no right to post: the account writes there as a reader. Checklists are written only in the
   // discussion group, and rich messages only by the Premium account.
-  const posts = selected.some(name => !['direct', 'checklist', 'rich', ...RICH_ROWS].includes(name));
-  check((!posts || reference.text.includes('Posting: allowed for this account')) && reference.text.includes('Read-back: available'), 'The account cannot post to or read the test channel.');
+  const posts = selected.some(name => !['direct', 'checklist', 'rich', 'paid', ...RICH_ROWS].includes(name));
+  check((!posts || reference.text.includes('Posting: allowed for this account')) && reference.text.includes('Read-back: available'), 'The account cannot post to or read the test channel: '
+    + reference.text.split('\n').filter(text => /^(?:Posting|Read-back):/.test(text)).join(' '));
   const limit = Number(/Text limit: (\d+) characters/.exec(reference.text)?.[1]);
   // Without the request for fields the reply is its text alone, with the markers in its first line.
   const plain = await sdk.callTool({ name: 'tg_send', arguments: { op: 'capabilities' } });
@@ -479,13 +484,13 @@ try {
   const [self] = await tg.invoke(accountId, new Api.users.GetUsers({ id: [new Api.InputUserSelf()] }));
   const settings = await tg.invoke(accountId, new Api.help.GetAppConfig({ hash: 0 }));
   const entries = settings.className === 'help.AppConfig' && settings.config.className === 'JsonObject' ? settings.config.value : [];
-  const relevant = Object.fromEntries(entries.filter(entry => /rich|caption_length|message_length|upload_max|page_block|about_length|poll|todo|dice|quote/i.test(entry.key))
+  const relevant = Object.fromEntries(entries.filter(entry => /rich|caption_length|message_length|upload_max|page_block|about_length|poll|todo|dice|quote|stars_paid_post/i.test(entry.key))
     .map(entry => [entry.key, 'value' in entry.value && typeof entry.value.value !== 'object' ? entry.value.value : entry.value.className]));
   receipt.rows.push({ row: 'contract', text_limit: limit, premium: self?.premium === true, app_config: relevant });
 
   /** Posts of the test channel as Telegram returns them to the harness itself. */
   const postsOf = async ids => {
-    const read = await tg.invoke(accountId, new Api.channels.GetMessages({ channel: toInputChannel(storage.entities.get(accountId, channel.id)), id: ids.map(id => new Api.InputMessageID({ id })) }));
+    const read = await tg.invoke(speaker, new Api.channels.GetMessages({ channel: toInputChannel(storage.entities.get(speaker, channel.id)), id: ids.map(id => new Api.InputMessageID({ id })) }));
     return ids.map(id => read.messages.find(m => m.className === 'Message' && m.id === id && peerKeyOfPeer(m.peerId) === channel.id));
   };
   const shape = entities => (entities ?? []).map(entity => entity.className + ':' + entity.offset + ':' + entity.length).sort().join(',');
@@ -670,6 +675,75 @@ try {
     media('voice_opus', 'pr-live-' + marker + '.ogg', bytes, 'ogg', '', { as: 'voice' }, '',
       r => r.media?.mimeType === 'audio/ogg' && attributeOf(r, 'DocumentAttributeAudio')?.voice === true));
 
+
+  // A paid post: one message whose photos and videos a reader opens for a price in Stars. Sending it spends nothing; the channel has to allow it.
+  // The Premium account owns the channel and posts them: selling the files of a post is a right of the channel's owner and admins.
+  if (section('paid')) {
+    receipt.stage = 'paid_allowed';
+    speaker = premiumId;
+    poster = premiumId;
+    await tg.invoke(premiumId, new Api.contacts.ResolveUsername({ username: channel.handle.slice(1) }));
+    const reference = await ok('tg_send', { op: 'capabilities', account: premiumId, chat: channel.handle, request_json: '{"kind":"media"}' });
+    const line = reference.text.split('\n').find(text => text.startsWith('Paid posts:')) ?? null;
+    receipt.rows.push({ row: 'paid_allowed', line });
+    if (!line?.startsWith('Paid posts: allowed')) receipt.rows.push({ row: 'paid', skipped: 'Telegram does not allow paid posts in the test channel: ' + line });
+    else {
+      /**
+       * One paid post of these files at this price: each file is stored first, and the post names exactly those, in order. With `schedule`
+       * it waits in the queue, which keeps the journal of the run until the row has removed it.
+       */
+      const paid = async (row, files, price, content, expectText, schedule) => {
+        const staged = [];
+        for (const [name, bytes, type] of files) staged.push(await stage(name, bytes, type, premiumId));
+        const request = { ...(files.length === 1 ? { media: staged[0] } : { album: staged }), price_stars: price, silent: true, ...(schedule ? { schedule } : {}) };
+        const sent = await publish(row, content, request, expectText, 'messages.SendMedia', r => r.media?.className === 'InputMediaPaidMedia' && String(r.media.starsAmount) === String(price)
+          && r.media.extendedMedia?.length === files.length && storedIds.length === files.length
+          && r.media.extendedMedia.every((held, index) => held.className === (files[index][2] === 'png' ? 'InputMediaPhoto' : 'InputMediaDocument') && String(held.id?.id) === storedIds[index])
+          && (schedule ? r.scheduleDate === schedule.at && r.scheduleRepeatPeriod === schedule.repeat : r.scheduleRepeatPeriod === undefined), 'stored', Boolean(schedule));
+        check(sent.prepared.text.includes('Price: a reader pays ' + price + ' Star' + (price === 1 ? '' : 's') + ' to open the'), row + ': the preview does not state the price.');
+        check(sent.prepared.text.includes('Sending the post costs this account no Stars.'), row + ': the preview does not set the price apart from the cost of sending.');
+        if (schedule) return sent;
+        // What Telegram shows the account that posted it: the files whole, or the previews of a reader who has not paid.
+        const shown = sent.result.message_id ? (await postsOf([sent.result.message_id]))[0]?.media : undefined;
+        receipt.rows.push({ row: row + '_shown', media: shown?.className ?? null, stars: shown?.starsAmount !== undefined ? String(shown.starsAmount) : null,
+          items: (shown?.extendedMedia ?? []).map(item => item.className + (item.media ? ':' + item.media.className : '')) });
+        check(sent.result.state === 'verified', row + ' was not verified: ' + JSON.stringify(sent.result));
+        return sent;
+      };
+      const photo = await paid('paid_photo', [['pr-live-' + marker + '-paid.png', pngImage(640, 400, tag + ' paid'), 'png']], 1, '**' + tag + ' paid photo**', tag + ' paid photo');
+      published.paid = [photo.result.message_id];
+      const clip = encoded([...['-f', 'lavfi', '-i', 'testsrc=duration=3:size=320x240:rate=15'], '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-c:a', 'aac', '-shortest'], 'paid.mp4', tag + ' paid video');
+      if (clip) {
+        const pair = await paid('paid_album', [['pr-live-' + marker + '-paid2.png', pngImage(480, 320, tag + ' paid two'), 'png'], ['pr-live-' + marker + '-paid.mp4', clip, 'mp4']], 2,
+          tag + ' paid album', tag + ' paid album');
+        published.paid.push(pair.result.message_id);
+      } else receipt.rows.push({ row: 'paid_album', skipped: 'ffmpeg with the needed encoder is not available' });
+      // A paid post a week ahead that repeats every day: Telegram queues and repeats it as one message. It is read in the queue, where
+      // the gateway shows its price and files, and removed again.
+      const queuedText = tag + ' paid post scheduled, removed after the check';
+      const queued = await paid('paid_scheduled', [['pr-live-' + marker + '-paid-queued.png', pngImage(560, 360, tag + ' paid queued'), 'png']], 3, queuedText, queuedText,
+        { at: clock.date + 7 * 86_400, repeat: 86_400 });
+      receipt.rows.push({ row: 'paid_scheduled_queue', state: queued.result.state, differences: queued.result.differences });
+      const ours = m => m.message === queuedText;
+      if (queued.result.state === 'scheduled_verified' && queued.result.message_id) {
+        await cancelQueued('paid_scheduled_cancel', queued.prepared.data.intent_id, [queued.result.message_id], ours,
+          [queuedText, 'paid post, a reader pays 3 Stars to open its file, file 1: photo', 'repeats every 1 d (86400 seconds)']);
+      } else {
+        // Whatever the outcome, nothing of this row stays in the queue.
+        const target = toInputPeer(storage.entities.get(premiumId, channel.id));
+        const left = (await tg.invoke(premiumId, new Api.messages.GetScheduledHistory({ peer: target, hash: bigInt.zero }))).messages?.filter(m => m.className === 'Message' && ours(m)).map(m => m.id) ?? [];
+        if (left.length) {
+          permit('messages.DeleteScheduledMessages', r => JSON.stringify(r.id) === JSON.stringify(left));
+          await tg.invoke(premiumId, new Api.messages.DeleteScheduledMessages({ peer: target, id: left }), { write: true, singleAttempt: true });
+        }
+        unlinkSync(journalPath);
+        check(false, 'paid_scheduled was not verified as a queue entry: ' + JSON.stringify(queued.result));
+      }
+    }
+    speaker = accountId;
+    poster = accountId;
+  }
 
   if (section('album')) {
   // Albums: three photos with one caption, which Telegram shows under the group, and two documents with a caption each.
@@ -1929,7 +2003,6 @@ try {
   check(Math.abs(runs - 600) <= 10, 'The timer of a scheduled poll does not run from its publication: it is open for ' + runs + ' seconds after it.');
   }
 
-  storage.users.update(userId, { managedWrites: hadWrites });
   check(!receipt.refused_by_guard, 'The harness refused a request: ' + JSON.stringify(receipt.refused_by_guard));
   // A run that published nothing has verified nothing.
   receipt.stage = only === 'limits' ? 'limits_read' : receipt.rows.some(row => row.skipped) ? 'verified_with_skips' : 'verified';
@@ -1948,6 +2021,13 @@ try {
   if (runtime) await runtime.close().catch(() => {});
   // The owner's rule this run added does not outlive it.
   if (addedRule !== null) try { storage?.scopes.remove(userId, premiumId, addedRule); } catch { /* reported by the next run's scope listing */ }
+  // So does the switch that lets the gateway write for this profile.
+  if (hadWrites !== null) {
+    try { storage?.users.update(userId, { managedWrites: hadWrites }); } catch (error) {
+      console.error('The profile kept managed writes on: ' + String(error?.message ?? error).slice(0, 200));
+      process.exitCode = 1;
+    }
+  }
   storage?.close();
   try {
     // Leave the shared profile on the schema it had, so builds without these migrations still open it.
