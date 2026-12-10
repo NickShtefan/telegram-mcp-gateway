@@ -19,7 +19,7 @@
 import { GatewayError } from '../core/errors.js';
 import { fileRefProblem } from './fileUrl.js';
 import { addressAt, ANCHOR_NAME, buttonNode, buttonStyle, buttonTarget, charBefore, fileLine, markdownInline, MarkupError, PATH_CHAR, PUNCTUATION, WORD, type AddressMemo } from './sendMarkup.js';
-import { ASSET_ID, canonicalText, comparable, inlineOf, listLabel, MAP_RATIO_MAX, MAP_SIDES_MAX, MAP_ZOOM_MAX, MAX_BLOCK_NESTING, MAX_ROMAN, plainText, RICH_FILE_KINDS, RICH_VERSION, richFiles, ROW_BUTTONS_MAX, stableJson, type Align, type Block, type ButtonPiece, type Cell, type FileBlock, type GalleryLayout, type Inline, type ListItem, type ListType, type RichDoc, type RichFileKind, type VAlign } from './richMessage.js';
+import { ASSET_ID, canonicalText, comparable, inlineOf, listLabel, listValues, MAP_RATIO_MAX, MAP_SIDES_MAX, MAP_ZOOM_MAX, MAX_BLOCK_NESTING, MAX_ROMAN, plainText, RICH_FILE_KINDS, RICH_VERSION, richFiles, ROW_BUTTONS_MAX, stableJson, type Align, type Block, type ButtonPiece, type Cell, type FileBlock, type GalleryLayout, type Inline, type ListItem, type ListType, type RichDoc, type RichFileKind, type VAlign } from './richMessage.js';
 
 const invalid = (message: string): never => { throw new GatewayError('INVALID_ARGUMENT', message); };
 
@@ -494,7 +494,7 @@ export function shows(text: Inline[]): boolean {
 
 const BLOCK_KEYS: Record<string, string[]> = {
   heading: ['level', 'text'], paragraph: ['text'], code: ['text', 'language'], math: ['source'], footer: ['text'], divider: [], anchor: ['name'],
-  list: ['ordered', 'start', 'items'], quote: ['blocks', 'credit', 'collapsed'], pullquote: ['text', 'credit'], details: ['title', 'open', 'blocks'],
+  list: ['ordered', 'start', 'reversed', 'items'], quote: ['blocks', 'credit', 'collapsed'], pullquote: ['text', 'credit'], details: ['title', 'open', 'blocks'],
   table: ['caption', 'bordered', 'striped', 'compact', 'rows'], media: ['media', 'as', 'caption', 'credit', 'spoiler'],
   collage: ['items', 'caption', 'credit'], slideshow: ['items', 'caption', 'credit'], map: ['lat', 'lon', 'zoom', 'width', 'height', 'caption', 'credit'],
   buttons: ['align', 'buttons'],
@@ -572,9 +572,11 @@ function jsonBlock(value: unknown, path: string, depth: number): Block {
         : typeof block.ordered === 'string' && ['1', 'a', 'A', 'i', 'I'].includes(block.ordered) ? block.ordered as ListType
           : invalid(`${path}.ordered is false, true, or one of "1", "a", "A", "i", "I".`);
       if (ordered === null && block.start !== undefined) invalid(`${path}.start numbers an ordered list: add "ordered":true.`);
+      const reversed = flag(block.reversed, `${path}.reversed`);
+      if (ordered === null && reversed) invalid(`${path}.reversed counts an ordered list down: add "ordered":true.`);
       if (!Array.isArray(block.items) || block.items.length === 0) invalid(`${path}.items is an array of at least one item.`);
       const items = (block.items as unknown[]).map((item, index) => listItem(item, `${path}.items.${index}`, depth));
-      return listOf(ordered, block.start, items, key => (key ? `${path}.${key}` : path));
+      return listOf(ordered, block.start, items, key => (key ? `${path}.${key}` : path), undefined, reversed);
     }
     case 'quote': return { t: 'quote', blocks: blockList(block.blocks, `${path}.blocks`, depth), credit: words(block.credit, `${path}.credit`, true), collapsed: flag(block.collapsed, `${path}.collapsed`) };
     case 'pullquote': return { t: 'pullquote', text: needWords(block.text, `${path}.text`), credit: words(block.credit, `${path}.credit`, true) };
@@ -618,14 +620,38 @@ function jsonBlock(value: unknown, path: string, depth: number): Block {
 type Naming = (key: string) => string;
 
 /**
- * A numbered or bulleted list of `items`, counting from `start`: from 0 with digits, from 1 with letters and Roman numerals, which
- * go up to MAX_ROMAN, past which `advice` says how to number it instead. Shared by JSON blocks and HTML.
+ * A numbered or bulleted list of `items`, counting from `start`, down when `reversed` (from the number of items without a start),
+ * an item with a value of its own taking that number and the items after it counting on from it. Digits count from 0, letters and
+ * Roman numerals from 1, Roman numerals up to MAX_ROMAN, past which `advice` says how to number it instead. Shared by JSON blocks and
+ * HTML.
+ *
+ * The list comes out as Telegram keeps it, so that it reads back the same: numbered as its first item is, its start the number of
+ * that item, and an item naming a value or a numbering only where it does not follow from the items before it.
  */
-export function listOf(ordered: ListType | null, start: unknown, items: ListItem[], name: Naming, advice = 'Lower "start", or number it with "1".'): Block {
-  const first = integer(start, name('start'), ordered === '1' || ordered === null ? 0 : 1, 999_999_999, 1);
-  const last = first + items.length - 1;
-  if ((ordered === 'i' || ordered === 'I') && last > MAX_ROMAN) invalid(`${name('')}: Roman numerals go up to ${MAX_ROMAN}, and this list would count to ${last}. ${advice}`);
-  return { t: 'list', ordered, start: first, items };
+export function listOf(ordered: ListType | null, start: unknown, items: ListItem[], name: Naming, advice = 'Lower "start", or number it with "1".', reversed = false): Block {
+  if (ordered === null) {
+    const own = items.findIndex(item => item.value !== undefined || item.type !== undefined);
+    if (own >= 0) invalid(`${name('')}: item ${own + 1} is numbered on its own, and a bulleted list has no numbers. Make the list ordered.`);
+    return { t: 'list', ordered, start: integer(start, name('start'), 0, 999_999_999, 1), items };
+  }
+  const floor = (type: ListType): number => (type === '1' ? 0 : 1);
+  const first = integer(start, name('start'), floor(ordered), 999_999_999, reversed ? items.length : 1);
+  const listed = { start: first, ...(reversed ? { reversed: true as const } : {}), items };
+  const values = listValues(listed);
+  const types = items.map(item => item.type ?? ordered);
+  values.forEach((value, index) => {
+    const type = types[index]!;
+    if (value < floor(type)) {
+      invalid(`${name('')}: item ${index + 1} would count to ${value}, and ${type === '1' ? 'digits count from 0' : 'letters and Roman numerals count from 1'}. Raise "start", or give the list fewer items.`);
+    }
+    if ((type === 'i' || type === 'I') && value > MAX_ROMAN) invalid(`${name('')}: Roman numerals go up to ${MAX_ROMAN}, and this list would count to ${value}. ${advice}`);
+  });
+  const numbered = types[0] ?? ordered;
+  return { t: 'list', ordered: numbered, start: values[0] ?? first, ...(reversed ? { reversed: true as const } : {}), items: items.map((item, index) => {
+    const { value: _value, type: _type, ...rest } = item;
+    const follows = index === 0 || values[index] === values[index - 1]! + (reversed ? -1 : 1);
+    return { ...rest, ...(follows ? {} : { value: values[index]! }), ...(types[index] !== numbered ? { type: types[index]! } : {}) };
+  }) };
 }
 
 /** A map around a point, each value within Telegram's bounds. Shared by JSON blocks and HTML. */
@@ -646,10 +672,13 @@ function listItem(value: unknown, path: string, depth: number): ListItem {
   if (depth >= MAX_BLOCK_NESTING) invalid(`${path}: ${tooDeep}`);
   if (typeof value === 'string') return { blocks: [{ t: 'paragraph', text: needWords(value, path) }] };
   const item = object(value, path);
-  keys(item, path, ['text', 'blocks', 'checked']);
+  keys(item, path, ['text', 'blocks', 'checked', 'value', 'type']);
   if ((item.text === undefined) === (item.blocks === undefined)) invalid(`${path} has "text" or "blocks", one of them.`);
   const blocks = item.text !== undefined ? [{ t: 'paragraph', text: needWords(item.text, `${path}.text`) } as Block] : blockList(item.blocks, `${path}.blocks`, depth);
-  return { blocks, ...(item.checked !== undefined ? { checked: flag(item.checked, `${path}.checked`) } : {}) };
+  const type = item.type === undefined ? undefined : typeof item.type === 'string' && ['1', 'a', 'A', 'i', 'I'].includes(item.type) ? item.type as ListType
+    : invalid(`${path}.type is one of "1", "a", "A", "i", "I".`);
+  return { blocks, ...(item.checked !== undefined ? { checked: flag(item.checked, `${path}.checked`) } : {}),
+    ...(item.value !== undefined ? { value: integer(item.value, `${path}.value`, 0, 999_999_999, 0) } : {}), ...(type ? { type } : {}) };
 }
 
 function tableCell(value: unknown, path: string): Cell {
@@ -850,12 +879,14 @@ export function blockJson(block: Block): Json {
     case 'footer': return { type: 'footer', text: words(block.text) };
     case 'divider': return { type: 'divider' };
     case 'anchor': return { type: 'anchor', name: block.name };
-    case 'list': return { type: 'list', ...(block.ordered ? { ordered: block.ordered === '1' ? true : block.ordered } : {}), ...(block.ordered && block.start !== 1 ? { start: block.start } : {}),
-      // An item of one paragraph is written as its words: as a string, or as "text" beside "checked".
+    case 'list': return { type: 'list', ...(block.ordered ? { ordered: block.ordered === '1' ? true : block.ordered } : {}),
+      ...(block.ordered && block.start !== (block.reversed ? block.items.length : 1) ? { start: block.start } : {}), ...(block.reversed ? { reversed: true } : {}),
+      // An item of one paragraph is written as its words: as a string, or as "text" beside "checked", "value" and "type".
       items: block.items.map(item => {
         const only = item.blocks.length === 1 && item.blocks[0]!.t === 'paragraph' ? words((item.blocks[0] as { text: Inline[] }).text) : null;
-        if (only !== null && item.checked === undefined) return only;
-        return { ...(only !== null ? { text: only } : { blocks: item.blocks.map(blockJson) }), ...(item.checked !== undefined ? { checked: item.checked } : {}) };
+        const own = { ...(item.checked !== undefined ? { checked: item.checked } : {}), ...(item.value !== undefined ? { value: item.value } : {}), ...(item.type ? { type: item.type } : {}) };
+        if (only !== null && Object.keys(own).length === 0) return only;
+        return { ...(only !== null ? { text: only } : { blocks: item.blocks.map(blockJson) }), ...own };
       }) };
     case 'quote': return { type: 'quote', blocks: block.blocks.map(blockJson), ...(block.credit.length ? { credit: words(block.credit) } : {}), ...(block.collapsed ? { collapsed: true } : {}) };
     case 'pullquote': return { type: 'pullquote', text: words(block.text), ...(block.credit.length ? { credit: words(block.credit) } : {}) };
@@ -898,7 +929,9 @@ function indent(text: string, width: number): string {
 
 /** Which list a list written in Markdown continues when another of its kind follows it: "-" items or numbered ones. */
 function listKind(block: Block): string | null {
-  return block.t !== 'list' ? null : block.ordered === null ? '-' : block.ordered === '1' ? '1' : null;
+  // A list counting down, or with an item numbered on its own, has no Markdown form.
+  if (block.t !== 'list' || block.reversed || block.items.some(item => item.value !== undefined || item.type !== undefined)) return null;
+  return block.ordered === null ? '-' : block.ordered === '1' ? '1' : null;
 }
 
 /**
@@ -922,7 +955,8 @@ const aroundLeaves = new WeakMap<Block, number>();
 let unverifiedJson = 0;
 
 /**
- * Whether Markdown can state a block of this kind at all: a list numbered with letters or Roman numerals has no Markdown form, nor
+ * Whether Markdown can state a block of this kind at all: a list numbered with letters or Roman numerals, counting down or with an
+ * item numbered on its own has no Markdown form, nor
  * has a file with a presentation of its own or behind a spoiler, a collage or slideshow with a credit, or a map.
  */
 function statable(block: Block): boolean {
@@ -1016,16 +1050,18 @@ function markdownOf(block: Block, reading: boolean, check: Check = false, second
     case 'divider': return '---';
     case 'anchor': return `{#${block.name}}`;
     case 'math': return `$$\n${block.src}\n$$`;
-    case 'list':
+    case 'list': {
+      const values = listValues(block);
       return block.items.map((item, index) => {
         const marker = item.label !== undefined ? labelOf(item.label) : block.ordered === null ? (second ? '*' : '-')
-          : `${listLabel(block.start + index, block.ordered).slice(0, second ? -1 : undefined)}${second ? ')' : ''}`;
+          : `${listLabel(values[index]!, item.type ?? block.ordered).slice(0, second ? -1 : undefined)}${second ? ')' : ''}`;
         const check = item.checked === undefined ? '' : item.checked ? '[x] ' : '[ ] ';
         let body = inner(item.blocks);
         // Only what the parser takes for a checkbox is escaped: [x] before a space or the end of the line, not [x](...) of a link or button.
         if (item.checked === undefined && /^\[( |x|X)\](?:[ \t\n]|$)/.test(body)) body = `\\${body}`;
         return `${marker} ${check}${indent(body, marker.length + 1)}`.trimEnd();
       }).join('\n');
+    }
     case 'quote': {
       if (block.credit.length) return `::: quote${block.collapsed ? ' collapsed' : ''} | ${renderInline(block.credit)}\n${inner(block.blocks)}\n:::`;
       const body = inner(block.blocks);

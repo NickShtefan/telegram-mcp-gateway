@@ -41,7 +41,7 @@ const MEDIA_ROWS = ['photo_caption', 'document_original', 'gif_animation', 'audi
 /** Rows of a section that can also run on their own. */
 const PART_ROWS = ['parts_resume'];
 /** Rows of the rich section, each of which can also run on its own. */
-const RICH_ROWS = ['rich_markdown', 'rich_json', 'rich_rtl', 'rich_long', 'rich_group', 'rich_files', 'rich_gallery', 'rich_html', 'rich_buttons', 'rich_quote'];
+const RICH_ROWS = ['rich_markdown', 'rich_json', 'rich_rtl', 'rich_lists', 'rich_long', 'rich_group', 'rich_files', 'rich_gallery', 'rich_html', 'rich_buttons', 'rich_quote'];
 const selected = only === '' ? SECTIONS : only.split(',');
 /** Whether a section runs, or one named row of it. */
 const section = (name, row) => selected.includes(name) || (row !== undefined && selected.includes(row));
@@ -1742,6 +1742,13 @@ try {
   await richRow('rich_rtl', 'channel', '# ימין לשמאל ' + marker + '\n\nכתובת ' + channel.handle + ' #release https://example.org',
     { kind: 'rich', rich: { direction: 'rtl', automatic_detection: false } }, ['Heading1', 'Paragraph'], rich => rich.rtl === true && rich.noautolink === true,
     ['right to left', 'automatic detection off'], [marker, 'https://example.org']);
+
+  // Lists counting down and items numbered on their own, written in HTML: Telegram keeps each number and numbering as it was sent.
+  await richRow('rich_lists', 'channel', '<h2>Lists ' + marker + '</h2><ol reversed><li>three</li><li>two</li><li>one</li></ol>'
+    + '<ol type="a"><li>first</li><li value="5">fifth</li><li type="1">sixth in digits</li></ol>', { kind: 'rich', format: 'html' }, ['Heading2', 'OrderedList', 'OrderedList'],
+    rich => rich.blocks[1].reversed === true && rich.blocks[1].items.map(item => item.num + item.value).join() === '33,22,11'
+      && rich.blocks[2].reversed === undefined && rich.blocks[2].items.map(item => item.num + item.value + item.type).join() === 'a1a,e5a,661',
+    ['"reversed":true', '"value":5'], [marker, 'sixth in digits']);
 
   // A long message near the limits of the account: Telegram may then return only its start, and the gateway reads it whole.
   const filler = 'Each paragraph of this post repeats plain words so the message grows long without saying anything new. ';

@@ -662,7 +662,6 @@ class Builder {
 
   private list(element: Element): Block {
     const { tag, attrs, at } = element;
-    if (attrs.has('reversed')) this.fail('A list counting down (reversed) is not written by this build: number it with start and type.', at);
     const type = attrs.get('type') ?? '1';
     if (!['1', 'a', 'A', 'i', 'I'].includes(type)) this.fail('<ol type> is 1, a, A, i or I.', at);
     const ordered = tag === 'ol' ? type as ListType : null;
@@ -670,7 +669,11 @@ class Builder {
     for (const child of element.children) {
       if (blank(child)) continue;
       if (isText(child) || child.tag !== 'li') this.fail(`A list holds <li> items only; ${isText(child) ? 'text' : `<${child.tag}>`} goes inside one.`, child.at);
-      if (child.attrs.has('value') || child.attrs.has('type')) this.fail('An item numbered on its own (<li value> or <li type>) is not written by this build: number the list with <ol start> and <ol type>.', child.at);
+      if (tag === 'ul' && (child.attrs.has('value') || child.attrs.has('type'))) this.fail('An item of a bulleted list has no number: <li value> and <li type> number an item of an <ol>.', child.at);
+      const value = child.attrs.get('value');
+      if (value !== undefined && !/^\d{1,9}$/.test(value)) this.fail('<li value> is a whole number from 0 to 999999999.', child.at);
+      const own = child.attrs.get('type');
+      if (own !== undefined && !['1', 'a', 'A', 'i', 'I'].includes(own)) this.fail('<li type> is 1, a, A, i or I.', child.at);
       const first = child.children.findIndex(inner => !blank(inner));
       const box = child.children[first];
       let checked: boolean | undefined;
@@ -680,12 +683,13 @@ class Builder {
         checked = box.attrs.has('checked');
         rest = child.children.slice(first + 1);
       }
-      items.push({ blocks: this.flow(rest, child.at), ...(checked !== undefined ? { checked } : {}) });
+      items.push({ blocks: this.flow(rest, child.at), ...(checked !== undefined ? { checked } : {}), ...(value !== undefined ? { value: Number(value) } : {}),
+        ...(own !== undefined ? { type: own as ListType } : {}) });
     }
     if (items.length === 0) this.fail(`<${tag}> holds at least one <li>.`, at);
     const start = attrs.get('start');
     return this.at(at, () => listOf(ordered, start === undefined ? undefined : /^-?\d{1,10}$/.test(start) ? Number(start) : start, items, key => (key ? `<${tag} ${key}>` : `<${tag}>`),
-      'Lower start, or number it with type="1".'));
+      'Lower start, or number it with type="1".', attrs.has('reversed')));
   }
 
   /** A file or map with the caption and credit of its <figcaption>. */

@@ -492,6 +492,52 @@ describe('rich messages on the wire', () => {
     expect(readRich({ className: 'Other' })).toBeNull();
   });
 
+  it('counts a list down and numbers an item on its own, and reads back the forms Telegram stored for them', () => {
+    const doc = richDocument({ blocks: [
+      { type: 'list', ordered: true, reversed: true, items: ['three', 'two', 'one'] },
+      { type: 'list', ordered: true, items: ['first', { text: 'jumps to five', value: 5 }, { text: 'six as a letter', type: 'a' }, 'seven'] },
+    ] });
+    expect(doc.blocks[0]).toMatchObject({ t: 'list', ordered: '1', start: 3, reversed: true });
+    const wire = inputRichMessage(doc, anyUser);
+    const lists = wire.blocks as Api.PageBlockOrderedList[];
+    const items = (list: Api.PageBlockOrderedList) => list.items.map(item => {
+      const { num, value, type } = item as Api.PageListOrderedItemBlocks;
+      return [num, value, type];
+    });
+    expect(lists[0]!.reversed).toBe(true);
+    expect(items(lists[0]!)).toEqual([['3', 3, '1'], ['2', 2, '1'], ['1', 1, '1']]);
+    expect(lists[1]!.reversed).toBeUndefined();
+    expect(items(lists[1]!)).toEqual([['1', 1, '1'], ['5', 5, '1'], ['f', 6, 'a'], ['7', 7, '1']]);
+    // As the test channel stored them on 2026-12-10: no numbering "1", start 0, the rest as sent.
+    const item = (value: number, num: string, text: string, type?: string) => new Api.PageListOrderedItemBlocks({ num, value, ...(type ? { type } : {}),
+      blocks: [new Api.PageBlockParagraph({ text: new Api.TextPlain({ text }) })] });
+    const stored = new Api.RichMessage({ photos: [], documents: [], blocks: [
+      new Api.PageBlockOrderedList({ reversed: true, start: 0, items: [item(3, '3', 'three'), item(2, '2', 'two'), item(1, '1', 'one')] }),
+      new Api.PageBlockOrderedList({ start: 0, items: [item(1, '1', 'first'), item(5, '5', 'jumps to five'), item(6, 'f', 'six as a letter', 'a'), item(7, '7', 'seven')] }),
+    ] });
+    const read = readRich(stored)!.doc;
+    expect(richDifferences(doc, read)).toEqual([]);
+    // Counting up instead, or a missing jump, is another list.
+    const up = new Api.RichMessage({ photos: [], documents: [], blocks: [
+      new Api.PageBlockOrderedList({ start: 0, items: [item(3, '3', 'three'), item(2, '2', 'two'), item(1, '1', 'one')] }), stored.blocks[1]!] });
+    expect(richDifferences(doc, readRich(up)!.doc)).toEqual(['rich_content']);
+    // Markdown has no such list: the preview states each in JSON, which reads back as the same blocks.
+    const shown = renderRich(doc);
+    expect(shown).toBe('::: json\n{"type":"list","ordered":true,"reversed":true,"items":["three","two","one"]}\n:::\n\n'
+      + '::: json\n{"type":"list","ordered":true,"items":["first",{"text":"jumps to five","value":5},{"text":"six as a letter","type":"a"},"seven"]}\n:::');
+    expect(stableJson(parseRichMarkdown(shown))).toBe(stableJson(doc.blocks));
+    expect(blockJson(doc.blocks[0]!)).toEqual({ type: 'list', ordered: true, reversed: true, items: ['three', 'two', 'one'] });
+    // A reading shows the numbers readers see.
+    expect(renderRich(read, true)).toContain('"value":5');
+    expect(problem(() => richDocument({ blocks: [{ type: 'list', reversed: true, items: ['a'] }] }))).toBe('request_json.rich.blocks.0.reversed counts an ordered list down: add "ordered":true.');
+    expect(problem(() => richDocument({ blocks: [{ type: 'list', items: [{ text: 'a', value: 2 }] }] })))
+      .toBe('request_json.rich.blocks.0: item 1 is numbered on its own, and a bulleted list has no numbers. Make the list ordered.');
+    expect(problem(() => richDocument({ blocks: [{ type: 'list', ordered: true, items: [{ text: 'a', value: 1.5 }] }] }))).toBe('request_json.rich.blocks.0.items.0.value is a whole number from 0 to 999999999.');
+    expect(problem(() => richDocument({ blocks: [{ type: 'list', ordered: true, items: [{ text: 'a', type: 'b' }] }] }))).toBe('request_json.rich.blocks.0.items.0.type is one of "1", "a", "A", "i", "I".');
+    expect(problem(() => richDocument({ blocks: [{ type: 'list', ordered: 'i', reversed: true, start: 1, items: ['a', 'b'] }] })))
+      .toBe('request_json.rich.blocks.0: item 2 would count to 0, and letters and Roman numerals count from 1. Raise "start", or give the list fewer items.');
+  });
+
   it('takes the forms the live channel stored for what it was sent as the same document', () => {
     // Telegram stores a list number without its dot, a cell without text as an empty text and a web address in its standard form,
     // and wraps a hashtag it detects.
