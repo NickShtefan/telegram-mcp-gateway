@@ -166,7 +166,8 @@ try {
   const storedHeld = [];
   /** Each post is sent once. */
   const sentKinds = new Set();
-  const written = richDocument({ markdown: posts.rich, rtl: false, autolink: true });
+  /** The rich post as the gateway compiles it, once tg-mcp upload --rich has named its picture by an asset ID. */
+  let written = null;
   const nobody = id => { throw new Error('The posts mention nobody by ID, not ' + id + '.'); };
   const accept = request => {
     const method = request.className;
@@ -182,7 +183,7 @@ try {
     if (method === 'messages.SendMessage') {
       // The message carries exactly the consented document, its picture named by a photo Telegram stored after the approval.
       const exact = held => firstDifference(inputRichMessage(written, nobody, [{ as: 'photo', held }]), request.richMessage, 'request') === null;
-      return { kind: 'rich', ok: plain && request.message === '' && request.media === undefined && request.richMessage?.className === 'InputRichMessage'
+      return { kind: 'rich', ok: plain && written !== null && request.message === '' && request.media === undefined && request.richMessage?.className === 'InputRichMessage'
         && storedHeld.some(held => held !== null && exact(held)) && JSON.stringify(kinds(request.richMessage.blocks)) === JSON.stringify(['Heading2', 'Paragraph', 'Photo', 'OrderedList']) };
     }
     return { kind: null, ok: false };
@@ -254,6 +255,7 @@ try {
     && manifest.content === posts.rich.replace('(chart.png)', '(' + manifest.files[0].asset_id + ')'), 'tg-mcp upload --rich did not name the picture by its asset ID: ' + JSON.stringify(manifest).slice(0, 400));
   receipt.staged = { photo, album: [first, second], rich: manifest.files.map(file => ({ path: file.path, asset_id: file.asset_id })) };
   const richContent = manifest.content;
+  written = richDocument({ markdown: richContent, rtl: false, autolink: true });
 
   // The client, with this gateway as its one MCP server and no other tool.
   const mcpConfig = join(work, 'mcp.json');
