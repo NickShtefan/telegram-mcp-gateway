@@ -73,7 +73,7 @@ The proxy opens no MTProto sessions. Set `TG_MCP_URL` for a non-default endpoint
 
 ## Staging files for publishing
 
-`tg-mcp upload --client <name> <file>...` stages local files for `tg_send` with `"kind":"media"` and prints one asset ID per file. It needs a profile with writes enabled.
+`tg-mcp upload --client <name> <file>...` stages local files for `tg_send` with `"kind":"media"` and prints one asset ID per file. `tg-mcp upload --client <name> --rich <document>` stages the files a saved rich message names by paths relative to it and prints the document with their asset IDs. It needs a profile with writes enabled.
 
 - With `--client codex`, `claude`, `cursor`, `hermes`, `opencode` or `openclaw` the helper uses the gateway entry that `tg-mcp-owner setup` wrote into that client's default profile: its loopback address and its token. This is the form for a managed installation, where the client's shell has no token of its own. The helper reads that one registration only.
 - Without `--client` it uses `TG_MCP_TOKEN` and `TG_MCP_URL` from the environment, as `tg-mcp stdio` does. This is the form for a development setup.
