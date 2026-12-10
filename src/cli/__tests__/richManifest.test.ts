@@ -75,6 +75,43 @@ describe('the file manifest of a rich document', () => {
     expect(problem(() => planDocument('<p><img src="charts/a.png"></p>', 'html'))).toMatch(/Markup error at line 1/);
   });
 
+  it('finds the files wherever the compiler reads them, and leaves every other character as written', () => {
+    // ::: json in any spelling the compiler takes, inside a quote, and in a document with CRLF line ends.
+    const json = (head: string, prefix = '') => `${prefix}${head}\r\n${prefix}{"type": "media",\r\n${prefix} "media": "charts/a.png"}\r\n${prefix}:::\r\n`;
+    for (const [head, prefix] of [['::: JSON', ''], ['::: Json', ''], ['::: json |', ''], ['::: json', '> ']] as const) {
+      const text = json(head, prefix);
+      const plan = planDocument(text, 'markdown');
+      expect(plan.refs, head + prefix).toEqual(['charts/a.png']);
+      expect(plan.render(named), head + prefix).toBe(text.replace('charts/a.png', 'as_aaaaaaaaaaaa'));
+    }
+    // Backticks that open no fence do not hide the file lines after them.
+    expect(planDocument('```js``` is inline code\n\n![A](charts/a.png)', 'markdown').refs).toEqual(['charts/a.png']);
+    // A credit runs to the last quote; an escaped target is read as the compiler reads it.
+    expect(planDocument('![x](charts/a.png "He said "hi"")', 'markdown').render(named)).toBe('![x](as_aaaaaaaaaaaa "He said "hi"")');
+    expect(problem(() => planDocument('![x](as\\_0123456789ab)', 'markdown'))).toContain('A file of a rich message stands on a line of its own');
+    expect(planDocument('![x](charts\\/a.png)', 'markdown').refs).toEqual(['charts/a.png']);
+    // HTML: a quoted value holding ">", a self-closing tag with an unquoted value, and any reference the parser knows.
+    const html = '<p>Hi <img src="tg://emoji?id=5" alt="> <img src=x.png>"></p><img src="charts/a.png"><tg-document src=c.png/><video src="clip&ndash;one.mp4"></video>';
+    const plan = planDocument(html, 'html');
+    expect(plan.refs).toEqual(['charts/a.png', 'c.png', 'clip\u2013one.mp4']);
+    expect(plan.render(ref => named(ref === 'clip\u2013one.mp4' ? 'clip one.mp4' : ref)))
+      .toBe('<p>Hi <img src="tg://emoji?id=5" alt="> <img src=x.png>"></p><img src="as_aaaaaaaaaaaa"><tg-document src=as_dddddddddddd/><video src="as_cccccccccccc"></video>');
+    // A "media" outside the blocks of a JSON document is no file of the message, and is not staged.
+    const outside = planDocument('{"blocks":[{"type":"media","media":"charts/a.png"}],\n "notes":{"type":"media","media":"notes.png"}}', 'json');
+    expect(outside.refs).toEqual(['charts/a.png']);
+    expect(outside.render(named)).toBe('{"blocks":[{"type":"media","media":"as_aaaaaaaaaaaa"}],\n "notes":{"type":"media","media":"notes.png"}}');
+  });
+
+  it('refuses a document over the limits of a message before anything is staged', () => {
+    const many = Array.from({ length: 51 }, (_, index) => `![${index}](file${index}.png)`).join('\n\n');
+    expect(problem(() => planDocument(many, 'markdown'))).toBe("The document names 51 files; a rich message holds 50 by Telegram's default limit. Stage the files of a larger message with tg-mcp upload <file>... and name them by their IDs.");
+    expect(planDocument(many.split('\n\n').slice(0, 50).join('\n\n'), 'markdown').refs).toHaveLength(50);
+    expect(problem(() => planDocument('# Long\n\n' + 'x'.repeat(131_072), 'markdown'))).toBe('The document comes to 131080 characters with its files named by IDs; a rich message with its markup fits in 131072.');
+    // A path longer than an asset ID counts as the ID that replaces it.
+    const fits = '# Fits\n\n' + 'x'.repeat(131_072 - 9 - 2 - '![](as_000000000000)'.length) + '\n\n![](' + 'd/'.repeat(100) + 'a.png)';
+    expect(planDocument(fits, 'markdown').refs).toHaveLength(1);
+  });
+
   it('knows a document by its extension and a file of this machine by its path', () => {
     expect([docFormat('post.md'), docFormat('post.HTML'), docFormat('post.htm'), docFormat('blocks.json'), docFormat('notes.txt')]).toEqual(['markdown', 'html', 'html', 'json', 'markdown']);
     expect(['charts/a.png', './a.png', '../a.png', '/data/a.png', 'C:\\data\\a.png', 'a b.png'].every(localRef)).toBe(true);

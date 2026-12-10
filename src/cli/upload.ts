@@ -12,11 +12,10 @@ import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { DEFAULT_HOST, DEFAULT_PORT } from '../core/config.js';
 import { GatewayError } from '../core/errors.js';
-import { richFiles } from '../services/richMessage.js';
 import { CLIENT_KINDS, type ClientKind } from '../setup/clientCatalog.js';
 import { clientRelativePath, configuredGateway } from '../setup/clientConfig.js';
 import type { CliIo } from './io.js';
-import { compileDocument, DOC_FORMATS, docFormat, planDocument, type DocFormat } from './richManifest.js';
+import { DOC_FORMATS, docFormat, documentFiles, planDocument, type DocFormat } from './richManifest.js';
 
 export interface UploadOptions {
   files: string[];
@@ -276,35 +275,43 @@ export async function runUpload(options: UploadOptions): Promise<number> {
     };
 
     if (options.rich !== undefined) {
-      // The document is read under the rules of the files it names: inside the owner's directories, never credentials.
+      // The document is read under the rules of the files it names: inside the owner's directories, never credentials, and as the
+      // file that was checked.
       const document = await inspect(options.rich, roots, cwd, gatewayHome);
       if (document.size > RICH_DOCUMENT_MAX_BYTES) refuse(`${options.rich}: a rich document is read up to ${RICH_DOCUMENT_MAX_BYTES / 1024 / 1024} MiB; a rich message fits in 131,072 characters.`);
-      let text: string;
+      let bytes: Buffer;
       const handle = await open(document.path, constants.O_RDONLY | constants.O_NOFOLLOW);
       try {
-        text = new TextDecoder('utf-8', { fatal: true }).decode(await handle.readFile());
-      } catch {
-        return refuse(`${options.rich}: the document is not text in UTF-8.`);
+        const opened = await handle.stat();
+        if (!opened.isFile() || opened.dev !== document.dev || opened.ino !== document.ino || opened.size !== document.size) refuse(`${options.rich}: the file changed while it was opened.`);
+        bytes = Buffer.alloc(document.size + 1);
+        let read = 0;
+        for (let got = -1; got !== 0 && read < bytes.length;) { got = (await handle.read(bytes, read, bytes.length - read, read)).bytesRead; read += got; }
+        if (read !== document.size) refuse(`${options.rich}: the file changed while it was read.`);
+        bytes = bytes.subarray(0, read);
       } finally { await handle.close(); }
+      let text: string;
+      try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return refuse(`${options.rich}: the document is not text in UTF-8.`); }
       const format = (options.format ?? docFormat(document.path)) as DocFormat;
       const plan = planDocument(text, format);
-      // Paths are relative to the document; one file named in several places, or by several spellings, is staged once.
-      const byPath = new Map<string, Record<string, unknown>>();
-      const ids = new Map<string, string>();
-      const files: Array<Record<string, unknown>> = [];
+      // Every file is checked before any is sent, so a refusal leaves nothing staged. Paths are relative to the document, and one file
+      // named in several places, or by several spellings, is staged once.
+      const sources = new Map<string, { path: string; ref: string }>();
+      const keyOf = new Map<string, string>();
       for (const ref of plan.refs) {
         const path = resolve(dirname(document.path), ref);
-        let asset = byPath.get(path);
-        if (!asset) {
-          asset = await stage(path, ref);
-          byPath.set(path, asset);
-        }
-        ids.set(ref, String(asset.asset_id));
-        files.push({ path: ref, ...asset });
+        const checked = await inspect(path, roots, cwd, gatewayHome, ref);
+        const key = `${checked.dev}:${checked.ino}`;
+        if (!sources.has(key)) sources.set(key, { path, ref });
+        keyOf.set(ref, key);
       }
+      const staged = new Map<string, Record<string, unknown>>();
+      for (const [key, source] of sources) staged.set(key, await stage(source.path, source.ref));
+      const files: Array<Record<string, unknown> & { path: string }> = plan.refs.map(ref => ({ ...staged.get(keyOf.get(ref)!)!, path: ref }));
+      const ids = new Map(files.map(file => [file.path, String(file.asset_id)]));
       const content = plan.render(ref => ids.get(ref)!);
-      // The document printed compiles, and every file of it is one staged here or already named by an ID or a URL.
-      const held = new Set(richFiles(compileDocument(content, format)).map(file => file.media));
+      // The document printed compiles, and every file it named by a path is one staged here.
+      const held = new Set(documentFiles(content, format));
       if ([...ids.values()].some(id => !held.has(id))) refuse(`${options.rich}: the document did not hold its files where they were found. Nothing is printed.`);
       if (options.json) {
         io.out(JSON.stringify({ format, content, files }));

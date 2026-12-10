@@ -93,11 +93,21 @@ function decode(value: string, source: string, at: number): string {
   });
 }
 
+/** Text of an attribute or of words with its character references replaced, as the parser reads them; a bad reference is refused. */
+export function decodeReferences(value: string): string {
+  return decode(value, value, 0);
+}
+
+/** A tag as the parser reads one: `<`, an optional `/`, the name, the attributes, an optional `/` and `>`. */
+export const HTML_TAG = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:[^<>"']|"[^"]*"|'[^']*')*?)(\/?)>/y;
+/** One attribute of a tag as the parser reads it: its name and its value in double, single or no quotes. */
+export const HTML_ATTRIBUTE = /\s+([a-zA-Z][a-zA-Z0-9-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/gy;
+
 /** The attributes of a tag, `raw` as written from `from` in the source; a refusal names the tag at `at`, a bad reference its own place. */
 function attributes(tag: string, raw: string, source: string, at: number, from: number): Map<string, string> {
   const allowed = ATTRS[tag]!;
   const found = new Map<string, string>();
-  const pattern = /\s+([a-zA-Z][a-zA-Z0-9-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/gy;
+  const pattern = new RegExp(HTML_ATTRIBUTE);
   let consumed = 0;
   for (let m = pattern.exec(raw); m; m = pattern.exec(raw)) {
     const name = m[1]!.toLowerCase();
@@ -120,7 +130,7 @@ function tree(source: string): Item[] {
   const root: Item[] = [];
   const stack: Element[] = [];
   const sink = (): Item[] => (stack.length ? stack[stack.length - 1]!.children : root);
-  const tag = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:[^<>"']|"[^"]*"|'[^']*')*?)(\/?)>/y;
+  const tag = new RegExp(HTML_TAG);
   let i = 0;
   let from = 0;
   const flush = (to: number): void => {

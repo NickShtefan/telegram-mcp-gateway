@@ -115,6 +115,42 @@ describe('tg-mcp upload --rich', () => {
     expect(existsSync(staging) ? readdirSync(staging).filter(name => name.startsWith('as_')) : []).toEqual([]);
   });
 
+  it('checks every file before it stages any, so a refusal leaves nothing staged', async () => {
+    write('later.md', '![A](charts/a.png)\n\n![B](charts/b.png)\n\n![Lost](charts/missing.png)');
+    const later = await run('post/later.md');
+    expect(later.code).toBe(1);
+    expect(later.err).toBe('error: charts/missing.png: no such file.');
+    const staging = join(gw.home, 'staging');
+    expect(existsSync(staging) ? readdirSync(staging).filter(name => name.startsWith('as_')) : []).toEqual([]);
+    // A "media" outside the blocks of a JSON document is not read at all.
+    write('notes.json', JSON.stringify({ blocks: [{ type: 'media', media: 'charts/a.png' }], notes: { type: 'media', media: 'charts/missing.png' } }));
+    const json = await run('post/notes.json', { json: true });
+    expect(json.code, json.err).toBe(0);
+    expect((JSON.parse(json.out[0]!) as { files: Array<{ path: string }> }).files.map(file => file.path)).toEqual(['charts/a.png']);
+  });
+
+  it('stages a file named by two spellings once, by what the file is', async () => {
+    // On a file system that ignores case, A.PNG is the same file as a.png.
+    const caseless = existsSync(join(work, 'post', 'charts', 'A.PNG'));
+    write('twice.md', '![One](charts/a.png)\n\n![Two](charts/../charts/a.png)' + (caseless ? '\n\n![Three](charts/A.PNG)' : ''));
+    const done = await run('post/twice.md', { json: true });
+    expect(done.code, done.err).toBe(0);
+    const reply = JSON.parse(done.out[0]!) as { files: Array<{ path: string; asset_id: string }> };
+    expect(new Set(reply.files.map(file => file.asset_id)).size).toBe(1);
+    expect(reply.files).toHaveLength(caseless ? 3 : 2);
+  });
+
+  it('runs from the command line with --rich', async () => {
+    gw.services.writeGate.assets.policy.sourceRoots = [work];
+    write('cli.md', '# From the shell\n\n![Chart](charts/a.png)');
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await main(['upload', '--rich', join(work, 'post', 'cli.md'), '--json'], { io: { out: (line: string) => out.push(line), err: (line: string) => err.push(line) } as never,
+      env: { TG_MCP_TOKEN: gw.tokens.user_a, TG_MCP_URL: base + '/mcp' } } as never);
+    expect(code, err.join('\n')).toBe(0);
+    expect((JSON.parse(out[0]!) as { content: string }).content).toMatch(/^# From the shell\n\n!\[Chart\]\(as_[0-9a-f]{12}\)$/);
+  });
+
   it('takes the document alone, and --format only with it', async () => {
     write('report.md', '# R');
     expect((await run('post/report.md', { files: ['post/charts/a.png'] })).err).toContain('--rich takes the document alone');
