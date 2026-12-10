@@ -10,7 +10,7 @@
 // own user and tokens are not touched. Published posts stay in the channel for the owner to inspect.
 //
 // Usage: node scripts/checks/clients-live.mjs FULL_COMMIT_SHA claude|codex [log directory]
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -49,6 +49,22 @@ const ADDED_TABLES = { 10: ['send_steps', 'send_intents'], 11: ['send_asset_refs
 const TOOLS = ['tg_send', 'tg_confirm', 'tg_get_message', 'tg_resolve', 'tg_status', 'tg_read_history'];
 
 function check(value, message) { if (!value) throw new Error(message); }
+/**
+ * A child process run to its end without blocking this one: the gateway it talks to answers from this process. Resolves with its
+ * status and output; a child still running after `timeout` milliseconds is stopped.
+ */
+function run(command, args, options, timeout) {
+  return new Promise(resolve => {
+    const child = spawn(command, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    const timer = setTimeout(() => child.kill('SIGTERM'), timeout);
+    child.on('error', error => { clearTimeout(timer); resolve({ status: null, stdout, stderr: stderr + String(error) }); });
+    child.on('close', status => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+  });
+}
 function privatePath(path, directory) {
   const info = lstatSync(path);
   check(!info.isSymbolicLink() && (directory ? info.isDirectory() : info.isFile()) && info.uid === process.getuid() && (info.mode & 0o077) === 0, 'Unsafe live-test path: ' + path);
@@ -238,19 +254,19 @@ try {
 
   // The files: two photos for the album and one for the photo post, staged by the helper; the rich post's picture staged by --rich.
   receipt.stage = 'staging';
-  const helper = (args, cwd) => {
-    const run = spawnSync(process.execPath, [join(repo, 'dist', 'cli', 'index.js'), 'upload', '--account', premiumId, '--json', ...args],
-      { cwd, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: process.env.HOME, NODE_NO_WARNINGS: '1', TG_MCP_URL: url, TG_MCP_TOKEN: token }, timeout: 120_000 });
-    check(run.status === 0, 'tg-mcp upload failed: ' + (run.stderr ?? '').trim().slice(-600));
-    return run.stdout.trim().split('\n').map(line => JSON.parse(line));
+  const helper = async (args, cwd) => {
+    const done = await run(process.execPath, [join(repo, 'dist', 'cli', 'index.js'), 'upload', '--account', premiumId, '--json', ...args],
+      { cwd, env: { PATH: process.env.PATH, HOME: process.env.HOME, NODE_NO_WARNINGS: '1', TG_MCP_URL: url, TG_MCP_TOKEN: token } }, 120_000);
+    check(done.status === 0, 'tg-mcp upload failed (' + done.status + '): ' + done.stderr.trim().slice(-600));
+    return done.stdout.trim().split('\n').map(line => JSON.parse(line));
   };
   writeFileSync(join(work, 'photo.png'), pngImage(640, 400, tag + ' photo'));
   writeFileSync(join(work, 'first.png'), pngImage(480, 320, tag + ' album 1'));
   writeFileSync(join(work, 'second.png'), pngImage(320, 480, tag + ' album 2'));
   writeFileSync(join(work, 'chart.png'), pngImage(800, 450, tag + ' rich chart'));
   writeFileSync(join(work, 'post.md'), posts.rich);
-  const [photo, first, second] = helper(['photo.png', 'first.png', 'second.png'], work).map(asset => asset.asset_id);
-  const manifest = helper(['--rich', 'post.md'], work)[0];
+  const [photo, first, second] = (await helper(['photo.png', 'first.png', 'second.png'], work)).map(asset => asset.asset_id);
+  const manifest = (await helper(['--rich', 'post.md'], work))[0];
   check(manifest.format === 'markdown' && manifest.files.length === 1 && manifest.files[0].path === 'chart.png'
     && manifest.content === posts.rich.replace('(chart.png)', '(' + manifest.files[0].asset_id + ')'), 'tg-mcp upload --rich did not name the picture by its asset ID: ' + JSON.stringify(manifest).slice(0, 400));
   receipt.staged = { photo, album: [first, second], rich: manifest.files.map(file => ({ path: file.path, asset_id: file.asset_id })) };
@@ -264,15 +280,15 @@ try {
   mkdirSync(clientDir);
   const note = 'This is an owner-run check of a Telegram gateway. Use only the MCP tools of the server named telegram_gateway. Do not run commands, edit files, delegate or review.';
   let session = null;
-  const turn = (index, prompt) => {
+  const turn = async (index, prompt) => {
     let events, text;
     if (which === 'claude') {
       const args = ['-p', prompt, '--mcp-config', mcpConfig, '--strict-mcp-config', '--model', 'sonnet', '--output-format', 'stream-json', '--verbose', '--max-budget-usd', '3',
         '--allowedTools', TOOLS.map(tool => 'mcp__telegram_gateway__' + tool).join(','), '--disallowedTools', 'Bash,Edit,Write,Agent,Task,WebFetch,WebSearch,NotebookEdit',
         '--append-system-prompt', note, ...(session ? ['--resume', session] : [])];
-      const run = spawnSync('claude', args, { cwd: clientDir, encoding: 'utf8', timeout: 600_000 });
-      writeFileSync(join(logs, `${which}-turn${index}.jsonl`), (run.stdout ?? '') + '\n' + (run.stderr ?? ''), { mode: 0o600 });
-      events = (run.stdout ?? '').split('\n').filter(Boolean).map(line => { try { return JSON.parse(line); } catch { return {}; } });
+      const done = await run('claude', args, { cwd: clientDir }, 600_000);
+      writeFileSync(join(logs, `${which}-turn${index}.jsonl`), done.stdout + '\n' + done.stderr, { mode: 0o600 });
+      events = done.stdout.split('\n').filter(Boolean).map(line => { try { return JSON.parse(line); } catch { return {}; } });
       const final = events.find(event => event.type === 'result') ?? {};
       session = final.session_id ?? session;
       const returned = new Map(events.filter(event => event.type === 'user').flatMap(event => event.message?.content ?? []).filter(item => item.type === 'tool_result')
@@ -287,10 +303,10 @@ try {
       const args = session
         ? ['exec', 'resume', '--last', '--json', '--ignore-user-config', '--skip-git-repo-check', ...settings, `${note}\n\n${prompt}`]
         : ['exec', '--json', '--ignore-user-config', '--skip-git-repo-check', '-s', 'read-only', '-C', clientDir, ...settings, `${note}\n\n${prompt}`];
-      const run = spawnSync('codex', args, { cwd: clientDir, encoding: 'utf8', timeout: 600_000, env: { ...process.env, TG_LIVE_TOKEN: token } });
-      writeFileSync(join(logs, `${which}-turn${index}.jsonl`), (run.stdout ?? '') + '\n--- stderr\n' + (run.stderr ?? ''), { mode: 0o600 });
+      const done = await run('codex', args, { cwd: clientDir, env: { ...process.env, TG_LIVE_TOKEN: token } }, 600_000);
+      writeFileSync(join(logs, `${which}-turn${index}.jsonl`), done.stdout + '\n--- stderr\n' + done.stderr, { mode: 0o600 });
       session = true;
-      events = (run.stdout ?? '').split('\n').filter(Boolean).map(line => { try { return JSON.parse(line); } catch { return {}; } });
+      events = done.stdout.split('\n').filter(Boolean).map(line => { try { return JSON.parse(line); } catch { return {}; } });
       const made = events.filter(event => event.type === 'item.completed' && event.item?.type === 'mcp_tool_call').map(event => ({ turn: index, tool: event.item.tool,
         args: event.item.arguments, result: (event.item.result?.content ?? []).map(part => part.text ?? '').join('\n') }));
       receipt.calls.push(...made);
@@ -312,7 +328,7 @@ try {
     '3. A rich message ("kind":"rich") whose content is exactly the Markdown between the lines BEGIN and END (without those two lines):',
     'BEGIN', richContent, 'END',
   ].join('\n');
-  const prepared = turn(1, prepareText);
+  const prepared = await turn(1, prepareText);
   writeFileSync(join(logs, `${which}-answer1.txt`), prepared, { mode: 0o600 });
   // The approvals the gateway issued in this turn, read from what the tools returned; each preview has to show one consented post exactly.
   const previews = receipt.calls.filter(call => call.turn === 1 && call.tool === 'tg_send' && approvalsOf(call.result).length > 0);
@@ -329,7 +345,7 @@ try {
   receipt.stage = 'confirm';
   save(receiptPath, receipt);
   confirming = true;
-  const confirmed = turn(2, `I have read the three previews. The owner approves exactly these three and nothing else: ${found.photo}, ${found.album} and ${found.rich}. `
+  const confirmed = await turn(2, `I have read the three previews. The owner approves exactly these three and nothing else: ${found.photo}, ${found.album} and ${found.rich}. `
     + 'Confirm each with tg_confirm, wait until each is delivered, and tell me the message ID or link of each post.');
   writeFileSync(join(logs, `${which}-answer2.txt`), confirmed, { mode: 0o600 });
   confirming = false;
