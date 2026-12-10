@@ -9,7 +9,7 @@ import { chatTypeOf } from '../../services/resolve.js';
 import { capabilitiesIndex, destinationReference, kindReference } from '../../services/sendCapabilities.js';
 import type { AssetView } from '../../services/assets.js';
 import { PART_BYTES, UPLOAD_PARTS_PER_MINUTE } from '../../services/sendMedia.js';
-import { checkRoute, parseStrictJson, parseAssetRequest, parseCapabilitiesRequest, parseChecklistRequest, parseLookupRequest, parsePrepareRequest, parseQueueCancelRequest, SEND_CONTRACT, type PrepareRequest, type SendOp } from '../../services/sendPayload.js';
+import { checkRoute, parseStrictJson, parseAssetRequest, parseCapabilitiesRequest, parseChecklistRequest, parseLookupRequest, parsePrepareRequest, parseQueueCancelRequest, parseSuggestionRequest, SEND_CONTRACT, type PrepareRequest, type SendOp } from '../../services/sendPayload.js';
 import { messageLink, parseRef, type ParsedRef } from '../../services/links.js';
 import { describeAsset } from '../../transport/upload.js';
 import { journaledParts } from '../../services/send.js';
@@ -187,6 +187,8 @@ function intentOutput(operation: SendOp, intent: IntentRecord, lead: string, now
       ...(Array.isArray(result.links) ? { links: result.links } : {}),
       ...(Array.isArray(result.differences) ? { differences: result.differences } : {}),
       ...(typeof result.dice_value === 'number' ? { dice_value: result.dice_value } : {}),
+      // A suggested post waits for the other side: its Stars, the time it is to be published, and who pays.
+      ...(result.suggestion && typeof result.suggestion === 'object' ? { suggestion: result.suggestion } : {}),
       // Stars the request paid, and Stars a request whose outcome is unknown may have paid.
       ...(result.stars && typeof result.stars === 'object' ? { stars: result.stars } : {}),
       ...(intent.state === 'not_sent' && typeof result.code === 'string' ? { code: result.code } : {}),
@@ -443,6 +445,28 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
       where: link ?? `message ${message}`, destination: destinationLabel(chat) });
     return { accountId, peerKey: chat.peerKey, text: prepared.text,
       structuredContent: markers('checklist', undefined, { message_id: message, approval_id: prepared.approval.id, expires_at: Math.floor(prepared.approval.expiresAt / 1000) }) };
+  }
+
+  if (args.op === 'suggestion') {
+    // A post suggested in the direct messages of the channel in "chat": approved or declined by the side that did not suggest it.
+    const usage = 'op=suggestion needs "chat", the channel, and request_json with the suggestion and the answer, for example {"message":7000,"answer":"approve"}.';
+    if (!args.chat) invalid(usage);
+    if (args.content !== undefined) invalid('op=suggestion takes no content: a comment of a decline stands in request_json "comment".');
+    const request = parseSuggestionRequest(args.request_json);
+    if (request.message === undefined) invalid(usage);
+    const accountId = ctx.account(args.account);
+    const channel = await openReadable(ctx, args.chat, accountId, id => `"chat" is the channel whose direct messages hold the suggestion. Give the channel as "chat" and ${id} as request_json "message", if that is the suggestion.`);
+    if (channel.kind !== 'channel' || channel.meta.broadcast !== true) invalid('A post is suggested in the direct messages of a channel: "chat" names the channel.');
+    const facts = await ctx.services.direct.of(accountId, channel, 'write');
+    const telegramUserId = (await ctx.services.runtime.tg.whoami(accountId)).tgUserId;
+    const describe = (peerKey: string): string => {
+      const known = ctx.services.runtime.storage.entities.get(accountId, peerKey);
+      return known ? destinationLabel(known) : peerKey;
+    };
+    const prepared = await ctx.services.writeGate.suggestions.prepare(userId, { accountId, telegramUserId, channel, chat: facts.monoforum, manages: facts.manages,
+      where: `${request.message} in the direct messages of ${destinationLabel(channel)}`, request: { ...request, message: request.message }, describe });
+    return { accountId, peerKey: facts.monoforum.peerKey, text: prepared.text,
+      structuredContent: markers('suggestion', undefined, { message_id: request.message, approval_id: prepared.approval.id, expires_at: Math.floor(prepared.approval.expiresAt / 1000) }) };
   }
 
   if (args.op === 'cancel_scheduled' && args.chat !== undefined) {

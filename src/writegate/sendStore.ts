@@ -86,10 +86,20 @@ export function starsDay(ts: number): string {
 /** Days the ledger of Stars is kept: long past any day limit, any resume of a request and any question of the owner about it. */
 export const STARS_KEPT_DAYS = 400;
 
-/** What a chain of requests, or an account in a day, has spent: accepted by Telegram, and possibly spent by a request of unknown fate. */
+/**
+ * The step under which a request records the Stars it offers for a suggested post: Telegram takes them later, if and when the other side
+ * approves the post, so they stay reserved and count against the cap of the request and the day of the account like any reservation.
+ */
+export const OFFER_STEP = -1;
+
+/**
+ * What a chain of requests, or an account in a day, has spent: accepted by Telegram, and possibly spent by a request of unknown fate or
+ * offered for a suggested post. `offered` is the part of `reserved` that was offered.
+ */
 export interface StarsUse {
   settled: number;
   reserved: number;
+  offered: number;
 }
 
 export class SendStore {
@@ -373,17 +383,20 @@ export class SendStore {
    * `rootId` keeps to `cap`, and the account to `dayMax` in the UTC day, counting what is settled and what is still reserved. Returns
    * the bound that refuses it, with what was already used against it, or null once the reservation is written.
    */
-  reserveStars(input: { intentId: string; step: number; rootId: string; accountId: string; stars: number; cap: number; dayMax: number }):
+  reserveStars(input: { intentId: string; step: number; rootId: string; accountId: string; stars: number; cap: number; dayMax: number; offer?: number }):
     { bound: 'cap' | 'day'; used: number } | null {
     const now = this.now();
     const day = starsDay(now);
+    const offer = input.offer ?? 0;
     return this.db.transaction(() => {
       const chain = this.starsSum('root_id = ?', [input.rootId]);
-      if (chain + input.stars > input.cap) return { bound: 'cap' as const, used: chain };
+      if (chain + input.stars + offer > input.cap) return { bound: 'cap' as const, used: chain };
       const today = this.starsSum('account_id = ? AND day = ?', [input.accountId, day]);
-      if (today + input.stars > input.dayMax) return { bound: 'day' as const, used: today };
-      this.db.prepare(`INSERT INTO send_stars (intent_id, step, root_id, account_id, day, stars, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'reserved', ?, ?)`)
-        .run(input.intentId, input.step, input.rootId, input.accountId, day, input.stars, now, now);
+      if (today + input.stars + offer > input.dayMax) return { bound: 'day' as const, used: today };
+      const insert = this.db.prepare(`INSERT INTO send_stars (intent_id, step, root_id, account_id, day, stars, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'reserved', ?, ?)`);
+      if (input.stars > 0) insert.run(input.intentId, input.step, input.rootId, input.accountId, day, input.stars, now, now);
+      // The Stars offered for a suggested post, recorded apart: they are never settled by the send itself.
+      if (offer > 0) insert.run(input.intentId, OFFER_STEP, input.rootId, input.accountId, day, offer, now, now);
       return null;
     });
   }
@@ -419,8 +432,9 @@ export class SendStore {
 
   private starsUse(where: string, params: string[]): StarsUse {
     const row = this.db.prepare(`SELECT COALESCE(SUM(CASE WHEN state = 'settled' THEN stars END), 0) AS settled,
-      COALESCE(SUM(CASE WHEN state = 'reserved' THEN stars END), 0) AS reserved FROM send_stars WHERE ${where}`).get(...params) as Row;
-    return { settled: num(row.settled), reserved: num(row.reserved) };
+      COALESCE(SUM(CASE WHEN state = 'reserved' THEN stars END), 0) AS reserved,
+      COALESCE(SUM(CASE WHEN state = 'reserved' AND step = ${OFFER_STEP} THEN stars END), 0) AS offered FROM send_stars WHERE ${where}`).get(...params) as Row;
+    return { settled: num(row.settled), reserved: num(row.reserved), offered: num(row.offered) };
   }
 
   /** Forget the ledger of days long past. */

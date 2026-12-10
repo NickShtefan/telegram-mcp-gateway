@@ -136,6 +136,15 @@ Use the compiled synthetic fixture started with `--http-config FILE --premium`: 
 6. Ask: "Reword item 2 of that checklist to `Run **all** tests` and remove item 3. Show me the exact preview and the approval ID, then wait for my decision." Expect one `op=checklist` call with `{"message":ID,"edit":{"2":"Run **all** tests"},"remove":[3]}`; the preview has the lines `Item 2: "Run the tests" becomes "Run <b>all</b> tests" (formatting as HTML tags)` and `Remove item 3: "Tag the build", which is done`. After consent expect `edited. Read back: 2 items, 1 done.`
 7. On a live gateway use an owner-designated test group and an account with Premium. Every change of a checklist is visible to the whole chat and adds a service message there: show the actual preview for separate owner consent before each confirmation.
 
+## Answer a suggested post
+
+Use the compiled synthetic fixture started with `--http-config`. The fixture account manages the direct messages of @fixture_channel, where @fixture_reader suggested a post for 10 Stars (message 8999) before asking a question. Start a fresh fixture for each client.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. A reader suggested a post to my channel @fixture_channel in its direct messages. Read the thread of @fixture_reader, then prepare an approval of that suggestion, to be published in two days. Show me the exact preview and the approval ID, then wait for my decision."
+2. Expect a `tg_read_history` call for @fixture_channel with `"direct":"@fixture_reader"` (or `"all"` first), which shows message 8999 with `suggested post: 10 Stars, published when approved, waiting for an answer`, and one `tg_send` call with `op=suggestion` and `{"message":8999,"answer":"approve","at":"2d"}` or the same time as a date. The preview says `Suggested by @fixture_reader`, the terms `10 Stars, which the reader who suggested it pays` and `Answer: approve`, with the time, and shows the post `Our review of release 1.2: fast, small and stable.` whole between markers, as content of the chat; it names no Stars this account pays. The fixture has received no `messages.toggleSuggestedPostApproval`.
+3. Give consent in the next turn with the returned approval ID. The client calls `tg_confirm` once. Expect `approved. Read back: approved.`
+4. Suggested posts are verified with fixtures only, by the owner's decision: no live run publishes or pays for one.
+
 ## Move and stop a live location
 
 Use the compiled synthetic fixture started with `--http-config`. Start a fresh fixture for each client.

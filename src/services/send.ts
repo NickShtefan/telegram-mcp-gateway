@@ -15,7 +15,7 @@ import { safeLabel, unquotable } from '../policy/envelope.js';
 import type { Tg, TgCallOptions } from '../core/tg.js';
 import type { ScopeAction } from '../policy/scopes.js';
 import type { EntityRecord } from '../storage/port.js';
-import type { IntentRecord, IntentState, SendStore, StepRecord, StepState } from '../writegate/sendStore.js';
+import { OFFER_STEP, type IntentRecord, type IntentState, type SendStore, type StepRecord, type StepState } from '../writegate/sendStore.js';
 import type { WriteStore } from '../writegate/store.js';
 import { PAGE_MAX, type HistoryPage, type HistoryService } from './history.js';
 import { entityFingerprints } from './linkEdit.js';
@@ -31,7 +31,7 @@ import { discussionRoot } from './comments.js';
 import type { DirectService } from './direct.js';
 import { answeredDigest, protectedAnswer, sameChecklistItem, samePollOption } from './sendRoute.js';
 import { inputRichMessage, quoteRichText, readRich, RICH_VERSION, richDifferences, richHint, stableJson, richLimitProblem, richLimits, richStats, withFiles, type HeldRichFile, type RichFileKind, type RichLimits } from './richMessage.js';
-import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, WHEN_ONLINE, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, effectSpelling, type EffectSpec, type StoryPlan, type StorySpec, type DirectRoute, type ForwardItem, type ForwardPlan, type MediaPlan, type PaidPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
+import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, WHEN_ONLINE, type SuggestSpec, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, effectSpelling, type EffectSpec, type StoryPlan, type StorySpec, type DirectRoute, type ForwardItem, type ForwardPlan, type MediaPlan, type PaidPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
 import { assertOpens, checkSpecial, listedDice, pollFilePlaces, pollFileProblem, specialDifferences, specialHint, specialMedia, storedId, uploadTimeProblem, type PollFileIds, type PollFiles, type SpecialLimits } from './sendSpecial.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
 import type { WriteService } from './write.js';
@@ -159,7 +159,40 @@ function manualEntities(entities: Api.TypeMessageEntity[] | undefined): Api.Type
 }
 
 /** A message as Telegram returns it. `savedPeerId`, the reader of a thread of direct messages, is parsed but not in the types of teleproto. */
-type Delivered = Api.Message & { invertMedia?: boolean; silent?: boolean; effect?: { toString(): string } | null; savedPeerId?: Api.TypePeer; scheduleRepeatPeriod?: number };
+// The SDK reads the suggestion of a message, which its type of a message does not declare.
+type Delivered = Api.Message & { invertMedia?: boolean; silent?: boolean; effect?: { toString(): string } | null; savedPeerId?: Api.TypePeer; scheduleRepeatPeriod?: number;
+  suggestedPost?: Api.TypeSuggestedPost };
+
+/** The suggestion of a plan, when it is one. */
+const suggestionOf = (plan: unknown): SuggestSpec | undefined => (plan as { suggest?: SuggestSpec }).suggest;
+
+/**
+ * The Stars a plan offers for a suggested post that this account pays: a reader suggesting to a channel. A channel that suggests a post
+ * to a reader offers nothing of its own; the reader pays it if they approve.
+ */
+export function offeredStars(plan: unknown): number {
+  const suggest = suggestionOf(plan);
+  return suggest && (plan as { direct?: DirectRoute }).direct?.reader === undefined ? suggest.price : 0;
+}
+
+/** The suggestion a request carries: the Stars offered and the time of publication, each when the plan names it. */
+function suggestedPost(plan: unknown): Api.SuggestedPost | undefined {
+  const suggest = suggestionOf(plan);
+  if (!suggest) return undefined;
+  return new Api.SuggestedPost({ ...(suggest.price > 0 ? { price: new Api.StarsAmount({ amount: bigInt(suggest.price), nanos: 0 }) } : {}),
+    ...(suggest.at !== null ? { scheduleDate: suggest.at } : {}) });
+}
+
+/** Whether the delivered message is the approved suggestion: its price and time, still waiting for the other side. */
+function suggestionDifferences(plan: unknown, message: Delivered): string[] {
+  const suggest = suggestionOf(plan);
+  const got = message.suggestedPost;
+  if (!suggest) return got ? ['suggestion'] : [];
+  if (!got) return ['suggestion'];
+  // A price in TON is not one this gateway offers.
+  const price = got.price?.className === 'StarsAmount' ? Number(String(got.price.amount)) : got.price ? NaN : 0;
+  return price !== suggest.price || (got.scheduleDate ?? null) !== suggest.at || got.accepted === true || got.rejected === true ? ['suggestion'] : [];
+}
 /** Where a plan leads besides its chat. A plan of several parts carries only the comments its parts go to. */
 type RouteFields = Partial<Pick<TextPlan, 'reply_chat' | 'reply_source' | 'reply_story' | 'poll_option' | 'checklist_item' | 'thread' | 'direct'>>;
 /** The route fields of any plan. */
@@ -535,6 +568,7 @@ function deliveryDifferences(plan: Pick<SendPlan, 'chat' | 'reply_to' | 'quote' 
   // A message for when the recipient is next online is delivered at once to a recipient who is online then.
   if (namespace === 'published' && plan.schedule_at !== null && plan.schedule_at !== WHEN_ONLINE) diff.push('schedule');
   if (namespace === 'scheduled' && (message.scheduleRepeatPeriod ?? 0) !== (plan.repeat ?? 0)) diff.push('repeat');
+  diff.push(...suggestionDifferences(plan, message));
   return diff;
 }
 
@@ -888,34 +922,42 @@ export class SendService {
    * its messages and the reservation to write with the record that the request is leaving, or null for a free request. The reservation
    * keeps to the cap of the request and the day of the account; once written, the request carries exactly those Stars.
    */
-  private async payFor(intent: IntentRecord, plan: RequestPlan, steps: StepRecord[], request: SendRequest, waits: boolean): Promise<{ stars: number; reserve(): GatewayError | null } | null> {
+  private async payFor(intent: IntentRecord, plan: RequestPlan, steps: StepRecord[], request: SendRequest, waits: boolean): Promise<{ stars: number; offer: number; reserve(): GatewayError | null } | null> {
     const approved = plan.stars ?? 0;
-    if (approved === 0) return null;
-    const chat = this.deps.chat(intent.userId, plan.account, plan.chat, 'write');
-    // The price is read as the request leaves, under the same wait for a busy account: a plan is not cut in two for it.
-    const price = await this.messagePrice(intent.userId, plan, chat, waits ? { waitBudgetMs: SEND_AFTER_UPLOAD_WAIT_MS } : {});
-    if (price > approved) {
-      throw new GatewayError('PAYMENT_REQUIRED', `A message here costs ${price} Stars now, ${approved} when the owner approved it. Nothing was sent. ${priceAdvice(intent.plan)}.`);
+    // Stars this account offers for a suggested post: Telegram takes them only if the channel approves it, and they are reserved now.
+    const offer = offeredStars(plan);
+    if (approved === 0 && offer === 0) return null;
+    let price = 0;
+    if (approved > 0) {
+      const chat = this.deps.chat(intent.userId, plan.account, plan.chat, 'write');
+      // The price is read as the request leaves, under the same wait for a busy account: a plan is not cut in two for it.
+      price = await this.messagePrice(intent.userId, plan, chat, waits ? { waitBudgetMs: SEND_AFTER_UPLOAD_WAIT_MS } : {});
+      if (price > approved) {
+        throw new GatewayError('PAYMENT_REQUIRED', `A message here costs ${price} Stars now, ${approved} when the owner approved it. Nothing was sent. ${priceAdvice(intent.plan)}.`);
+      }
     }
     const stars = price * steps.length;
-    if (stars === 0) return null;
+    if (stars === 0 && offer === 0) return null;
+    const what = offer === 0 ? `This send costs ${stars} Stars` : `This suggestion offers ${offer} Stars${stars ? ` and its message costs ${stars}` : ''}`;
     const root = this.starsRoot(intent);
     const named = Number((root.plan as { max_stars?: unknown } | null)?.max_stars ?? plan.max_stars);
     const cap = Number.isSafeInteger(named) && named >= 0 ? named : 0;
     const dayMax = this.deps.starsDayMax?.() ?? 0;
     // The owner may have turned spending off since the approval.
-    if (dayMax === 0) throw new GatewayError('ACCESS_DENIED', `This send costs ${stars} Stars, and this gateway spends no Stars now (owner setting TG_MCP_STARS_DAY_MAX). Nothing was sent.`);
+    if (dayMax === 0) throw new GatewayError('ACCESS_DENIED', `${what}, and this gateway spends no Stars now (owner setting TG_MCP_STARS_DAY_MAX). Nothing was sent.`);
     return {
       stars,
+      offer,
       reserve: () => {
-        const refused = this.deps.store.reserveStars({ intentId: intent.id, step: steps[0]!.step, rootId: root.id, accountId: intent.accountId, stars, cap, dayMax });
+        const refused = this.deps.store.reserveStars({ intentId: intent.id, step: steps[0]!.step, rootId: root.id, accountId: intent.accountId, stars, cap, dayMax, offer });
         if (refused?.bound === 'cap') {
-          return new GatewayError('PAYMENT_REQUIRED', `This send costs ${stars} Stars, and ${refused.used} of the ${cap} the owner approved for the request ("max_stars") are spent or reserved. Nothing was sent.`);
+          return new GatewayError('PAYMENT_REQUIRED', `${what}, and ${refused.used} of the ${cap} the owner approved for the request ("max_stars") are spent or reserved. Nothing was sent.`);
         }
         if (refused?.bound === 'day') {
-          return new GatewayError('ACCESS_DENIED', `This send costs ${stars} Stars, and the account has spent or reserved ${refused.used} of the ${dayMax} the owner allows it in a UTC day (TG_MCP_STARS_DAY_MAX). Nothing was sent.`);
+          return new GatewayError('ACCESS_DENIED', `${what}, and the account has spent or reserved ${refused.used} of the ${dayMax} the owner allows it in a UTC day (TG_MCP_STARS_DAY_MAX). Nothing was sent.`);
         }
-        (request as { allowPaidStars?: bigInt.BigInteger }).allowPaidStars = bigInt(stars);
+        // The request carries the price of its messages only: the offer is Telegram's to take when the channel approves the post.
+        if (stars > 0) (request as { allowPaidStars?: bigInt.BigInteger }).allowPaidStars = bigInt(stars);
         return null;
       },
     };
@@ -957,6 +999,26 @@ export class SendService {
       if (isGatewayError(err) && /^(?:USER_NOT_PARTICIPANT|CHANNEL_PRIVATE|CHAT_ADMIN_REQUIRED)$/.test(err.telegramCode ?? '')) return false;
       throw err;
     }
+  }
+
+  /**
+   * A suggested post goes to the direct messages of a channel, with Stars and a time of publication Telegram takes from this account:
+   * checked before approval and again at confirmation, when its time may have come too near.
+   */
+  private async assertSuggest(plan: SendPlan, suggest: SuggestSpec, phase: 'prepare' | 'submit', app?: Api.help.TypeAppConfig): Promise<void> {
+    if (!routeOf(plan).direct) throw new GatewayError('INVALID_ARGUMENT', 'A post is suggested in the direct messages of a channel: add "direct":true, with the channel as "chat".');
+    const limits = await this.deps.write.suggestLimits(plan.account, plan.telegram_user_id, app);
+    if (suggest.price > 0 && (suggest.price < limits.min || suggest.price > limits.max)) {
+      throw new GatewayError('INVALID_ARGUMENT', `Telegram takes ${limits.min} to ${limits.max} Stars for a suggested post from this account, and "suggest.price_stars" is ${suggest.price}.`);
+    }
+    if (suggest.at === null) return;
+    const ahead = suggest.at - Math.floor(this.deps.now() / 1000);
+    if (ahead < limits.soonest) {
+      throw new GatewayError(phase === 'prepare' ? 'INVALID_ARGUMENT' : 'SCHEDULE_WINDOW_EXPIRED', phase === 'prepare'
+        ? `The time of a suggested post lies at least ${limits.soonest} seconds ahead (Telegram). Choose a later "suggest.at".`
+        : `The approved time of the suggested post is now less than ${limits.soonest} seconds away. Nothing was sent. Prepare it again with a later time.`);
+    }
+    if (ahead > limits.latest) throw new GatewayError('INVALID_ARGUMENT', `The time of a suggested post lies at most ${Math.floor(limits.latest / 86_400)} days ahead (Telegram, ${limits.latest} seconds). Choose an earlier "suggest.at".`);
   }
 
   /** Whether Telegram lets the account post paid photos and videos in this channel now, read afresh each time; null where the chat is no channel. */
@@ -1229,6 +1291,8 @@ export class SendService {
     if (plan.schedule_at === WHEN_ONLINE) await this.assertOnlineKnown(plan, chat);
     if (plan.repeat !== undefined) await this.assertRepeat(plan);
     if (plan.effect) await this.assertEffect(plan, chat, phase);
+    const suggest = suggestionOf(plan);
+    if (suggest) await this.assertSuggest(plan, suggest, phase, app ?? facts?.app);
     // At preparation the quote was taken from the message a moment ago; at confirmation the message is read again.
     if (phase === 'submit') await this.assertQuote(userId, plan, facts?.quoted);
     if (phase === 'submit') await this.assertStory(userId, plan, chat);
@@ -1463,7 +1527,7 @@ export class SendService {
     const common = {
       peer: toInputPeer(chat), message: plan.text, randomId: bigInt(randomId), entities: entities.length ? entities : undefined,
       silent: plan.silent || undefined, clearDraft: plan.clear_draft || undefined, replyTo: this.replyTo(plan, userId), scheduleDate: plan.schedule_at ?? undefined,
-      scheduleRepeatPeriod: plan.repeat, effect: effectId(plan),
+      scheduleRepeatPeriod: plan.repeat, effect: effectId(plan), suggestedPost: suggestedPost(plan),
     };
     if (plan.kind === 'media') {
       return new Api.messages.SendMedia({ ...common, media: uploadedMedia(plan.media, file!, companions), invertMedia: plan.caption_above || undefined });
@@ -1649,7 +1713,10 @@ export class SendService {
     const entries = members.map(member => (typeof member.evidence?.queue_id === 'number' ? member.evidence.queue_id : null));
     // Items of an album that came back without an ID: what exists is reported as it is, and nothing is sent again.
     const missing = album && delivered.length > 0 ? ids.flatMap((id, index) => (id === null ? [index + 1] : [])) : [];
+    const suggest = suggestionOf(plan);
     const base = { message_id: delivered[0] ?? null, ...(album ? { message_ids: ids } : {}), ...(plan.kind === 'forward' ? { forwarded: ids.length } : {}), namespace: namespace ?? members[0]?.namespace ?? null,
+      // A suggestion is a message in the direct messages that waits for the other side: no post of the channel exists yet.
+      ...(suggest ? { suggestion: { state: 'pending', stars: suggest.price, ...(suggest.at !== null ? { publish_at: suggest.at } : {}), ...(suggest.price > 0 ? { payer: (plan as { direct?: DirectRoute }).direct?.reader === undefined ? 'this account' : 'the reader' } : {}) } } : {}),
       ...(plan.schedule_at !== null ? { schedule_date: plan.schedule_at } : {}), ...(plan.repeat !== undefined ? { schedule_repeat_period: plan.repeat } : {}),
       ...(missing.length ? { missing_items: missing } : {}), ...(entries.some(entry => entry !== null) ? { queue_ids: entries } : {}) };
     const settled = (state: IntentState): IntentState => (missing.length ? 'partial' : state);
@@ -1726,7 +1793,8 @@ export class SendService {
         if (!grouped) differences.push('grouping');
       }
       if (album && delivered.some((id, index) => index > 0 && id <= delivered[index - 1]!)) differences.push('order');
-      if (differences.length) return unverified({ differences, ...linked });
+      // A message that did not come back as the approved suggestion is not told as one that waits for an answer.
+      if (differences.length) return unverified({ differences, ...linked, ...(suggest && differences.includes('suggestion') ? { suggestion: { state: 'differs' } } : {}) });
       // What Telegram decided at delivery is part of the result: the value a dice rolled.
       const rolled = plan.kind === 'dice' && found[0]?.media?.className === 'MessageMediaDice' && namespace === 'published' ? { dice_value: found[0].media.value } : {};
       // What a series publishes each time, as it was verified: the entry that continues it is recognized by this after the content was pruned.
@@ -1890,6 +1958,7 @@ export class SendService {
     let cost: Awaited<ReturnType<SendService['payFor']>>;
     try { cost = await this.payFor(intent, plan, steps, request, waits); } catch (err) { return this.refused(intent, plan, steps, err); }
     const stars = cost?.stars ?? 0;
+    const offer = cost?.offer ?? 0;
     // From here the request may reach Telegram: this record must exist before the network call. The reservation is written with it,
     // so a request recorded as leaving always holds its Stars, and one that never left holds none.
     const bound = store.atomically(() => {
@@ -1936,9 +2005,12 @@ export class SendService {
         return { state: 'unknown', result: { code: isGatewayError(err) ? err.code : 'UNAVAILABLE',
           message: duplicate ? 'Telegram reports this request ID as already used, without returning the message.' : 'Telegram did not return a definitive result.' } };
       }
-      // Telegram refused the request: nothing was paid.
-      if (stars) {
-        try { store.releaseStars(intent.id, steps[0]!.step); } catch (failed) {
+      // Telegram refused the request: nothing was paid, and no suggestion stands to be approved.
+      if (stars || offer) {
+        try {
+          if (stars) store.releaseStars(intent.id, steps[0]!.step);
+          if (offer) store.releaseStars(intent.id, OFFER_STEP);
+        } catch (failed) {
           // The reservation still counts the Stars: the record errs on the side of what was spent, and the refusal stays a refusal.
           this.deps.log.error('could not release the Stars of a refused send', { intent: intent.id, error: (failed as Error).message });
         }

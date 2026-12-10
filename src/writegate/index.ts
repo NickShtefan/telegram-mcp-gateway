@@ -24,8 +24,9 @@ import { SqliteStorage } from '../storage/sqlite.js';
 import { DEFAULT_PARTS_MAX, DEFAULT_SCHEDULE_LEAD_SECONDS } from '../core/config.js';
 import { SendService } from '../services/send.js';
 import { SendCancel, type CancelPlan } from '../services/sendCancel.js';
-import { SEND_CANCEL, SEND_CHECKLIST, SEND_INTENT } from '../services/sendPayload.js';
+import { SEND_CANCEL, SEND_CHECKLIST, SEND_INTENT, SEND_SUGGESTION } from '../services/sendPayload.js';
 import { ChecklistChanges, type ChecklistChange } from '../services/checklist.js';
+import { SuggestionAnswers, type SuggestionAnswer } from '../services/suggestion.js';
 import { SendPlans, type SendPlansDeps } from '../services/sendPlan.js';
 import { join } from 'node:path';
 import { AssetService } from '../services/assets.js';
@@ -48,6 +49,8 @@ export interface WriteGate {
   sendCancel: SendCancel;
   /** Marking and adding items of a checklist that exists. */
   checklists: ChecklistChanges;
+  /** Approving and declining posts suggested in the direct messages of a channel. */
+  suggestions: SuggestionAnswers;
   send: SendService;
   sendStore: SendStore;
   /** Files staged by clients for publishing. */
@@ -232,6 +235,12 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     premium: (account, telegramUserId) => send.accountPremium({ account, telegram_user_id: telegramUserId }),
     limits: (accountId, telegramUserId) => write.specialLimits(accountId, telegramUserId), profileCanWrite });
   approvals.register(SEND_CHECKLIST, approval => checklists.execute(approval.userId, approval.payload as unknown as ChecklistChange));
+  const suggestions = new SuggestionAnswers({ tg: runtime.tg, history: deps.history, approvals, store: sendStore,
+    chat: (userId, accountId, chatKey, action) => chatOf({ userId }, accountId, chatKey, action),
+    limits: (accountId, telegramUserId) => write.suggestLimits(accountId, telegramUserId),
+    balance: (account, telegramUserId) => send.starsBalance({ account, telegram_user_id: telegramUserId }),
+    starsDayMax: () => runtime.config.starsDayMax ?? 0, profileCanWrite, now, log: log.child('suggestion') });
+  approvals.register(SEND_SUGGESTION, approval => suggestions.execute(approval.id, approval.userId, approval.payload as unknown as SuggestionAnswer));
 
-  return { store, approvals, write, media, special, sendPlans, send, sendCancel, checklists, sendStore, assets, actions, queuePublished };
+  return { store, approvals, write, media, special, sendPlans, send, sendCancel, checklists, suggestions, sendStore, assets, actions, queuePublished };
 }

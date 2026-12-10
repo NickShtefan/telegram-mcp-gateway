@@ -214,6 +214,65 @@ export interface MessageDto {
   rich?: RichDto;
   /** The ID of the message effect Telegram plays when the message is opened, as tg_send takes it. */
   effect?: string;
+  /**
+   * A post suggested in the direct messages of a channel: the Stars offered (null for a price in TON, 0 for none), the time it is to be
+   * published (null: when it is approved), and whether the other side approved or declined it.
+   */
+  suggestion?: SuggestionDto;
+  /** A post of the channel published from a suggestion the channel was paid for, in Stars or in TON. */
+  paidSuggestion?: 'stars' | 'ton';
+  /** What a service message about a suggested post says. Present only for such a message. */
+  suggestionEvent?: SuggestionEventDto;
+}
+
+export interface SuggestionDto { stars: number | null; at: number | null; state: 'pending' | 'approved' | 'declined' }
+/**
+ * A service message about a suggested post: approved (with its Stars and time; `balanceTooLow` when the payer lacks the Stars and the
+ * post waits), declined (with the comment of the one who declined it), paid to the channel, or refunded to the payer.
+ */
+export interface SuggestionEventDto {
+  kind: 'approved' | 'declined' | 'paid' | 'refunded';
+  stars?: number | null;
+  at?: number;
+  balanceTooLow?: true;
+  comment?: string;
+  byPayer?: true;
+}
+
+/** Whole Stars of an amount Telegram gives, or null for an amount in TON or one that is no number. */
+/** The Stars of an amount Telegram names, with a fraction of a Star where it has one; null for TON or an amount out of range. */
+export function starsAmount(price: unknown): number | null {
+  const p = price as { className?: string; amount?: unknown; nanos?: unknown } | null | undefined;
+  if (p?.className !== 'StarsAmount') return null;
+  const whole = Number(String(p.amount));
+  const nanos = Number(p.nanos ?? 0);
+  if (!Number.isSafeInteger(whole) || !Number.isFinite(nanos)) return null;
+  return nanos === 0 ? whole : whole + nanos / 1e9;
+}
+const starsOf = starsAmount;
+
+/** The suggestion of a message, as Telegram stores it. */
+function suggestionOf(raw: unknown): SuggestionDto | null {
+  const s = raw as { className?: string; price?: unknown; scheduleDate?: number; accepted?: boolean; rejected?: boolean } | null | undefined;
+  if (s?.className !== 'SuggestedPost') return null;
+  return { stars: s.price ? starsOf(s.price) : 0, at: typeof s.scheduleDate === 'number' ? s.scheduleDate : null,
+    state: s.accepted ? 'approved' : s.rejected ? 'declined' : 'pending' };
+}
+
+/** What a service message about a suggested post says, or null for any other action. */
+function suggestionEventOf(action: unknown): SuggestionEventDto | null {
+  const a = action as { className?: string; rejected?: boolean; balanceTooLow?: boolean; rejectComment?: string; scheduleDate?: number; price?: unknown; payerInitiated?: boolean } | null | undefined;
+  switch (a?.className) {
+    case 'MessageActionSuggestedPostApproval':
+      return a.rejected ? { kind: 'declined', ...(a.rejectComment ? { comment: a.rejectComment } : {}) }
+        : { kind: 'approved', ...(a.price ? { stars: starsOf(a.price) } : {}), ...(typeof a.scheduleDate === 'number' ? { at: a.scheduleDate } : {}), ...(a.balanceTooLow ? { balanceTooLow: true as const } : {}) };
+    case 'MessageActionSuggestedPostSuccess':
+      return { kind: 'paid', stars: starsOf(a.price) };
+    case 'MessageActionSuggestedPostRefund':
+      return { kind: 'refunded', ...(a.payerInitiated ? { byPayer: true as const } : {}) };
+    default:
+      return null;
+  }
 }
 
 interface RawUser {
@@ -577,6 +636,9 @@ interface RawMessage {
   out?: boolean;
   action?: { className?: string } | null;
   replyMarkup?: unknown;
+  suggestedPost?: unknown;
+  paidSuggestedPostStars?: boolean;
+  paidSuggestedPostTon?: boolean;
 }
 
 /**
@@ -619,6 +681,9 @@ export function normalizeMessage(raw: unknown, index: EntityIndex, chatKeyFallba
   const replyToPart = m.replyTo?.pollOption ? { answer: optionKey(m.replyTo.pollOption) }
     : typeof m.replyTo?.todoItemId === 'number' ? { item: m.replyTo.todoItemId } : null;
 
+  const suggestion = suggestionOf(m.suggestedPost);
+  const suggestionEvent = m.className === 'MessageService' ? suggestionEventOf(m.action) : null;
+
   let forwardedFrom: ForwardDto | null = null;
   if (m.fwdFrom) {
     const from = m.fwdFrom.fromId ? authorFromPeer(m.fwdFrom.fromId, index) : null;
@@ -660,6 +725,9 @@ export function normalizeMessage(raw: unknown, index: EntityIndex, chatKeyFallba
     buttons: normalizeButtons(m.replyMarkup),
     ...richOf((m as { richMessage?: unknown }).richMessage),
     ...(m.effect != null ? { effect: m.effect.toString() } : {}),
+    ...(suggestion ? { suggestion } : {}),
+    ...(m.paidSuggestedPostStars ? { paidSuggestion: 'stars' as const } : m.paidSuggestedPostTon ? { paidSuggestion: 'ton' as const } : {}),
+    ...(suggestionEvent ? { suggestionEvent } : {}),
   };
 }
 
