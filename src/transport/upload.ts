@@ -77,6 +77,8 @@ export async function handleUpload(req: IncomingMessage, res: ServerResponse, ct
     }
   };
   try {
+    // What the helper needs before it reads a file: the directories the owner lets it read from.
+    if (parts.length === 1 && req.method === 'GET') return send(res, 200, { source_roots: assets.policy.sourceRoots });
     if (parts.length === 1 && req.method === 'POST') {
       let declared: unknown;
       try { declared = JSON.parse((await ctx.readBody(req, METADATA_BYTES)).toString('utf8')); } catch (err) {

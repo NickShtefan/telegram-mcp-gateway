@@ -53,7 +53,7 @@ export interface TestClient {
   close(): Promise<void>;
 }
 
-export function makeTestGateway(options: { now?: () => number; writeLimits?: GatewayConfig['writeLimits']; ownerToolsets?: boolean; openUrl?: OpenUrl } = {}): TestGateway {
+export function makeTestGateway(options: { now?: () => number; writeLimits?: GatewayConfig['writeLimits']; ownerToolsets?: boolean; openUrl?: OpenUrl; urlFiles?: boolean; uploads?: GatewayConfig['uploads'] } = {}): TestGateway {
   const home = mkdtempSync(join(tmpdir(), 'tgmcp-gw-'));
   const storage = new SqliteStorage({ path: ':memory:' });
   const tg = new FakeTg(storage.entities);
@@ -68,6 +68,9 @@ export function makeTestGateway(options: { now?: () => number; writeLimits?: Gat
     apiId: 1,
     apiHash: 'hash',
     writeLimits: options.writeLimits ?? {},
+    // Tests of files named by URL answer from a fake web: downloads are on unless a test turns them off.
+    urlFiles: options.urlFiles ?? true,
+    ...(options.uploads ? { uploads: options.uploads } : {}),
   };
 
   const user_a = addUser(storage, { id: 'user_a', accounts: ['user_a', 'agent'] });

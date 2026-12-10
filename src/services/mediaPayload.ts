@@ -2,6 +2,7 @@ import { Api } from 'teleproto';
 import { z } from 'zod';
 import { GatewayError } from '../core/errors.js';
 import type { PublishedPost } from './linkEdit.js';
+import { RICH_EDIT_REFUSAL } from './specialPayload.js';
 
 export const MEDIA_EDIT = 'replace_media';
 const filename = z.string().min(1).max(180).regex(/^[^<>:"/\\|?*\p{C}]+$/u)
@@ -53,7 +54,8 @@ export function assetOf(m: Api.TypeMessageMedia | undefined): Asset {
 }
 
 export function eligible(post: PublishedPost) {
-  if (post.replyMarkup || post.factcheck || post.replyTo?.replyMedia || post.richMessage || post.viaBotId ||
+  if (post.richMessage) invalid(RICH_EDIT_REFUSAL);
+  if (post.replyMarkup || post.factcheck || post.replyTo?.replyMedia || post.viaBotId ||
       post.suggestedPost || post.scheduleRepeatPeriod || post.ttlPeriod) invalid('This special post cannot be safely edited.');
   return assetOf(post.media);
 }

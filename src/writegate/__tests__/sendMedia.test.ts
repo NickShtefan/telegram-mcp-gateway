@@ -1164,6 +1164,35 @@ describe('a file named by an https URL', () => {
     expect(callsOf('messages.SendMedia')).toHaveLength(1);
   });
 
+  it('is refused before any download unless the owner turns downloads by URL on', async () => {
+    gw.config.urlFiles = false;
+    web.file(URL_, png(64, 64), { 'content-type': 'image/png' });
+    const refused = await prepare({ media: URL_ }, 'Chart');
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain('Error: ACCESS_DENIED\nrequest_json.media names a file by its URL (https://cdn.example/charts/week.png), and this gateway downloads no files by URL: '
+      + 'the owner turns that on with TG_MCP_URL_FILES=on. Stage the file with tg-mcp upload and name its asset ID instead.');
+    // A file inside a rich message or an album is refused the same way.
+    expect((await prepare({ kind: 'rich' }, `# Week\n\n![](${URL_})`)).text).toContain('names a file by its URL');
+    expect((await prepare({ album: [{ media: URL_ }, { media: URL_.replace('week', 'month') }] })).text).toContain('Error: ACCESS_DENIED');
+    expect((await prepare({ parts: [{ text: 'First' }, { media: URL_ }] })).text).toContain('request_json.parts.1.media names a file by its URL');
+    // A lapsed asset is staged again with the helper alone.
+    const lapsed = (await prepare({ media: 'as_0a0b0c0d0e0f' })).text;
+    expect(lapsed).toContain('Stage the file again, with tg-mcp upload; a repeat of an earlier request');
+    expect(lapsed).not.toContain('https URL');
+    // The references of the kinds name staged files only.
+    const media = (await agent.call('tg_send', { op: 'capabilities', request_json: json({ kind: 'media' }) })).text;
+    expect(media).toContain('media: the asset ID (required; it also selects this kind). Files by URL are off on this gateway (owner setting TG_MCP_URL_FILES).');
+    expect((await agent.call('tg_send', { op: 'capabilities', request_json: json({ kind: 'rich' }) })).text).toContain('then put ![caption](as_...) on a line of its own');
+    expect((await agent.call('tg_send', { op: 'capabilities', request_json: json({ kind: 'rich_html' }) })).text).toContain('Files: src="as_..." on img');
+    expect(web.opened).toEqual([]);
+    expect(callsOf('upload.')).toHaveLength(0);
+    expect(gw.services.writeGate.store.listApprovals('user_a', ['pending'])).toHaveLength(0);
+    // Turned on, the same request downloads the file.
+    gw.config.urlFiles = true;
+    expect((await prepare({ media: URL_ }, 'Chart')).isError).toBe(false);
+    expect(web.opened).toEqual([URL_]);
+  });
+
   it('refuses before any download a URL that is not https, not public or a link to Telegram', async () => {
     const refusal = async (media: string) => (await prepare({ media })).text;
     expect(await refusal('http://cdn.example/a.png')).toContain('Error: INVALID_ARGUMENT\nrequest_json.media: the gateway downloads a file only over https; a file of this machine is staged with tg-mcp upload.');

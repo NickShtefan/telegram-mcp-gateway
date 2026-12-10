@@ -125,6 +125,10 @@ describe('context cost of connecting to the gateway', () => {
     // Each ceiling sits a few percent above the measured size, so a reference that grows is noticed.
     expect(bytes(index.text)).toBeLessThanOrEqual(2_800);
     expect(bytes(kind.text)).toBeLessThanOrEqual(2_700);
+    // The index of a gateway without downloads by URL, the default, fits the same ceiling.
+    gw.config.urlFiles = false;
+    expect(bytes((await writer.call('tg_send', { op: 'capabilities' })).text)).toBeLessThanOrEqual(2_800);
+    gw.config.urlFiles = true;
     // The media reference is fetched only by a session that sends a file.
     expect(index.text).not.toContain('kind=media: one message');
     const media = await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"media"}' });

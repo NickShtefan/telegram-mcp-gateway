@@ -239,6 +239,8 @@ describe('tg-mcp upload', () => {
       env: { TG_MCP_TOKEN: gw.tokens.user_a, TG_MCP_URL: base + '/mcp', ...env }, io: { out: (line: string) => out.push(line), err: (line: string) => err.push(line) } as never });
     return { code, out, err: err.join('\n') };
   };
+  /** The directories the owner lists in the gateway's configuration (TG_MCP_UPLOAD_ROOTS of the daemon). */
+  const roots = (listed: string[]) => { gw.services.writeGate.assets.policy.sourceRoots = listed; };
   /** A home directory with the gateway registration the owner's setup writes for Claude Code. */
   const homeWith = (entry: Record<string, unknown> | null): string => {
     const home = join(work, 'home');
@@ -246,6 +248,80 @@ describe('tg-mcp upload', () => {
     writeFileSync(join(home, '.claude.json'), JSON.stringify({ projects: {}, ...(entry ? { mcpServers: { telegram_gateway: entry, other: { url: 'https://example.org/mcp' } } } : {}) }), { mode: 0o600 });
     return home;
   };
+
+  it('asks the gateway which directories it may read, and trusts no other answer', async () => {
+    // The ingress names the owner's list to an authenticated profile with writes, and to nobody else.
+    roots(['/data/reports', '~/charts']);
+    expect(await call('GET', '/upload')).toEqual({ status: 200, data: { source_roots: ['/data/reports', '~/charts'] } });
+    expect((await call('GET', '/upload', { token: 'tgmcp_wrong' })).status).toBe(401);
+    roots([]);
+    expect((await call('GET', '/upload')).data).toEqual({ source_roots: [] });
+
+    // A profile without writes learns nothing of the list.
+    const readOnly = await startHttpServer({ services: gw.services, host: '127.0.0.1', port: 0, toolsets: ['core'], version: 'test', log: silent });
+    try {
+      const reply = await fetch(`http://127.0.0.1:${readOnly.port}/upload`, { headers: { Authorization: `Bearer ${gw.tokens.user_a}` } });
+      expect(reply.status).toBe(403);
+      expect(await reply.text()).not.toContain('source_roots');
+    } finally {
+      await readOnly.close();
+    }
+
+    writeFileSync(join(work, 'chart.txt'), 'chart');
+    const answering = (status: number, body: unknown): typeof fetch => async (url, init) =>
+      (init?.method === 'GET' ? new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } }) : fetch(url, init));
+    // A gateway older than the helper names no directories: the working directory alone is read, which widens nothing.
+    const older = await run(['chart.txt'], {}, { fetch: answering(405, { error: { code: 'INVALID_ARGUMENT', message: 'Unknown upload route or method.' } }) });
+    expect(older.code, older.err).toBe(0);
+    expect(older.err).toBe('note: this gateway is older than this helper and names no upload directories: only the working directory is read.');
+    const outside = mkdtempSync(join(tmpdir(), 'tgmcp-outside-'));
+    try {
+      writeFileSync(join(outside, 'data.txt'), 'outside');
+      const olderOutside = await run([join(outside, 'data.txt')], {}, { fetch: answering(405, {}) });
+      expect(olderOutside.code).toBe(1);
+      expect(olderOutside.err).toContain('outside the directories uploads may come from');
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+    // A list that is not one of directories as the daemon checks them is refused, not used.
+    for (const body of [{}, { source_roots: 'data' }, { source_roots: ['relative/dir'] }, { source_roots: [7] }]) {
+      const odd = await run(['chart.txt'], {}, { fetch: answering(200, body) });
+      expect(odd.code, JSON.stringify(body)).toBe(1);
+      expect(odd.err).toContain('The gateway answered with an unexpected list of upload directories.');
+    }
+  });
+
+  it('takes the list from the gateway configuration, and ~ from the account it runs as, not from HOME', async () => {
+    // The owner's TG_MCP_UPLOAD_ROOTS of the daemon reaches the helper through the gateway, unchanged.
+    const listed = join(work, 'listed');
+    const owned = makeTestGateway({ now: () => clock, uploads: { sourceRoots: [listed, '~/charts'] } });
+    const server = await startHttpServer({ services: owned.services, host: '127.0.0.1', port: 0, toolsets: ['core', 'write'], version: 'test', log: silent });
+    try {
+      const reply = await fetch(`http://127.0.0.1:${server.port}/upload`, { headers: { Authorization: `Bearer ${owned.tokens.user_a}` } });
+      expect(await reply.json()).toEqual({ source_roots: [listed, '~/charts'] });
+    } finally {
+      await server.close();
+      owned.cleanup();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('expands ~ to the home of its account, so HOME of the shell widens nothing', async () => {
+    const outside = mkdtempSync(join(tmpdir(), 'tgmcp-outside-'));
+    writeFileSync(join(outside, 'data.txt'), 'outside');
+    const home = process.env.HOME;
+    try {
+      // The shell points HOME at a directory the owner never listed.
+      process.env.HOME = outside;
+      roots(['~']);
+      const moved = await run([join(outside, 'data.txt')]);
+      expect(moved.code).toBe(1);
+      expect(moved.err).toContain('outside the directories uploads may come from');
+      expect(moved.err).not.toContain(`(${outside}`);
+    } finally {
+      process.env.HOME = home;
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
 
   it('stages named files in one step and prints one line per asset, never the token', async () => {
     const image = Buffer.concat([png(320, 200), randomBytes(9000)]);
@@ -272,11 +348,11 @@ describe('tg-mcp upload', () => {
     const methods: string[] = [];
     const counting: typeof fetch = (url, init) => { methods.push(String(init?.method)); return fetch(url, init); };
     const first = await run(['chart.png'], {}, { fetch: counting });
-    expect(methods).toEqual(['POST', 'PUT', 'POST']);
+    expect(methods).toEqual(['GET', 'POST', 'PUT', 'POST']);
     methods.length = 0;
     const second = await run(['chart.png'], {}, { fetch: counting });
     // One declaration, no chunk, no finalization: the same asset ID comes back.
-    expect(methods).toEqual(['POST']);
+    expect(methods).toEqual(['GET', 'POST']);
     expect(second.out).toEqual(first.out);
     expect(staged()).toHaveLength(1);
     // Changed bytes under the same name are a new file.
@@ -339,9 +415,21 @@ describe('tg-mcp upload', () => {
         expect(result.err, file).toContain(message);
         expect(result.out).toEqual([]);
       }
-      // The owner widens the roots; the helper has no option that does.
-      const allowed = await run([join(outside, 'data.txt')], { TG_MCP_UPLOAD_ROOTS: `${work}${delimiter}${outside}` });
-      expect(allowed.code).toBe(0);
+      // The variable of the client's own shell widens nothing: the helper says it is ignored and refuses the file.
+      const widened = await run([join(outside, 'data.txt')], { TG_MCP_UPLOAD_ROOTS: `${work}${delimiter}${outside}` });
+      expect(widened.code).toBe(1);
+      expect(widened.err).toContain('note: TG_MCP_UPLOAD_ROOTS of this shell is ignored. The owner lists upload directories in the gateway configuration.');
+      expect(widened.err).toContain('outside the directories uploads may come from');
+      expect(widened.err).toContain('The owner lists them in TG_MCP_UPLOAD_ROOTS of the gateway configuration.');
+      // The owner widens the roots in the gateway's configuration; the helper has no option that does.
+      roots([work, outside]);
+      const allowed = await run([join(outside, 'data.txt')]);
+      expect(allowed.code, allowed.err).toBe(0);
+      expect(allowed.err).toBe('');
+      // Then the working directory is no root of its own: only the listed directories are.
+      roots([outside]);
+      writeFileSync(join(work, 'here.txt'), 'here');
+      expect((await run(['here.txt'])).err).toContain('outside the directories uploads may come from');
     } finally {
       rmSync(outside, { recursive: true, force: true });
     }
@@ -411,12 +499,13 @@ describe('tg-mcp upload', () => {
     expect(opened).toBe('ENXIO');
     // Devices are refused even inside an allowed root: /dev/zero would never end and /dev/null is empty.
     for (const device of ['/dev/null', '/dev/zero']) {
-      const result = await run([device], { TG_MCP_UPLOAD_ROOTS: `${work}${delimiter}/dev` }, { fetch: counting });
+      roots([work, '/dev']);
+      const result = await run([device], {}, { fetch: counting });
       expect(result.code, device).toBe(1);
       expect(result.err, device).toContain(`${device}: not a regular file.`);
     }
-    // Nothing was declared to the daemon.
-    expect(seen).toEqual([]);
+    // Nothing was declared to the daemon: the helper only asked for the directories it may read.
+    expect(seen.filter(method => method !== 'GET')).toEqual([]);
     expect(staged()).toEqual([]);
   });
 
@@ -506,6 +595,7 @@ describe('tg-mcp upload', () => {
     // When the slot cannot be released either, the helper names it so that it can be removed through MCP.
     let slot = '';
     const stuck: typeof fetch = async (url, init) => {
+      if (init?.method === 'GET') return fetch(url, init);
       if (init?.method === 'POST' && String(url).endsWith('/upload')) { const reply = await fetch(url, init); slot = (await reply.clone().json() as { asset_id: string }).asset_id; return reply; }
       return new Response('{"error":{"message":"gateway busy"}}', { status: 503 });
     };

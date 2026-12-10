@@ -1,6 +1,6 @@
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import bigInt from 'big-integer';
 import { Api, type TelegramClient } from 'teleproto';
 import { signInUser } from 'teleproto/client/auth';
@@ -406,6 +406,17 @@ describe('config', () => {
     for (const bad of ['1', 'ten', '-2', '2.5', '1000']) {
       expect(() => loadConfig({ TG_MCP_HOME: home, TG_MCP_LIMIT_PARTS: bad })).toThrow(/TG_MCP_LIMIT_PARTS must be a whole number of parts, at least 2 \(0 turns the limit off\)/);
     }
+  });
+
+  it('reads the owner\'s upload directories and the switch for files by URL, and refuses what it cannot read', () => {
+    expect(loadConfig({ TG_MCP_HOME: home }).uploads?.sourceRoots).toEqual([]);
+    expect(loadConfig({ TG_MCP_HOME: home }).urlFiles).toBe(false);
+    const absolute = process.platform === 'win32' ? 'C:\\data\\charts' : '/data/charts';
+    expect(loadConfig({ TG_MCP_HOME: home, TG_MCP_UPLOAD_ROOTS: ` ${absolute}${delimiter}~/reports${delimiter}${delimiter}${absolute} ` }).uploads?.sourceRoots).toEqual([absolute, '~/reports']);
+    expect(() => loadConfig({ TG_MCP_HOME: home, TG_MCP_UPLOAD_ROOTS: 'reports' })).toThrow(/TG_MCP_UPLOAD_ROOTS lists directories, each absolute or starting with ~\/.*got "reports"/);
+    expect(() => loadConfig({ TG_MCP_HOME: home, TG_MCP_UPLOAD_ROOTS: Array.from({ length: 33 }, (_, i) => `${absolute}${i}`).join(delimiter) })).toThrow(/at most 32/);
+    for (const [raw, on] of [['on', true], [' ON ', true], ['off', false], ['', false]] as const) expect(loadConfig({ TG_MCP_HOME: home, TG_MCP_URL_FILES: raw }).urlFiles, raw).toBe(on);
+    for (const bad of ['1', 'yes', 'true']) expect(() => loadConfig({ TG_MCP_HOME: home, TG_MCP_URL_FILES: bad }), bad).toThrow(/TG_MCP_URL_FILES is "on" or "off"/);
   });
 
   it('explains where to put missing API credentials', () => {

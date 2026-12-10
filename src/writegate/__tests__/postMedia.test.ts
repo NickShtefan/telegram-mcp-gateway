@@ -243,6 +243,27 @@ describe('conditional channel media edits',()=>{
     expect((await draft({request_json:JSON.stringify({cover:photo})})).text).toContain('cover is a link to a channel post with a photo');
     expect((await draft({media_source:'/tmp/chart.png'})).text).toContain('a file of this machine is staged with it first');
   });
+  it('refuses a new attachment named by URL before any download, unless the owner turns downloads by URL on',async()=>{
+    gw.config.urlFiles=false;
+    web.file('https://files.example.com/chart.png',png(40,30),{'content-type':'image/png'});
+    const refused=await draft({media_source:'https://files.example.com/chart.png'});
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain('ACCESS_DENIED');
+    expect(refused.text).toContain('The new attachment names a file by its URL (https://files.example.com/chart.png), and this gateway downloads no files by URL: the owner turns that on with TG_MCP_URL_FILES=on.');
+    expect(web.opened).toHaveLength(0);
+    expect(gw.tg.callsOf('upload.SaveFilePart')).toHaveLength(0);
+    // A post that cannot take the edit says so first: the switch is no reason to stage a file for it.
+    posts[42].media=undefined;
+    const noMedia=await draft({media_source:'https://files.example.com/chart.png'});
+    expect(noMedia.isError).toBe(true);
+    expect(noMedia.text).not.toContain('TG_MCP_URL_FILES');
+    // The reference offers no URL while downloads are off.
+    const reference=(await client.call('tg_edit_post',{op:'capabilities'})).text;
+    expect(reference).toContain('- replace_media {"media":"as_1a2b3c4d5e6f","spoiler":true}: the new photo, video or document: an asset ID from tg-mcp upload');
+    expect(reference).not.toContain('https://a.example/photo.jpg');
+    gw.config.urlFiles=true;
+    expect((await client.call('tg_edit_post',{op:'capabilities'})).text).toContain('- replace_media {"media":"https://a.example/photo.jpg","spoiler":true}: the new photo, video or document: an https URL, an asset ID');
+  });
   it('judges the post before it downloads a file, and downloads no more than an attachment takes',async()=>{
     posts[42].media=undefined;
     web.file('https://files.example.com/chart.png',png(40,30),{'content-type':'image/png'});
