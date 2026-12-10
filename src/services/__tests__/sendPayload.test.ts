@@ -509,14 +509,16 @@ describe('idempotency keys', () => {
   const previous = namespaceOf(now, -1);
 
   it('searches a bare key in the current and the previous namespace', () => {
-    expect(idempotencyLookups('post-42', now)).toEqual({ create: `${current}:post-42`, lookups: [`${current}:post-42`, `${previous}:post-42`] });
-    expect(idempotencyLookups(`${current}:post-42`, now)).toEqual({ create: `${current}:post-42`, lookups: [`${current}:post-42`] });
-    expect(idempotencyLookups(`${previous}:post-42`, now).lookups).toEqual([`${previous}:post-42`]);
+    expect(idempotencyLookups('post-42', now)).toEqual({ create: `${current}:post-42`, lookups: [`${current}:post-42`, `${previous}:post-42`], bare: 'post-42' });
+    // Qualified with the current namespace it is the bare key.
+    expect(idempotencyLookups(`${current}:post-42`, now)).toEqual(idempotencyLookups('post-42', now));
+    expect(idempotencyLookups(`${previous}:post-42`, now)).toEqual({ create: `${previous}:post-42`, lookups: [`${previous}:post-42`], bare: 'post-42' });
   });
 
   it('never revives a key from a retired namespace and rejects unknown namespaces', () => {
     const retired = `${namespaceOf(now, -2)}:post-42`;
-    expect(failure(() => idempotencyLookups(retired, now))).toContain('IDEMPOTENCY_KEY_EXPIRED: This idempotency key belongs to a retired namespace');
+    // Only the record still kept under it can answer; nothing new is ever created under it.
+    expect(idempotencyLookups(retired, now)).toEqual({ create: null, lookups: [retired], bare: null });
     expect(failure(() => idempotencyLookups(`${namespaceOf(now, 3)}:post-42`, now))).toContain('names a namespace this gateway never issued');
     for (const bad of ['', 'has space', 'auto-abc', 'x'.repeat(65), 'ключ']) {
       expect(failure(() => idempotencyLookups(bad, now)), bad).toContain('INVALID_ARGUMENT: idempotency_key takes');

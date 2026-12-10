@@ -20,7 +20,7 @@ import { entityOf, parseSpans, type Span } from './postEntities.js';
 import { awaitsPublication, effectChat, journaledParts, journaledStop, partSettled, unsentRest, unwatched, type AccountFacts, type PartReport, type SendAsOption, type PartStop, type SendOutcome, type SendService } from './send.js';
 import { compileMarkup, MarkupError, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
 import { allowsCaption, checkMediaOptions, companionSpec, defaultPresentation, describeMedia, mediaSpec, named, NO_LENGTH, uploadMinutes } from './sendMedia.js';
-import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, liveFor, labelProblem, MAX_TEXT_CONTENT, partError, partsFingerprint, planAttachments, canonicalJson, planDigest, planMessages, requestFingerprint, resolveMoment, senderSpelling,
+import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, retiredKeyError, liveFor, labelProblem, MAX_TEXT_CONTENT, partError, partsFingerprint, planAttachments, canonicalJson, planDigest, planMessages, requestFingerprint, resolveMoment, senderSpelling,
   pollContent, repeatSeconds, resolveSchedule, richContent, retainedSince, SEND_CONTRACT, WHEN_ONLINE, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ChecklistSpec, type ContactSpec, type EffectSpec, type ForwardPlan, type StoryPlan, type PollAttachmentRequest, type PollPlace, type PollPlaces, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
   type DraftPlan, type PartPlan, type PartsPlan, type PrepareRequest, type QuoteSpec, type RichPlan, type SendPlan, type SpecialPlan, type StagedFile, type TextPlan } from './sendPayload.js';
 import { LIVE_FOREVER } from './specialPayload.js';
@@ -874,19 +874,25 @@ export class SendPlans {
       const live = current && !NEVER_SENT.includes(current.state) && !settledDraft ? current : null;
       return { found: live, key: autoKey(fingerprint, now, randomBytes(6).toString('hex')), auto: true };
     }
-    const { create, lookups } = idempotencyLookups(supplied, now);
-    for (const key of lookups) {
-      const found = this.deps.store.byKey(input.userId, input.accountId, chatKey, key);
-      if (!found) continue;
-      if (found.requestDigest !== fingerprint) {
-        throw new GatewayError('IDEMPOTENCY_CONFLICT', `idempotency_key "${supplied}" already belongs to intent ${found.id} with different content or options. Use a new key for a new request.`);
-      }
-      const current = this.expireIfDue(found);
-      // The same request under the same key, and the earlier plan never reached Telegram: preview it again.
-      if (NEVER_SENT.includes(current.state)) return { found: null, key, auto: false, replace: current.id };
-      return { found: current, key, auto: false };
+    const { create, lookups, bare } = idempotencyLookups(supplied, now);
+    const found = lookups.map(key => this.deps.store.byKey(input.userId, input.accountId, chatKey, key)).find(Boolean)
+      // A bare key also names a record an older namespace still keeps: an unresolved outcome or a pending queue entry.
+      ?? (bare === null ? null : this.deps.store.byBareKey(input.userId, input.accountId, chatKey, bare, fingerprint));
+    if (!found) {
+      if (create === null) throw retiredKeyError();
+      return { found: null, key: create, auto: false };
     }
-    return { found: null, key: create, auto: false };
+    if (found.requestDigest !== fingerprint) {
+      throw new GatewayError('IDEMPOTENCY_CONFLICT', `idempotency_key "${supplied}" already belongs to intent ${found.id} with different content or options. Use a new key for a new request.`);
+    }
+    const current = this.expireIfDue(found);
+    // The same request under the same key, and the earlier plan never reached Telegram: preview it again,
+    // under the current namespace when the key came from an older one. A retired qualified key is never reused.
+    if (NEVER_SENT.includes(current.state)) {
+      if (create === null) throw retiredKeyError();
+      return { found: null, key: lookups.includes(current.idemKey) ? current.idemKey : create, auto: false, replace: current.id };
+    }
+    return { found: current, key: current.idemKey, auto: false };
   }
 
   /**
@@ -1816,7 +1822,7 @@ export class SendPlans {
 
   private assertQuota(userId: string): void {
     if (this.deps.store.count(userId) >= INTENT_QUOTA) {
-      throw new GatewayError('LIMIT_REACHED', `This profile holds ${INTENT_QUOTA} publishing records, the gateway limit. Records are removed about 30 to 60 days after they are created; one of a queue entry is kept until its date, and one of a series or of a message for when the recipient is next online until it is cancelled.`);
+      throw new GatewayError('LIMIT_REACHED', `This profile holds ${INTENT_QUOTA} publishing records, the gateway limit. Records are removed about 30 to 60 days after they are created; one of a queue entry is kept until its date, one of a series or of a message for when the recipient is next online until it is cancelled, and one whose outcome is unknown or partial for good, because what it sent may be in the chat.`);
     }
   }
 

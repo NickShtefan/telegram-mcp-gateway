@@ -1295,3 +1295,63 @@ describe('a file named by an https URL', () => {
     expect(reply.text).toContain(`cover shown before it plays: "cover.jpg"`);
   });
 });
+
+describe('a schedule time the upload brings too near', () => {
+  /** Telegram stores each part only after `ms` of the clock have passed: the upload takes that long. */
+  const slowParts = (ms: number) => (req: { fileId: { toString(): string }; filePart: number; bytes: Buffer }) => {
+    clock += ms;
+    const parts = uploaded.get(req.fileId.toString()) ?? [];
+    parts[req.filePart] = Buffer.from(req.bytes);
+    uploaded.set(req.fileId.toString(), parts);
+    return true;
+  };
+
+  it('is refused when the send request would leave, after the upload, and nothing is sent or queued', async () => {
+    const image = Buffer.concat([png(400, 300), randomBytes(2 * PART_BYTES)]);
+    const asset = await stage(image, 'chart.png');
+    // Three parts take about a minute: with the 30 seconds of lead, 90 seconds ahead is the nearest time a preparation takes.
+    expect((await prepare({ media: asset, schedule: { at: START / 1000 + 89 } }, 'Too near')).text).toContain('The upload of this file takes about 1 minutes after confirmation.');
+    const reply = await prepare({ media: asset, schedule: { at: START / 1000 + 90 } }, 'Just in time');
+    expect(reply.isError, reply.text).toBe(false);
+    // The upload takes 75 seconds instead: 15 seconds are left when the request would leave.
+    gw.tg.on('upload.SaveFilePart', slowParts(25_000));
+    const late = await confirm(reply);
+    expect(late.isError).toBe(true);
+    expect(late.text).toContain('Error: SCHEDULE_WINDOW_EXPIRED\nNothing was sent: The approved schedule time is now less than 30 seconds away, so Telegram could publish at once instead of queueing.');
+    expect(callsOf('upload.SaveFilePart')).toHaveLength(Math.ceil(image.length / PART_BYTES));
+    expect(callsOf('messages.SendMedia')).toHaveLength(0);
+    expect(posts.size + queue.size).toBe(0);
+    expect(sendStore().get(intentOf(reply))!.state).toBe('not_sent');
+    expect(sendStore().steps(intentOf(reply)).map(step => step.state)).toEqual(['not_sent']);
+    const later = await status(reply);
+    expect(later.structured).toMatchObject({ state: 'not_sent', code: 'SCHEDULE_WINDOW_EXPIRED' });
+    expect(later.text).toContain('not_sent.');
+    expect(callsOf('messages.SendMedia')).toHaveLength(0);
+
+    // With 30 seconds left when the request leaves, it is queued as approved.
+    clock = START;
+    const edge = await prepare({ media: asset, schedule: { at: START / 1000 + 90 } }, 'On the edge');
+    gw.tg.on('upload.SaveFilePart', slowParts(20_000));
+    expect((await confirm(edge)).structured).toMatchObject({ state: 'scheduled_verified', namespace: 'scheduled' });
+    // Its own upload ran and took the 60 seconds: nothing of the refused request was reused.
+    expect(callsOf('upload.SaveFilePart')).toHaveLength(2 * Math.ceil(image.length / PART_BYTES));
+    expect(sent().scheduleDate).toBe(START / 1000 + 90);
+  });
+
+  it('is refused so for a repeating post of a large file, whose parts go up by the big-file method', async () => {
+    premium = true;
+    const asset = await stage(randomBytes(21 * PART_BYTES), 'movie.bin');
+    const reply = await prepare({ media: asset, schedule: { at: START / 1000 + 90, repeat: '1d', acknowledge_unbounded: true } });
+    expect(reply.isError, reply.text).toBe(false);
+    // 21 parts of 3 seconds: 27 seconds are left when the request would leave.
+    gw.tg.on('upload.SaveBigFilePart', slowParts(3_000));
+    const late = await confirm(reply);
+    expect(late.isError).toBe(true);
+    expect(late.text).toContain('Error: SCHEDULE_WINDOW_EXPIRED\nNothing was sent: The approved schedule time is now less than 30 seconds away');
+    expect(callsOf('upload.SaveBigFilePart')).toHaveLength(21);
+    expect(callsOf('upload.SaveFilePart')).toHaveLength(0);
+    expect(callsOf('messages.SendMedia')).toHaveLength(0);
+    expect(posts.size + queue.size).toBe(0);
+    expect((await status(reply)).structured).toMatchObject({ state: 'not_sent', code: 'SCHEDULE_WINDOW_EXPIRED' });
+  });
+});

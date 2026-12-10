@@ -1277,3 +1277,56 @@ describe('cancelling entries named by their queue IDs', () => {
     expect(reads()).toHaveLength(0);
   });
 });
+
+describe('rights taken back after a message was queued', () => {
+  const waiting = 'scheduled_verified. Queue entry 30 for 2026-12-02 14:00 UTC matches the approved plan. It is not published yet; queue IDs are not post IDs.';
+
+  it('a grant revoked after the entry exists is not reported as a cancellation, and the entry is reported waiting once it is back', async () => {
+    const intent = await schedule('Tonight');
+    const approval = store().get(intent)!.approvalId!;
+    gw.storage.accounts.revoke('agent', 'user_a');
+    gw.tg.calls.length = 0;
+    // Without the grant the profile learns nothing of the request: neither its outcome nor a cancellation that never happened.
+    for (const asked of [status(intent), agent.call('tg_confirm', { approval_id: approval, action: 'status' }), cancel(intent)]) {
+      const denied = await asked;
+      expect(denied.isError).toBe(true);
+      expect(denied.text).toBe('Error: ACCESS_DENIED\nThis account is no longer granted to your profile.');
+    }
+    // The record of the entry stays as it was.
+    expect(store().get(intent)).toMatchObject({ state: 'scheduled_verified', result: { message_id: 30, namespace: 'scheduled' } });
+    expect(recordOf(intent)).toBeUndefined();
+    expect(gw.tg.calls).toHaveLength(0);
+    expect(queue.has(30)).toBe(true);
+
+    gw.storage.accounts.grant('agent', 'user_a');
+    const later = await status(intent);
+    expect(later.isError, later.text).toBe(false);
+    expect(later.structured).toMatchObject({ state: 'scheduled_verified', message_id: 30, namespace: 'scheduled' });
+    expect(later.structured).not.toHaveProperty('cancellation');
+    expect(later.text).toContain(waiting);
+    expect(later.text).not.toContain('cancelled');
+    expect(removals()).toHaveLength(0);
+  });
+
+  it('a chat the owner closed after the entry exists leaves the entry reported waiting, not cancelled', async () => {
+    const intent = await schedule('Tonight');
+    const approval = store().get(intent)!.approvalId!;
+    gw.storage.scopes.put({ userId: 'user_a', accountId: 'agent', target: '-1000000000500', effect: 'deny' });
+    gw.tg.calls.length = 0;
+    for (const asked of [status(intent), agent.call('tg_confirm', { approval_id: approval, action: 'status' })]) {
+      const shown = await asked;
+      expect(shown.isError, shown.text).toBe(false);
+      expect(shown.structured).toMatchObject({ state: 'scheduled_verified', message_id: 30, namespace: 'scheduled' });
+      expect(shown.text).toContain(waiting);
+      expect(shown.text).not.toContain('cancelled');
+      // The status is told from the record: it shows no word of the message.
+      expect(shown.text).not.toContain('Tonight');
+    }
+    // Cancelling it needs the chat, and nothing is removed.
+    expect((await cancel(intent)).text).toContain('Error: ACCESS_DENIED\nThis chat is on the deny list set by the owner.');
+    expect(gw.tg.calls).toHaveLength(0);
+    expect(store().get(intent)!.state).toBe('scheduled_verified');
+    expect(recordOf(intent)).toBeUndefined();
+    expect(queue.has(30)).toBe(true);
+  });
+});

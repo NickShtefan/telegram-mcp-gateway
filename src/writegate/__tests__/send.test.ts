@@ -500,6 +500,26 @@ describe('idempotency', () => {
     expect(sends()).toHaveLength(1);
   });
 
+  it('never prepares under a retired key, also one that names a request never sent and not yet swept', async () => {
+    const first = await prepare('Not this time', { idempotency_key: 'k-one' });
+    const qualified = sendStore().get(intentOf(first))!.idemKey;
+    expect((await agent.call('tg_confirm', { approval_id: first.structured!.approval_id, action: 'reject' })).isError).toBe(false);
+    expect(sendStore().get(intentOf(first))!.state).toBe('rejected');
+    // The namespace retires; housekeeping has not run yet (right after the turn, or after a restart).
+    clock = START + 2 * NAMESPACE_MS;
+    const retired = await prepare('Not this time', { idempotency_key: qualified });
+    expect(retired.isError).toBe(true);
+    expect(retired.text).toContain('Error: IDEMPOTENCY_KEY_EXPIRED');
+    expect(sendStore().get(intentOf(first))!.state).toBe('rejected');
+    expect(gw.services.writeGate.store.listApprovals('user_a', ['pending'])).toHaveLength(0);
+    // The bare key prepares afresh under the current namespace, in place of the rejected record.
+    const fresh = await prepare('Not this time', { idempotency_key: 'k-one' });
+    expect(fresh.structured).toMatchObject({ state: 'prepared' });
+    expect(sendStore().get(intentOf(fresh))!.idemKey).toBe(`${namespaceOf(clock)}:k-one`);
+    expect(sendStore().get(intentOf(first))).toBeNull();
+    expect(sends()).toHaveLength(0);
+  });
+
   it('refuses new preparations at the record quota instead of dropping protection', async () => {
     vi.spyOn(sendStore(), 'count').mockReturnValue(INTENT_QUOTA);
     const reply = await prepare('One too many');
@@ -682,10 +702,36 @@ describe('delivery outcomes', () => {
     expect((await prepare('Maybe delivered')).text).toContain('Nothing new was prepared');
     // It counts against the daily limits as if it had been delivered.
     expect(gw.services.writeGate.store.writesSince('agent', 'send', 0)).toBe(1);
-    // The record leaves with its key namespace, like every other settled record.
-    clock = START + 2 * NAMESPACE_MS;
+    // Unlike a settled record it outlives both key namespaces: the message may be in the chat.
+    clock = START + 3 * NAMESPACE_MS;
     gw.services.writeGate.sendPlans.sweep();
-    expect(sendStore().get(intentOf(reply))).toBeNull();
+    expect(sendStore().get(intentOf(reply))).toMatchObject({ state: 'unknown', plan: null, preview: null });
+    const later = await prepare('Maybe delivered');
+    expect(later.text).toContain('Nothing new was prepared');
+    expect(later.text).toContain('add "idempotency_key" with a new value');
+    // The owner sends it again on purpose under a new key.
+    expect((await prepare('Maybe delivered', { idempotency_key: 'checked-the-chat' })).structured).toMatchObject({ state: 'prepared' });
+    expect(sends()).toHaveLength(1);
+  });
+
+  it('answers a client key with its unresolved record in any later namespace', async () => {
+    const reply = await prepare('Keyed and lost', { idempotency_key: 'keyed-lost' });
+    const qualified = sendStore().get(intentOf(reply))!.idemKey;
+    gw.tg.on('messages.SendMessage', () => { throw new GatewayError('TIMEOUT', 'messages.SendMessage timed out', { outcomeUnknown: true }); });
+    expect((await confirm(reply)).text).toContain('outcome: unknown');
+
+    clock = START + 3 * NAMESPACE_MS;
+    gw.services.writeGate.sendPlans.sweep();
+    // The bare key, and the key qualified with its retired namespace or with either live one, all answer with the record still kept.
+    for (const key of ['keyed-lost', qualified, `${namespaceOf(clock)}:keyed-lost`, `${namespaceOf(clock, -1)}:keyed-lost`]) {
+      const again = await prepare('Keyed and lost', { idempotency_key: key });
+      expect(again.isError, again.text).toBe(false);
+      expect(again.text).toContain('Nothing new was prepared');
+      expect(again.text).toContain('unknown.');
+    }
+    // Other content under the same bare key is a conflict, not a fresh request.
+    expect((await prepare('Other words', { idempotency_key: 'keyed-lost' })).text).toContain('Error: IDEMPOTENCY_CONFLICT');
+    expect(sends()).toHaveLength(1);
   });
 
   it('treats a duplicate request ID without a message as unknown, never as verified', async () => {
@@ -777,6 +823,22 @@ describe('delivery outcomes', () => {
 });
 
 describe('scheduled delivery', () => {
+  it('keeps the record of a queue entry past both key namespaces until its date', async () => {
+    const reply = await prepare('Far ahead', { schedule: { in: '100d' }, idempotency_key: 'far-ahead' });
+    expect(reply.isError, reply.text).toBe(false);
+    expect((await confirm(reply)).text).toContain('scheduled_verified');
+    clock = START + 3 * NAMESPACE_MS;
+    gw.services.writeGate.sendPlans.sweep();
+    expect(sendStore().get(intentOf(reply))).toMatchObject({ state: 'scheduled_verified' });
+    const again = await prepare('Far ahead', { schedule: { in: '100d' }, idempotency_key: 'far-ahead' });
+    expect(again.text).toContain('Nothing new was prepared');
+    // Past its date the record goes with the others.
+    clock = START + 101 * 86_400_000;
+    gw.services.writeGate.sendPlans.sweep();
+    expect(sendStore().get(intentOf(reply))).toBeNull();
+    expect(sends()).toHaveLength(1);
+  });
+
   it('queues a post, reads the queue entry back and never calls it published', async () => {
     const reply = await prepare('Scheduled **news**', { schedule: { in: '2h' } });
     expect(reply.isError, reply.text).toBe(false);

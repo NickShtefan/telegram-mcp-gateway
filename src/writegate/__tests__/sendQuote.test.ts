@@ -1,5 +1,6 @@
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
+import { BinaryReader } from 'teleproto/extensions/BinaryReader';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
 import { rawChannel, rawUser } from '../../__tests__/helpers/fakeTg.js';
@@ -512,6 +513,13 @@ describe('a quote of a rich message', () => {
     expect(sent).toMatchObject({ replyToMsgId: RICH_ID, quoteOffset: 8 });
     expect(sent.quoteText).toBeUndefined();
     expect(sent.quoteRich).toEqual([plainRich('notes'), new Api.TextConcat({ texts: [plainRich('Faster '), new Api.TextBold({ text: plainRich('sync') })] })]);
+    // The request as the gateway sent it carries the quote in its bytes, with the pinned SDK: decoded, it gives the same pieces back.
+    const wire = new BinaryReader(gw.tg.last('messages.SendMessage').request.getBytes()).tgReadObject() as Api.messages.SendMessage;
+    const decoded = wire.replyTo as Api.InputReplyToMessage;
+    expect(decoded).toMatchObject({ replyToMsgId: RICH_ID, quoteOffset: 8 });
+    expect(decoded.quoteText ?? null).toBeNull();
+    expect(readQuotePieces(decoded.quoteRich).map(plainText)).toEqual(['notes', 'Faster sync']);
+    expect(readQuotePieces(decoded.quoteRich)).toEqual(readQuotePieces(sent.quoteRich));
   });
 
   it('keeps only the words of a link with a note, takes a formula whole and refuses words it does not hold', async () => {

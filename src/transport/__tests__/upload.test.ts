@@ -1,5 +1,7 @@
+import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, constants, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync,
+  writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
@@ -155,6 +157,26 @@ describe('upload ingress', () => {
       expect(reply.status).toBe(403);
     }
     expect((await call('GET', `/upload/${id}`, { token: gw.tokens.user_a })).data.error.message).not.toContain('bytes');
+  });
+
+  it('refuses an abort once the grant is gone, and the upload waits for the restored grant', async () => {
+    const data = randomBytes(64);
+    const id = (await declare(data, { filename: 'quarterly-report.png' })).data.asset_id as string;
+    expect((await call('PUT', `/upload/${id}?offset=0`, { body: data.subarray(0, 32) })).status).toBe(200);
+    gw.storage.accounts.revoke('agent', 'user_a');
+    const refused = await call('DELETE', `/upload/${id}`);
+    expect(refused.status).toBe(403);
+    // The refusal names the missing grant and nothing of the asset: no name, size, digest or staging path.
+    expect(refused.data).toEqual({ error: { code: 'ACCESS_DENIED', message: 'This account is not granted to your profile.' } });
+    expect(staged()).toEqual([`${id}.part`]);
+    // With the grant back, the upload is where it stopped and its owner removes it.
+    gw.storage.accounts.grant('agent', 'user_a');
+    expect((await call('GET', `/upload/${id}`)).data).toMatchObject({ state: 'uploading', received: 32, bytes: 64 });
+    expect((await call('DELETE', `/upload/${id}`)).data).toMatchObject({ state: 'removed' });
+    expect(staged()).toEqual([]);
+    // The journal records both attempts, newest first.
+    const aborts = gw.storage.audit.recent({ userId: 'user_a', tool: 'upload', limit: 20 }).filter(entry => entry.args.action === 'abort');
+    expect(aborts.map(entry => [entry.args.asset_id, entry.errorCode])).toEqual([[id, null], [id, 'ACCESS_DENIED']]);
   });
 
   it('enforces upload slots and the profile quota, and housekeeping removes what lapsed', async () => {
@@ -323,6 +345,79 @@ describe('tg-mcp upload', () => {
     } finally {
       rmSync(outside, { recursive: true, force: true });
     }
+  });
+
+  it('refuses a source that changes between its two passes or while it is sent, and finalizes nothing', async () => {
+    const { assets } = gw.services.writeGate;
+    const usual = assets.policy.chunkBytes;
+    // Small chunks: the second pass sends several, so a change can land between two of them.
+    assets.policy.chunkBytes = 1024;
+    const file = join(work, 'report.bin');
+    // Whole seconds, so that the same modification time can be set again exactly.
+    const stamp = 1_700_000_000;
+    const cases: Array<{ name: string; at: 'declared' | 'first chunk'; change(): void; message: string }> = [
+      // Same size and modification time, other bytes: only the digest of the second pass tells.
+      { name: 'rewritten', at: 'declared', change: () => { writeFileSync(file, randomBytes(3000)); utimesSync(file, stamp, stamp); }, message: 'report.bin: the file changed while it was read.' },
+      // The same bytes, written again meanwhile: the modification time tells.
+      { name: 'touched', at: 'declared', change: () => utimesSync(file, stamp + 60, stamp + 60), message: 'report.bin: the file changed while it was read.' },
+      { name: 'shortened', at: 'first chunk', change: () => truncateSync(file, 1500), message: 'report.bin: the file changed while it was read.' },
+      // Grown while it is sent: the daemon refuses the bytes beyond the declared size.
+      { name: 'grown', at: 'first chunk', change: () => appendFileSync(file, randomBytes(500)), message: 'exceeds the declared size of 3000 bytes' },
+    ];
+    try {
+      for (const { name, at, change, message } of cases) {
+        writeFileSync(file, randomBytes(3000));
+        utimesSync(file, stamp, stamp);
+        const seen: string[] = [];
+        let pending = true;
+        // The change happens once the daemon has answered the declaration or the first chunk, before the helper reads on.
+        const changing: typeof fetch = async (url, init) => {
+          const route = `${String(init?.method)} ${new URL(String(url)).pathname}`;
+          seen.push(route);
+          const reply = await fetch(url, init);
+          if (pending && (at === 'declared' ? route === 'POST /upload' : route.startsWith('PUT '))) { pending = false; change(); }
+          return reply;
+        };
+        const result = await run(['report.bin'], {}, { fetch: changing });
+        expect(pending, name).toBe(false);
+        expect(result.code, name).toBe(1);
+        expect(result.err, name).toContain(message);
+        expect(result.out, name).toEqual([]);
+        // The daemon was never asked to finalize, and the slot was released; the source stays.
+        expect(seen.some(route => route.endsWith('/finalize')), name).toBe(false);
+        expect(seen.at(-1), name).toMatch(/^DELETE \/upload\/as_[0-9a-f]{12}$/);
+        expect(staged(), name).toEqual([]);
+        expect(existsSync(file), name).toBe(true);
+      }
+    } finally {
+      assets.policy.chunkBytes = usual;
+    }
+    const journal = gw.storage.audit.recent({ userId: 'user_a', tool: 'upload', limit: 50 });
+    expect(journal.map(entry => entry.args.action).sort()).toEqual([...Array(cases.length).fill('abort'), ...Array(cases.length).fill('declare')]);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a FIFO or a device without opening it', async () => {
+    const seen: string[] = [];
+    const counting: typeof fetch = (url, init) => { seen.push(String(init?.method)); return fetch(url, init); };
+    // Opening a FIFO for reading would wait for a writer: it is refused from its lstat.
+    const fifo = join(work, 'pipe.png');
+    execFileSync('/usr/bin/mkfifo', [fifo]);
+    const pipe = await run(['pipe.png'], {}, { fetch: counting });
+    expect(pipe.code).toBe(1);
+    expect(pipe.err).toContain('pipe.png: not a regular file.');
+    // Nobody holds it open for reading: a writer that does not wait finds no reader.
+    let opened = 'opened';
+    try { closeSync(openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK)); } catch (err) { opened = String((err as NodeJS.ErrnoException).code); }
+    expect(opened).toBe('ENXIO');
+    // Devices are refused even inside an allowed root: /dev/zero would never end and /dev/null is empty.
+    for (const device of ['/dev/null', '/dev/zero']) {
+      const result = await run([device], { TG_MCP_UPLOAD_ROOTS: `${work}${delimiter}/dev` }, { fetch: counting });
+      expect(result.code, device).toBe(1);
+      expect(result.err, device).toContain(`${device}: not a regular file.`);
+    }
+    // Nothing was declared to the daemon.
+    expect(seen).toEqual([]);
+    expect(staged()).toEqual([]);
   });
 
   it('turns away well-known credential files and the gateway home, and nothing that merely lives in a project', async () => {

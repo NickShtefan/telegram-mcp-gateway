@@ -1655,10 +1655,12 @@ export function retainedSince(nowMs: number): number {
 
 /**
  * Qualified keys to look up, newest namespace first. A bare client key belongs to the current
- * namespace and is also searched in the previous one, so a retry across the boundary still matches.
- * A key from a retired namespace can never become executable again.
+ * namespace and is also searched in the previous one, so a retry across the boundary still matches;
+ * `bare` lets the caller also find a record of an older namespace that is still kept (an unresolved
+ * outcome, a queue entry still pending). A key from a retired namespace can never become executable
+ * again: `create` is null, and the caller answers with the record still kept under it or refuses.
  */
-export function idempotencyLookups(key: string, nowMs: number): { create: string; lookups: string[] } {
+export function idempotencyLookups(key: string, nowMs: number): { create: string | null; lookups: string[]; bare: string | null } {
   const qualified = /^(k[0-9a-z]{1,8}):(.+)$/.exec(key);
   const bare = qualified ? qualified[2]! : key;
   if (!CLIENT_KEY.test(bare) || bare.startsWith('auto-')) {
@@ -1666,11 +1668,15 @@ export function idempotencyLookups(key: string, nowMs: number): { create: string
   }
   const current = namespaceOf(nowMs);
   const previous = namespaceOf(nowMs, -1);
-  if (!qualified) return { create: `${current}:${bare}`, lookups: [`${current}:${bare}`, `${previous}:${bare}`] };
-  if (qualified[1] === current) return { create: key, lookups: [key] };
-  if (qualified[1] === previous) return { create: key, lookups: [key] };
+  // A key qualified with the current namespace is the bare key: it is looked up the same way.
+  if (!qualified || qualified[1] === current) return { create: `${current}:${bare}`, lookups: [`${current}:${bare}`, `${previous}:${bare}`], bare };
+  if (qualified[1] === previous) return { create: key, lookups: [key], bare };
   if (parseInt(qualified[1]!.slice(1), 36) > Math.floor(nowMs / NAMESPACE_MS)) invalid('idempotency_key names a namespace this gateway never issued.');
-  throw new GatewayError('IDEMPOTENCY_KEY_EXPIRED', 'This idempotency key belongs to a retired namespace. Its request can no longer be looked up or repeated: prepare a new request without that key.');
+  return { create: null, lookups: [key], bare: null };
+}
+
+export function retiredKeyError(): GatewayError {
+  return new GatewayError('IDEMPOTENCY_KEY_EXPIRED', 'This idempotency key belongs to a retired namespace. Its request can no longer be looked up or repeated: prepare a new request without that key.');
 }
 
 /** Gateway-issued key: unique per intent, so equal content prepared again later gets its own row. */
