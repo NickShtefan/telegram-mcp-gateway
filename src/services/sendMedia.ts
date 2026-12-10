@@ -311,7 +311,10 @@ export function heldMedia(spec: MediaSpec, stored: Api.TypeMessageMedia | null |
     throw new GatewayError('TELEGRAM_ERROR', `${where}: Telegram stored this file as ${kept}, not as the approved ${spec.as.replace('_', ' ')}. Nothing was sent. `
       // An answer of a poll takes pictures and a sticker only: what Telegram keeps as a file has no place there.
       // The role of a cover and of a moving part is fixed, like the place of an answer's file: only another file helps there.
-      + (/(?:cover|Live Photo)$/.test(where) ? 'Use another file for it.' : where.startsWith('Item') ? 'Give the item another "as", or send the file on its own.'
+      + (/(?:cover|Live Photo)$/.test(where) ? 'Use another file for it.'
+        // A paid post holds photos and videos only, so another presentation does not help there.
+        : where.endsWith('paid post') ? 'A paid post holds photos and videos: use another file, or send this one without "price_stars".'
+        : where.startsWith('Item') ? 'Give the item another "as", or send the file on its own.'
         : /answer \d+$/.test(where) ? 'Use another file for this answer.' : 'Give the file another "as".'));
   };
   if (stored.className === 'MessageMediaPhoto' && stored.photo?.className === 'Photo') {
@@ -331,6 +334,40 @@ export function heldMedia(spec: MediaSpec, stored: Api.TypeMessageMedia | null |
   throw new GatewayError('UNAVAILABLE', `${where}: Telegram did not return the file it stored. Nothing was sent.`);
 }
 
+
+/**
+ * Names of what a delivered paid post does not match: its price, the number and order of its files, and each file. A file is compared
+ * as Telegram returns it to this account: whole, like any attachment and by the photo or document stored for it before the post was
+ * sent (`kept`), or as the preview a reader sees before paying, which tells only its proportions and the length of a video.
+ */
+export function paidDifferences(plan: { items: MediaSpec[]; price: number }, media: Api.TypeMessageMedia | undefined, kept: Array<string | null> = []): string[] {
+  if (media?.className !== 'MessageMediaPaidMedia') return ['media'];
+  const diff: string[] = [];
+  if (media.starsAmount.toString() !== String(plan.price)) diff.push('price');
+  if (media.extendedMedia.length !== plan.items.length) return [...diff, 'items'];
+  for (const [index, extended] of media.extendedMedia.entries()) {
+    const spec = plan.items[index]!;
+    const where = `item ${index + 1}`;
+    if (extended.className === 'MessageExtendedMedia') {
+      diff.push(...mediaDifferences(spec, extended.media).map(name => `${where}: ${name}`));
+      const id = heldId(extended.media);
+      if (kept[index] && id !== null && id !== kept[index]) diff.push(`${where}: another file`);
+      continue;
+    }
+    // Before a reader pays, a video shows its length and a photo shows none; both may show their proportions.
+    if ((spec.as === 'video') !== (extended.videoDuration !== undefined && extended.videoDuration !== null)) diff.push(`${where}: presentation`);
+    else if (spec.as === 'video' && spec.duration !== null && Math.round(extended.videoDuration!) !== spec.duration) diff.push(`${where}: video_attributes`);
+    if (extended.w && extended.h && spec.width && spec.height && Math.abs(extended.w / extended.h - spec.width / spec.height) > 0.03) diff.push(`${where}: proportions`);
+  }
+  return diff;
+}
+
+/** The photo or document a message shows, by the name the journal keeps for what Telegram stored. */
+function heldId(media: Api.TypeMessageMedia): string | null {
+  if (media.className === 'MessageMediaPhoto' && media.photo?.className === 'Photo') return `photo:${String(media.photo.id)}`;
+  if (media.className === 'MessageMediaDocument' && media.document?.className === 'Document') return `document:${String(media.document.id)}`;
+  return null;
+}
 
 /**
  * Names of attachment properties in which the delivered message differs from the plan. Telegram

@@ -351,7 +351,7 @@ describe('keyboards and special messages',()=>{
   it('rejects paid, checklist and special polling operations with a distinct reason',async()=>{
     published.media=new Api.MessageMediaPaidMedia({starsAmount:bigInt(1),extendedMedia:[]});
     expect((await draft('close_poll')).isError).toBe(true);
-    expect((await client.call('tg_get_message',{ response_format: 'structured', link,view:'special'})).structured?.reason).toMatch(/Paid media/);
+    expect((await client.call('tg_get_message',{ response_format: 'structured', link,view:'special'})).structured?.reason).toMatch(/A paid post is not edited by the gateway/);
     published.media=poll();
     expect((await draft('replace_range',{find:'Published',replacement:'Changed'})).text).toContain('Use close_poll');
     expect((await draft('close_poll',{text:'old'})).isError).toBe(true);

@@ -132,13 +132,13 @@ describe('context cost of connecting to the gateway', () => {
     // The media reference is fetched only by a session that sends a file.
     expect(index.text).not.toContain('kind=media: one message');
     const media = await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"media"}' });
-    expect(bytes(media.text)).toBeLessThanOrEqual(2_120);
+    expect(bytes(media.text)).toBeLessThanOrEqual(2_260);
     // The reference tells the model how to stage a file and what the confirmation of a long upload answers, in the words the gateway uses.
     expect(index.text).toContain('tg-mcp upload --client <codex|claude|cursor|hermes|opencode|openclaw> <file>...');
     expect(media.text).toContain('tg_confirm answers "Confirmed and still running"');
     // An album has its own reference, fetched only by a session that sends one.
     expect(index.text).not.toContain('kind=album: 2 to 10');
-    expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"album"}' })).text)).toBeLessThanOrEqual(1_680);
+    expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"album"}' })).text)).toBeLessThanOrEqual(1_760);
     // A poll, a contact, a location and a dice add their names to the index and nothing to the catalog.
     for (const [kind, ceiling] of [['poll', 2_250], ['contact', 560], ['location', 780], ['dice', 520], ['parts', 1_680]] as const) {
       expect(index.text, kind).not.toContain(`kind=${kind}:`);

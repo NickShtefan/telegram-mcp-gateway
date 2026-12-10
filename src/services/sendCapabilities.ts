@@ -4,7 +4,7 @@
  */
 import { GatewayError } from '../core/errors.js';
 import { RELEASE_VERSION } from '../core/version.js';
-import { partsRange, REQUEST_KEYS, SEND_CONTRACT, sendKinds, type SendKind } from './sendPayload.js';
+import { PAID_KIND, partsRange, REQUEST_KEYS, SEND_CONTRACT, sendKinds, type SendKind } from './sendPayload.js';
 import { span } from './sendSpecial.js';
 import type { RichLimits } from './richMessage.js';
 
@@ -83,6 +83,7 @@ const KINDS: Record<SendKind, string> = {
     'width, height, duration (seconds): only for a file that does not state them; a video, animation or video note needs all three. A GIF takes none.',
     'ttl_seconds: 1 to 60, a self-destructing photo or video in a private chat with a person; it cannot be scheduled.',
     'cover: asset ID of a JPEG or PNG shown for a video before it plays. start_at: the second at which a video starts to play. motion: asset ID of an MP4 or MOV that makes a photo a Live Photo.',
+    'price_stars: in a channel that allows paid posts, the Stars a reader pays to open a photo or video, blurred until then; sending is free.',
     'Caption: format and entities as in kind=text, up to the account caption limit. A video note and a sticker take no caption. There is no link_preview.',
     'reply_to, quote, topic, silent, clear_draft, schedule, verify, idempotency_key and send_as work as in kind=text.',
     'The file reaches Telegram only after tg_confirm, at about 24 MiB per minute; the preview states the time. When that outlasts the call, tg_confirm answers "Confirmed and still running": read the result with op=status and do not confirm again. tg_confirm action=reject stops an upload.',
@@ -95,6 +96,7 @@ const KINDS: Record<SendKind, string> = {
     'content is the caption of the first item (or give "caption" in that item, not both). One caption in an album of photos and videos shows under the whole album; with several, each shows when its item is opened. Documents and audio show each caption below its file.',
     'caption_above: true puts the caption above an album of photos and videos. format applies to every caption; with "plain" an item takes its own "entities", also for a first caption written in content.',
     'reply_to, quote, topic, silent, clear_draft, schedule, verify, idempotency_key and send_as work as in kind=text. There is no ttl_seconds and no link_preview.',
+    'price_stars: as in kind=media; the album is then one paid message with one caption.',
     'The result lists message_ids and links in item order. State "partial": Telegram returned IDs for some items only (null for the rest). Check the chat; nothing is resent.',
     'Example: {"op":"prepare","chat":"@channel","content":"**Three charts**","request_json":"{\\"album\\":[\\"as_1a2b3c4d5e6f\\",\\"as_2b3c4d5e6f7a\\",{\\"media\\":\\"as_3c4d5e6f7a8b\\",\\"spoiler\\":true}]}"}',
   ].join('\n'),
@@ -233,6 +235,8 @@ export function kindReference(kind: string, partsMax: number, urlFiles = true): 
 
 function referenceOf(kind: string, partsMax: number): string {
   if (kind === 'routes') return ROUTES;
+  // A paid post is photos or videos with a price: the reference of kind=media describes it.
+  if (kind === 'paid' || kind === 'price_stars') return `${PAID_KIND}\n${referenceOf('media', partsMax)}`;
   if (Object.hasOwn(RICH_PARTS, kind)) return RICH_PARTS[kind]!;
   if (!Object.hasOwn(KINDS, kind)) {
     // A setting of every message, asked for as a kind: the reference of kind=text describes it.
@@ -274,6 +278,8 @@ export interface DestinationFacts {
    * the Stars the owner lets the account spend per day (0 spends none) and what the account has spent or reserved today.
    */
   spending?: { price: number | null; dayMax: number; usedToday: number };
+  /** Whether Telegram allows paid posts in this channel, and the highest price; each null when it was not read. */
+  paid?: { allowed: boolean | null; max: number | null };
 }
 
 /** What a message here may cost and what the account may spend. */
@@ -338,5 +344,7 @@ export function destinationReference(facts: DestinationFacts): string {
     ...(facts.sendAs?.length ? [`Senders offered here besides the account: ${facts.sendAs.join(', ')} (Telegram). Name one with "send_as" in request_json.`] : []),
     ...(facts.direct === null ? ['Direct messages: this channel has none (Telegram).'] : facts.direct ? [directLine(facts.direct)] : []),
     ...(facts.spending ? [spendingLine(facts.spending)] : []),
+    ...(facts.paid?.allowed === true ? [`Paid posts: allowed in this channel (Telegram); "price_stars" ${facts.paid.max === null ? 'is' : `from 1 to ${facts.paid.max} is`} what a reader pays to open the files.`]
+      : facts.paid?.allowed === false ? ['Paid posts: Telegram does not allow them in this channel now.'] : []),
   ].join('\n');
 }

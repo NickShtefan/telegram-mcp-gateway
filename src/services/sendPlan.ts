@@ -17,12 +17,12 @@ import type { AssetService } from './assets.js';
 import { isAssetId } from './fileUrl.js';
 import type { HistoryService } from './history.js';
 import { entityOf, parseSpans, type Span } from './postEntities.js';
-import { awaitsPublication, effectChat, journaledParts, journaledStop, partSettled, unsentRest, unwatched, type AccountFacts, type PartReport, type SendAsOption, type PartStop, type SendOutcome, type SendService } from './send.js';
+import { awaitsPublication, effectChat, journaledParts, paidPlaceProblem, journaledStop, partSettled, unsentRest, unwatched, type AccountFacts, type PartReport, type SendAsOption, type PartStop, type SendOutcome, type SendService } from './send.js';
 import { compileMarkup, MarkupError, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
-import { allowsCaption, checkMediaOptions, companionSpec, defaultPresentation, describeMedia, mediaSpec, named, NO_LENGTH, uploadMinutes } from './sendMedia.js';
+import { allowsCaption, checkMediaOptions, companionSpec, defaultPresentation, describeMedia, mediaSpec, named, named as presentation, NO_LENGTH, uploadMinutes } from './sendMedia.js';
 import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, retiredKeyError, liveFor, labelProblem, MAX_TEXT_CONTENT, partError, partsFingerprint, planAttachments, canonicalJson, planDigest, planMessages, requestFingerprint, resolveMoment, senderSpelling,
   pollContent, repeatSeconds, resolveSchedule, richContent, retainedSince, SEND_CONTRACT, WHEN_ONLINE, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ChecklistSpec, type ContactSpec, type EffectSpec, type ForwardPlan, type StoryPlan, type PollAttachmentRequest, type PollPlace, type PollPlaces, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec,
-  type DraftPlan, type PartPlan, type PartsPlan, type PrepareRequest, type QuoteSpec, type RichPlan, type SendPlan, type SpecialPlan, type StagedFile, type TextPlan } from './sendPayload.js';
+  type DraftPlan, type PaidPlan, type PartPlan, type PartsPlan, type PrepareRequest, type QuoteSpec, type RichPlan, type SendPlan, type SpecialPlan, type StagedFile, type TextPlan } from './sendPayload.js';
 import { LIVE_FOREVER } from './specialPayload.js';
 import { describeCancellation, type Cancellation } from './sendCancel.js';
 import { bytes, paginate } from './previewPages.js';
@@ -588,7 +588,7 @@ export class SendPlans {
     const messages = planMessages(plan);
     const options = [
       ...(plan.kind === 'text' ? [plan.link_preview ? `link preview ${plan.link_preview.url} (${plan.link_preview.position}${plan.link_preview.size === 'auto' ? '' : ', ' + plan.link_preview.size})` : 'link preview off']
-        : plan.kind === 'media' || plan.kind === 'album' ? [plan.caption_above ? 'caption above the attachment' : 'caption below the attachment'] : []),
+        : plan.kind === 'media' || plan.kind === 'album' || plan.kind === 'paid' ? [plan.caption_above ? 'caption above the attachment' : 'caption below the attachment'] : []),
       ...routeOptions(plan, input), ...(plan.topic !== null ? [`forum topic ${plan.topic}`] : []),
       ...(plan.silent ? ['silent'] : []), ...(plan.effect ? [effectOption(plan.effect)] : []), ...(plan.clear_draft ? ['clears the chat draft'] : []),
       ...(plan.verify === 'receipt_only' ? ['no read-back (receipt only)'] : []),
@@ -639,6 +639,7 @@ export class SendPlans {
     const vcard = special?.kind === 'contact' && special.contact.vcard !== '' ? special.contact.vcard : null;
     const result = plan.kind === 'album' ? `1 album of ${messages.length} messages, each with its own ID`
       : plan.kind === 'rich' ? `1 rich message${places.length ? ` with ${places.length} file${places.length > 1 ? 's' : ''}` : ''}`
+      : plan.kind === 'paid' ? `1 paid post with ${plan.items.length} ${plan.items.length > 1 ? 'files' : 'file'}`
       : `1 message${plan.kind === 'media' ? ' with 1 attachment' : special ? ` with a ${special.kind === 'poll' && special.poll.quiz ? 'quiz' : special.kind}` : ''}`;
     const queued = plan.kind === 'album' ? `${messages.length} entries in the Telegram schedule queue, published together as one album at that time`
       : '1 entry in the Telegram schedule queue, published at that time';
@@ -653,7 +654,7 @@ export class SendPlans {
     // A quote is written by whoever wrote the answered message. It opens the block between the markers under a line of the gateway, and what the
     // request itself wrote follows under another one.
     const quote = plan.quote && quoted ? plan.quote : null;
-    const section = plan.kind === 'rich' ? 'message' : special?.kind === 'poll' ? 'question' : special?.kind === 'checklist' ? 'title' : vcard ? 'vCard' : caption !== null ? 'caption of the story' : plan.kind === 'album' ? 'captions' : plan.kind === 'media' ? 'caption' : 'text';
+    const section = plan.kind === 'rich' ? 'message' : special?.kind === 'poll' ? 'question' : special?.kind === 'checklist' ? 'title' : vcard ? 'vCard' : caption !== null ? 'caption of the story' : plan.kind === 'album' ? 'captions' : plan.kind === 'media' || plan.kind === 'paid' ? 'caption' : 'text';
     const between = (many: boolean): string => (quote ? `${many ? 'They follow' : 'It follows'} the line "--- ${mark} ${section} ---" between the lines <<<${mark} and ${mark}>>>`
       : `${many ? 'They are' : 'It is'} everything between the lines <<<${mark} and ${mark}>>>`);
     const header = [
@@ -664,6 +665,11 @@ export class SendPlans {
           ?? `When: scheduled for ${utc(plan.schedule_at)} UTC${hostTime(plan.schedule_at)}. Result: ${queued}.`,
       ...(plan.kind === 'media' ? [`Attachment: ${describeMedia(plan.media)}. ${attached.length > 1 ? 'The files are' : 'The file is'} ${uploaded}`] : []),
       ...(plan.kind === 'album' ? [`Attachments: ${messages.length}, shown in this order. The files are ${uploaded}`, ...plan.items.map((item, index) => `${index + 1}. ${describeMedia(item.media)}`)] : []),
+      // The sale price is what readers pay; it is not a cost of sending, which is free in a channel.
+      ...(plan.kind === 'paid' ? [`Price: a reader pays ${plan.price} Star${plan.price === 1 ? '' : 's'} to open the ${plan.items.length > 1 ? 'files' : 'file'}; until then Telegram shows ${plan.items.length > 1 ? 'them' : 'it'} blurred. `
+        + 'Sending the post costs this account no Stars. The gateway does not edit a paid post once it is sent.',
+      `Attachments: ${plan.items.length}${plan.items.length > 1 ? ', shown in this order' : ''}. The ${files} ${attached.length > 1 ? 'are' : 'is'} ${uploaded}`,
+      ...plan.items.map((item, index) => `${index + 1}. ${describeMedia(item)}`)] : []),
       ...(special?.kind === 'story' ? [`Poster of the story: ${this.source(input).describe(this.deps.send.posterOf(input.userId, special))}.`] : []),
       ...(special ? describeSpecial(special, utc, special.kind === 'poll' && special.poll.solution !== null
         ? { shown: special.poll.solution_entities.length ? renderHtml(special.poll.solution, special.poll.solution_entities) : special.poll.solution, ranges: special.poll.solution_entities.length } : null) : []),
@@ -692,8 +698,8 @@ export class SendPlans {
         : plan.kind === 'album'
         ? [captioned.length === 0 ? 'No captions.'
           : `Captions of ${captioned.length} of ${messages.length} items. ${between(true)}; a line "--- ${mark} item N: ... ---" opens the caption of item N and says whether it is shown with HTML tags or as it is written:`]
-        : plan.kind === 'media' && text.text === '' ? ['No caption.'] : [
-          `${plan.kind === 'media' ? 'Caption' : 'Text'}, ${shown(text)}. ${between(false)}:`]),
+        : (plan.kind === 'media' || plan.kind === 'paid') && text.text === '' ? ['No caption.'] : [
+          `${plan.kind === 'media' || plan.kind === 'paid' ? 'Caption' : 'Text'}, ${shown(text)}. ${between(false)}:`]),
     ].join('\n');
     // What the request itself wrote, or null for a message that carries none of it.
     const own = markdown !== null ? markdown : caption !== null ? caption : (special && special.kind !== 'poll' && special.kind !== 'checklist' && !vcard) || (!special && captioned.length === 0) ? null
@@ -1342,6 +1348,16 @@ export class SendPlans {
       if (drafts[index]!.text !== '' && !allowsCaption(spec.as)) invalid(`A ${spec.as.replace('_', ' ')} takes no caption. Omit ${named}.`);
     }
     const shown = rich ? this.richFileSpecs(rich, richStaged) : { specs: [], notes: [] };
+    // A paid post is a post of a channel, and it holds photos and videos only: that is said before the rules of an album, whose advice
+    // (an album of documents) does not fit it.
+    if (request.price_stars !== undefined) {
+      const place = paidPlaceProblem(chat);
+      if (place) invalid(place);
+      const other = specs.findIndex(spec => spec.as !== 'photo' && spec.as !== 'video');
+      if (other >= 0) {
+        invalid(`${specs.length > 1 ? `Item ${other + 1} is` : 'The file is'} ${presentation(specs[other]!.as)}. A paid post holds photos and videos: send ${specs.length > 1 ? 'that item' : 'it'} as "photo" or "video", or omit "price_stars".`);
+      }
+    }
     if (request.kind === 'album') {
       const problem = this.albumProblem(specs);
       if (problem) invalid(problem);
@@ -1382,6 +1398,8 @@ export class SendPlans {
           : request.kind === 'location' ? { ...whole, kind: 'location', location: special.spec as LocationSpec }
             : request.kind === 'story' ? { ...whole, kind: 'story', story: await send.storyOf(input.userId, whole, this.source(input).chat, request.story!.id) }
             : { ...whole, kind: 'dice', dice: listed!.dice }) satisfies SpecialPlan
+      : request.price_stars !== undefined
+      ? { ...common, ...single, kind: 'paid', items: specs, caption_above: request.caption_above === true, price: request.price_stars } satisfies PaidPlan
       : request.kind === 'album'
       ? { ...common, kind: 'album', caption_above: request.caption_above === true,
         items: specs.map((spec, index) => ({ media: spec, text: drafts[index]!.text, entities: drafts[index]!.spans })) } satisfies AlbumPlan
@@ -1565,12 +1583,18 @@ export class SendPlans {
       if (asked !== undefined) invalid('A draft is saved in the input field, not sent: it costs nothing. Omit "max_stars".');
       return [];
     }
+    // The two amounts are told apart: one is what readers pay this channel, the other what this account may spend.
+    if (plan.kind === 'paid' && asked !== undefined) {
+      invalid('Sending a paid post costs this account nothing: "price_stars" is what a reader pays to open its files, and "max_stars" the most a request may spend. Omit "max_stars".');
+    }
     const hinted = input.direct ? input.direct.stars ?? 0 : Number(chat.meta.stars ?? 0);
     if (asked === undefined && !(hinted > 0)) return [];
     const price = input.direct && input.direct.stars !== undefined ? input.direct.stars : await this.deps.send.messagePrice(input.userId, plan, chat);
     const messages = (plan.kind === 'parts' ? plan.parts.flatMap(part => planMessages(part)) : planMessages(plan)).length;
     const total = price * messages;
-    if (total === 0) return asked ? [`No Stars: a message to ${input.destination} is free now, so "max_stars" ${asked} spends nothing. Should Telegram ask Stars by the time of confirmation, nothing is sent.`] : [];
+    // Photos and videos for a channel with "max_stars" may have been meant to be sold: the key that sells them is named.
+    const sale = (plan.kind === 'media' || plan.kind === 'album') && paidPlaceProblem(chat) === null ? ' To have readers pay to open the photos and videos of this post, "price_stars" sets their price.' : '';
+    if (total === 0) return asked ? [`No Stars: a message to ${input.destination} is free now, so "max_stars" ${asked} spends nothing. Should Telegram ask Stars by the time of confirmation, nothing is sent.${sale}`] : [];
     const where = `A message to ${input.destination} costs ${price} ${price === 1 ? 'Star' : 'Stars'}`;
     const all = messages === 1 ? `${total} in all` : `${messages} messages, ${total} Stars in all`;
     // Telegram queues no paid message, and repeats none.
@@ -1710,6 +1734,9 @@ export class SendPlans {
     if (refs.length) {
       inputs.forEach((piece, index) => within(index, () => {
         if (piece.request.schedule) resolveSchedule(piece.request.schedule, this.deps.now());
+        // A paid post goes to a channel only: elsewhere its files are not downloaded.
+        const place = piece.request.price_stars !== undefined ? paidPlaceProblem(chat) : null;
+        if (place) invalid(place);
         if (piece.request.kind === 'poll') checkPollWriting(this.specialSpec(piece, false).spec as PollSpec, chat);
         if (piece.request.kind === 'media') checkMediaOptions(piece.request, piece.request.as ?? null, { privateChat: privateWith(chat, telegramUserId), caption: drafts[index]![0]!.text !== '' });
         piece.request.album?.forEach((item, at) => itemRefusal(at, () => checkMediaOptions(item, item.as ?? null, { privateChat: false, caption: drafts[index]![at]!.text !== '' })));

@@ -37,6 +37,7 @@ export type MediaKind =
   | 'contact'
   | 'dice'
   | 'story'
+  | 'paid'
   | 'other';
 
 export interface MediaDto {
@@ -61,6 +62,11 @@ export interface MediaDto {
   dice?: DiceDto;
   /** The story a message shows: its poster and its ID there. */
   story?: { peerKey: string; id: number };
+  /**
+   * A paid post: the Stars a reader pays to open its files, what each file is, and whether Telegram shows them to this account
+   * (bought, or its own post) or only as a blurred preview.
+   */
+  paid?: { stars: number; items: MediaKind[]; open: boolean };
 }
 
 /**
@@ -354,6 +360,9 @@ interface RawMedia {
   photo?: { className?: string; sizes?: Array<{ w?: number; h?: number }> } | null;
   document?: { className?: string; mimeType?: string; size?: unknown; attributes?: RawAttribute[] } | null;
   webpage?: { className?: string; url?: string; title?: string; siteName?: string } | null;
+  /** The price of a paid post and its files, whole or as previews. */
+  starsAmount?: unknown;
+  extendedMedia?: Array<{ className?: string; media?: unknown; videoDuration?: number | null } | null> | null;
 }
 
 /** The checklist of a message, with who marked its items: `index` names them from the users and chats of the same response. */
@@ -507,6 +516,15 @@ export function normalizeMedia(media: unknown, index: EntityIndex = { users: new
   if (m.className === 'MessageMediaStory') {
     const poster = peerKeyOfPeer(m.peer);
     return { kind: 'story', downloadable: false, ...(poster !== null && typeof m.id === 'number' ? { story: { peerKey: poster, id: m.id } } : {}) };
+  }
+  if (m.className === 'MessageMediaPaidMedia') {
+    const extended = m.extendedMedia ?? [];
+    // A file shown whole is what it is; a preview tells a video by its length.
+    const items = extended.map((item): MediaKind => (item?.className === 'MessageExtendedMedia' ? normalizeMedia(item.media)?.kind ?? 'other'
+      : item?.className === 'MessageExtendedMediaPreview' ? (typeof item.videoDuration === 'number' ? 'video' : 'photo') : 'other'));
+    const stars = Number(String(m.starsAmount ?? ''));
+    return { kind: 'paid', downloadable: false, paid: { stars: Number.isSafeInteger(stars) ? stars : 0, items,
+      open: extended.length > 0 && extended.every(item => item?.className === 'MessageExtendedMedia') } };
   }
   if (m.className === 'MessageMediaDice') return { kind: 'dice', downloadable: false, dice: { emoticon: m.emoticon ?? '', value: typeof m.value === 'number' ? m.value : 0 } };
   return { kind: 'other', downloadable: false };

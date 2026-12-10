@@ -548,6 +548,11 @@ export class WriteService {
     return { caption: limits.length, premium, app: limits.app!, parts: appInteger(limits.app!, premium ? 'upload_max_fileparts_premium' : 'upload_max_fileparts_default', premium ? 8000 : 4000) };
   }
 
+  /** The highest price of a paid post of a channel, in Stars, from the configuration of the account. Telegram's documented default applies to a missing key. */
+  async paidPostMax(accountId: string, expectedTelegramUserId: string, read?: Api.help.TypeAppConfig): Promise<number> {
+    return appInteger(read ?? await this.appConfig(accountId, expectedTelegramUserId), 'stars_paid_post_amount_max', 25_000);
+  }
+
   /**
    * Limits of polls and checklists and the dice Telegram rolls for this account, from its configuration. Telegram's documented
    * defaults apply to a missing key. A key that holds something else than a number gives null, so that it
