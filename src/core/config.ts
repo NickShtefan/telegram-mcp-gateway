@@ -33,6 +33,11 @@ export interface GatewayConfig {
   uploads?: { fileMaxBytes?: number; quotaBytes?: number; sourceRoots?: string[] };
   /** Whether tg_send and tg_edit_post may download a file the request names by an https URL. Off unless the owner turns it on. */
   urlFiles?: boolean;
+  /**
+   * Stars one account may spend on messages in a UTC day, whatever the requests say (TG_MCP_STARS_DAY_MAX). 0, the default, spends
+   * none: a message that costs Stars is refused until the owner sets a limit.
+   */
+  starsDayMax?: number;
 }
 
 /** Per-account daily write limits; 0 removes a limit. */
@@ -140,6 +145,19 @@ function parsePartsMax(env: NodeJS.ProcessEnv): number {
   return Number(raw);
 }
 
+/** The most an owner may allow per account and day: far above any real spending, low enough to stay an exact number. */
+export const STARS_DAY_LIMIT = 1_000_000;
+
+/** Stars an account may spend per UTC day. An invalid value must not silently allow or forbid spending. */
+function parseStarsDayMax(env: NodeJS.ProcessEnv): number {
+  const raw = (env.TG_MCP_STARS_DAY_MAX ?? '').trim();
+  if (raw === '') return 0;
+  if (!/^\d{1,7}$/.test(raw) || Number(raw) > STARS_DAY_LIMIT) {
+    throw new GatewayError('INVALID_ARGUMENT', `TG_MCP_STARS_DAY_MAX is a whole number of Stars per account and UTC day, 0 to ${STARS_DAY_LIMIT} (0 spends none), got "${raw}".`);
+  }
+  return Number(raw);
+}
+
 const MIB = 1024 * 1024;
 
 /** Staging limits in MiB. An invalid number must not silently lift or restore a limit. */
@@ -203,6 +221,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     sendPartsMax: parsePartsMax(env),
     uploads: parseUploadLimits(env),
     urlFiles: parseUrlFiles(env),
+    starsDayMax: parseStarsDayMax(env),
   };
 }
 

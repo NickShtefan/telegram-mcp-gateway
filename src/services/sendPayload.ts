@@ -184,6 +184,8 @@ const BOT_API_NAMES: Record<string, string> = {
   text: '"content"',
   schedule_date: '"schedule"',
   message_effect_id: '"effect", an emoji',
+  allow_paid_stars: '"max_stars", the most the whole request may spend',
+  allow_paid_broadcast: 'nothing: paid broadcasting belongs to bots, and "max_stars" pays for a message that costs Stars',
   chat_id: 'the argument "chat"',
 };
 
@@ -378,6 +380,10 @@ NESTED_KEYS.location = Object.keys(locationSchema.shape);
 /** How an effect is written. */
 const EFFECT_SHAPE = 'an emoji such as "🎉", or the ID of an effect as a string of digits';
 
+/** The most Stars one request may name: far above any real price, low enough to stay an exact number. */
+export const MAX_STARS = 1_000_000;
+const MAX_STARS_SHAPE = `a whole number of Stars, 0 to ${MAX_STARS}: the most this request may spend`;
+
 const prepareSchema = z.strictObject({
   schema_version: z.literal(SEND_CONTRACT).optional(),
   kind: z.enum(sendKinds).optional(),
@@ -413,6 +419,8 @@ const prepareSchema = z.strictObject({
     when_online: z.literal(true).optional(), repeat: z.union([z.string().min(1).max(20), z.number().int().positive()]).optional(), acknowledge_unbounded: z.literal(true).optional() }).optional(),
   verify: z.enum(['required', 'receipt_only']).optional(),
   idempotency_key: z.string().min(1).max(96).optional(),
+  // The most Stars the whole request may spend on messages that cost Stars; the owner approves it in the preview. Default 0.
+  max_stars: z.number({ error: MAX_STARS_SHAPE }).int({ error: MAX_STARS_SHAPE }).min(0, { error: MAX_STARS_SHAPE }).max(MAX_STARS, { error: MAX_STARS_SHAPE }).optional(),
   // kind=media
   media: assetId.optional(),
   as: z.enum(mediaPresentations).optional(),
@@ -641,7 +649,7 @@ function checkForward(request: PrepareRequest): PrepareRequest {
 const EFFECT_IN_PARTS = (where: string): string => `${where}: an effect plays on one message, and a request of several parts takes none. Send the message with the effect with a request of its own.`;
 
 /** Keys that hold for every part of a request of several parts: they stand next to "parts", not inside a part. */
-const SHARED_KEYS = ['silent', 'topic', 'comment_on', 'direct', 'clear_draft', 'verify', 'idempotency_key', 'send_as'] as const;
+const SHARED_KEYS = ['silent', 'topic', 'comment_on', 'direct', 'clear_draft', 'verify', 'idempotency_key', 'send_as', 'max_stars'] as const;
 /** Keys of one part, for the message about an unknown one. */
 const PART_KEYS = ['text', 'kind', 'format', 'entities', 'link_preview', 'preview_size', 'preview_position', 'reply_to', 'quote', 'quote_occurrence', ...MEDIA_KEYS, 'album'];
 
@@ -1238,8 +1246,13 @@ export interface TextPlan {
   /** Seconds after which Telegram publishes the scheduled message again, with no end. Present only for a plan that repeats. */
   repeat?: number;
   verify: 'required' | 'receipt_only';
-  /** Stars this plan may spend. Structured sends never spend unless a plan says so. */
-  max_stars: 0;
+  /**
+   * The most Stars the request may spend, as the owner approves it: 0 unless the request names "max_stars". A plan that resumes another
+   * keeps its value, and the two share it.
+   */
+  max_stars: number;
+  /** Stars Telegram asked for each message when the plan was prepared. Present only where messages cost Stars; a higher price stops the send. */
+  stars?: number;
   /** The canonical key of the channel the message is sent as, where Telegram offered it. Present only when the request named one. */
   send_as?: string;
   /**

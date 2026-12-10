@@ -419,6 +419,14 @@ describe('config', () => {
     for (const bad of ['1', 'yes', 'true']) expect(() => loadConfig({ TG_MCP_HOME: home, TG_MCP_URL_FILES: bad }), bad).toThrow(/TG_MCP_URL_FILES is "on" or "off"/);
   });
 
+  it('reads the Stars an account may spend in a UTC day: none unless the owner names a number', () => {
+    expect(loadConfig({ TG_MCP_HOME: home }).starsDayMax).toBe(0);
+    for (const [raw, stars] of [['', 0], [' 0 ', 0], ['10', 10], ['1000000', 1_000_000]] as const) expect(loadConfig({ TG_MCP_HOME: home, TG_MCP_STARS_DAY_MAX: raw }).starsDayMax, raw).toBe(stars);
+    for (const bad of ['-1', '1.5', 'ten', '1000001', '1e3', '0x10']) {
+      expect(() => loadConfig({ TG_MCP_HOME: home, TG_MCP_STARS_DAY_MAX: bad }), bad).toThrow(/TG_MCP_STARS_DAY_MAX is a whole number of Stars per account and UTC day, 0 to 1000000/);
+    }
+  });
+
   it('explains where to put missing API credentials', () => {
     const config = loadConfig({ TG_MCP_HOME: home });
     expect(() => requireApiCredentials(config)).toThrow(/TG_API_ID/);

@@ -434,4 +434,27 @@ export const MIGRATIONS: string[] = [
   );
   CREATE INDEX send_asset_refs_intent ON send_asset_refs(intent_id);
   `,
+
+  // 12: Stars a send may spend: reserved before the request leaves, settled when Telegram accepts it, released only when Telegram
+  // refused it. A request whose fate is unknown keeps its reservation, so neither the cap of the request nor the day of the account
+  // forgets what may have been paid.
+  `
+  CREATE TABLE send_stars (
+    intent_id TEXT NOT NULL,
+    step INTEGER NOT NULL,
+    -- the first request of a chain of resumed ones: they share its cap
+    root_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    -- UTC day of the reservation, YYYY-MM-DD
+    day TEXT NOT NULL,
+    stars INTEGER NOT NULL,
+    -- reserved: the request may have been paid; settled: Telegram accepted it; released: Telegram refused it
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (intent_id, step)
+  );
+  CREATE INDEX send_stars_root ON send_stars(root_id);
+  CREATE INDEX send_stars_day ON send_stars(account_id, day);
+  `,
 ];

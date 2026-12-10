@@ -249,12 +249,14 @@ describe('a reader writes to the direct messages of a channel', () => {
     expect(await refusal({ direct: true })).toContain('This channel takes no direct messages');
     open = true;
     stars = 10;
-    expect(await refusal({ direct: true })).toContain('costs 10 Stars, and this build sends no paid messages');
+    // A paid message waits for the owner to allow spending: TG_MCP_STARS_DAY_MAX is 0 by default.
+    const unpaid = 'costs 10 Stars, and this gateway spends no Stars: the owner turns that on with TG_MCP_STARS_DAY_MAX';
+    expect(await refusal({ direct: true })).toContain(unpaid);
     // The full record of the channel, or the supergroup itself, may carry the price instead.
     priceOn = 'full';
-    expect(await refusal({ direct: true })).toContain('costs 10 Stars, and this build sends no paid messages');
+    expect(await refusal({ direct: true })).toContain(unpaid);
     priceOn = 'monoforum';
-    expect(await refusal({ direct: true })).toContain('costs 10 Stars, and this build sends no paid messages');
+    expect(await refusal({ direct: true })).toContain(unpaid);
     stars = 0;
     expect(await refusal({ direct: '@ann_user' })).toContain('This account does not manage the direct messages of @fixture_channel');
     manages = true;
@@ -278,12 +280,49 @@ describe('a reader writes to the direct messages of a channel', () => {
     linked = MONO;
     const paid = await prepare('Three.', { direct: true });
     stars = 5;
-    expect((await confirm(paid)).text).toContain('costs 5 Stars now, and this build sends no paid messages. Nothing was sent.');
+    expect((await confirm(paid)).text).toContain('costs 5 Stars now, 0 when the owner approved it. Nothing was sent. Prepare the request again with "max_stars" to approve the price.');
     stars = 0;
     const managed = await prepare('Four.', { direct: true });
     manages = true;
     expect((await confirm(managed)).text).toContain('The account now manages the direct messages of this channel');
     expect(sends()).toHaveLength(0);
+  });
+});
+
+describe('a reader pays for the direct messages of a channel', () => {
+  const paid = (method: string) => String((gw.tg.last(method).request as { allowPaidStars?: unknown }).allowPaidStars);
+
+  beforeEach(() => {
+    manages = false;
+    stars = 3;
+    gw.config.starsDayMax = 20;
+    gw.tg.on('payments.GetStarsStatus', () => ({ className: 'payments.StarsStatus', balance: { className: 'StarsAmount', amount: BigInt(50), nanos: 0 }, chats: [], users: [] }));
+  });
+
+  it('pays the price of each message of a text, a photo and an album', async () => {
+    expect(await refusal({ direct: true })).toContain('costs 3 Stars (3 in all). Add "max_stars":3 to request_json');
+    const text = await prepare('Hello, channel', { direct: true, max_stars: 3 });
+    expect(text.text).toContain('Stars: 3 per message to the direct messages of @fixture_channel');
+    expect((await confirm(text)).structured).toMatchObject({ state: 'verified', stars: { spent: 3 } });
+    expect(paid('messages.SendMessage')).toBe('3');
+    const photo = await prepare('A chart', { direct: true, media: await stagedPng(), max_stars: 3 });
+    expect((await confirm(photo)).structured).toMatchObject({ state: 'verified', stars: { spent: 3 } });
+    expect(paid('messages.SendMedia')).toBe('3');
+    const album = await prepare('Two charts', { direct: true, album: [{ media: await stagedPng(50) }, { media: await stagedPng(51) }], max_stars: 6 });
+    expect(album.text).toContain('2 messages, 6 in all');
+    expect((await confirm(album)).structured).toMatchObject({ state: 'verified', stars: { spent: 6 } });
+    expect(paid('messages.SendMultiMedia')).toBe('6');
+    expect(gw.services.writeGate.sendStore.starsToday('agent')).toEqual({ settled: 12, reserved: 0 });
+  });
+
+  it('stops when the price rose after the approval, and refuses at once while the owner allows no spending', async () => {
+    const approved = await prepare('Hello', { direct: true, max_stars: 5 });
+    stars = 5;
+    expect((await confirm(approved)).text).toContain('A message to the direct messages of this channel costs 5 Stars now, 3 when the owner approved it. Nothing was sent.');
+    expect(sends()).toHaveLength(0);
+    gw.config.starsDayMax = 0;
+    expect(await refusal({ direct: true, max_stars: 5 })).toContain('costs 5 Stars, and this gateway spends no Stars: the owner turns that on with TG_MCP_STARS_DAY_MAX');
+    expect(gw.services.writeGate.sendStore.starsToday('agent')).toEqual({ settled: 0, reserved: 0 });
   });
 });
 
@@ -459,7 +498,7 @@ describe('an account that manages the direct messages answers a reader', () => {
     manages = false;
     expect(await text()).toContain('Direct messages: open, free (Telegram). This account writes there as a reader with "direct":true.');
     stars = 3;
-    expect(await text()).toContain('a reader pays 3 Stars per message (Telegram). This account would write there as a reader, which this build does not pay for.');
+    expect(await text()).toContain('a reader pays 3 Stars per message (Telegram). This account writes there as a reader with "direct":true and "max_stars" for the price.');
     open = false;
     expect(await text()).toContain('Direct messages: closed by the channel (Telegram).');
     expect((await agent.call('tg_send', { op: 'capabilities', chat: '@plain_channel' })).text).toContain('Direct messages: this channel has none (Telegram).');

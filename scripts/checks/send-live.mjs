@@ -58,7 +58,7 @@ const consent = { policy: 'devwip-channel-tests-v3', repository: 'NickShtefan/te
 const receiptPath = join(state, only === 'limits' ? 'send-limits.json' : 'send-result.json');
 const journalPath = join(state, 'send-in-progress.json');
 /** Tables added by each schema version after 9, children first. */
-const ADDED_TABLES = { 10: ['send_steps', 'send_intents'], 11: ['send_asset_refs', 'send_assets'] };
+const ADDED_TABLES = { 10: ['send_steps', 'send_intents'], 11: ['send_asset_refs', 'send_assets'], 12: ['send_stars'] };
 
 /** A small valid PNG whose bytes are unique to this run. */
 function pngImage(width, height, comment) {

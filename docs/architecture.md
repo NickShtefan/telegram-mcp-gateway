@@ -137,6 +137,7 @@ One SQLite file (`gateway.sqlite`), built-in `node:sqlite`, schema versioned in 
 | `scope_rules` | Chat access rules/private-chat mode |
 | `approvals` | Write requests/outcomes; resolved requests retained 7 days |
 | `send_intents`, `send_steps` | Structured send plans with digest, idempotency key, preview pages and state; per-message request ID, message ID, ID space and evidence. Private plan text is dropped 7 days after settlement, the compact record stays for duplicate protection |
+| `send_stars` | Stars of each send request that costs them: reserved before the request leaves, settled when Telegram accepts it, released when Telegram refuses it, kept reserved when its outcome is unknown. Grouped by the first request of a resumed chain for the cap of `max_stars`, and by account and UTC day for `TG_MCP_STARS_DAY_MAX`. Days older than 400 are dropped |
 | `send_assets`, `send_asset_refs` | Staged files (declared name, size, digest, received bytes, state, sniffed media facts) and the plans that hold them |
 | `writes` | Executed-write journal for limits |
 | `jobs` | Export/index jobs |
