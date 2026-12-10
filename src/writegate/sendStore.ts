@@ -3,6 +3,7 @@
  * `prepare`: its plan and digest never change. Runtime observations (state, IDs,
  * evidence) live in separate columns and in `send_steps`.
  */
+import { retainedSince } from '../services/sendPayload.js';
 import type { SqliteStorage } from '../storage/sqlite.js';
 
 type Row = Record<string, unknown>;
@@ -80,6 +81,15 @@ export type NewIntent = Pick<IntentRecord, 'id' | 'userId' | 'accountId' | 'tele
 export class SendStore {
   constructor(private readonly db: SqliteStorage, private readonly now: () => number = () => Date.now()) {}
 
+  /**
+   * SQL that keeps a request (`alias`) whose queue entries may still be live: one housekeeping would keep anyway. A record kept past the
+   * key horizon only as duplicate protection (an unknown or partial outcome) names no live entry: queue IDs of a chat may come round again.
+   */
+  private live(alias: string): { sql: string; params: number[] } {
+    const now = this.now();
+    return { sql: `(${alias}.created_at >= ? OR ${alias}.keep_until >= ? OR ${alias}.state IN ('prepared', 'executing'))`, params: [retainedSince(now), now] };
+  }
+
   private mapIntent(r: Row): IntentRecord {
     return {
       id: str(r.id), userId: str(r.user_id), accountId: str(r.account_id), telegramUserId: str(r.tg_user_id),
@@ -137,6 +147,18 @@ export class SendStore {
   }
 
   /**
+   * The record a bare client key names in any namespace: the newest one of the same request, else the newest one. Records of older
+   * namespaces are gone unless housekeeping keeps them: an unresolved outcome or a queue entry that is still pending.
+   */
+  byBareKey(userId: string, accountId: string, chatKey: string, bareKey: string, requestDigest: string): IntentRecord | null {
+    const row = this.db.prepare(
+      `SELECT * FROM send_intents WHERE user_id = ? AND account_id = ? AND chat_key = ? AND idem_auto = 0
+         AND substr(idem_key, instr(idem_key, ':') + 1) = ? ORDER BY request_digest = ? DESC, created_at DESC, rowid DESC LIMIT 1`,
+    ).get(userId, accountId, chatKey, bareKey, requestDigest) as Row | undefined;
+    return row ? this.mapIntent(row) : null;
+  }
+
+  /**
    * Newest gateway-keyed intent for the same request. A recent one matches inside the window; one whose
    * outcome is still unknown, or one that is partly in the chat (an album, a request of several parts), matches for as long as it is kept,
    * because it may already be in the chat.
@@ -164,8 +186,9 @@ export class SendStore {
    * names the Telegram user whose queue it is; null names every user, for a queue the chat shares between them.
    */
   keepEntryUntil(telegramUserId: string | null, chatKey: string, entry: number, ts: number): void {
+    const live = this.live('send_intents');
     this.db.prepare(`UPDATE send_intents SET keep_until = MAX(COALESCE(keep_until, 0), ?) WHERE (? IS NULL OR tg_user_id = ?) AND chat_key = ? AND state != 'cancelled'
-      AND id IN (SELECT intent_id FROM send_steps WHERE message_id = ? AND namespace = 'scheduled')`).run(ts, telegramUserId, telegramUserId, chatKey, entry);
+      AND ${live.sql} AND id IN (SELECT intent_id FROM send_steps WHERE message_id = ? AND namespace = 'scheduled')`).run(ts, telegramUserId, telegramUserId, chatKey, ...live.params, entry);
   }
 
   /**
@@ -174,10 +197,11 @@ export class SendStore {
    */
   intentsWithEntries(userId: string, telegramUserId: string | null, chatKey: string, entries: number[]): Array<{ intentId: string; accountId: string; entry: number }> {
     if (entries.length === 0) return [];
+    const live = this.live('i');
     const rows = this.db.prepare(`SELECT s.intent_id AS intent_id, i.account_id AS account_id, s.message_id AS entry FROM send_steps s JOIN send_intents i ON i.id = s.intent_id
-      WHERE i.user_id = ? AND (? IS NULL OR i.tg_user_id = ?) AND i.chat_key = ? AND i.state != 'cancelled' AND s.namespace = 'scheduled'
+      WHERE i.user_id = ? AND (? IS NULL OR i.tg_user_id = ?) AND i.chat_key = ? AND i.state != 'cancelled' AND ${live.sql} AND s.namespace = 'scheduled'
       AND s.message_id IN (${entries.map(() => '?').join(', ')}) ORDER BY s.message_id, i.created_at`)
-      .all(userId, telegramUserId, telegramUserId, chatKey, ...entries) as Array<{ intent_id: string; account_id: string; entry: number | bigint }>;
+      .all(userId, telegramUserId, telegramUserId, chatKey, ...live.params, ...entries) as Array<{ intent_id: string; account_id: string; entry: number | bigint }>;
     return rows.map(row => ({ intentId: row.intent_id, accountId: row.account_id, entry: Number(row.entry) }));
   }
 
@@ -196,8 +220,9 @@ export class SendStore {
    * any other step of the chat as well, of any request or account, names none: queue IDs of a chat may come round again.
    */
   private processingStep(accountId: string, telegramUserId: string, chatKey: string, entry: number): Row | null {
+    const live = this.live('i');
     const rows = this.db.prepare(`SELECT s.intent_id AS intent_id, s.step AS step, s.member AS member, s.evidence AS evidence, i.account_id AS account_id, i.tg_user_id AS tg_user_id
-      FROM send_steps s JOIN send_intents i ON i.id = s.intent_id WHERE i.chat_key = ? AND s.namespace = 'scheduled' AND s.message_id = ?`).all(chatKey, entry) as Row[];
+      FROM send_steps s JOIN send_intents i ON i.id = s.intent_id WHERE i.chat_key = ? AND ${live.sql} AND s.namespace = 'scheduled' AND s.message_id = ?`).all(chatKey, ...live.params, entry) as Row[];
     if (rows.length !== 1) return null;
     const row = rows[0]!;
     const evidence = json<Record<string, unknown>>(row.evidence, {});
@@ -312,11 +337,15 @@ export class SendStore {
 
   /**
    * Delete settled rows past the duplicate-protection horizon. A row that describes a schedule queue
-   * entry stays until that entry's date has passed.
+   * entry stays until that entry's date has passed. A row whose outcome is unknown or partial stays:
+   * what it sent may be in the chat, so it keeps answering a repeat of its request. The owner sends that
+   * content again on purpose under a new client key, and the record quota bounds what is kept. A draft
+   * is not kept for that: it duplicates nothing in a chat.
    */
   pruneTombstones(olderThanTs: number): number {
     return num(this.db.prepare(
-      "DELETE FROM send_intents WHERE state NOT IN ('prepared', 'executing') AND created_at < ? AND (keep_until IS NULL OR keep_until < ?)",
+      `DELETE FROM send_intents WHERE state NOT IN ('prepared', 'executing') AND NOT (state IN ('unknown', 'partial') AND kind != 'draft')
+         AND created_at < ? AND (keep_until IS NULL OR keep_until < ?)`,
     ).run(olderThanTs, this.now()).changes);
   }
 

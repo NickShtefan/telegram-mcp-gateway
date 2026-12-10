@@ -1496,9 +1496,10 @@ export class SendService {
         }
       }
       // Access may have been revoked while the read was in flight: never report content afterwards.
-      this.deps.chat(userId, plan.account, plan.chat, 'read');
+      // The record read again also carries the username the read brought, so a link never names a username another chat took.
+      const current = this.deps.chat(userId, plan.account, plan.chat, 'read');
       // One link per item, in the order of message_ids: an item without an ID has none.
-      const links = ids.map(id => (id === null ? null : this.link(chat, { messageId: id, namespace })));
+      const links = ids.map(id => (id === null ? null : this.link(current, { messageId: id, namespace })));
       const first = links.find(link => link !== null);
       const linked = first ? { link: first, ...(album ? { links } : {}) } : {};
       if (messages.length === 0) return unverified({ read_error: 'MESSAGE_NOT_FOUND', ...linked });

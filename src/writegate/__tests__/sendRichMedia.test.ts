@@ -587,3 +587,89 @@ describe('files of a rich message named by URL', () => {
     expect(web.opened).toEqual([]);
   });
 });
+
+describe('a rich longread', () => {
+  /** A paragraph of `count` sentences that name their section, so a block read back says where it stands. */
+  const paragraph = (section: string, count: number) => Array.from({ length: count }, (_, index) => `${section} sentence ${index + 1} keeps the reader on the numbers of the quarter.`).join(' ');
+  /** The text between the markers of each page, joined as the pages say: on a new line or in the same line. */
+  function body(pages: string[]): string {
+    const mark = /It is everything between the lines <<<([0-9a-f]{6}) and \1>>>/.exec(pages[0]!)![1]!;
+    return pages.map(page => {
+      const text = page.slice(page.indexOf(`<<<${mark}\n`) + mark.length + 4, page.indexOf(`\n${mark}>>>`));
+      return text + (page.includes('The text continues on the next page, starting on a new line.') ? '\n' : '');
+    }).join('');
+  }
+
+  it('is one rich message longer than the classic limit, with charts between its paragraphs, a table and footer links, verified after read-back', async () => {
+    const prices = await chart('prices.png');
+    const volumes = await chart('volumes.png');
+    const shares = await chart('shares.png');
+    const markdown = [
+      '# Quarterly market review', paragraph('Intro', 30),
+      '## Prices', paragraph('Prices', 30), `![Price index by month](${prices} "Data: exchange")`, paragraph('After prices', 30),
+      '## Volumes', paragraph('Volumes', 30), `![Volume by venue](${volumes})`,
+      '| Venue | Volume | Change |\n| --- | ---: | ---: |\n| North | 1200 | +4% |\n| South | 950 | -2% |',
+      paragraph('Shares', 30), `![Share of trades](${shares} "Data: venues")`,
+      '## Outlook', paragraph('Outlook', 30), '---',
+      '::: footer\nSources: [exchange data](https://example.org/data), [the method](https://example.org/method) and [the desk](https://example.org/desk).\n:::',
+    ].join('\n\n');
+
+    const first = await prepare({ kind: 'rich' }, markdown);
+    expect(first.isError, first.text).toBe(false);
+    // One rich message, whose words are more than the 4096 characters of a classic message of this account.
+    expect(first.text).toContain('Result: 1 rich message with 3 files.');
+    const length = Number(/Rich message: \d+ blocks \(list items and table rows counted\), nesting \d+ deep, (\d+) characters of text, 3 files;/.exec(first.text)![1]);
+    expect(length).toBeGreaterThan(4096);
+    expect(gw.services.writeGate.sendStore.get(first.structured!.intent_id as string)!.plan).toMatchObject({ kind: 'rich',
+      files: [{ asset: prices, as: 'photo' }, { asset: volumes, as: 'photo' }, { asset: shares, as: 'photo' }] });
+    // The preview has pages: the approval comes with the last one, and the pages together show the whole message as it is sent.
+    const total = Number(first.structured!.pages);
+    expect(total).toBeGreaterThan(1);
+    expect(first.structured!.approval_id).toBeUndefined();
+    const pages = [first.text];
+    let last = first;
+    for (let page = 1; page < total; page++) {
+      last = await agent.call('tg_send', { op: 'preview', request_json: json({ intent_id: first.structured!.intent_id, page }) });
+      expect(last.isError, last.text).toBe(false);
+      pages.push(last.text);
+    }
+    for (const page of pages) expect(Buffer.byteLength(page)).toBeLessThanOrEqual(12 * 1024);
+    expect(body(pages)).toBe(markdown);
+    expect(last.structured!.approval_id).toMatch(/^ap_/);
+    expect(callsOf('messages.SendMessage')).toHaveLength(0);
+    expect(callsOf('messages.UploadMedia')).toHaveLength(0);
+
+    // Telegram returns only the start of a long message; the whole one is read again to verify it.
+    let whole: Api.RichMessage | undefined;
+    server = rich => { whole = rich; return new Api.RichMessage({ part: true, blocks: rich.blocks.slice(0, 3), photos: [], documents: [] }); };
+    gw.tg.on('messages.GetRichMessage', (req: { id: number }) => ({ messages: [msg({ ...posts.get(req.id)!, richMessage: whole })], chats: [channel()], users: [] }));
+    const done = await confirm(last);
+    expect(done.isError, done.text).toBe(false);
+    expect(done.structured).toMatchObject({ state: 'verified', differences: [] });
+    expect(callsOf('messages.GetRichMessage')).toHaveLength(1);
+
+    // Exactly one message went out, as one rich message: no album, no other kind of message, no second part.
+    const sends = gw.tg.calls.filter(call => /^messages\.(Send|Forward)/.test(call.className));
+    expect(sends.map(call => call.className)).toEqual(['messages.SendMessage']);
+    expect(sends[0]!.request).toMatchObject({ message: '' });
+    expect(sends[0]!.request.entities).toBeUndefined();
+    expect(posts.size).toBe(1);
+    expect(done.structured!.message_id).toBe([...posts.keys()][0]);
+    expect(callsOf('messages.UploadMedia')).toHaveLength(3);
+
+    // The charts stand between the paragraphs they were approved between, each naming its own photo.
+    const rich = sent().richMessage;
+    expect(rich.blocks.map(block => block.className)).toEqual(['PageBlockHeading1', 'PageBlockParagraph', 'PageBlockHeading2', 'PageBlockParagraph', 'PageBlockPhoto',
+      'PageBlockParagraph', 'PageBlockHeading2', 'PageBlockParagraph', 'PageBlockPhoto', 'PageBlockTable', 'PageBlockParagraph', 'PageBlockPhoto', 'PageBlockHeading2',
+      'PageBlockParagraph', 'PageBlockDivider', 'PageBlockFooter']);
+    const words = (index: number) => ((rich.blocks[index] as Api.PageBlockParagraph).text as Api.TextPlain).text;
+    expect([3, 5, 7, 10, 13].map(index => words(index).split(' sentence ')[0])).toEqual(['Prices', 'After prices', 'Volumes', 'Shares', 'Outlook']);
+    expect(rich.photos!.map(photo => (photo as Api.InputPhoto).id.toString())).toEqual(['9000', '9001', '9002']);
+    expect([4, 8, 11].map(index => (rich.blocks[index] as Api.PageBlockPhoto).photoId.toString())).toEqual(['9000', '9001', '9002']);
+    expect(rich.blocks[4]).toMatchObject({ caption: { text: { text: 'Price index by month' }, credit: { text: 'Data: exchange' } } });
+    expect(rich.blocks[11]).toMatchObject({ caption: { text: { text: 'Share of trades' }, credit: { text: 'Data: venues' } } });
+    expect((rich.blocks[9] as Api.PageBlockTable).rows).toHaveLength(3);
+    const footer = ((rich.blocks[15] as Api.PageBlockFooter).text as Api.TextConcat).texts.filter((text): text is Api.TextUrl => text instanceof Api.TextUrl);
+    expect(footer.map(link => link.url)).toEqual(['https://example.org/data', 'https://example.org/method', 'https://example.org/desk']);
+  });
+});
