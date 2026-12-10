@@ -132,6 +132,8 @@ export interface SendPlansDeps {
   holdAssets(intentId: string, assetIds: string[]): string | null;
   /** Staged files: a file a request names by URL is staged here once it is downloaded, as tg-mcp upload would stage it. */
   assets: Pick<AssetService, 'begin' | 'append' | 'finalize' | 'abort' | 'policy'>;
+  /** Whether a request may name a file by an https URL for the daemon to download: an owner setting (TG_MCP_URL_FILES), off by default. */
+  urlFiles(): boolean;
   /** Opens the connection of a download of a file a request names by URL. Tests replace it. */
   openUrl?: OpenUrl;
   /** Records a download in the audit journal, as the upload ingress records what it stages. */
@@ -439,6 +441,8 @@ interface Draft { text: string; spans: Span[]; notes: string[] }
 export class SendPlans {
   /** Most parts of one request, as the reference states it. */
   get partsMax(): number { return this.deps.partsMax; }
+  /** Whether the owner lets a request name a file by URL. */
+  get urlFiles(): boolean { return this.deps.urlFiles(); }
   /** Outcomes computed in this process, by approval: the caller's reply does not depend on storage surviving. */
   private readonly outcomes = new Map<string, SendOutcome>();
   /** How long a confirming call waits for its plan before it reports progress instead of the outcome. */
@@ -1019,6 +1023,8 @@ export class SendPlans {
     for (const ref of refs) if (!first.has(ref.url)) first.set(ref.url, ref);
     const staged = new Map<string, string>();
     if (first.size === 0) return { staged, notes: [] };
+    const [url, ref] = [...first][0]!;
+    this.assertUrlFiles(ref.where, url);
     if (first.size > URL_FILES_PER_REQUEST) {
       invalid(`This request names ${first.size} files by URL; the gateway downloads up to ${URL_FILES_PER_REQUEST} for one request. Stage the others with tg-mcp upload and name them by their asset IDs.`);
     }
@@ -1067,6 +1073,19 @@ export class SendPlans {
     await Promise.all(Array.from({ length: Math.min(URL_FILES_AT_ONCE, queue.length) }, worker));
     if (failure) throw (failure as { error: unknown }).error;
     return { staged, notes: [...first.keys()].map(url => lines.get(url)!) };
+  }
+
+  /** How a file is staged again: by tg-mcp upload, and by URL only where the owner lets the daemon download. */
+  private restage(): string {
+    return this.deps.urlFiles() ? 'with tg-mcp upload or by preparing a request that names the file by its https URL' : 'with tg-mcp upload';
+  }
+
+  /** Refuse a file named by URL unless the owner lets the daemon download such files. Nothing is downloaded either way. */
+  assertUrlFiles(where: string, url: string): void {
+    if (this.deps.urlFiles()) return;
+    const subject = where.startsWith('the ') ? `The ${where.slice(4)}` : where;
+    throw new GatewayError('ACCESS_DENIED', `${subject} names a file by its URL (${clipUrl(url)}), and this gateway downloads no files by URL: the owner turns that on `
+      + 'with TG_MCP_URL_FILES=on. Stage the file with tg-mcp upload and name its asset ID instead.');
   }
 
   /**
@@ -1806,7 +1825,7 @@ export class SendPlans {
       // The claim is written with the plan that makes it: no second plan can take the same parts.
       if (!store.transition(intentId, ['partial'], 'partial', { ...current.result, resumed_by: id })) throw new GatewayError('EDIT_CONFLICT', `Intent ${intentId} changed while its rest was prepared. Call op=resume again.`);
       const gone = this.deps.holdAssets(id, planAttachments(next).map(file => file.asset));
-      if (gone !== null) throw new GatewayError('NOT_FOUND', `Asset ${gone} was removed while the rest was prepared. Stage exactly the same bytes again, with tg-mcp upload or by preparing a request that names the file by its https URL, then call op=resume again.`);
+      if (gone !== null) throw new GatewayError('NOT_FOUND', `Asset ${gone} was removed while the rest was prepared. Stage exactly the same bytes again, ${this.restage()}, then call op=resume again.`);
       return { intent: created };
     });
     return 'fresh' in result ? result : { fresh: true, page: this.issue(result.intent, 0) };
@@ -1846,7 +1865,7 @@ export class SendPlans {
       : part.kind === 'album' ? { ...part, items: part.items.map(item => ({ ...item, media: bind(item.media) })) } : part));
     if (missing.length) {
       throw new GatewayError('NOT_FOUND', `${missing.length > 1 ? 'These approved files are' : 'This approved file is'} no longer staged: ${missing.join(', ')}. `
-        + 'Stage exactly the same bytes again, with tg-mcp upload or by preparing a request that names the file by its https URL, then call op=resume again. Other content needs a new request.');
+        + `Stage exactly the same bytes again, ${this.restage()}, then call op=resume again. Other content needs a new request.`);
     }
     return bound;
   }

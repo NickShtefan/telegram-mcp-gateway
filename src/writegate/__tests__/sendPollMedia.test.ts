@@ -592,7 +592,15 @@ describe('files of a poll', () => {
     expect(limits.text).toContain('Description limit, the caption limit: 1024 characters (Telegram configuration of this account).');
     expect(limits.text).toMatch(/Upload limit: \d+ bytes per file \(Telegram\), \d+ bytes per staged file and \d+ bytes staged per profile \(gateway owner settings\)\./);
     expect(limits.text).toContain('A poll with attachments cannot be closed by tg_edit_post or forwarded by this gateway.');
-    expect((await agent.call('tg_send', { op: 'capabilities' })).text).toContain('it prints one asset ID (as_...) per file. An https URL of a file stands in place of an ID.');
+    const index = (await agent.call('tg_send', { op: 'capabilities' })).text;
+    expect(index).toContain('it prints one asset ID (as_...) per file. An https URL of a file stands in place of an ID.');
+    gw.config.urlFiles = false;
+    const off = (await agent.call('tg_send', { op: 'capabilities' })).text;
+    expect(off).toContain('it prints one asset ID (as_...) per file. Files by URL are off on this gateway (owner setting TG_MCP_URL_FILES).');
+    expect(off).not.toContain('https://a.example');
+    expect(off).toContain('- media: {"media":"as_1a2b3c4d5e6f"}; content is the caption');
+    expect(off).not.toContain('An https URL');
+    gw.config.urlFiles = true;
     // Invisible characters in the name of a file are named with the place of the file.
     const hidden = await stage(Buffer.concat([png(800, 600), randomBytes(20)]), `co${String.fromCharCode(0x200b)}ver.png`);
     expect((await prepare({ answers: A, answer_media: [null, hidden] }, 'Hidden?')).text).toContain('Note: The file of answer 2, in the file name or audio tags: Invisible characters');

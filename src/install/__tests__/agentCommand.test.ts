@@ -34,11 +34,11 @@ posix('the installed agent command', () => {
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  it('runs the upload helper with the owner list of directories and nothing else of the caller environment', () => {
+  it('runs the upload helper with nothing of the caller environment but the token, the address and TG_MCP_UPLOAD_ROOTS, which the helper ignores', () => {
     const staged = run(['upload', '--client', 'claude', 'chart.png'], { TG_MCP_UPLOAD_ROOTS: '/data/reports:/data/charts', OTHER: 'leaks' });
     expect(staged).toEqual({ code: 0,
       out: 'roots=[/data/reports:/data/charts] token=[] url=[http://127.0.0.1:7777/mcp] other=[unset] args=[/opt/app/dist/cli/index.js upload --client claude chart.png]' });
-    // Without the list the helper falls back to its working directory; the variable is passed empty, not invented.
+    // The variable is passed empty, not invented. The helper takes its directories from the gateway (upload.test.ts).
     expect(run(['upload', 'chart.png']).out).toContain('roots=[] ');
     expect(run(['stdio'], { TG_MCP_TOKEN: 'secret-token' }).out).toContain('token=[secret-token] url=[http://127.0.0.1:7777/mcp]');
   });

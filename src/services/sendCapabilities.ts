@@ -28,6 +28,8 @@ const EXAMPLES: Record<SendKind, string> = {
   draft: '{"draft":true}: content goes into the input field of the chat, not sent',
 };
 
+const URL_SENTENCE = 'An https URL of a file stands in place of an ID.';
+
 const INDEX = [
   `tg_send contract v${SEND_CONTRACT} (gateway ${RELEASE_VERSION}; ${SEND_SDK}). Nothing reaches Telegram before tg_confirm.`,
   'op=prepare: chat, content (the text, in Markdown) and request_json (a JSON object written as a string; unknown keys are refused). It returns the preview; tg_confirm with its approval_id after the owner agrees.',
@@ -198,12 +200,37 @@ const ROUTES = [
   'Example: {"op":"prepare","chat":"@channel","content":"Thanks!","request_json":"{\\"comment_on\\":120}"}',
 ].join('\n');
 
-export function capabilitiesIndex(): string {
-  return INDEX;
+/** The index of tg_send. `urlFiles` is the owner setting that lets a request name a file by URL. */
+export function capabilitiesIndex(urlFiles: boolean): string {
+  return urlFiles ? INDEX : withoutUrlFiles(INDEX);
 }
 
-/** The reference of one kind. `partsMax` is the owner setting that bounds a request of several parts. */
-export function kindReference(kind: string, partsMax: number): string {
+/** What a reference says of files by URL, and what it says instead where the owner left downloads by URL off. */
+const URL_WORDING: Array<[string, string]> = [
+  [URL_SENTENCE, 'Files by URL are off on this gateway (owner setting TG_MCP_URL_FILES).'],
+  ['{"media":"https://a.example/chart.png"} or an asset ID', '{"media":"as_1a2b3c4d5e6f"}'],
+  ['"https://a.example/2.jpg"', '"as_2b3c4d5e6f7a"'],
+  ['media: the asset ID, or an https URL of the file (required; it also selects this kind).',
+    'media: the asset ID (required; it also selects this kind). Files by URL are off on this gateway (owner setting TG_MCP_URL_FILES).'],
+  ['then put ![caption](as_... or https://...)', 'then put ![caption](as_...)'],
+  ['Files: src="as_..." or https://... on img', 'Files: src="as_..." on img'],
+];
+
+/** A reference for a gateway without downloads by URL: the examples and keys name staged files only. */
+export function withoutUrlFiles(text: string): string {
+  return URL_WORDING.reduce((out, [from, to]) => out.replace(from, to), text);
+}
+
+/**
+ * The reference of one kind. `partsMax` is the owner setting that bounds a request of several parts; `urlFiles` the one that lets a
+ * request name a file by URL.
+ */
+export function kindReference(kind: string, partsMax: number, urlFiles = true): string {
+  const text = referenceOf(kind, partsMax);
+  return urlFiles ? text : withoutUrlFiles(text);
+}
+
+function referenceOf(kind: string, partsMax: number): string {
   if (kind === 'routes') return ROUTES;
   if (Object.hasOwn(RICH_PARTS, kind)) return RICH_PARTS[kind]!;
   if (!Object.hasOwn(KINDS, kind)) {

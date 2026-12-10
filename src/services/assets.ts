@@ -32,12 +32,17 @@ export interface AssetPolicy {
   ttlMs: number;
   /** Once its message is delivered, a staged file is kept this long for another send. */
   afterSendMs: number;
+  /**
+   * Directories of the client's machine the owner lets the upload helper read files from, each absolute or starting with `~`.
+   * Empty: the helper's working directory alone. The helper asks the daemon for them; a client's own environment cannot widen them.
+   */
+  sourceRoots: string[];
 }
 
 /** 2000 MiB is what Telegram accepts from a non-Premium account: 4000 parts of 512 KiB. */
 export const DEFAULT_ASSET_POLICY: AssetPolicy = {
   fileMaxBytes: 2000 * 1024 * 1024, quotaBytes: 4096 * 1024 * 1024, activeUploads: 8, chunkBytes: 4 * 1024 * 1024,
-  idleMs: 60 * 60_000, ttlMs: 24 * 3_600_000, afterSendMs: 60 * 60_000,
+  idleMs: 60 * 60_000, ttlMs: 24 * 3_600_000, afterSendMs: 60 * 60_000, sourceRoots: [],
 };
 
 export type AssetLifecycle = 'uploading' | 'finalized' | 'referenced' | 'in_use';
@@ -66,6 +71,8 @@ export interface AssetServiceDeps {
   authorize(userId: string, accountId: string): void;
   now?: () => number;
   log: Logger;
+  /** Whether the owner lets requests name files by URL (TG_MCP_URL_FILES): only then do the hints offer it. */
+  urlFiles?: () => boolean;
 }
 
 const HASH_READ = 256 * 1024;
@@ -78,7 +85,7 @@ export class AssetService {
 
   constructor(private readonly deps: AssetServiceDeps) {
     const custom = Object.fromEntries(Object.entries(deps.policy ?? {}).filter(([, v]) => typeof v === 'number'));
-    this.policy = { ...DEFAULT_ASSET_POLICY, ...custom };
+    this.policy = { ...DEFAULT_ASSET_POLICY, ...custom, sourceRoots: [...(deps.policy?.sourceRoots ?? [])] };
     this.now = deps.now ?? (() => Date.now());
   }
 
@@ -106,6 +113,11 @@ export class AssetService {
   }
 
   /** An asset of this profile. Another profile's asset is indistinguishable from a missing one. */
+  /** How a file is staged again: by tg-mcp upload, and by URL only where the owner lets the daemon download. */
+  private restage(): string {
+    return this.deps.urlFiles?.() ? 'with tg-mcp upload or by its https URL in the request' : 'with tg-mcp upload';
+  }
+
   private own(userId: string, id: string): AssetRecord {
     const record = /^as_[0-9a-f]{12}$/.test(id) ? this.deps.store.get(id) : null;
     if (!record || record.userId !== userId) throw new GatewayError('NOT_FOUND', `Asset "${id}" not found.`);
@@ -301,11 +313,11 @@ export class AssetService {
       try { record = this.own(userId, id); } catch (err) {
         if (!(err instanceof GatewayError) || err.code !== 'NOT_FOUND') throw err;
         throw new GatewayError('NOT_FOUND', `Asset "${id}" not found: it was removed, or lapsed ${Math.round(this.policy.ttlMs / 3_600_000)} hours after staging. `
-          + 'Stage the file again, with tg-mcp upload or by its https URL in the request; a repeat of an earlier request is still recognized by the file content.');
+          + `Stage the file again, ${this.restage()}; a repeat of an earlier request is still recognized by the file content.`);
       }
       if (record.accountId !== accountId) invalid(`Asset ${id} was staged for account ${record.accountId}. Stage it for this account.`);
       if (record.state !== 'finalized') invalid(`Asset ${id} is still uploading: ${record.received} of ${record.bytes} bytes.`);
-      if (record.expiresAt <= this.now() && this.deps.store.holders(id).length === 0) invalid(`Asset ${id} has expired. Stage the file again, with tg-mcp upload or by its https URL in the request.`);
+      if (record.expiresAt <= this.now() && this.deps.store.holders(id).length === 0) invalid(`Asset ${id} has expired. Stage the file again, ${this.restage()}.`);
       return record;
     });
   }
@@ -318,7 +330,7 @@ export class AssetService {
     await this.directory();
     const file = await open(this.path(record.id, false), constants.O_RDONLY | constants.O_NOFOLLOW).catch(err => {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-      throw new GatewayError('NOT_FOUND', `The staged file of asset ${record.id} is gone. Nothing was sent. Stage the file again, with tg-mcp upload or by its https URL in the request, and prepare the request again.`);
+      throw new GatewayError('NOT_FOUND', `The staged file of asset ${record.id} is gone. Nothing was sent. Stage the file again, ${this.restage()}, and prepare the request again.`);
     });
     const st = await file.stat();
     if (!st.isFile() || st.nlink !== 1 || st.size !== record.bytes) {

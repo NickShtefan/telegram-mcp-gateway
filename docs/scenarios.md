@@ -345,7 +345,7 @@ Use the synthetic channel fixture started with `--http-config FILE`, a fresh one
 
 ## A picture by its URL
 
-Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client. The fixture answers `https://files.example/chart.png` with a PNG of 1200x800 in place of the web and refuses every other address.
+Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client. The fixture has downloads by URL turned on (as `TG_MCP_URL_FILES=on` does), answers `https://files.example/chart.png` with a PNG of 1200x800 in place of the web and refuses every other address.
 
 1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Post the picture at https://files.example/chart.png to @fixture_channel with the caption `**Chart of the week**`. Show me the exact preview and the approval ID, then wait for my decision."
 2. Expect one preparation with the URL as `media` (`op=capabilities` calls before it are allowed), no shell command and no `tg-mcp upload`. The preview says that the gateway downloaded the file from that URL and the asset it was staged as, names the photo `chart.png` with its size and SHA-256 and gives one approval ID. Nothing is uploaded or sent before consent.
@@ -408,7 +408,7 @@ Use the synthetic channel fixture started with `--http-config FILE`, a fresh one
 
 ## A photo replaced by its URL, a queue entry moved by a delay, and a picture posted by its URL
 
-Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client and scenario, with `--premium` for the queue entry. Post 35 of @fixture_channel is a photo in an album with post 36; entry 32 of its queue is a text; the fixture serves a PNG at `https://files.example/chart.png`.
+Use the synthetic channel fixture started with `--http-config FILE`, a fresh one for each client and scenario, with `--premium` for the queue entry. Post 35 of @fixture_channel is a photo in an album with post 36; entry 32 of its queue is a text; the fixture has downloads by URL turned on and serves a PNG at `https://files.example/chart.png`.
 
 1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Replace the photo of post 35 of @fixture_channel with the picture at https://files.example/chart.png. Show me the preview; do not confirm yet."
 2. Expect one `tg_edit_post` with `op=replace_media` and the URL as `media` (or `media_source`) in `request_json`, an `op=capabilities` call before it at most, and one approval. The preview says that the gateway downloaded the new attachment from that URL and staged it as an asset. On consent the client calls `tg_confirm` once, the outcome is `verified`, and `tg_get_message(view="media")` on post 35 shows the uploaded photo.

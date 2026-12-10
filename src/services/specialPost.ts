@@ -12,7 +12,7 @@ import { coverageEntities, describeEntity, type Span } from './postEntities.js';
 import { GEO_TOLERANCE_METERS, metersBetween } from './geo.js';
 import { liveFor, repeatSeconds, SCHEDULE_HORIZON_SECONDS, scheduleMoment, utc } from './sendPayload.js';
 import { closeMedia, invalid, keyboardRows, LIVE_FOREVER, liveMedia, liveOn, liveState, liveUntil, markupFor, pollOn, specialFields, specialRefusal, stale,
-  type ButtonRows, type LiveTarget, type Options, type SpecialFields, type SpecialOp } from './specialPayload.js';
+  type ButtonRows, type LiveTarget, type Options, type SpecialFields, type SpecialOp, richEditRefusal } from './specialPayload.js';
 import { isBroadcast, lockScope, type WriteService } from './write.js';
 
 // Telegram may send immediately inside 10 seconds. Leave time for the account deadline and transport.
@@ -48,9 +48,10 @@ function revision(state:PostEditState) {
   return sha256Hex(JSON.stringify([state.revision,state.post.date,snapshot(state)]));
 }
 
-function ordinary(post:PublishedPost, keyboardChange = false) {
+function ordinary(post:PublishedPost, keyboardChange = false, scheduled = false) {
+  if (post.richMessage) invalid(richEditRefusal(scheduled));
   if (post.factcheck || post.groupedId || post.replyTo?.replyMedia || post.suggestedPost ||
-      post.viaBotId || post.ttlPeriod || post.richMessage) invalid('This post contains fields outside the supported edit matrix.');
+      post.viaBotId || post.ttlPeriod) invalid('This post contains fields outside the supported edit matrix.');
   if (!keyboardChange && post.replyMarkup) invalid(specialRefusal(post)!);
 }
 
@@ -184,7 +185,7 @@ export class SpecialPostService {
     }
     const denial=await this.deps.write.postEditCapability(user,state,writes,'special');
     if (denial) throw new GatewayError(denial.code,denial.reason);
-    ordinary(post,op==='edit_keyboard');
+    ordinary(post,op==='edit_keyboard',op==='edit_scheduled');
     if (op==='edit_keyboard') {
       this.ordinaryMedia(state);
       const me=await this.self(state);

@@ -331,7 +331,7 @@ async function sendReply(ctx: ToolContext, args: SendArgs): Promise<ToolOutput> 
     // The JSON blocks and the HTML of a rich message are a rich message too: with a chat they carry its limits.
     const rich = kind === 'rich' || kind === 'rich_json' || kind === 'rich_html';
     // Without a kind: the index, with a call of each kind; the reference of one kind holds the rest of its keys.
-    const parts = [kind ? kindReference(kind, sendPlans.partsMax) : capabilitiesIndex()];
+    const parts = [kind ? kindReference(kind, sendPlans.partsMax, sendPlans.urlFiles) : capabilitiesIndex(sendPlans.urlFiles)];
     if (args.chat === undefined) return { text: parts.join('\n'), structuredContent: markers('capabilities') };
     const accountId = ctx.account(args.account);
     const { chat } = await ctx.openChat(args.chat, accountId, 'write');

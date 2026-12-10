@@ -160,6 +160,12 @@ export function editSettings(json: string, given: EditSettings, op: string | und
 }
 
 /** What op=capabilities returns: each operation with an example of its request_json. */
+/** The edit reference of a gateway, with or without downloads by URL (owner setting TG_MCP_URL_FILES). */
+export function editCapabilities(urlFiles: boolean): string {
+  return urlFiles ? EDIT_CAPABILITIES : EDIT_CAPABILITIES.replace('replace_media {"media":"https://a.example/photo.jpg","spoiler":true}: the new photo, video or document: an https URL, an asset ID',
+    'replace_media {"media":"as_1a2b3c4d5e6f","spoiler":true}: the new photo, video or document: an asset ID');
+}
+
 export const EDIT_CAPABILITIES = [
   'tg_edit_post changes in place a channel post or an own message (group, comment, topic, private chat): pass link (or chat and id), op, and request_json, a JSON object written as a string. It returns a preview; nothing changes until tg_confirm, called after the owner agrees. Formatting and links outside the change stay.',
   'A whole new text: "content" in Markdown, without op; unchanged words keep their formatting.',

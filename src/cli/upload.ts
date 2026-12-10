@@ -8,8 +8,8 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { basename, delimiter, dirname, join, resolve, sep } from 'node:path';
+import { homedir, userInfo } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { DEFAULT_HOST, DEFAULT_PORT } from '../core/config.js';
 import { GatewayError } from '../core/errors.js';
 import { CLIENT_KINDS, type ClientKind } from '../setup/clientCatalog.js';
@@ -101,14 +101,36 @@ function within(root: string, path: string): boolean {
   return path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
 }
 
-/** Roots the owner allows uploads from: TG_MCP_UPLOAD_ROOTS, or the working directory alone. */
-async function allowedRoots(env: NodeJS.ProcessEnv, cwd: string): Promise<string[]> {
-  const listed = (env.TG_MCP_UPLOAD_ROOTS ?? '').split(delimiter).map(s => s.trim()).filter(Boolean);
+/**
+ * Roots the owner allows uploads from: the directories the gateway names (its TG_MCP_UPLOAD_ROOTS), or the working directory alone.
+ * They come from the daemon, never from this process's environment, so a client cannot widen them for itself.
+ */
+async function allowedRoots(listed: string[], cwd: string): Promise<string[]> {
   const roots: string[] = [];
   for (const root of listed.length ? listed : [cwd]) {
-    try { roots.push(await realpath(resolve(cwd, root.replace(/^~(?=$|[/\\])/, homedir())))); } catch { /* a root that does not exist allows nothing */ }
+    const home = root.startsWith('~') ? accountHome() : null;
+    // A root under a home that cannot be known allows nothing.
+    if (root.startsWith('~') && home === null) continue;
+    try { roots.push(await realpath(resolve(cwd, home === null ? root : home + root.slice(1)))); } catch { /* a root that does not exist allows nothing */ }
   }
   return roots;
+}
+
+/** The home directory of the account the helper runs as, from the system's user database: HOME of the environment does not move it. */
+function accountHome(): string | null {
+  try { return userInfo().homedir || null; } catch { return null; }
+}
+
+/** `~` alone or followed by a separator of this platform: the home of the account the helper runs as. */
+const HOME_ROOT = process.platform === 'win32' ? /^~(?:$|[/\\])/ : /^~(?:$|\/)/;
+
+/** The directories of the gateway's answer: each absolute or starting with ~, as the daemon checks them. */
+function sourceRoots(reply: Record<string, unknown>): string[] {
+  const listed = reply.source_roots;
+  if (!Array.isArray(listed) || listed.some(root => typeof root !== 'string' || (!isAbsolute(root) && !HOME_ROOT.test(root)))) {
+    refuse('The gateway answered with an unexpected list of upload directories.');
+  }
+  return listed as string[];
 }
 
 function protectedPath(parts: string[], gatewayHome: string | null, path: string): boolean {
@@ -132,7 +154,7 @@ async function inspect(file: string, roots: string[], cwd: string, gatewayHome: 
   // Resolve links in the directories, so a link cannot lead out of an allowed root.
   const path = join(await realpath(dirname(requested)), basename(requested));
   if (!roots.some(root => within(root, path))) {
-    refuse(`${file}: outside the directories uploads may come from (${roots.join(', ') || 'none'}). The owner sets TG_MCP_UPLOAD_ROOTS.`);
+    refuse(`${file}: outside the directories uploads may come from (${roots.join(', ') || 'none'}). The owner lists them in TG_MCP_UPLOAD_ROOTS of the gateway configuration.`);
   }
   if (protectedPath(path.split(sep), gatewayHome, path)) refuse(`${file}: this looks like credentials, keys or gateway state, which are never uploaded.`);
   return { path, name: basename(path), size: st.size, dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs };
@@ -153,7 +175,6 @@ export async function runUpload(options: UploadOptions): Promise<number> {
   try {
     if (options.files.length === 0) refuse(`Usage: tg-mcp upload --client <${CLIENT_KINDS.join('|')}> [--account <id>] [--json] <file>...`);
     const { base, token } = await registration(options);
-    const roots = await allowedRoots(env, cwd);
     const gatewayHome = env.TG_MCP_HOME?.trim() ? await realpath(resolve(cwd, env.TG_MCP_HOME.trim())).catch(() => null) : null;
 
     const request = async (method: string, path: string, body?: Buffer | string): Promise<Record<string, unknown>> => {
@@ -168,11 +189,19 @@ export async function runUpload(options: UploadOptions): Promise<number> {
       }
       const reply = await response.json().catch(() => ({})) as { error?: { code?: string; message?: string } } & Record<string, unknown>;
       if (!response.ok) {
+        // A gateway older than this helper names no directories: the working directory alone is read, which widens nothing.
+        if (response.status === 405 && method === 'GET' && path === '/upload') return { source_roots: [], older: true };
         const reason = reply.error?.message ?? (response.status === 401 ? 'the gateway rejected the token' : response.status === 404 ? 'this gateway has no upload ingress; it needs an update' : `HTTP ${response.status}`);
         throw new GatewayError('UNAVAILABLE', reason);
       }
       return reply;
     };
+
+    // The variable of this shell is no list of the owner's: a client could set it for itself.
+    if (env.TG_MCP_UPLOAD_ROOTS?.trim()) io.err('note: TG_MCP_UPLOAD_ROOTS of this shell is ignored. The owner lists upload directories in the gateway configuration.');
+    const answer = await request('GET', '/upload');
+    if (answer.older === true) io.err('note: this gateway is older than this helper and names no upload directories: only the working directory is read.');
+    const roots = await allowedRoots(sourceRoots(answer), cwd);
 
     for (const file of options.files) {
       const source = await inspect(file, roots, cwd, gatewayHome);

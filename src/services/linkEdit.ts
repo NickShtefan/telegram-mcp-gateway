@@ -88,7 +88,7 @@ const supportedEntities = new Set([
 
 export function unsupported(post: PublishedPost, content: boolean, card: CardInfo, attachmentId?: string, scheduled = false): string | undefined {
   if (post.factcheck) return 'Editing a post with a fact check is not supported.';
-  const special = specialRefusal(post);
+  const special = specialRefusal(post, scheduled);
   if (special) return special;
   if (post.replyTo?.replyMedia) return 'A reply containing attached media is not supported for link edits.';
   if (post.richMessage || post.viaBotId || post.suggestedPost || (!scheduled && post.scheduleRepeatPeriod)) return 'This special post type is not supported for link edits.';

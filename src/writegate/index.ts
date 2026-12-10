@@ -185,6 +185,7 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
   const assetStore = new AssetStore(storage, now);
   const assets = new AssetService({
     store: assetStore, dir: join(runtime.config.home, 'staging'), policy: runtime.config.uploads, now, log: log.child('assets'),
+    urlFiles: () => runtime.config.urlFiles === true,
     // Checked on every staging request: a revoked grant stops the next chunk.
     authorize: (userId, accountId) => {
       if (!storage.accounts.hasAccess(userId, accountId)) throw new GatewayError('ACCESS_DENIED', 'This account is not granted to your profile.');
@@ -209,7 +210,7 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     queueJournaled: (accountId, telegramUserId, chatKey, since) => queuePublished.replay(accountId, telegramUserId, chatKey, since) });
   // Assigned below: both need what the other one knows, and neither is used before both exist.
   let sendCancel!: SendCancel;
-  const sendPlans = new SendPlans({ healCancellation: (userId, intentId) => sendCancel.heal(userId, intentId), partsMax: runtime.config.sendPartsMax ?? DEFAULT_PARTS_MAX, send, store: sendStore, approvals, tg: runtime.tg, history: deps.history, now, log: log.child('send'),
+  const sendPlans = new SendPlans({ healCancellation: (userId, intentId) => sendCancel.heal(userId, intentId), partsMax: runtime.config.sendPartsMax ?? DEFAULT_PARTS_MAX, urlFiles: () => runtime.config.urlFiles === true, send, store: sendStore, approvals, tg: runtime.tg, history: deps.history, now, log: log.child('send'),
     transaction: fn => storage.transaction(fn),
     hasAccount: (userId, accountId) => storage.accounts.hasAccess(userId, accountId),
     holdAssets: (intentId, assetIds) => assetStore.hold(intentId, assetIds), assets, ...(deps.openUrl ? { openUrl: deps.openUrl } : {}), ...(deps.audit ? { audit: deps.audit } : {}),

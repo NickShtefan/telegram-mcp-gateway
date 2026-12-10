@@ -6,7 +6,7 @@
  */
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { randomToken } from './crypto.js';
 import { GatewayError } from './errors.js';
 
@@ -26,8 +26,13 @@ export interface GatewayConfig {
   scheduleMinLeadSeconds?: number;
   /** Most parts of one request of several parts; 0 removes the limit. Default 10. */
   sendPartsMax?: number;
-  /** Owner limits for files staged by clients. Missing values use the defaults of the staging service. */
-  uploads?: { fileMaxBytes?: number; quotaBytes?: number };
+  /**
+   * Owner limits for files staged by clients. Missing values use the defaults of the staging service. `sourceRoots` lists the
+   * directories of the client's machine the upload helper may read files from; empty means the helper's working directory alone.
+   */
+  uploads?: { fileMaxBytes?: number; quotaBytes?: number; sourceRoots?: string[] };
+  /** Whether tg_send and tg_edit_post may download a file the request names by an https URL. Off unless the owner turns it on. */
+  urlFiles?: boolean;
 }
 
 /** Per-account daily write limits; 0 removes a limit. */
@@ -145,7 +150,31 @@ function parseUploadLimits(env: NodeJS.ProcessEnv): NonNullable<GatewayConfig['u
     if (!/^[1-9]\d{0,6}$/.test(raw)) throw new GatewayError('INVALID_ARGUMENT', `${name} must be a whole number of mebibytes, at least 1, got "${raw}".`);
     return Number(raw) * MIB;
   };
-  return { fileMaxBytes: read('TG_MCP_UPLOAD_MAX_FILE_MB'), quotaBytes: read('TG_MCP_UPLOAD_QUOTA_MB') };
+  return { fileMaxBytes: read('TG_MCP_UPLOAD_MAX_FILE_MB'), quotaBytes: read('TG_MCP_UPLOAD_QUOTA_MB'), sourceRoots: parseUploadRoots(env) };
+}
+
+/** Directories the owner lists for the upload helper. */
+export const UPLOAD_ROOTS_MAX = 32;
+
+/**
+ * `TG_MCP_UPLOAD_ROOTS` of the daemon: directories of the client's machine, separated as PATH is, each absolute or starting with
+ * `~` for the home of the user the helper runs as. A relative one would depend on where the helper is started, so it is refused.
+ */
+function parseUploadRoots(env: NodeJS.ProcessEnv): string[] {
+  const listed = [...new Set((env.TG_MCP_UPLOAD_ROOTS ?? '').split(delimiter).map(s => s.trim()).filter(Boolean))];
+  const home = process.platform === 'win32' ? /^~(?:$|[/\\])/ : /^~(?:$|\/)/;
+  const bad = listed.find(root => !isAbsolute(root) && !home.test(root));
+  if (bad !== undefined) throw new GatewayError('INVALID_ARGUMENT', `TG_MCP_UPLOAD_ROOTS lists directories, each absolute or starting with ~/, separated by "${delimiter}"; got "${bad}".`);
+  if (listed.length > UPLOAD_ROOTS_MAX) throw new GatewayError('INVALID_ARGUMENT', `TG_MCP_UPLOAD_ROOTS lists ${listed.length} directories; at most ${UPLOAD_ROOTS_MAX}.`);
+  return listed;
+}
+
+/** `TG_MCP_URL_FILES`: "on" lets a request name a file by an https URL for the daemon to download. Unset or "off" refuses it. */
+function parseUrlFiles(env: NodeJS.ProcessEnv): boolean {
+  const raw = (env.TG_MCP_URL_FILES ?? '').trim().toLowerCase();
+  if (raw === '' || raw === 'off') return false;
+  if (raw === 'on') return true;
+  throw new GatewayError('INVALID_ARGUMENT', `TG_MCP_URL_FILES is "on" or "off", got "${raw}".`);
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
@@ -173,6 +202,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     scheduleMinLeadSeconds: parseScheduleLead(env),
     sendPartsMax: parsePartsMax(env),
     uploads: parseUploadLimits(env),
+    urlFiles: parseUrlFiles(env),
   };
 }
 

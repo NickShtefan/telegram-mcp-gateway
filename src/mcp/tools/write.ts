@@ -20,7 +20,7 @@ import { MEDIA_EDIT } from '../../services/mediaPayload.js';
 import { CARD_EDIT } from '../../services/cardEdit.js';
 import { LINK_EDIT } from '../../services/linkEdit.js';
 import { contentEdit, postApprovalResult, linkEdit, locatePost, mediaEdit, previewCard, specialEdit } from './postEdit.js';
-import { EDIT_CAPABILITIES, EDIT_SETTINGS, SCHEDULED_SCOPE, cardGoes, editSettings, newWordsGo } from './editRequest.js';
+import { editCapabilities, EDIT_SETTINGS, SCHEDULED_SCOPE, cardGoes, editSettings, newWordsGo } from './editRequest.js';
 import { defineTool, formatToolError, type ToolContext, type ToolDef, type ToolOutput } from '../tool.js';
 import { MANAGE_KINDS, type ManageKind } from '../../services/messageActions.js';
 import { confirmNote } from './writeNote.js';
@@ -352,7 +352,7 @@ const tgEditPost = defineTool({
   handler: async (input, ctx) => {
     if (input.op === 'capabilities') {
       if (input.content !== undefined) throw new GatewayError('INVALID_ARGUMENT', '"content" is the whole new text: pass it without op. op=capabilities alone lists the other edits.');
-      return { text: EDIT_CAPABILITIES };
+      return { text: editCapabilities(ctx.services.writeGate.sendPlans.urlFiles) };
     }
     const { request_json, op, ...given } = input;
     if (request_json !== undefined && op === undefined) throw new GatewayError('INVALID_ARGUMENT', 'request_json holds the settings of op: pass op too. op=capabilities lists them.');

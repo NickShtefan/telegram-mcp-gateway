@@ -155,12 +155,22 @@ export function liveState(media: Api.MessageMediaGeoLive) {
     proximity: media.proximityNotificationRadius ?? null, period: media.period };
 }
 
-export function specialRefusal(post: PublishedPost) {
+/** Every editor refuses a rich message with these words: what it is, why it stays, and what to do instead. */
+export const RICH_EDIT_REFUSAL = 'A rich message is not edited by the gateway: resending it could lose what Telegram keeps in it. A corrected one is sent with tg_send; tg_manage op=delete removes this one.';
+/** The same for an entry of the schedule queue, whose ID is no post ID: it is removed from the queue, not deleted as a post. */
+export const RICH_QUEUE_REFUSAL = 'A rich message is not edited by the gateway: resending it could lose what Telegram keeps in it. A corrected one is scheduled with tg_send; '
+  + 'tg_send op=cancel_scheduled with chat and {"entries":[id]} removes this queue entry.';
+
+export function richEditRefusal(scheduled: boolean): string {
+  return scheduled ? RICH_QUEUE_REFUSAL : RICH_EDIT_REFUSAL;
+}
+
+export function specialRefusal(post: PublishedPost, scheduled = false) {
   if (post.replyMarkup) return 'This edit cannot preserve the existing keyboard. Keyboard changes require edit_keyboard and its own preview.';
   const type = post.media?.className;
   if (type === 'MessageMediaPaidMedia') return 'Paid media cannot be edited without changing access or payment terms.';
   if (type === 'MessageMediaToDo') return 'A checklist is changed by tg_send op=checklist: "chat" as the link of the message, and request_json such as {"edit":{"2":"new words"}}, {"remove":[3]}, {"done":[1]} or {"add":["item"]}.';
   if (type === 'MessageMediaPoll') return 'Use close_poll to close a poll or quiz. Changes to its question, answers and votes are unsupported.';
-  if (post.richMessage) return 'A rich message is not edited by the gateway: resending it could lose what Telegram keeps in it. A corrected one is sent with tg_send; tg_manage op=delete removes this one.';
+  if (post.richMessage) return richEditRefusal(scheduled);
   return undefined;
 }

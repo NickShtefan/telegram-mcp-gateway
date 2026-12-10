@@ -10,8 +10,9 @@ const channel = rawChannel(500, { username: 'fixture_channel' });
 const NOW = 1_800_000_000;
 
 const RICH_REFUSAL = 'A rich message is not edited by the gateway: resending it could lose what Telegram keeps in it. A corrected one is sent with tg_send; tg_manage op=delete removes this one.';
-const MATRIX_REFUSAL = 'This post contains fields outside the supported edit matrix.';
-const MEDIA_REFUSAL = 'This special post cannot be safely edited.';
+/** A queue ID is no post ID: the entry is removed from the queue, never deleted as a post of the same number. */
+const RICH_QUEUE_REFUSAL = 'A rich message is not edited by the gateway: resending it could lose what Telegram keeps in it. A corrected one is scheduled with tg_send; '
+  + 'tg_send op=cancel_scheduled with chat and {"entries":[id]} removes this queue entry.';
 
 const plain = (text: string) => new Api.TextPlain({ text });
 /** A rich message with a heading, a paragraph with a hidden link, a style and a written address, and a table. */
@@ -92,10 +93,10 @@ const PUBLISHED: Array<[string, () => Promise<ToolReply>, string]> = [
   ['replace_visible_url', () => op('replace_visible_url', { old_url: 'https://example.org/old', new_url: 'https://example.org/new' }), RICH_REFUSAL],
   ['replace_link_url', () => op('replace_link_url', { old_url: 'https://t.me/old', new_url: 'https://t.me/new' }), RICH_REFUSAL],
   ['set_link_preview', () => op('set_link_preview', { preview_mode: 'enable', preview_url: 'https://example.org/old' }), RICH_REFUSAL],
-  ['replace_media', () => op('replace_media', { media: 'https://t.me/fixture_channel/44' }), MEDIA_REFUSAL],
-  ['edit_keyboard', () => op('edit_keyboard', { rows: [[{ text: 'Read', url: 'https://example.org' }]] }), MATRIX_REFUSAL],
-  ['close_poll', () => op('close_poll', {}), MATRIX_REFUSAL],
-  ['live_location', () => op('live_location', { lat: 52.52, lon: 13.405 }), MATRIX_REFUSAL],
+  ['replace_media', () => op('replace_media', { media: 'https://t.me/fixture_channel/44' }), RICH_REFUSAL],
+  ['edit_keyboard', () => op('edit_keyboard', { rows: [[{ text: 'Read', url: 'https://example.org' }]] }), RICH_REFUSAL],
+  ['close_poll', () => op('close_poll', {}), RICH_REFUSAL],
+  ['live_location', () => op('live_location', { lat: 52.52, lon: 13.405 }), RICH_REFUSAL],
 ];
 
 /** The edits of an entry of the schedule queue. */
@@ -120,7 +121,8 @@ describe('a channel post that carries a rich message', () => {
     const before = shape(queue[0]!);
     const reply = await call();
     expect(reply.isError, reply.text).toBe(true);
-    expect(reply.text).toContain(MATRIX_REFUSAL);
+    expect(reply.text).toContain(RICH_QUEUE_REFUSAL);
+    expect(reply.text).not.toContain('tg_manage op=delete');
     expect(pending()).toEqual([]);
     expect(writes()).toEqual([]);
     expect(shape(queue[0]!)).toBe(before);
@@ -131,8 +133,8 @@ describe('a channel post that carries a rich message', () => {
     expect(await view('content')).toMatchObject({ available: false, reason: RICH_REFUSAL, operations: [] });
     expect(await view('edit')).toMatchObject({ available: false, reason: RICH_REFUSAL, links: [] });
     expect(await view('preview')).toMatchObject({ available: false, reason: RICH_REFUSAL, candidates: [] });
-    expect(await view('media')).toMatchObject({ available: false, reason: MEDIA_REFUSAL });
-    expect(await view('special')).toMatchObject({ available: false, reason: MATRIX_REFUSAL });
+    expect(await view('media')).toMatchObject({ available: false, reason: RICH_REFUSAL });
+    expect(await view('special')).toMatchObject({ available: false, reason: RICH_REFUSAL });
     expect(writes()).toEqual([]);
   });
 });
@@ -178,7 +180,7 @@ describe('a post that became a rich message after the preview', () => {
     // A structured confirmation names the refusal in its error; the older plain-text form is an error of the tool.
     if (done.structured) expect(done.structured).toMatchObject({ state: 'failed', outcome_unknown: false });
     else expect(done.isError, done.text).toBe(true);
-    expect(done.structured ? String(done.structured.error) : done.text).toMatch(/changed since (the )?preview|outside the supported edit matrix|rich message is not edited/);
+    expect(done.structured ? String(done.structured.error) : done.text).toMatch(/changed since (the )?preview|rich message is not edited/);
     expect(writes()).toEqual([]);
     expect(shape(target)).toBe(before);
   });

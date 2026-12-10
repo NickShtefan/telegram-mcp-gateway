@@ -387,7 +387,7 @@ export async function mediaEdit(ctx: ToolContext, address: Address, args?: { med
     } catch (err) {
       // A string that is no link of Telegram was meant as a file: say what names one.
       if (!(err instanceof GatewayError) || err.code !== 'INVALID_ARGUMENT' || /^(?:https?:|tg:)/i.test(value)) throw err;
-      throw new GatewayError('INVALID_ARGUMENT', `${err.message} The new attachment is a link to a channel post, an asset ID such as as_1a2b3c4d5e6f printed by tg-mcp upload (a file of this machine is staged with it first), an https URL of the file, or "upload:<file name>" from the inbox of the account.`);
+      throw new GatewayError('INVALID_ARGUMENT', `${err.message} The new attachment is a link to a channel post, an asset ID such as as_1a2b3c4d5e6f printed by tg-mcp upload (a file of this machine is staged with it first), ${ctx.services.writeGate.sendPlans.urlFiles ? 'an https URL of the file, ' : ''}or "upload:<file name>" from the inbox of the account.`);
     }
   };
   const coverOf = async (value: string) => {
