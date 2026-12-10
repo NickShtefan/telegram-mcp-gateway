@@ -198,6 +198,15 @@ describe('a quote of a rich message', () => {
     expect(at(locateRichQuote(steps, 7, '7. Install', undefined))).toMatchObject({ offset: 'Install\nRun\nTest\nShip\nWait\nRead\n'.length });
     expect(locateRichQuote(steps, 7, '1. Install', undefined).quote.offset).toBe(0);
     const elsewhere = 'Its words stand there, but tg_get_message shows them with other formatting or in another block: quote the words alone, without Markdown.';
+    // A list counting down, or with an item numbered on its own, is quoted with the numbers readers see.
+    const counted = (text: string, value: number, type?: string) => new Api.PageListOrderedItemBlocks({ num: type === 'a' ? 'abcdefg'[value - 1]! : String(value), value,
+      ...(type ? { type } : {}), blocks: [paragraph(plain(text))] });
+    const down = rich(new Api.PageBlockOrderedList({ reversed: true, start: 0, items: [counted('three', 3), counted('two', 2), counted('one', 1)] }),
+      new Api.PageBlockOrderedList({ start: 0, items: [counted('first', 1, 'a'), counted('fifth', 5, 'a'), counted('sixth in digits', 6)] }));
+    expect(locateRichQuote(down, 7, '2. two', undefined).quote.offset).toBe('three\n'.length);
+    expect(locateRichQuote(down, 7, '2. two\n1. one', undefined).quote.text).toBe('two\none');
+    expect(locateRichQuote(down, 7, '6. sixth in digits', undefined).quote.text).toBe('sixth in digits');
+    for (const copy of ['1. two', '5. fifth', '4. two']) expect(failure(() => locateRichQuote(down, 7, copy, undefined))).toContain(elsewhere);
     for (const copy of ['8. Install', '- [x] Ship it', '## Configure', '> Configure']) expect(failure(() => locateRichQuote(steps, 7, copy, undefined))).toContain(elsewhere);
     expect(locateRichQuote(steps, 7, '- [ ] Ship it', undefined).quote.text).toBe('Ship it');
     // A heading of another level, and a text the Markdown places that starts amid a text of the message, stand nowhere.

@@ -193,6 +193,11 @@ describe('a rich message', () => {
     expect(down!.reversed).toBe(true);
     expect(items(down!)).toEqual(['3 3 1', '2 2 1', '1 1 1']);
     expect(items(mixed!)).toEqual(['a 1 a', 'e 5 a', '6 6 1']);
+    // The same lists as JSON blocks are the same request.
+    const exact = await prepare({ rich: { blocks: [{ type: 'list', ordered: true, reversed: true, items: ['three', 'two', 'one'] },
+      { type: 'list', ordered: 'a', items: ['first', { text: 'fifth', value: 5 }, { text: 'sixth in digits', type: '1' }] }] } });
+    expect(exact.isError, exact.text).toBe(false);
+    expect(exact.structured!.intent_id).toBe(reply.structured!.intent_id);
   });
 
   it('takes its blocks as JSON, which make one request with the same Markdown, and its direction and detection as options', async () => {
@@ -313,7 +318,7 @@ describe('a rich message', () => {
     const reply = await prepare({ kind: 'rich' }, '# Old');
     const id = String(reply.structured!.intent_id);
     const stored = gw.services.writeGate.sendStore.get(id)!.plan as unknown as Extract<SendPlan, { kind: 'rich' }>;
-    const plan = { ...stored, rich: { ...stored.rich, v: 2 } } as unknown as SendPlan;
+    const plan = { ...stored, rich: { ...stored.rich, v: 3 } } as unknown as SendPlan;
     gw.storage.db.prepare('UPDATE send_intents SET plan = ?, digest = ? WHERE id = ?').run(JSON.stringify(plan), planDigest(plan), id);
     expect(await refused(confirm(reply))).toContain('This rich message was prepared by another version of the gateway. Prepare it again.');
     expect(callsOf('messages.SendMessage')).toHaveLength(0);

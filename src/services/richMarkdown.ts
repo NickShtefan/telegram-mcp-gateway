@@ -19,7 +19,7 @@
 import { GatewayError } from '../core/errors.js';
 import { fileRefProblem } from './fileUrl.js';
 import { addressAt, ANCHOR_NAME, buttonNode, buttonStyle, buttonTarget, charBefore, fileLine, markdownInline, MarkupError, PATH_CHAR, PUNCTUATION, WORD, type AddressMemo } from './sendMarkup.js';
-import { ASSET_ID, canonicalText, comparable, inlineOf, listLabel, listValues, MAP_RATIO_MAX, MAP_SIDES_MAX, MAP_ZOOM_MAX, MAX_BLOCK_NESTING, MAX_ROMAN, plainText, RICH_FILE_KINDS, RICH_VERSION, richFiles, ROW_BUTTONS_MAX, stableJson, type Align, type Block, type ButtonPiece, type Cell, type FileBlock, type GalleryLayout, type Inline, type ListItem, type ListType, type RichDoc, type RichFileKind, type VAlign } from './richMessage.js';
+import { ASSET_ID, canonicalText, comparable, inlineOf, listLabel, listValues, MAP_RATIO_MAX, MAP_SIDES_MAX, MAP_ZOOM_MAX, MAX_BLOCK_NESTING, MAX_ROMAN, plainText, RICH_FILE_KINDS, richVersion, richFiles, ROW_BUTTONS_MAX, stableJson, type Align, type Block, type ButtonPiece, type Cell, type FileBlock, type GalleryLayout, type Inline, type ListItem, type ListType, type RichDoc, type RichFileKind, type VAlign } from './richMessage.js';
 
 const invalid = (message: string): never => { throw new GatewayError('INVALID_ARGUMENT', message); };
 
@@ -635,16 +635,24 @@ export function listOf(ordered: ListType | null, start: unknown, items: ListItem
     return { t: 'list', ordered, start: integer(start, name('start'), 0, 999_999_999, 1), items };
   }
   const floor = (type: ListType): number => (type === '1' ? 0 : 1);
-  const first = integer(start, name('start'), floor(ordered), 999_999_999, reversed ? items.length : 1);
+  const types = items.map(item => item.type ?? ordered);
+  // The start is the number of the first item, in its numbering.
+  const first = integer(start, name('start'), floor(types[0] ?? ordered), 999_999_999, reversed ? items.length : 1);
   const listed = { start: first, ...(reversed ? { reversed: true as const } : {}), items };
   const values = listValues(listed);
-  const types = items.map(item => item.type ?? ordered);
+  /** The item whose own value the count of item `index` runs on from, or -1 when it runs from the start. */
+  const origin = (index: number): number => { for (let i = index; i >= 0; i--) if (items[i]!.value !== undefined) return i; return -1; };
   values.forEach((value, index) => {
     const type = types[index]!;
+    const from = origin(index);
     if (value < floor(type)) {
-      invalid(`${name('')}: item ${index + 1} would count to ${value}, and ${type === '1' ? 'digits count from 0' : 'letters and Roman numerals count from 1'}. Raise "start", or give the list fewer items.`);
+      invalid(`${name('')}: item ${index + 1} would count to ${value}, and ${type === '1' ? 'digits count from 0' : 'letters and Roman numerals count from 1'}. `
+        + (from >= 0 ? `Raise the value of item ${from + 1}, or give the list fewer items after it.` : 'Raise "start", or give the list fewer items.'));
     }
-    if ((type === 'i' || type === 'I') && value > MAX_ROMAN) invalid(`${name('')}: Roman numerals go up to ${MAX_ROMAN}, and this list would count to ${value}. ${advice}`);
+    if ((type === 'i' || type === 'I') && value > MAX_ROMAN) {
+      invalid(`${name('')}: Roman numerals go up to ${MAX_ROMAN}, and item ${index + 1} would count to ${value}. `
+        + (items[index]!.type !== undefined ? `Number item ${index + 1} in digits, or lower its count.` : from >= 0 ? `Lower the value of item ${from + 1}.` : advice));
+    }
   });
   const numbered = types[0] ?? ordered;
   return { t: 'list', ordered: numbered, start: values[0] ?? first, ...(reversed ? { reversed: true as const } : {}), items: items.map((item, index) => {
@@ -929,9 +937,13 @@ function indent(text: string, width: number): string {
 
 /** Which list a list written in Markdown continues when another of its kind follows it: "-" items or numbered ones. */
 function listKind(block: Block): string | null {
-  // A list counting down, or with an item numbered on its own, has no Markdown form.
-  if (block.t !== 'list' || block.reversed || block.items.some(item => item.value !== undefined || item.type !== undefined)) return null;
+  if (block.t !== 'list') return null;
   return block.ordered === null ? '-' : block.ordered === '1' ? '1' : null;
+}
+
+/** Whether a list counts down or numbers an item on its own, which Markdown does not state. */
+function renumbered(block: Block): boolean {
+  return block.t === 'list' && (block.reversed === true || block.items.some(item => item.value !== undefined || item.type !== undefined));
 }
 
 /**
@@ -956,13 +968,13 @@ let unverifiedJson = 0;
 
 /**
  * Whether Markdown can state a block of this kind at all: a list numbered with letters or Roman numerals, counting down or with an
- * item numbered on its own has no Markdown form, nor
- * has a file with a presentation of its own or behind a spoiler, a collage or slideshow with a credit, or a map.
+ * item numbered on its own has no Markdown form, nor has a file with a presentation of its own or behind a spoiler, a collage or
+ * slideshow with a credit, or a map.
  */
 function statable(block: Block): boolean {
   if (block.t === 'file') return block.as === null && !block.spoiler;
   if (block.t === 'gallery') return block.credit.length === 0;
-  return block.t !== 'map' && (block.t !== 'list' || listKind(block) !== null);
+  return block.t !== 'map' && (block.t !== 'list' || (listKind(block) !== null && !renumbered(block)));
 }
 
 /** Blocks as rich Markdown, each checked as `check` says. */
@@ -1324,6 +1336,6 @@ export function renderRich(doc: Pick<RichDoc, 'blocks'>, reading = false): strin
 export function richDocument(input: { markdown?: string; blocks?: unknown[]; parsed?: Block[]; rtl?: boolean; autolink?: boolean }): RichDoc {
   const blocks = input.parsed ?? (input.blocks !== undefined ? jsonBlocks(input.blocks, 'request_json.rich.blocks') : parseRichMarkdown(input.markdown ?? ''));
   if (blocks.length === 0) invalid('A rich message needs at least one block: write its Markdown or HTML in content.');
-  return { v: RICH_VERSION, rtl: input.rtl === true, autolink: input.autolink !== false, blocks };
+  return { v: richVersion(blocks), rtl: input.rtl === true, autolink: input.autolink !== false, blocks };
 }
 

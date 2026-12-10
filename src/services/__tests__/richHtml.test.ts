@@ -286,7 +286,7 @@ describe('rich HTML', () => {
     expect(problem('<ol><li type="b">x</li></ol>')).toContain('<li type> is 1, a, A, i or I.');
     expect(problem('<ol reversed start="0"><li>x</li><li>y</li></ol>')).toContain('<ol>: item 2 would count to -1, and digits count from 0. Raise "start", or give the list fewer items.');
     expect(problem('<ol reversed type="a" start="1"><li>x</li><li>y</li></ol>')).toContain('item 2 would count to 0, and letters and Roman numerals count from 1.');
-    expect(problem('<ol type="I"><li value="4000">x</li></ol>')).toContain('Roman numerals go up to 3999, and this list would count to 4000. Lower start, or number it with type="1".');
+    expect(problem('<ol type="I"><li value="4000">x</li></ol>')).toContain('Roman numerals go up to 3999, and item 1 would count to 4000. Lower the value of item 1.');
   });
 
   it('refuses what Telegram rich HTML has and this build does not write, saying what to write', () => {
@@ -328,7 +328,7 @@ describe('rich HTML', () => {
     expect(problem('<ol start="-1"><li>a</li></ol>')).toContain('<ol start> is a whole number from 0 to 999999999.');
     for (const start of ['1e3', '', ' 5', '0x10']) expect(problem(`<ol start="${start}"><li>a</li></ol>`)).toContain('<ol start> is a whole number from 0 to 999999999.');
     expect(problem('<ol type="a" start="0"><li>a</li></ol>')).toContain('<ol start> is a whole number from 1 to 999999999.');
-    expect(problem('<ol type="i" start="3999"><li>a</li><li>b</li></ol>')).toContain('<ol>: Roman numerals go up to 3999, and this list would count to 4000. Lower start, or number it with type="1".');
+    expect(problem('<ol type="i" start="3999"><li>a</li><li>b</li></ol>')).toContain('<ol>: Roman numerals go up to 3999, and item 2 would count to 4000. Lower start, or number it with type="1".');
     // Words on both sides of a <cite> stay apart.
     same('<blockquote>one<cite>A</cite>two</blockquote><figure><img src="as_000000000001"><figcaption>Photo by <cite>Ann</cite> in Rome</figcaption></figure>',
       '::: quote | A\none two\n:::\n\n![Photo by in Rome](as_000000000001 "Ann")');

@@ -1743,12 +1743,16 @@ try {
     { kind: 'rich', rich: { direction: 'rtl', automatic_detection: false } }, ['Heading1', 'Paragraph'], rich => rich.rtl === true && rich.noautolink === true,
     ['right to left', 'automatic detection off'], [marker, 'https://example.org']);
 
-  // Lists counting down and items numbered on their own, written in HTML: Telegram keeps each number and numbering as it was sent.
+  // Lists counting down and items numbered on their own, written in HTML: Telegram keeps each number, and the numbering of an item
+  // in letters or Roman numerals; one in digits it leaves out. Two lists reach 0, which a flag of Telegram could leave out too.
   await richRow('rich_lists', 'channel', '<h2>Lists ' + marker + '</h2><ol reversed><li>three</li><li>two</li><li>one</li></ol>'
-    + '<ol type="a"><li>first</li><li value="5">fifth</li><li type="1">sixth in digits</li></ol>', { kind: 'rich', format: 'html' }, ['Heading2', 'OrderedList', 'OrderedList'],
+    + '<ol type="a"><li>first</li><li value="5">fifth</li><li type="1">sixth in digits</li></ol>'
+    + '<ol start="0"><li>zero up</li><li>one up</li></ol><ol reversed start="2"><li>two down</li><li>one down</li><li>zero down</li></ol>', { kind: 'rich', format: 'html' },
+    ['Heading2', 'OrderedList', 'OrderedList', 'OrderedList', 'OrderedList'],
     rich => rich.blocks[1].reversed === true && rich.blocks[1].items.map(item => item.num + item.value).join() === '33,22,11'
-      && rich.blocks[2].reversed === undefined && rich.blocks[2].items.map(item => item.num + item.value + item.type).join() === 'a1a,e5a,661',
-    ['"reversed":true', '"value":5'], [marker, 'sixth in digits']);
+      && rich.blocks[2].reversed === undefined && rich.blocks[2].items.map(item => item.num + item.value + item.type).join() === 'a1a,e5a,661'
+      && rich.blocks[3].items.map(item => item.num + item.value).join() === '00,11' && rich.blocks[4].reversed === true && rich.blocks[4].items.map(item => item.num + item.value).join() === '22,11,00',
+    ['"reversed":true', '"value":5'], [marker, 'sixth in digits', 'zero up', 'zero down']);
 
   // A long message near the limits of the account: Telegram may then return only its start, and the gateway reads it whole.
   const filler = 'Each paragraph of this post repeats plain words so the message grows long without saying anything new. ';
