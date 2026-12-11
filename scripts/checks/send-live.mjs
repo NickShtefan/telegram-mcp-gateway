@@ -1425,7 +1425,7 @@ try {
   await change('checklist_mark_undone', { undone: [3] }, ['Mark items of ' + intro, 'it has 3 items, 2 done;', 'Mark not done: 3. "Third step"'],
     'messages.ToggleTodoCompleted', r => (r.completed ?? []).length === 0 && JSON.stringify(r.incompleted) === '[3]',
     { result: 'marked not done: item 3. Read back: 1 of 3 items done.', items: ['1:First step', '2:Second step', '3:Third step'], done: [1] });
-  await change('checklist_add', { add: ['Fourth step'] }, ['Add items to ' + intro, 'New items, as they are written, numbered as they will stand: 4. "Fourth step"'],
+  await change('checklist_add', { add: ['Fourth step'] }, ['Add items to ' + intro, 'New items, numbered as they will stand: 4. "Fourth step"'],
     'messages.AppendTodoList', r => r.list?.length === 1 && r.list[0].id === 4 && r.list[0].title.text === 'Fourth step' && (r.list[0].title.entities ?? []).length === 0,
     { result: '1 item added as item 4. Read back: 4 items, 1 done.', items: ['1:First step', '2:Second step', '3:Third step', '4:Fourth step'], done: [1] });
 
