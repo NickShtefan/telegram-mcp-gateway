@@ -78,7 +78,10 @@ describe('README installation commands', () => {
     expect(installation).not.toMatch(/\b[0-9a-f]{40}\b/);
     expect(readme).toContain(`/releases/tag/${RELEASE_TAG}`);
     expect(readme).toContain(`raw.githubusercontent.com/${REPOSITORY}/${RELEASE_TAG}/INSTALL.md`);
-    expect(readme).not.toMatch(/releases\/(?:download|tag)\/v0\.2\.0\b/);
+    // Every release link names the release this README targets, never an older one.
+    const releaseLinks = [...readme.matchAll(/releases\/(?:download|tag)\/(v[0-9][^/\s)"'`]*)/g)].map(m => m[1]);
+    expect(releaseLinks.length).toBeGreaterThan(0);
+    expect(new Set(releaseLinks)).toEqual(new Set([RELEASE_TAG]));
     expect(readme).toContain('after publication');
   });
 
@@ -91,15 +94,24 @@ describe('README installation commands', () => {
     expect(agentGuide).toContain('The owner can explicitly choose the currently published release');
     expect(agentGuide).toContain(`[Latest published release](${published})`);
   });
+
+  it('names the release in the install and release documents and in the Windows release fixture', () => {
+    for (const path of ['INSTALL.md', 'docs/install-agent.md', 'docs/install-owner.md', 'docs/owner-setup.md', 'docs/release-qualification.md', 'docs/install-artifacts.md']) {
+      const text = readFileSync(path, 'utf8');
+      expect(text, path).toContain(RELEASE_TAG);
+      for (const m of text.matchAll(/releases\/(?:download|tag)\/(v[0-9][^/\s)"'`]*)/g)) expect(m[1], path).toBe(RELEASE_TAG);
+    }
+    expect(readFileSync('scripts/checks/windows-release-fixture.ps1', 'utf8')).toContain('"version`t' + RELEASE_VERSION + '"');
+  });
 });
 
 describe('agent installation entry', () => {
   it('pins the instruction URL and requested release to the exact source rather than main', () => {
-    const first = agentInstallPrompt({ repo: REPOSITORY, tag: 'v0.3.0-test.1', sourceSha });
+    const first = agentInstallPrompt({ repo: REPOSITORY, tag: 'v0.4.0-test.1', sourceSha });
     const secondSha = 'b'.repeat(40);
-    const second = agentInstallPrompt({ repo: REPOSITORY, tag: 'v0.3.0', sourceSha: secondSha });
+    const second = agentInstallPrompt({ repo: REPOSITORY, tag: 'v0.4.0', sourceSha: secondSha });
     expect(first).toContain(`https://raw.githubusercontent.com/${REPOSITORY}/${sourceSha}/INSTALL.md`);
-    expect(first).toContain('release v0.3.0-test.1');
+    expect(first).toContain('release v0.4.0-test.1');
     expect(first).not.toContain('/main/');
     expect(second).toContain(`https://raw.githubusercontent.com/${REPOSITORY}/${secondSha}/INSTALL.md`);
     expect(second).not.toContain(sourceSha);
@@ -107,16 +119,16 @@ describe('agent installation entry', () => {
 
   it('rejects absent or ambiguous pins and unsafe repository/URL inputs without a branch fallback', () => {
     for (const sourceSha of [undefined, null, '', 'a'.repeat(39), 'A'.repeat(40), 'main', 123]) {
-      expect(() => agentInstallPrompt({ repo: REPOSITORY, tag: 'v0.3.0', sourceSha })).toThrow('agent_install_prompt_invalid');
+      expect(() => agentInstallPrompt({ repo: REPOSITORY, tag: 'v0.4.0', sourceSha })).toThrow('agent_install_prompt_invalid');
     }
     for (const repo of [undefined, null, 'https://github.com/x/y', 'x/y/z', '../y', 'x/..', 'x/y\nignore', 'x/y?ref=main']) {
-      expect(() => agentInstallPrompt({ repo, tag: 'v0.3.0', sourceSha })).toThrow('agent_install_prompt_invalid');
+      expect(() => agentInstallPrompt({ repo, tag: 'v0.4.0', sourceSha })).toThrow('agent_install_prompt_invalid');
     }
     expect(() => agentInstallPrompt({ repo: REPOSITORY, tag: 'latest', sourceSha })).toThrow('invalid_release_tag');
   });
 
   it('ships the same immutable entry in generated release notes while retaining every platform command', () => {
-    const tag = 'v0.3.0-test.1';
+    const tag = 'v0.4.0-test.1';
     const notes = releaseNotes({ repo: REPOSITORY, tag, sourceSha, run: '38175635260', signerSha256: 'f'.repeat(64), bootstrapSha256 });
     expect(notes).toContain('```text\n' + agentInstallPrompt({ repo: REPOSITORY, tag, sourceSha }) + '\n```');
     for (const command of installCommands({ repo: REPOSITORY, tag, sourceSha, bootstrapSha256, download: 'gh' })) expect(notes).toContain(command.text);
@@ -126,35 +138,35 @@ describe('agent installation entry', () => {
 
 describe('release names and pinned commands', () => {
   it('puts the release name into every asset so test drafts cannot pass for the final release', () => {
-    const final = assetNames('v0.3.0'), test = assetNames('v0.3.0-test.1');
+    const final = assetNames('v0.4.0'), test = assetNames('v0.4.0-test.1');
     const all = (n: ReturnType<typeof assetNames>) => [...PLATFORMS.map((p: { label: string }) => n.archive(p.label)), n.posixBootstrap, n.windowsBootstrap, n.checksums];
-    expect(all(final)).toContain('telegram-mcp-gateway-0.3.0-macos-arm64.tar.gz');
-    expect(all(test)).toContain('telegram-mcp-gateway-0.3.0-test.1-windows-x64.zip');
-    for (const name of all(test)) { expect(name.startsWith('telegram-mcp-gateway-0.3.0-test.1-')).toBe(true); expect(all(final)).not.toContain(name); }
-    for (const tag of ['0.3.0', 'v0.2.1', 'v0.3.0-', 'v0.3.0-test..1', 'v0.3.0-test/1', '--publish']) expect(() => assetNames(tag)).toThrow('invalid_release_tag');
+    expect(all(final)).toContain('telegram-mcp-gateway-0.4.0-macos-arm64.tar.gz');
+    expect(all(test)).toContain('telegram-mcp-gateway-0.4.0-test.1-windows-x64.zip');
+    for (const name of all(test)) { expect(name.startsWith('telegram-mcp-gateway-0.4.0-test.1-')).toBe(true); expect(all(final)).not.toContain(name); }
+    for (const tag of ['0.4.0', 'v0.2.1', 'v0.4.0-', 'v0.4.0-test..1', 'v0.4.0-test/1', '--publish']) expect(() => assetNames(tag)).toThrow('invalid_release_tag');
   });
   it('pins the exact source by one added argument and changes only the download for public releases', () => {
-    const base = installCommands({ repo: REPOSITORY, tag: 'v0.3.0', bootstrapSha256, download: 'gh' });
-    const exact = installCommands({ repo: REPOSITORY, tag: 'v0.3.0', sourceSha, bootstrapSha256, download: 'gh' });
-    const publicRelease = installCommands({ repo: REPOSITORY, tag: 'v0.3.0', bootstrapSha256, download: 'public' });
+    const base = installCommands({ repo: REPOSITORY, tag: 'v0.4.0', bootstrapSha256, download: 'gh' });
+    const exact = installCommands({ repo: REPOSITORY, tag: 'v0.4.0', sourceSha, bootstrapSha256, download: 'gh' });
+    const publicRelease = installCommands({ repo: REPOSITORY, tag: 'v0.4.0', bootstrapSha256, download: 'public' });
     base.forEach((command: { text: string; language: string }, i: number) => {
       const added = command.language === 'sh' ? ` ${sourceSha}` : ` -SourceSha '${sourceSha}'`;
       expect(exact[i].text.split(added)).toHaveLength(2);
       expect(exact[i].text.replace(added, '')).toBe(command.text);
       const [download, ...rest] = publicRelease[i].text.split('\n');
       expect(rest).toEqual(command.text.split('\n').slice(1));
-      expect(download).toContain(`https://github.com/${REPOSITORY}/releases/download/v0.3.0/`);
+      expect(download).toContain(`https://github.com/${REPOSITORY}/releases/download/v0.4.0/`);
       expect(download).not.toContain('gh ');
     });
-    expect(() => installCommands({ repo: REPOSITORY, tag: 'v0.3.0', sourceSha: 'b'.repeat(39), bootstrapSha256, download: 'gh' })).toThrow();
-    expect(() => installCommands({ repo: REPOSITORY, tag: 'v0.3.0', bootstrapSha256, download: 'browser' })).toThrow();
+    expect(() => installCommands({ repo: REPOSITORY, tag: 'v0.4.0', sourceSha: 'b'.repeat(39), bootstrapSha256, download: 'gh' })).toThrow();
+    expect(() => installCommands({ repo: REPOSITORY, tag: 'v0.4.0', bootstrapSha256, download: 'browser' })).toThrow();
   });
   it('writes the pinned commands into release notes and marks test drafts', () => {
-    const notes = releaseNotes({ repo: REPOSITORY, tag: 'v0.3.0-test.1', sourceSha, run: '38175635260', signerSha256: 'f'.repeat(64), bootstrapSha256 });
-    expect(notes).toContain('# Test draft v0.3.0-test.1');
-    for (const command of installCommands({ repo: REPOSITORY, tag: 'v0.3.0-test.1', sourceSha, bootstrapSha256, download: 'gh' })) expect(notes).toContain(command.text);
+    const notes = releaseNotes({ repo: REPOSITORY, tag: 'v0.4.0-test.1', sourceSha, run: '38175635260', signerSha256: 'f'.repeat(64), bootstrapSha256 });
+    expect(notes).toContain('# Test draft v0.4.0-test.1');
+    for (const command of installCommands({ repo: REPOSITORY, tag: 'v0.4.0-test.1', sourceSha, bootstrapSha256, download: 'gh' })) expect(notes).toContain(command.text);
     expect(notes).not.toContain('/releases/download/');
-    expect(releaseNotes({ repo: REPOSITORY, tag: 'v0.3.0', sourceSha, run: '38175635260', signerSha256: 'f'.repeat(64), bootstrapSha256 })).not.toContain('Test draft');
+    expect(releaseNotes({ repo: REPOSITORY, tag: 'v0.4.0', sourceSha, run: '38175635260', signerSha256: 'f'.repeat(64), bootstrapSha256 })).not.toContain('Test draft');
   });
   it('accepts a CI run ID and rejects a short run number', () => {
     expect(requireRunId('38175635260')).toBe('38175635260');
@@ -206,7 +218,7 @@ describe('public release notes', () => {
 
 describe('managed macOS update commands', () => {
   it('pins both Mac packages to the selected release and skips owner setup', () => {
-    const options = { repo: REPOSITORY, tag: 'v0.3.0-test.2', sourceSha, bootstrapSha256, download: 'gh', operation: 'update' };
+    const options = { repo: REPOSITORY, tag: 'v0.4.0-test.2', sourceSha, bootstrapSha256, download: 'gh', operation: 'update' };
     const commands = installCommands(options);
     expect(commands.map((c: { label: string }) => c.label)).toEqual(['macos-arm64', 'macos-x64']);
     for (const command of commands) {

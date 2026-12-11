@@ -2,7 +2,7 @@
 # No download, secret input, code compilation or general service-user shell is performed.
 param([Parameter(Mandatory=$true)][string]$Candidate,[Parameter(Mandatory=$true)][string]$SourceSha,[Parameter(Mandatory=$true)][string]$SignerSha256,[int]$Port=7777,[switch]$PlanOnly)
 $ErrorActionPreference='Stop'
-$ReleaseVersion='0.3.0'
+$ReleaseVersion='0.4.0'
 function Fail {throw 'provision_failed'}
 function Progress([string]$Message) { if(-not [Console]::IsErrorRedirected){[Console]::Error.WriteLine($Message)} }
 function RunClean([string]$Executable,[string[]]$Arguments) {

@@ -10,7 +10,7 @@ unset NODE_OPTIONS NODE_PATH ENV BASH_ENV CDPATH
 fail() { printf '%s\n' '{"format_version":1,"error_code":"bootstrap_verification_failed"}' >&2; exit 1; }
 progress() { if [ -t 2 ]; then printf '%s\n' "$1" >&2; fi; }
 trusted_signer_sha256='f6d3d70c8909d302f24c6853dfb82dad1ab7a2a2006221699002117b6a22c682'
-release_version='0.3.0'
+release_version='0.4.0'
 readonly trusted_signer_sha256 release_version
 pin=$trusted_signer_sha256
 case "$#" in
