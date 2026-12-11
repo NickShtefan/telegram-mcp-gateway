@@ -335,6 +335,128 @@ describe('limits, large files and long uploads', () => {
     expect(data.length).toBeGreaterThan(32 * 1024 * 1024);
   }, 60_000);
 
+  it('takes a file of exactly the parts the account may upload and refuses one byte more, before approval and at confirmation', async () => {
+    appConfig = [{ key: 'upload_max_fileparts_default', value: 3 }, { key: 'upload_max_fileparts_premium', value: 4 }];
+    const limit = (parts: number, doubles = true) => `this account may upload up to ${parts * PART_BYTES} bytes${doubles ? ' (Telegram Premium doubles that)' : ''}.`;
+    const full = randomBytes(3 * PART_BYTES);
+    const asset = await stage(full, 'full.bin');
+    const fits = await prepare({ media: asset });
+    expect(fits.isError, fits.text).toBe(false);
+    const over = await prepare({ media: await stage(Buffer.concat([full, Buffer.from([7])]), 'over.bin') });
+    expect(over.text).toContain(`The file has ${3 * PART_BYTES + 1} bytes; ${limit(3)}`);
+    // The limit of an account with Premium is its own key of the configuration.
+    premium = true;
+    const premiumEdge = await stage(randomBytes(4 * PART_BYTES), 'premium.bin');
+    expect((await prepare({ media: premiumEdge })).isError).toBe(false);
+    expect((await prepare({ media: await stage(randomBytes(4 * PART_BYTES + 1), 'premium-over.bin') })).text).toContain(`The file has ${4 * PART_BYTES + 1} bytes; ${limit(4, false)}`);
+    premium = false;
+    expect(callsOf('upload.')).toHaveLength(0);
+
+    // The limit is read again at confirmation: a file the account may no longer upload is not uploaded at all.
+    appConfig = [{ key: 'upload_max_fileparts_default', value: 2 }];
+    const refused = await confirm(fits);
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain(`The file has ${3 * PART_BYTES} bytes; ${limit(2)}`);
+    expect(callsOf('upload.')).toHaveLength(0);
+    expect(callsOf('messages.SendMedia')).toHaveLength(0);
+    appConfig = [{ key: 'upload_max_fileparts_default', value: 3 }];
+    const again = await prepare({ media: asset }, 'Again');
+    const done = await confirm(again);
+    expect(done.text).toContain('verified');
+    expect(callsOf('upload.SaveFilePart')).toHaveLength(3);
+    expect(sha(Buffer.concat(uploaded.get(sent().media.file.id.toString())!))).toBe(sha(full));
+  });
+
+  it('reads a file over 32 MiB one part at a time while it sends it, and makes no buffer the size of the file', async () => {
+    // 33 MiB and a short last part.
+    const data = Buffer.concat([randomBytes(33 * 1024 * 1024), randomBytes(1234)]);
+    const reply = await prepare({ media: await stage(data, 'archive.bin') });
+    expect(reply.isError, reply.text).toBe(false);
+    // Every read of the staged file, and the parts read but not yet handed to Telegram.
+    const reads: Array<{ asked: number; got: number }> = [];
+    let held = 0;
+    let most = 0;
+    const service = assets();
+    const open = service.openForSend.bind(service);
+    vi.spyOn(service, 'openForSend').mockImplementation(async record => {
+      const source = await open(record);
+      return { ...source, read: async (offset: number, length: number) => {
+        const part = await source.read(offset, length);
+        reads.push({ asked: length, got: part.length });
+        most = Math.max(most, ++held);
+        return part;
+      } };
+    });
+    const sizes: number[] = [];
+    gw.tg.on('upload.SaveBigFilePart', (req: { fileId: { toString(): string }; filePart: number; bytes: Buffer }) => {
+      held--;
+      sizes.push(req.bytes.length);
+      const parts = uploaded.get(req.fileId.toString()) ?? [];
+      parts[req.filePart] = Buffer.from(req.bytes);
+      uploaded.set(req.fileId.toString(), parts);
+      return true;
+    });
+    // No buffer the size of the file is made while the gateway reads and uploads it, by any of the ways a buffer is made: Buffer.alloc and
+    // its unsafe forms, Buffer.from (of an ArrayBuffer, an array or another buffer), new Uint8Array and new ArrayBuffer. The fake Telegram
+    // of this test joins the parts it received when the message is sent; that is not counted. What this does not measure is whether
+    // parts already handed to Telegram stay referenced: that needs a forced garbage collection, which these tests do not run.
+    const made: number[] = [];
+    let watching = true;
+    for (const method of ['alloc', 'allocUnsafe', 'allocUnsafeSlow'] as const) {
+      const real = Buffer[method].bind(Buffer) as (size: number, ...rest: unknown[]) => Buffer;
+      vi.spyOn(Buffer, method).mockImplementation(((size: number, ...rest: unknown[]) => {
+        if (watching) made.push(size);
+        return real(size, ...rest);
+      }) as never);
+    }
+    const from = Buffer.from.bind(Buffer) as (...args: unknown[]) => Buffer;
+    vi.spyOn(Buffer, 'from').mockImplementation(((...args: unknown[]) => {
+      const result = from(...args);
+      if (watching) made.push(result.length);
+      return result;
+    }) as never);
+    const globals = globalThis as unknown as { Uint8Array: Uint8ArrayConstructor; ArrayBuffer: ArrayBufferConstructor };
+    const [RealUint8Array, RealArrayBuffer] = [globals.Uint8Array, globals.ArrayBuffer];
+    const counted = <T extends object>(real: T): T => new Proxy(real, {
+      construct(target, args, newTarget) {
+        const result = Reflect.construct(target as never, args, newTarget) as { byteLength: number };
+        if (watching) made.push(result.byteLength);
+        return result;
+      },
+    });
+    globals.Uint8Array = counted(RealUint8Array);
+    globals.ArrayBuffer = counted(RealArrayBuffer);
+    gw.tg.on('messages.SendMedia', req => {
+      watching = false;
+      return deliver(req, channelPeer());
+    });
+    let done: ToolReply;
+    try {
+      // The ways are watched: a part of 512 KiB made with any of them is seen.
+      expect(Buffer.from(new ArrayBuffer(PART_BYTES)).length + new Uint8Array(PART_BYTES).length).toBe(2 * PART_BYTES);
+      expect(made.splice(0)).toEqual([PART_BYTES, PART_BYTES, PART_BYTES]);
+      done = await confirm(reply);
+    } finally {
+      globals.Uint8Array = RealUint8Array;
+      globals.ArrayBuffer = RealArrayBuffer;
+      vi.restoreAllMocks();
+    }
+    expect(done.text).toContain('verified');
+    const parts = Math.ceil(data.length / PART_BYTES);
+    expect(sizes).toHaveLength(parts);
+    expect(Math.max(...sizes)).toBe(PART_BYTES);
+    expect(sizes.at(-1)).toBe(1234);
+    // Each read asks for one part and gets at most one: the file is read once, in order, one part at a time.
+    expect(reads).toHaveLength(parts);
+    expect(reads.every(read => read.asked === PART_BYTES && read.got <= PART_BYTES)).toBe(true);
+    expect(reads.reduce((total, read) => total + read.got, 0)).toBe(data.length);
+    expect(most).toBe(1);
+    // The largest buffer is the one a request of one part is written into, which the TL writer grows by doubling past the part and its header.
+    expect(made.length).toBeGreaterThan(0);
+    expect(Math.max(...made)).toBeLessThanOrEqual(2 * PART_BYTES);
+    expect(sha(Buffer.concat(uploaded.get(sent().media.file.id.toString())!))).toBe(sha(data));
+  }, 60_000);
+
   it('answers a long upload with progress and finishes it in the background', async () => {
     const data = randomBytes(21 * PART_BYTES);
     const reply = await prepare({ media: await stage(data, 'movie.bin') });
@@ -471,6 +593,122 @@ describe('ownership, scheduling and private chats', () => {
     expect(sendStore().get(intentOf(reply))!.state).toBe('expired');
     expect(await assets().sweep()).toBe(1);
     expect((await agent.call('tg_send', { op: 'upload_status', request_json: json({ asset_id: asset }) })).text).toContain('Error: NOT_FOUND');
+  });
+
+  it('keeps a file two plans hold until both settle: no removal or housekeeping while either can run, in use while one sends it', async () => {
+    const image = Buffer.concat([png(300, 200), randomBytes(3000)]);
+    const asset = await stage(image, 'shared.png');
+    const line = async () => (await agent.call('tg_send', { op: 'upload_status', request_json: json({ asset_id: asset }) })).text;
+    const abort = () => agent.call('tg_send', { op: 'upload_abort', request_json: json({ asset_id: asset }) });
+    // Two plans name the file, a minute apart, ten minutes before its own lifetime ends. The holders are listed oldest first.
+    clock += 23 * 3_600_000 + 50 * 60_000;
+    const first = await prepare({ media: asset }, 'First');
+    clock += 60_000;
+    const second = await prepare({ media: asset }, 'Second');
+    expect(intentOf(first)).not.toBe(intentOf(second));
+    expect(await line()).toContain(`Asset ${asset}: referenced, held by ${intentOf(first)}, ${intentOf(second)}.`);
+    expect((await abort()).text).toContain(`Error: ASSET_IN_USE\nAsset ${asset} is held by 2 plan(s) that can still run. Decline the waiting ones first: `
+      + `tg_confirm approval_id ${first.structured!.approval_id} action=reject; tg_confirm approval_id ${second.structured!.approval_id} action=reject.`);
+
+    // The lifetime of the file ends while both wait: housekeeping leaves it to them.
+    clock += 15 * 60_000;
+    gw.services.writeGate.sendPlans.sweep();
+    expect(await assets().sweep()).toBe(0);
+    expect(await line()).toContain(`Asset ${asset}: referenced, held by ${intentOf(first)}, ${intentOf(second)}.`);
+
+    // One is declined: the other still holds the file.
+    expect((await agent.call('tg_confirm', { approval_id: first.structured!.approval_id, action: 'reject' })).isError).toBe(false);
+    expect(await line()).toContain(`Asset ${asset}: referenced, held by ${intentOf(second)}.`);
+    expect((await abort()).text).toContain(`Asset ${asset} is held by 1 plan(s) that can still run. Decline the waiting ones first: tg_confirm approval_id ${second.structured!.approval_id} action=reject.`);
+    expect(await assets().sweep()).toBe(0);
+
+    // The other is confirmed and its upload pauses: the file is in use, and neither removal nor housekeeping touches it.
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let arrive!: () => void;
+    const reached = new Promise<void>(resolve => { arrive = resolve; });
+    gw.tg.on('upload.SaveFilePart', async (req: { fileId: { toString(): string }; filePart: number; bytes: Buffer }) => {
+      arrive();
+      await gate;
+      uploaded.set(req.fileId.toString(), [Buffer.from(req.bytes)]);
+      return true;
+    });
+    gw.services.writeGate.sendPlans.confirmWaitMs = 40;
+    expect((await confirm(second)).text).toContain('Confirmed and still running');
+    await reached;
+    expect(await line()).toContain(`Asset ${asset}: in_use, held by ${intentOf(second)}.`);
+    expect((await abort()).text).toContain(`Error: ASSET_IN_USE\nAsset ${asset} is held by 1 plan(s) that can still run. Being sent now: ${intentOf(second)}; read the result with op=status, then abort.`);
+    gw.services.writeGate.sendPlans.sweep();
+    expect(await assets().sweep()).toBe(0);
+    release();
+    await vi.waitFor(async () => expect((await status(second)).text).toContain('verified. Message 100'), { timeout: 5000 });
+    expect(sha(Buffer.concat(uploaded.get(sent().media.file.id.toString())!))).toBe(sha(image));
+
+    // Both settled: nothing holds the file, and it lapses at the next housekeeping.
+    expect(await line()).toContain(`Asset ${asset}: finalized.`);
+    expect(await assets().sweep()).toBe(1);
+    expect(await line()).toContain('Error: NOT_FOUND');
+    expect(callsOf('messages.SendMedia')).toHaveLength(1);
+  });
+
+  it('keeps a file sent by one plan for the other plan that holds it, and lets it lapse an hour after the last delivery', async () => {
+    const image = Buffer.concat([png(300, 200), randomBytes(3000)]);
+    const asset = await stage(image, 'shared.png');
+    const line = async () => (await agent.call('tg_send', { op: 'upload_status', request_json: json({ asset_id: asset }) })).text;
+    const first = await prepare({ media: asset }, 'First');
+    const second = await prepare({ media: asset }, 'Second');
+    // The first delivery does not shorten the stay of a file another plan still needs.
+    expect((await confirm(first)).text).toContain('verified. Message 100');
+    expect(await line()).toContain(`Asset ${asset}: referenced, held by ${intentOf(second)}. "shared.png", ${image.length} bytes`);
+    expect(await line()).toContain('kept until 2026-12-01 12:00 UTC or as long as a plan holds it.');
+    clock += 20 * 60_000;
+    expect(await assets().sweep()).toBe(0);
+    // The second sends the same bytes, read from the file the first one left in place.
+    expect((await confirm(second)).text).toContain('verified. Message 101');
+    expect(sha(Buffer.concat(uploaded.get(sent().media.file.id.toString())!))).toBe(sha(image));
+    // The last delivery lets it go an hour later.
+    expect(await line()).toContain(`Asset ${asset}: finalized.`);
+    expect(await line()).toContain('kept until 2026-11-30 13:20 UTC.');
+    clock += 59 * 60_000;
+    expect(await assets().sweep()).toBe(0);
+    clock += 2 * 60_000;
+    expect(await assets().sweep()).toBe(1);
+  });
+
+  it('keeps a file for the plan that still holds it when the other plan lapses, and lets it lapse an hour after that one delivers', async () => {
+    const image = Buffer.concat([png(300, 200), randomBytes(3000)]);
+    const asset = await stage(image, 'shared.png');
+    const line = async () => (await agent.call('tg_send', { op: 'upload_status', request_json: json({ asset_id: asset }) })).text;
+    const first = await prepare({ media: asset }, 'First');
+    clock += 20 * 60_000;
+    const second = await prepare({ media: asset }, 'Second');
+    expect(await line()).toContain(`Asset ${asset}: referenced, held by ${intentOf(first)}, ${intentOf(second)}.`);
+
+    // The approval of the first runs out (30 minutes); the second has 19 minutes left. Housekeeping lapses the first and removes nothing.
+    clock += 11 * 60_000;
+    gw.services.writeGate.approvals.sweep();
+    gw.services.writeGate.sendPlans.sweep();
+    expect(sendStore().get(intentOf(first))!.state).toBe('expired');
+    expect(await assets().sweep()).toBe(0);
+    expect(await line()).toContain(`Asset ${asset}: referenced, held by ${intentOf(second)}.`);
+    // The lapse of a holder does not shorten the stay of the file: it is kept for its whole day, or as long as the second holds it.
+    expect(await line()).toContain('kept until 2026-12-01 12:00 UTC or as long as a plan holds it.');
+    expect((await agent.call('tg_send', { op: 'upload_abort', request_json: json({ asset_id: asset }) })).text)
+      .toContain(`Asset ${asset} is held by 1 plan(s) that can still run. Decline the waiting ones first: tg_confirm approval_id ${second.structured!.approval_id} action=reject.`);
+    expect((await confirm(first)).text).toContain(`Nothing was done by this call. Recorded outcome of intent ${intentOf(first)}`);
+
+    // The second still delivers the file it holds.
+    expect((await confirm(second)).text).toContain('verified. Message 100');
+    expect(sha(Buffer.concat(uploaded.get(sent().media.file.id.toString())!))).toBe(sha(image));
+    expect(callsOf('messages.SendMedia')).toHaveLength(1);
+    // Nothing holds it any more: it lapses an hour after that delivery.
+    expect(await line()).toContain(`Asset ${asset}: finalized.`);
+    expect(await line()).toContain('kept until 2026-11-30 13:31 UTC.');
+    clock += 59 * 60_000;
+    expect(await assets().sweep()).toBe(0);
+    clock += 2 * 60_000;
+    expect(await assets().sweep()).toBe(1);
+    expect(await line()).toContain('Error: NOT_FOUND');
   });
 
   it('queues a scheduled media post and reads the queue entry back', async () => {

@@ -6,7 +6,7 @@ import { rawChannel } from '../../__tests__/helpers/fakeTg.js';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
 import { FakeWeb } from '../../__tests__/helpers/fakeWeb.js';
 import { gif, mp3, mp4, png } from '../../__tests__/helpers/mediaFiles.js';
-import { GatewayError } from '../../core/errors.js';
+import { classifyError, GatewayError } from '../../core/errors.js';
 import { mediaSpec, PART_BYTES } from '../../services/sendMedia.js';
 
 const CHANNEL = 500;
@@ -149,6 +149,8 @@ const refusal = async (request: Record<string, unknown>, content?: string): Prom
   expect(reply.isError, json(request) + ' ' + reply.text).toBe(true);
   return reply.text;
 };
+/** Telegram's answer that a file reference of the request expired, classified as the account lane classifies it. */
+const expired = () => classifyError(Object.assign(new Error('400: FILE_REFERENCE_EXPIRED'), { errorMessage: 'FILE_REFERENCE_EXPIRED', code: 400 }), { write: true });
 const outcome = async (request: Record<string, unknown>, content: string, change: (media: any) => void) => {
   gw.tg.on('messages.SendMedia', req => deliver(req, change));
   const done = await confirm(await prepare(request, content));
@@ -389,6 +391,32 @@ describe('a second file of an attachment', () => {
     await confirm(lost);
     expect((await status(lost)).structured).toMatchObject({ state: 'unknown' });
     expect(sendStore().steps(String(lost.structured!.intent_id))[0]).toMatchObject({ state: 'unknown', evidence: { companions: { cover: expect.stringMatching(/^photo:\d+$/) }, code: 'UNAVAILABLE', duplicate: false } });
+  });
+
+  it('takes FILE_REFERENCE_EXPIRED on the video that names its stored cover as a refusal: sent once, nothing sent, prepared again from the same files', async () => {
+    const [video, cover] = [await clip('talk.mp4'), await picture('cover.png')];
+    const reply = await prepare({ media: video, cover }, 'Expired?');
+    // The send names the cover by the reference Telegram gave it a moment before; Telegram answers that the reference expired, as teleproto reports it.
+    gw.tg.on('messages.SendMedia', () => { throw expired(); });
+    const done = await confirm(reply);
+    expect(done.isError).toBe(true);
+    expect(done.text).toContain('Nothing was sent: Telegram error: FILE_REFERENCE_EXPIRED');
+    expect(callsOf('messages.SendMedia')).toHaveLength(1);
+    expect(sent().media.videoCover.fileReference).toEqual(Buffer.from('ref'));
+    const intent = String(reply.structured!.intent_id);
+    expect(sendStore().get(intent)!.state).toBe('not_sent');
+    expect(sendStore().steps(intent)[0]).toMatchObject({ state: 'not_sent', evidence: { code: 'TELEGRAM_ERROR', telegram_code: 'FILE_REFERENCE_EXPIRED' } });
+    expect((await status(reply)).structured).toMatchObject({ state: 'not_sent' });
+    expect(gw.services.writeGate.store.writesSince('agent', 'send', 0)).toBe(0);
+    // Nothing reached the chat and the plan let its files go: the same request is a fresh plan, which stores the cover anew and sends once.
+    gw.tg.on('messages.SendMedia', req => deliver(req));
+    const again = await prepare({ media: video, cover }, 'Expired?');
+    expect(again.structured).toMatchObject({ state: 'prepared' });
+    expect(again.structured!.intent_id).not.toBe(intent);
+    expect((await confirm(again)).text).toContain('verified');
+    expect(callsOf('messages.SendMedia')).toHaveLength(2);
+    expect(callsOf('messages.UploadMedia')).toHaveLength(2);
+    expect(gw.services.writeGate.store.writesSince('agent', 'send', 0)).toBe(1);
   });
 
   it('compares the cover of each album item with what was stored for that item, and knows a request by the content of both files', async () => {

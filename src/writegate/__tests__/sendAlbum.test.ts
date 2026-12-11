@@ -8,7 +8,7 @@ import { rawChannel } from '../../__tests__/helpers/fakeTg.js';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
 import { FakeWeb } from '../../__tests__/helpers/fakeWeb.js';
 import { gif, jpeg, mp3, mp4, opus, png } from '../../__tests__/helpers/mediaFiles.js';
-import { GatewayError } from '../../core/errors.js';
+import { classifyError, GatewayError } from '../../core/errors.js';
 import { sniffMedia } from '../../services/mediaSniff.js';
 import { PART_BYTES } from '../../services/sendMedia.js';
 
@@ -669,6 +669,33 @@ describe('review cases', () => {
     const answer = await run(req => deliverAlbum(req), { reply_to: 55 });
     expect(answer.done.structured).toMatchObject({ state: 'verified' });
     expect(sent().replyTo).toMatchObject({ replyToMsgId: 55 });
+  });
+
+  it('takes FILE_REFERENCE_EXPIRED on the album as a refusal: sent once, nothing sent, prepared again from the same files', async () => {
+    const items = [await photo('a.png'), await photo('b.png')];
+    const reply = await prepare({ album: items }, 'Expired?');
+    // The album names its files by the references Telegram gave them a moment before; Telegram answers that one expired, as teleproto reports it.
+    gw.tg.on('messages.SendMultiMedia', () => {
+      throw classifyError(Object.assign(new Error('400: FILE_REFERENCE_EXPIRED'), { errorMessage: 'FILE_REFERENCE_EXPIRED', code: 400 }), { write: true });
+    });
+    const done = await confirm(reply);
+    expect(done.isError).toBe(true);
+    expect(done.text).toContain('Nothing was sent: Telegram error: FILE_REFERENCE_EXPIRED');
+    expect(callsOf('messages.SendMultiMedia')).toHaveLength(1);
+    expect(sent().multiMedia.map((single: any) => single.media.id.fileReference)).toEqual([Buffer.from('ref'), Buffer.from('ref')]);
+    expect(sendStore().get(intentOf(reply))!.state).toBe('not_sent');
+    expect(sendStore().steps(intentOf(reply)).map(step => [step.state, step.evidence?.telegram_code])).toEqual([['not_sent', 'FILE_REFERENCE_EXPIRED'], ['not_sent', 'FILE_REFERENCE_EXPIRED']]);
+    expect((await status(reply)).structured).toMatchObject({ state: 'not_sent' });
+    expect(gw.services.writeGate.store.writesSince('agent', 'send', 0)).toBe(0);
+    // Nothing reached the chat: the same album is a fresh plan, which stores its files anew and sends one group once.
+    gw.tg.on('messages.SendMultiMedia', req => deliverAlbum(req));
+    const again = await prepare({ album: items }, 'Expired?');
+    expect(again.structured).toMatchObject({ state: 'prepared' });
+    expect(intentOf(again)).not.toBe(intentOf(reply));
+    expect((await confirm(again)).text).toContain('verified');
+    expect(callsOf('messages.SendMultiMedia')).toHaveLength(2);
+    expect(callsOf('messages.UploadMedia')).toHaveLength(4);
+    expect(gw.services.writeGate.store.writesSince('agent', 'send', 0)).toBe(2);
   });
 
   it('follows an album Telegram is still processing to the posts Telegram names, item by item', async () => {

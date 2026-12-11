@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { rawChannel, rawUser } from '../../__tests__/helpers/fakeTg.js';
 import { forwardedMessage } from '../../__tests__/helpers/forwarded.js';
 import { makeTestGateway, type TestClient, type TestGateway, type ToolReply } from '../../__tests__/helpers/gateway.js';
-import { GatewayError } from '../../core/errors.js';
+import { classifyError, GatewayError } from '../../core/errors.js';
 import { writePrivateMode } from '../../policy/scopes.js';
 
 const CHANNEL = 500;
@@ -434,6 +434,33 @@ describe('a forward', () => {
     expect((await prepare({ ids: [120, 121] }, { idempotency_key: 'lost' })).text).toContain('Nothing new was prepared');
     await status(uncertain);
     expect(callsOf('messages.Forward')).toHaveLength(calls);
+  });
+
+  it('takes FILE_REFERENCE_EXPIRED on a forward as a refusal: sent once, nothing sent, prepared again from the same source', async () => {
+    put(SOURCE, 122, { message: 'With a picture', media: photo(55) });
+    const reply = await prepare({ ids: [122, 121] });
+    // Telegram answers that a file reference expired, as teleproto reports it.
+    gw.tg.on('messages.ForwardMessages', () => {
+      throw classifyError(Object.assign(new Error('400: FILE_REFERENCE_EXPIRED'), { errorMessage: 'FILE_REFERENCE_EXPIRED', code: 400 }), { write: true });
+    });
+    const done = await confirm(reply);
+    expect(done.isError).toBe(true);
+    expect(done.text).toContain('Nothing was sent: Telegram error: FILE_REFERENCE_EXPIRED');
+    expect(callsOf('messages.Forward')).toHaveLength(1);
+    expect(sendStore().get(intentOf(reply))!.state).toBe('not_sent');
+    expect(sendStore().steps(intentOf(reply)).map(step => [step.state, step.evidence?.telegram_code])).toEqual([['not_sent', 'FILE_REFERENCE_EXPIRED'], ['not_sent', 'FILE_REFERENCE_EXPIRED']]);
+    expect((await status(reply)).structured).toMatchObject({ state: 'not_sent' });
+    expect(writes()).toBe(0);
+    expect(chats.get(CHANNEL)!.size).toBe(0);
+    // Nothing reached the chat: the same forward is a fresh plan that reads its source again and forwards it once.
+    gw.tg.on('messages.ForwardMessages', req => forward(req));
+    const again = await prepare({ ids: [122, 121] });
+    expect(again.structured).toMatchObject({ state: 'prepared' });
+    expect(intentOf(again)).not.toBe(intentOf(reply));
+    expect((await confirm(again)).text).toContain('verified');
+    expect(callsOf('messages.Forward')).toHaveLength(2);
+    expect(chats.get(CHANNEL)!.size).toBe(2);
+    expect(writes()).toBe(2);
   });
 
   it('shows everything a source message carries, and refuses what it cannot show', async () => {

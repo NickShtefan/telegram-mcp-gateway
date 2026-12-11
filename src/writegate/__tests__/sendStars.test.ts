@@ -346,6 +346,98 @@ describe('a message that costs Stars', () => {
     expect(ledger()).toEqual({ settled: 2, reserved: 0, offered: 0 });
   });
 
+  it('lets one of two paid sends confirmed at once take the last room of the day, and stops the other before it leaves', async () => {
+    gw.config.starsDayMax = 3;
+    const first = await prepare('One', { max_stars: 2 });
+    const second = await prepare('Two', { max_stars: 2 });
+    // Both confirmations read the price before either reserves: each saw room for its 2 Stars, and only the reservation decides.
+    let reads = 0;
+    let both!: () => void;
+    const met = new Promise<void>(resolve => { both = resolve; });
+    gw.tg.on('users.GetRequirementsToContact', async () => {
+      if (++reads === 2) both();
+      await met;
+      return [{ className: 'RequirementToContactPaidMessages', starsAmount: BigInt(2) }];
+    });
+    const done = await Promise.all([confirm(first), confirm(second)]);
+    expect(reads).toBe(2);
+    const states = done.map(reply => reply.structured?.state ?? null);
+    expect(states.filter(state => state === 'verified')).toHaveLength(1);
+    const late = done[states.indexOf('verified') === 0 ? 1 : 0]!;
+    expect(late.isError).toBe(true);
+    expect(late.text).toContain('This send costs 2 Stars, and the account has spent or reserved 2 of the 3 the owner allows it in a UTC day (TG_MCP_STARS_DAY_MAX). Nothing was sent.');
+    expect(sends()).toHaveLength(1);
+    expect(paid()).toEqual(bigInt(2));
+    expect(ledger()).toEqual({ settled: 2, reserved: 0, offered: 0 });
+    const lateIntent = String((states.indexOf('verified') === 0 ? second : first).structured!.intent_id);
+    expect(gw.services.writeGate.sendStore.get(lateIntent)!.state).toBe('not_sent');
+  });
+
+  it('resumes a paid request after a restart within its first cap, and keeps what was spent or may have been', async () => {
+    gw.config.starsDayMax = 20;
+    const plans = gw.services.writeGate.sendPlans;
+    const restart = () => {
+      // The executor that was running is gone with its process: only the journal is read.
+      (plans as unknown as { outcomes: Map<string, unknown> }).outcomes.clear();
+      return plans.recover();
+    };
+    const resume = (root: unknown) => agent.call('tg_send', { op: 'resume', request_json: json({ intent_id: root }) });
+    // The process stops while the second part reads its price: the first part is paid and delivered, nothing of the rest has left.
+    const reply = await prepare(undefined, { parts: [{ text: 'First' }, { text: 'Second' }, { text: 'Third' }], max_stars: 6 });
+    const root = String(reply.structured!.intent_id);
+    let reads = 0;
+    let frozen!: () => void;
+    const stopped = new Promise<void>(resolve => { frozen = resolve; });
+    gw.tg.on('users.GetRequirementsToContact', () => {
+      if (++reads === 2) { frozen(); return new Promise(() => undefined); }
+      return [{ className: 'RequirementToContactPaidMessages', starsAmount: BigInt(annAsks) }];
+    });
+    plans.confirmWaitMs = 40;
+    expect((await confirm(reply)).text).toContain('Confirmed and still running');
+    await stopped;
+    expect(ledger()).toEqual({ settled: 2, reserved: 0, offered: 0 });
+    expect(restart()).toBe(1);
+    const after = await agent.call('tg_send', { op: 'status', request_json: json({ intent_id: root }) });
+    expect(after.structured, after.text).toMatchObject({ state: 'partial', stars: { spent: 2 }, parts: [{ part: 1, state: 'verified' }, { part: 2, state: 'not_sent' }, { part: 3, state: 'not_sent' }] });
+    // The restart gave nothing back and took nothing more.
+    expect(ledger()).toEqual({ settled: 2, reserved: 0, offered: 0 });
+    gw.tg.on('users.GetRequirementsToContact', (req: { id: unknown[] }) => req.id.map(() => ({ className: 'RequirementToContactPaidMessages', starsAmount: BigInt(annAsks) })));
+    // The rest keeps the cap of the request: at a higher price it does not fit what is left, and the spent Stars are not counted as unspent.
+    annAsks = 3;
+    expect((await resume(root)).text).toContain(`The rest of intent ${root} costs 6 Stars (3 per message, 2 messages), and the request has 4 of its "max_stars" 6 left. Send the unsent parts as a new request with "max_stars":6.`);
+    annAsks = 2;
+    const rest = await resume(root);
+    expect(rest.isError, rest.text).toBeFalsy();
+    expect(rest.text).toContain('Of the 6 the request may spend ("max_stars"), 2 are paid: this rest may spend the 4 left;');
+    expect((await confirm(rest)).structured).toMatchObject({ state: 'verified', stars: { spent: 4 } });
+    expect(ledger()).toEqual({ settled: 6, reserved: 0, offered: 0 });
+    expect(gw.tg.callsOf('messages.SendMessage').map(call => (call.request as { message: string }).message)).toEqual(['First', 'Second', 'Third']);
+
+    // The process stops while the second part is on its way, after its Stars were reserved: that charge is not known and stays counted.
+    clock += 60_000;
+    const lost = await prepare(undefined, { parts: [{ text: 'Fourth' }, { text: 'Fifth' }], max_stars: 4 });
+    const lostRoot = String(lost.structured!.intent_id);
+    let onWay!: () => void;
+    const sending = new Promise<void>(resolve => { onWay = resolve; });
+    gw.tg.on('messages.SendMessage', (req: any) => {
+      if (req.message === 'Fifth') { onWay(); return new Promise(() => undefined); }
+      return deliver(req);
+    });
+    expect((await confirm(lost)).text).toContain('Confirmed and still running');
+    await sending;
+    expect(ledger()).toEqual({ settled: 8, reserved: 2, offered: 0 });
+    expect(restart()).toBe(1);
+    const unknown = await agent.call('tg_send', { op: 'status', request_json: json({ intent_id: lostRoot }) });
+    expect(unknown.structured, unknown.text).toMatchObject({ state: 'partial', stars: { spent: 2, unknown: 2 }, parts: [{ part: 1, state: 'verified' }, { part: 2, state: 'unknown' }] });
+    // The reservation of the part whose outcome is unknown is neither released nor settled, and nothing resumes it.
+    expect(ledger()).toEqual({ settled: 8, reserved: 2, offered: 0 });
+    const refusedRest = await resume(lostRoot);
+    expect(refusedRest.isError).toBe(true);
+    expect(refusedRest.text).toContain(`It is not known whether all of part 2 of intent ${lostRoot} arrived, so the rest is not sent after it.`);
+    expect(ledger()).toEqual({ settled: 8, reserved: 2, offered: 0 });
+    expect(gw.tg.callsOf('messages.SendMessage')).toHaveLength(5);
+  });
+
   it('counts the Stars of every request against the day of the account', async () => {
     gw.config.starsDayMax = 5;
     await confirm(await prepare('One', { max_stars: 2 }));
