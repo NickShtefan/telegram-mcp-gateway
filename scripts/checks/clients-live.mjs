@@ -74,7 +74,9 @@ for (let index = 0; index < rest.length; index++) {
   options.mode = mode;
 }
 check(process.getuid && /^[a-f0-9]{40}$/.test(sha ?? '') && ['claude', 'codex'].includes(which ?? ''), USAGE);
-const receiptPath = join(state, `clients-${which}-result.json`);
+/** A publishing run and its read-back share one receipt; a run that only prepares, or cleans, writes its own and leaves that one alone. */
+const receiptOf = mode => join(state, `clients-${which}-${{ publish: 'result', read_back: 'result', prepare: 'prepare', cleanup: 'cleanup' }[mode]}.json`);
+const receiptPath = receiptOf(options.mode);
 
 // ---------- children ----------
 const children = new Set();
@@ -220,7 +222,7 @@ const posts = {
 };
 
 let runtime, storage, lock, services, http, created = false, cleaned = false;
-const receipt = { sha, client: which, mode: options.mode, marker, channel, posts, stage: 'starting', calls: [], outside: [], sent: [] };
+const receipt = { sha, client: which, mode: options.mode, started_at: new Date().toISOString(), marker, channel, posts, stage: 'starting', calls: [], outside: [], sent: [] };
 const work = mkdtempSync(join(tmpdir(), 'clients-live-work-'));
 // The build has to be the named commit: it is made again here before any of it is loaded, so dist is never older than the source.
 const build = spawnSync('npm', ['run', 'build'], { cwd: repo, encoding: 'utf8', env: { ...process.env, NODE_NO_WARNINGS: '1' } });
@@ -283,7 +285,8 @@ try {
   const granted = JSON.parse(readFileSync(join(state, 'approval.json'), 'utf8'));
   check(JSON.stringify(granted) === JSON.stringify({ policy: consent.policy, repository: consent.repository, accountId: testId, telegramUserId: actor.tgUserId, channel, discussion: 'linked',
     premium: { accountId: premiumId, telegramUserId: premium.tgUserId }, scope: consent.scope }), 'The standing consent does not match these accounts and the channel.');
-  const earlier = existsSync(receiptPath) ? JSON.parse(readFileSync(receiptPath, 'utf8')) : null;
+  const read = path => (existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : null);
+  const earlier = read(receiptOf('publish'));
 
   if (options.mode === 'cleanup') {
     // Nothing reaches Telegram: the user of a killed run goes with its plans, its staged files are swept, and the schema goes back.
@@ -295,7 +298,9 @@ try {
     receipt.swept = await services.writeGate.assets.sweep();
     services.jobs.stop();
     await runtime.close();
-    const before = Number(earlier?.schema_before);
+    // The schema the profile had before the killed run, as the newest receipt of this client that recorded it says.
+    const killed = [earlier, read(receiptOf('prepare'))].filter(entry => Number.isSafeInteger(entry?.schema_before)).sort((a, b) => String(b.started_at).localeCompare(String(a.started_at)))[0];
+    const before = Number(killed?.schema_before);
     if (Number.isSafeInteger(before)) receipt.schema_restored_to = restoreSchema(before);
     receipt.stage = 'cleaned';
   } else {
