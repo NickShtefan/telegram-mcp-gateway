@@ -15,9 +15,17 @@ import { GatewayError } from '../core/errors.js';
 import { CLIENT_KINDS, type ClientKind } from '../setup/clientCatalog.js';
 import { clientRelativePath, configuredGateway } from '../setup/clientConfig.js';
 import type { CliIo } from './io.js';
+import { DOC_FORMATS, docFormat, documentFiles, planDocument, type DocFormat } from './richManifest.js';
 
 export interface UploadOptions {
   files: string[];
+  /**
+   * A rich message whose files are named by paths of this machine, relative to it: each is staged, and the document is printed with
+   * each such path replaced by the asset ID of its file. Taken alone, without other files.
+   */
+  rich?: string;
+  /** How the rich document is written: markdown, html or json; by default by its extension. */
+  format?: string;
   /** The client whose gateway registration supplies the endpoint and the token. */
   client?: string;
   account?: string;
@@ -142,21 +150,22 @@ function protectedPath(parts: string[], gatewayHome: string | null, path: string
 
 interface Source { path: string; name: string; size: number; dev: number; ino: number; mtimeMs: number }
 
-/** A regular single-link file inside an allowed root, reached without following a link at its last step. */
-async function inspect(file: string, roots: string[], cwd: string, gatewayHome: string | null): Promise<Source> {
+/** A regular single-link file inside an allowed root, reached without following a link at its last step. `label` names it in a refusal. */
+async function inspect(file: string, roots: string[], cwd: string, gatewayHome: string | null, label = file): Promise<Source> {
   const requested = resolve(cwd, file);
   let st;
-  try { st = await lstat(requested); } catch { return refuse(`${file}: no such file.`); }
-  if (st.isSymbolicLink()) refuse(`${file}: symbolic links are not uploaded. Name the file itself.`);
-  if (!st.isFile()) refuse(`${file}: not a regular file.`);
-  if (st.nlink !== 1) refuse(`${file}: the file has several hard links and is not uploaded.`);
-  if (st.size <= 0) refuse(`${file}: the file is empty.`);
+  try { st = await lstat(requested); } catch { return refuse(`${label}: no such file.`); }
+  if (st.isSymbolicLink()) refuse(`${label}: symbolic links are not uploaded. Name the file itself.`);
+  if (!st.isFile()) refuse(`${label}: not a regular file.`);
+  if (st.nlink !== 1) refuse(`${label}: the file has several hard links and is not uploaded.`);
+  if (st.size <= 0) refuse(`${label}: the file is empty.`);
   // Resolve links in the directories, so a link cannot lead out of an allowed root.
-  const path = join(await realpath(dirname(requested)), basename(requested));
+  let path: string;
+  try { path = join(await realpath(dirname(requested)), basename(requested)); } catch { return refuse(`${label}: no such file.`); }
   if (!roots.some(root => within(root, path))) {
-    refuse(`${file}: outside the directories uploads may come from (${roots.join(', ') || 'none'}). The owner lists them in TG_MCP_UPLOAD_ROOTS of the gateway configuration.`);
+    refuse(`${label}: outside the directories uploads may come from (${roots.join(', ') || 'none'}). The owner lists them in TG_MCP_UPLOAD_ROOTS of the gateway configuration.`);
   }
-  if (protectedPath(path.split(sep), gatewayHome, path)) refuse(`${file}: this looks like credentials, keys or gateway state, which are never uploaded.`);
+  if (protectedPath(path.split(sep), gatewayHome, path)) refuse(`${label}: this looks like credentials, keys or gateway state, which are never uploaded.`);
   return { path, name: basename(path), size: st.size, dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs };
 }
 
@@ -167,13 +176,23 @@ function describe(asset: Record<string, unknown>): string {
   return `${asset.asset_id}  ${shape}  ${human}  ${asset.filename}  sha256 ${String(asset.sha256).slice(0, 12)}`;
 }
 
-/** Stage every named file. Prints one line per staged asset; stops at the first refusal. */
+/** The largest rich document the helper reads: well above the 131,072 characters the gateway takes, which it checks itself. */
+const RICH_DOCUMENT_MAX_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Stage every named file, or the files a rich document names. Prints one line per staged asset, or the document with its files named
+ * by their asset IDs; stops at the first refusal.
+ */
 export async function runUpload(options: UploadOptions): Promise<number> {
   const { io, env } = options;
   const doFetch = options.fetch ?? fetch;
   const cwd = options.cwd ?? process.cwd();
   try {
-    if (options.files.length === 0) refuse(`Usage: tg-mcp upload --client <${CLIENT_KINDS.join('|')}> [--account <id>] [--json] <file>...`);
+    const usage = `Usage: tg-mcp upload --client <${CLIENT_KINDS.join('|')}> [--account <id>] [--json] <file>... or --rich <document>`;
+    if (options.rich === undefined && options.files.length === 0) refuse(usage);
+    if (options.rich !== undefined && options.files.length > 0) refuse(`--rich takes the document alone: its files are the ones it names. ${usage}`);
+    if (options.rich === undefined && options.format !== undefined) refuse(`--format says how the document of --rich is written. ${usage}`);
+    if (options.format !== undefined && !(DOC_FORMATS as readonly string[]).includes(options.format)) refuse(`--format is one of: ${DOC_FORMATS.join(', ')}.`);
     const { base, token } = await registration(options);
     const gatewayHome = env.TG_MCP_HOME?.trim() ? await realpath(resolve(cwd, env.TG_MCP_HOME.trim())).catch(() => null) : null;
 
@@ -203,14 +222,15 @@ export async function runUpload(options: UploadOptions): Promise<number> {
     if (answer.older === true) io.err('note: this gateway is older than this helper and names no upload directories: only the working directory is read.');
     const roots = await allowedRoots(sourceRoots(answer), cwd);
 
-    for (const file of options.files) {
-      const source = await inspect(file, roots, cwd, gatewayHome);
+    /** Stage one file, named `label` in a refusal; the asset the gateway answered. */
+    const stage = async (file: string, label = file): Promise<Record<string, unknown>> => {
+      const source = await inspect(file, roots, cwd, gatewayHome, label);
       const handle = await open(source.path, constants.O_RDONLY | constants.O_NOFOLLOW);
       let assetId: string | undefined;
       try {
         const opened = await handle.stat();
         // The file that was inspected is the file that is open.
-        if (!opened.isFile() || opened.dev !== source.dev || opened.ino !== source.ino || opened.size !== source.size) refuse(`${file}: the file changed while it was opened.`);
+        if (!opened.isFile() || opened.dev !== source.dev || opened.ino !== source.ino || opened.size !== source.size) refuse(`${label}: the file changed while it was opened.`);
         const digest = async (onChunk?: (chunk: Buffer, offset: number) => Promise<void>, size = 1024 * 1024): Promise<string> => {
           const hash = createHash('sha256');
           const buffer = Buffer.alloc(size);
@@ -223,7 +243,7 @@ export async function runUpload(options: UploadOptions): Promise<number> {
             if (onChunk) await onChunk(Buffer.from(chunk), offset);
             offset += bytesRead;
           }
-          if (offset !== source.size) refuse(`${file}: the file changed while it was read.`);
+          if (offset !== source.size) refuse(`${label}: the file changed while it was read.`);
           return hash.digest('hex');
         };
         const sha256 = await digest();
@@ -239,11 +259,11 @@ export async function runUpload(options: UploadOptions): Promise<number> {
           // Second pass: the bytes sent are hashed again, so a file edited between the passes is noticed here.
           const sent = await digest(async (chunk, offset) => { await request('PUT', `/upload/${id}?offset=${offset}`, chunk); }, chunkBytes);
           const after = await handle.stat();
-          if (sent !== sha256 || after.mtimeMs !== opened.mtimeMs || after.size !== source.size) refuse(`${file}: the file changed while it was read.`);
+          if (sent !== sha256 || after.mtimeMs !== opened.mtimeMs || after.size !== source.size) refuse(`${label}: the file changed while it was read.`);
           asset = await request('POST', `/upload/${id}/finalize`);
         }
-        io.out(options.json ? JSON.stringify(asset) : describe(asset));
         assetId = undefined;
+        return asset;
       } finally {
         await handle.close();
         // A staging slot of a failed upload is released; the source file is never touched.
@@ -252,6 +272,60 @@ export async function runUpload(options: UploadOptions): Promise<number> {
           if (!released) io.err(`note: staging slot ${assetId} could not be released; tg_send op=upload_abort removes it.`);
         }
       }
+    };
+
+    if (options.rich !== undefined) {
+      // The document is read under the rules of the files it names: inside the owner's directories, never credentials, and as the
+      // file that was checked.
+      const document = await inspect(options.rich, roots, cwd, gatewayHome);
+      if (document.size > RICH_DOCUMENT_MAX_BYTES) refuse(`${options.rich}: a rich document is read up to ${RICH_DOCUMENT_MAX_BYTES / 1024 / 1024} MiB; a rich message fits in 131,072 characters.`);
+      let bytes: Buffer;
+      const handle = await open(document.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        const opened = await handle.stat();
+        if (!opened.isFile() || opened.dev !== document.dev || opened.ino !== document.ino || opened.size !== document.size) refuse(`${options.rich}: the file changed while it was opened.`);
+        bytes = Buffer.alloc(document.size + 1);
+        let read = 0;
+        for (let got = -1; got !== 0 && read < bytes.length;) { got = (await handle.read(bytes, read, bytes.length - read, read)).bytesRead; read += got; }
+        if (read !== document.size) refuse(`${options.rich}: the file changed while it was read.`);
+        bytes = bytes.subarray(0, read);
+      } finally { await handle.close(); }
+      let text: string;
+      try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return refuse(`${options.rich}: the document is not text in UTF-8.`); }
+      const format = (options.format ?? docFormat(document.path)) as DocFormat;
+      const plan = planDocument(text, format);
+      // Every file is checked before any is sent, so a refusal leaves nothing staged. Paths are relative to the document, and one file
+      // named in several places, or by several spellings, is staged once.
+      const sources = new Map<string, { path: string; ref: string }>();
+      const keyOf = new Map<string, string>();
+      for (const ref of plan.refs) {
+        const path = resolve(dirname(document.path), ref);
+        const checked = await inspect(path, roots, cwd, gatewayHome, ref);
+        const key = `${checked.dev}:${checked.ino}`;
+        if (!sources.has(key)) sources.set(key, { path, ref });
+        keyOf.set(ref, key);
+      }
+      const staged = new Map<string, Record<string, unknown>>();
+      for (const [key, source] of sources) staged.set(key, await stage(source.path, source.ref));
+      const files: Array<Record<string, unknown> & { path: string }> = plan.refs.map(ref => ({ ...staged.get(keyOf.get(ref)!)!, path: ref }));
+      const ids = new Map(files.map(file => [file.path, String(file.asset_id)]));
+      const content = plan.render(ref => ids.get(ref)!);
+      // The document printed compiles, and every file it named by a path is one staged here.
+      const held = new Set(documentFiles(content, format));
+      if ([...ids.values()].some(id => !held.has(id))) refuse(`${options.rich}: the document did not hold its files where they were found. Nothing is printed.`);
+      if (options.json) {
+        io.out(JSON.stringify({ format, content, files }));
+      } else {
+        for (const file of files) io.err(`${String(file.path)} -> ${describe(file)}`);
+        if (files.length === 0) io.err('note: the document names no file of this machine; it is printed as it is.');
+        io.out(content);
+      }
+      return 0;
+    }
+
+    for (const file of options.files) {
+      const asset = await stage(file);
+      io.out(options.json ? JSON.stringify(asset) : describe(asset));
     }
     return 0;
   } catch (err) {

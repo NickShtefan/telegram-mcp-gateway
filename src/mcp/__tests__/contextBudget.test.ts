@@ -157,7 +157,8 @@ describe('context cost of connecting to the gateway', () => {
     // are fetched apart, by a session that writes it that way.
     expect(index.text).not.toContain('kind=rich:');
     const rich = (await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"rich"}' })).text;
-    expect(bytes(rich)).toBeLessThanOrEqual(3_800);
+    expect(bytes(rich)).toBeLessThanOrEqual(3_950);
+    expect(rich).toContain('--rich post.md stages the files a saved post');
     expect(rich).toContain('{"kind":"rich_json"}');
     expect(rich).not.toContain('JSON blocks: {"type":...}');
     expect(bytes((await writer.call('tg_send', { op: 'capabilities', request_json: '{"kind":"rich_json"}' })).text)).toBeLessThanOrEqual(1_350);

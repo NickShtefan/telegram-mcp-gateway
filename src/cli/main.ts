@@ -44,7 +44,9 @@ Usage:
                                                    run the daemon that owns the Telegram sessions
   tg-mcp stdio [--url <http://127.0.0.1:7777/mcp>] stdio MCP server for agents: proxies to the daemon, token in TG_MCP_TOKEN
   tg-mcp upload --client <name> [--account <id>] [--json] <file>...
-                                                   stage local files for publishing; prints one asset ID per file. --client names the
+  tg-mcp upload --client <name> [--account <id>] [--json] --rich <document> [--format markdown|html|json]
+                                                   stage local files for publishing; prints one asset ID per file, or with --rich the
+                                                   document with each file it names by a path replaced by its asset ID. --client names the
                                                    client whose gateway registration is used; without it the token comes from TG_MCP_TOKEN
   tg-mcp login --account <id> [--phone <number>]   log in to a Telegram account (code and 2FA are asked interactively)
   tg-mcp doctor [--connect]                        check the installation; --connect also opens the sessions
@@ -99,8 +101,9 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     // It takes no endpoint argument: the gateway is the one of the named client's registration, or of the environment.
     try {
       const { values, positionals } = parseArgs({ args: rest, allowPositionals: true,
-        options: { client: { type: 'string' }, account: { type: 'string' }, json: { type: 'boolean', default: false } } });
-      return await runUpload({ files: positionals, client: values.client, account: values.account, json: values.json, env: deps.env ?? process.env, io });
+        options: { client: { type: 'string' }, account: { type: 'string' }, json: { type: 'boolean', default: false }, rich: { type: 'string' }, format: { type: 'string' } } });
+      return await runUpload({ files: positionals, client: values.client, account: values.account, json: values.json, rich: values.rich, format: values.format,
+        env: deps.env ?? process.env, io });
     } catch (err) {
       io.err(`error: ${(err as Error).message}`);
       return 1;
