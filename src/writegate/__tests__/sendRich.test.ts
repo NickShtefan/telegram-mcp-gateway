@@ -40,6 +40,8 @@ function asStored<T>(node: T): T {
   for (const [key, value] of Object.entries(node)) copy[key] = key === 'className' ? value : asStored(value);
   if (copy.className === 'PageTableCell' && copy.text === undefined) copy.text = new Api.TextEmpty();
   if (copy.className === 'PageListOrderedItemBlocks' && typeof copy.num === 'string') copy.num = copy.num.replace(/\.$/, '');
+  // Telegram keeps no numbering "1" on an item, as the test channel showed.
+  if (copy.className === 'PageListOrderedItemBlocks' && copy.type === '1') copy.type = undefined;
   if ((copy.className === 'TextUrl' || copy.className === 'InlineButtonTypeUrl') && typeof copy.url === 'string' && /^https?:\/\//.test(copy.url)) copy.url = new URL(copy.url).href;
   // A button to a profile comes back naming the user by ID.
   if (copy.className === 'InputInlineButtonTypeUserProfile') return new Api.InlineButtonTypeUserProfile({ userId: (copy.userId as { userId: bigInt.BigInteger }).userId }) as T;
@@ -175,6 +177,29 @@ describe('a rich message', () => {
     expect((stored.blocks[2] as Api.PageBlockTable).rows[0]!.cells[1]!.text).toBeInstanceOf(Api.TextEmpty);
   });
 
+  it('counts a list down and numbers an item on its own, shows them as JSON and verifies them as Telegram stores them', async () => {
+    const reply = await prepare({ kind: 'rich', format: 'html' },
+      '<ol reversed><li>three</li><li>two</li><li>one</li></ol><ol type="a"><li>first</li><li value="5">fifth</li><li type="1">sixth in digits</li></ol>');
+    expect(reply.isError, reply.text).toBe(false);
+    expect(reply.text).toContain('::: json\n{"type":"list","ordered":true,"reversed":true,"items":["three","two","one"]}\n:::\n\n'
+      + '::: json\n{"type":"list","ordered":"a","items":["first",{"text":"fifth","value":5},{"text":"sixth in digits","type":"1"}]}\n:::');
+    const done = await confirm(reply);
+    expect(done.structured, done.text).toMatchObject({ state: 'verified', differences: [] });
+    const [down, mixed] = (sent().richMessage as Api.InputRichMessage).blocks as Api.PageBlockOrderedList[];
+    const items = (list: Api.PageBlockOrderedList) => list.items.map(item => {
+      const { num, value, type } = item as Api.PageListOrderedItemBlocks;
+      return `${num} ${value} ${type}`;
+    });
+    expect(down!.reversed).toBe(true);
+    expect(items(down!)).toEqual(['3 3 1', '2 2 1', '1 1 1']);
+    expect(items(mixed!)).toEqual(['a 1 a', 'e 5 a', '6 6 1']);
+    // The same lists as JSON blocks are the same request.
+    const exact = await prepare({ rich: { blocks: [{ type: 'list', ordered: true, reversed: true, items: ['three', 'two', 'one'] },
+      { type: 'list', ordered: 'a', items: ['first', { text: 'fifth', value: 5 }, { text: 'sixth in digits', type: '1' }] }] } });
+    expect(exact.isError, exact.text).toBe(false);
+    expect(exact.structured!.intent_id).toBe(reply.structured!.intent_id);
+  });
+
   it('takes its blocks as JSON, which make one request with the same Markdown, and its direction and detection as options', async () => {
     const markdown = await prepare({ kind: 'rich' }, POST);
     const blocks = await prepare({ rich: { blocks: POST_JSON } });
@@ -293,7 +318,7 @@ describe('a rich message', () => {
     const reply = await prepare({ kind: 'rich' }, '# Old');
     const id = String(reply.structured!.intent_id);
     const stored = gw.services.writeGate.sendStore.get(id)!.plan as unknown as Extract<SendPlan, { kind: 'rich' }>;
-    const plan = { ...stored, rich: { ...stored.rich, v: 2 } } as unknown as SendPlan;
+    const plan = { ...stored, rich: { ...stored.rich, v: 3 } } as unknown as SendPlan;
     gw.storage.db.prepare('UPDATE send_intents SET plan = ?, digest = ? WHERE id = ?').run(JSON.stringify(plan), planDigest(plan), id);
     expect(await refused(confirm(reply))).toContain('This rich message was prepared by another version of the gateway. Prepare it again.');
     expect(callsOf('messages.SendMessage')).toHaveLength(0);

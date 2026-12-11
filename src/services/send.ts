@@ -2132,7 +2132,7 @@ export class SendService {
    */
   private async assertRich(plan: Extract<SendPlan, { kind: 'rich' }>, app?: Api.help.TypeAppConfig): Promise<void> {
     // A plan holds the tree of the build that prepared it: one of another build is not read as this one.
-    if (plan.rich.v !== RICH_VERSION) throw new GatewayError('INVALID_ARGUMENT', 'This rich message was prepared by another version of the gateway. Prepare it again.');
+    if (!Number.isSafeInteger(plan.rich.v) || plan.rich.v < 1 || plan.rich.v > RICH_VERSION) throw new GatewayError('INVALID_ARGUMENT', 'This rich message was prepared by another version of the gateway. Prepare it again.');
     const config = app ?? await this.deps.write.appConfig(plan.account, plan.telegram_user_id);
     const limits = richLimits(config);
     const stats = richStats(plan.rich.blocks);

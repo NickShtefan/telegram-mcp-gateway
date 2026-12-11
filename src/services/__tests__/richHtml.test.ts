@@ -262,13 +262,37 @@ describe('rich HTML', () => {
     expect(problem('<p>x</p>\n\n   word <u>a</u>b')).toContain('line 3, column 9: <u> stands inside a word');
   });
 
+  it('counts a list down and numbers an item on its own, as Telegram keeps them', () => {
+    const items = (block: Block) => (block as Extract<Block, { t: 'list' }>).items.map(({ value, type }) => ({ ...(value !== undefined ? { value } : {}), ...(type ? { type } : {}) }));
+    // Without a start a list counting down ends at 1.
+    const [down] = html('<ol reversed><li>c</li><li>b</li><li>a</li></ol>');
+    expect(down).toMatchObject({ t: 'list', ordered: '1', start: 3, reversed: true });
+    expect(items(down!)).toEqual([{}, {}, {}]);
+    // An item with a value takes it, and the items after it count on from it, down here.
+    const [jump] = html('<ol reversed start="10"><li>x</li><li value="4">y</li><li>z</li></ol>');
+    expect(jump).toMatchObject({ start: 10, reversed: true });
+    expect(items(jump!)).toEqual([{}, { value: 4 }, {}]);
+    // A value the item counts to anyway is no value of its own; a first value is the start.
+    expect(html('<ol start="2"><li value="2">x</li><li value="3">y</li></ol>')).toEqual(html('<ol start="2"><li>x</li><li>y</li></ol>'));
+    expect(html('<ol><li value="5">x</li><li>y</li></ol>')).toEqual(html('<ol start="5"><li>x</li><li>y</li></ol>'));
+    // The list is numbered as its first item is, and an item numbered otherwise names its numbering.
+    const [mixed] = html('<ol type="a"><li type="1">x</li><li>y</li><li type="a">z</li></ol>');
+    expect(mixed).toMatchObject({ ordered: '1', start: 1 });
+    expect(items(mixed!)).toEqual([{}, { type: 'a' }, { type: 'a' }]);
+    expect(html('<ol type="i"><li type="i">x</li></ol>')).toEqual(html('<ol type="i"><li>x</li></ol>'));
+    expect(problem('<ul><li value="2">x</li></ul>')).toContain('An item of a bulleted list has no number: <li value> and <li type> number an item of an <ol>.');
+    expect(problem('<ol><li value="x">x</li></ol>')).toContain('<li value> is a whole number from 0 to 999999999.');
+    expect(problem('<ol><li value="-1">x</li></ol>')).toContain('<li value> is a whole number from 0 to 999999999.');
+    expect(problem('<ol><li type="b">x</li></ol>')).toContain('<li type> is 1, a, A, i or I.');
+    expect(problem('<ol reversed start="0"><li>x</li><li>y</li></ol>')).toContain('<ol>: item 2 would count to -1, and digits count from 0. Raise "start", or give the list fewer items.');
+    expect(problem('<ol reversed type="a" start="1"><li>x</li><li>y</li></ol>')).toContain('item 2 would count to 0, and letters and Roman numerals count from 1.');
+    expect(problem('<ol type="I"><li value="4000">x</li></ol>')).toContain('Roman numerals go up to 3999, and item 1 would count to 4000. Lower the value of item 1.');
+  });
+
   it('refuses what Telegram rich HTML has and this build does not write, saying what to write', () => {
     expect(problem('<p>See <tg-reference name="n">note</tg-reference></p>')).toContain('References (<tg-reference>) are not written by this build. Link to an anchor instead');
     expect(problem('<tg-button-row><tg-button type="callback_data" data="x">x</tg-button></tg-button-row>')).toContain('<tg-button type="callback_data"> is a button of bots');
     expect(problem('<tg-thinking>hm</tg-thinking>')).toContain('belongs to the drafts of bots');
-    expect(problem('<ol reversed><li>x</li></ol>')).toContain('A list counting down (reversed) is not written by this build');
-    expect(problem('<ol><li value="7">x</li></ol>')).toContain('An item numbered on its own (<li value> or <li type>)');
-    expect(problem('<ol><li type="a">x</li></ol>')).toContain('An item numbered on its own (<li value> or <li type>)');
     expect(problem('<img src="http://example.org/photo.jpg"/>')).toContain('src: the gateway downloads a file only over https');
     expect(problem('<img src="https://t.me/devwip/5"/>')).toContain('"kind":"forward" with "as":"copy"');
     expect(problem('<video src="tg://video?id=5"></video>')).toContain('files already in Telegram are not reused by this build');
@@ -304,7 +328,7 @@ describe('rich HTML', () => {
     expect(problem('<ol start="-1"><li>a</li></ol>')).toContain('<ol start> is a whole number from 0 to 999999999.');
     for (const start of ['1e3', '', ' 5', '0x10']) expect(problem(`<ol start="${start}"><li>a</li></ol>`)).toContain('<ol start> is a whole number from 0 to 999999999.');
     expect(problem('<ol type="a" start="0"><li>a</li></ol>')).toContain('<ol start> is a whole number from 1 to 999999999.');
-    expect(problem('<ol type="i" start="3999"><li>a</li><li>b</li></ol>')).toContain('<ol>: Roman numerals go up to 3999, and this list would count to 4000. Lower start, or number it with type="1".');
+    expect(problem('<ol type="i" start="3999"><li>a</li><li>b</li></ol>')).toContain('<ol>: Roman numerals go up to 3999, and item 2 would count to 4000. Lower start, or number it with type="1".');
     // Words on both sides of a <cite> stay apart.
     same('<blockquote>one<cite>A</cite>two</blockquote><figure><img src="as_000000000001"><figcaption>Photo by <cite>Ann</cite> in Rome</figcaption></figure>',
       '::: quote | A\none two\n:::\n\n![Photo by in Rome](as_000000000001 "Ann")');

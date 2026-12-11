@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { GatewayError } from '../../core/errors.js';
 import { compileMarkup } from '../sendMarkup.js';
 import { blockJson, parseRichMarkdown, renderRich, richDocument } from '../richMarkdown.js';
-import { canonicalText, comparable, galleryFiles, inputRichMessage, keptMapSize, richFiles, listNumber, readRich, richDifferences, richLimitProblem, richLimits, richStats, richTexts, stableJson, type Block, type Inline, type RichDoc } from '../richMessage.js';
+import { canonicalText, comparable, galleryFiles, inputRichMessage, keptMapSize, richFiles, listNumber, listValueOf, readRich, richDifferences, richLimitProblem, richLimits, richStats, richTexts, stableJson, type Block, type Inline, type RichDoc } from '../richMessage.js';
 
 /** Every block of the grammar, as a model writes it. */
 const DOCUMENT = [
@@ -327,7 +327,7 @@ describe('rich Markdown', () => {
     expect([listNumber(3999, 'I'), listNumber(4000, 'I'), listNumber(28, 'a'), listNumber(28, 'A'), listNumber(0, 'a'), listNumber(-1, 'i'), listNumber(7, '1')])
       .toEqual(['MMMCMXCIX', '4000', 'ab', 'AB', '0', '-1', '7']);
     expect(problem(() => richDocument({ blocks: [{ type: 'list', ordered: 'I', start: 3998, items: ['a', 'b', 'c'] }] })))
-      .toBe('request_json.rich.blocks.0: Roman numerals go up to 3999, and this list would count to 4000. Lower "start", or number it with "1".');
+      .toBe('request_json.rich.blocks.0: Roman numerals go up to 3999, and item 3 would count to 4000. Lower "start", or number it with "1".');
     expect(richDocument({ blocks: [{ type: 'list', ordered: 'i', start: 3998, items: ['a', 'b'] }] }).blocks).toHaveLength(1);
     expect(problem(() => richDocument({ blocks: [{ type: 'list', ordered: 'a', start: 0, items: ['a'] }] }))).toBe('request_json.rich.blocks.0.start is a whole number from 1 to 999999999.');
     expect(richDocument({ blocks: [{ type: 'list', ordered: true, start: 0, items: ['a'] }] }).blocks).toHaveLength(1);
@@ -490,6 +490,102 @@ describe('rich messages on the wire', () => {
     expect(richDifferences(three, part('# A', 'B cut'))).toEqual(['rich_content']);
     expect(readRich(echoed(doc, { part: true }))!.part).toBe(true);
     expect(readRich({ className: 'Other' })).toBeNull();
+  });
+
+  it('counts a list down and numbers an item on its own, and reads back the forms Telegram stored for them', () => {
+    const doc = richDocument({ blocks: [
+      { type: 'list', ordered: true, reversed: true, items: ['three', 'two', 'one'] },
+      { type: 'list', ordered: true, items: ['first', { text: 'jumps to five', value: 5 }, { text: 'six as a letter', type: 'a' }, 'seven'] },
+    ] });
+    expect(doc.blocks[0]).toMatchObject({ t: 'list', ordered: '1', start: 3, reversed: true });
+    const wire = inputRichMessage(doc, anyUser);
+    const lists = wire.blocks as Api.PageBlockOrderedList[];
+    const items = (list: Api.PageBlockOrderedList) => list.items.map(item => {
+      const { num, value, type } = item as Api.PageListOrderedItemBlocks;
+      return [num, value, type];
+    });
+    expect(lists[0]!.reversed).toBe(true);
+    expect(items(lists[0]!)).toEqual([['3', 3, '1'], ['2', 2, '1'], ['1', 1, '1']]);
+    expect(lists[1]!.reversed).toBeUndefined();
+    expect(items(lists[1]!)).toEqual([['1', 1, '1'], ['5', 5, '1'], ['f', 6, 'a'], ['7', 7, '1']]);
+    // As the test channel stored them on 2026-12-10: no numbering "1", start 0, the rest as sent.
+    const item = (value: number, num: string, text: string, type?: string) => new Api.PageListOrderedItemBlocks({ num, value, ...(type ? { type } : {}),
+      blocks: [new Api.PageBlockParagraph({ text: new Api.TextPlain({ text }) })] });
+    const stored = new Api.RichMessage({ photos: [], documents: [], blocks: [
+      new Api.PageBlockOrderedList({ reversed: true, start: 0, items: [item(3, '3', 'three'), item(2, '2', 'two'), item(1, '1', 'one')] }),
+      new Api.PageBlockOrderedList({ start: 0, items: [item(1, '1', 'first'), item(5, '5', 'jumps to five'), item(6, 'f', 'six as a letter', 'a'), item(7, '7', 'seven')] }),
+    ] });
+    const read = readRich(stored)!.doc;
+    expect(richDifferences(doc, read)).toEqual([]);
+    // Counting up instead, or a missing jump, is another list.
+    const up = new Api.RichMessage({ photos: [], documents: [], blocks: [
+      new Api.PageBlockOrderedList({ start: 0, items: [item(3, '3', 'three'), item(2, '2', 'two'), item(1, '1', 'one')] }), stored.blocks[1]!] });
+    expect(richDifferences(doc, readRich(up)!.doc)).toEqual(['rich_content']);
+    // Markdown has no such list: the preview states each in JSON, which reads back as the same blocks.
+    const shown = renderRich(doc);
+    expect(shown).toBe('::: json\n{"type":"list","ordered":true,"reversed":true,"items":["three","two","one"]}\n:::\n\n'
+      + '::: json\n{"type":"list","ordered":true,"items":["first",{"text":"jumps to five","value":5},{"text":"six as a letter","type":"a"},"seven"]}\n:::');
+    expect(stableJson(parseRichMarkdown(shown))).toBe(stableJson(doc.blocks));
+    expect(blockJson(doc.blocks[0]!)).toEqual({ type: 'list', ordered: true, reversed: true, items: ['three', 'two', 'one'] });
+    // A reading shows the numbers readers see.
+    expect(renderRich(read, true)).toContain('"value":5');
+    expect(problem(() => richDocument({ blocks: [{ type: 'list', reversed: true, items: ['a'] }] }))).toBe('request_json.rich.blocks.0.reversed counts an ordered list down: add "ordered":true.');
+    expect(problem(() => richDocument({ blocks: [{ type: 'list', items: [{ text: 'a', value: 2 }] }] })))
+      .toBe('request_json.rich.blocks.0: item 1 is numbered on its own, and a bulleted list has no numbers. Make the list ordered.');
+    expect(problem(() => richDocument({ blocks: [{ type: 'list', ordered: true, items: [{ text: 'a', value: 1.5 }] }] }))).toBe('request_json.rich.blocks.0.items.0.value is a whole number from 0 to 999999999.');
+    expect(problem(() => richDocument({ blocks: [{ type: 'list', ordered: true, items: [{ text: 'a', type: 'b' }] }] }))).toBe('request_json.rich.blocks.0.items.0.type is one of "1", "a", "A", "i", "I".');
+    expect(problem(() => richDocument({ blocks: [{ type: 'list', ordered: 'i', reversed: true, start: 1, items: ['a', 'b'] }] })))
+      .toBe('request_json.rich.blocks.0: item 2 would count to 0, and letters and Roman numerals count from 1. Raise "start", or give the list fewer items.');
+  });
+
+  it('reads numbered lists of other clients and lists that reach 0, and stores the version their numbering needs', () => {
+    const paragraphs = (text: string) => [{ className: 'PageBlockParagraph', text: { className: 'TextPlain', text } }];
+    /** A stored list as a plain object: items with a label and, where given, a value and a numbering. */
+    const listOfRaw = (extra: Record<string, unknown>, ...items: Array<[string, number | undefined, string?]>) => ({ className: 'PageBlockOrderedList', ...extra,
+      items: items.map(([num, value, type], index) => ({ className: 'PageListOrderedItemBlocks', num, ...(value === undefined ? {} : { value }), ...(type ? { type } : {}),
+        blocks: paragraphs('item ' + index) })) });
+    const read = (...blocks: unknown[]) => readRich({ className: 'RichMessage', photos: [], documents: [], blocks })!.doc;
+    // A list counting down without values or a start, as another client may store it, starts at its number of items.
+    expect(read(listOfRaw({ reversed: true }, ['3', undefined], ['2', undefined], ['1', undefined])).blocks[0])
+      .toMatchObject({ t: 'list', ordered: '1', start: 3, reversed: true, items: [{}, {}, {}].map(() => expect.not.objectContaining({ label: expect.anything() })) });
+    // Numbers without values stand for what their labels say, in the numbering of the list.
+    expect(read(listOfRaw({}, ['3', undefined], ['2', undefined], ['1', undefined])).blocks[0]).toMatchObject({ start: 3, items: [{}, { value: 2 }, { value: 1 }] });
+    const lettered = read(listOfRaw({ type: 'a' }, ['b', undefined], ['c', undefined], ['X', undefined, 'I'])).blocks[0] as Extract<Block, { t: 'list' }>;
+    expect(lettered).toMatchObject({ ordered: 'a', start: 2 });
+    expect(lettered.items.map(item => [item.value, item.type, item.label])).toEqual([[undefined, undefined, undefined], [undefined, undefined, undefined], [10, 'I', undefined]]);
+    expect(listValueOf('IIII', 'I')).toBeUndefined();
+    expect([listValueOf('MMMCMXCIX', 'I'), listValueOf('xlii', 'i'), listValueOf('aa', 'a'), listValueOf('0', 'a'), listValueOf('b', '1'), listValueOf('7.', '1')]).toEqual([3999, 42, 27, 0, undefined, 7]);
+    // A list that starts at 0, or counts down to it, reads the same where Telegram keeps the value 0 and where a flag leaves it out.
+    const zero = richDocument({ blocks: [{ type: 'list', ordered: true, start: 0, items: ['zero up', 'one up'] }, { type: 'list', ordered: true, reversed: true, start: 2, items: ['two', 'one', 'zero'] }] });
+    const item = (num: string, value: number | undefined, text: string) => new Api.PageListOrderedItemBlocks({ num, ...(value === undefined ? {} : { value }),
+      blocks: [new Api.PageBlockParagraph({ text: new Api.TextPlain({ text }) })] } as ConstructorParameters<typeof Api.PageListOrderedItemBlocks>[0]);
+    for (const kept of [0, undefined]) {
+      const stored = new Api.RichMessage({ photos: [], documents: [], blocks: [new Api.PageBlockOrderedList({ start: 0, items: [item('0', kept, 'zero up'), item('1', 1, 'one up')] }),
+        new Api.PageBlockOrderedList({ reversed: true, start: 0, items: [item('2', 2, 'two'), item('1', 1, 'one'), item('0', kept, 'zero')] })] });
+      expect(richDifferences(zero, readRich(stored)!.doc), String(kept)).toEqual([]);
+    }
+    // A jump Telegram did not keep, its number following on, is another list; a value left out under the number it stands for is not.
+    const jump = richDocument({ blocks: [{ type: 'list', ordered: true, items: ['one', { text: 'five', value: 5 }] }] });
+    const stored = (num: string, value: number | undefined) => new Api.RichMessage({ photos: [], documents: [], blocks: [new Api.PageBlockOrderedList({ start: 0,
+      items: [item('1', 1, 'one'), item(num, value, 'five')] })] });
+    expect(richDifferences(jump, readRich(stored('2', 2))!.doc)).toEqual(['rich_content']);
+    expect(richDifferences(jump, readRich(stored('2', undefined))!.doc)).toEqual(['rich_content']);
+    expect(richDifferences(jump, readRich(stored('5', undefined))!.doc)).toEqual([]);
+    // A document says which version of the tree it needs: an older build refuses a plan whose lists it would send counting up.
+    expect(richDocument({ markdown: '1. one\n2. two' }).v).toBe(1);
+    expect([jump.v, zero.v, readRich(stored('5', 5))!.doc.v]).toEqual([2, 2, 2]);
+    expect(richDocument({ blocks: [{ type: 'quote', blocks: [{ type: 'list', ordered: true, items: ['x', { text: 'y', type: 'a' }] }] }] }).v).toBe(2);
+    // A reading keeps two lists in a row apart when the second is shown in Markdown for what it holds that this build does not author.
+    const unsupported = { className: 'PageListOrderedItemBlocks', num: '2', value: 2, blocks: [{ className: 'PageBlockUnsupported' }] };
+    const reading = renderRich(read(listOfRaw({}, ['1', 1], ['2', 2]), { className: 'PageBlockOrderedList', reversed: true, items: [unsupported, listOfRaw({}, ['1', 1]).items[0]] }), true);
+    expect(reading).toMatch(/^1\. item 0\n2\. item 1\n\n2\) .*\n1\) item 0$/s);
+    // An item's own count names the cause of a refusal.
+    expect(problem(() => richDocument({ blocks: [{ type: 'list', ordered: true, reversed: true, start: 5, items: [{ text: 'a', value: 0 }, 'b'] }] })))
+      .toBe('request_json.rich.blocks.0: item 2 would count to -1, and digits count from 0. Raise the value of item 1, or give the list fewer items after it.');
+    expect(problem(() => richDocument({ blocks: [{ type: 'list', ordered: true, start: 3999, items: [{ text: 'a', type: 'I' }, { text: 'b', type: 'I' }] }] })))
+      .toBe('request_json.rich.blocks.0: Roman numerals go up to 3999, and item 2 would count to 4000. Number item 2 in digits, or lower its count.');
+    // The start is a number of the first item's numbering: digits from 0 though the list is lettered.
+    expect(richDocument({ blocks: [{ type: 'list', ordered: 'a', start: 0, items: [{ text: 'x', type: '1' }] }] }).blocks[0]).toMatchObject({ ordered: '1', start: 0 });
   });
 
   it('takes the forms the live channel stored for what it was sent as the same document', () => {

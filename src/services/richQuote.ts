@@ -11,7 +11,7 @@ import { GatewayError } from '../core/errors.js';
 import { sanitizeText } from '../policy/envelope.js';
 import { boundaries } from './postEntities.js';
 import { parseRichMarkdown } from './richMarkdown.js';
-import { canonicalText, comparable, DATE_FLAGS, MAX_BLOCK_NESTING, plainText, readRich, readText, stableJson, type Block, type Inline, type Wrap } from './richMessage.js';
+import { canonicalText, comparable, DATE_FLAGS, listValues, MAX_BLOCK_NESTING, plainText, readRich, readText, stableJson, type Block, type Inline, type Wrap } from './richMessage.js';
 import { linkNode, MAX_INLINE_NESTING, WORD } from './sendMarkup.js';
 import { QUOTE_OCCURRENCE_MAX } from './sendPayload.js';
 
@@ -265,14 +265,16 @@ function placedTexts(blocks: Block[], copied = false): Placed[] {
       // A code block shows its characters as they are: where it stands tells it from other words.
       case 'code': text(`${at}code`, [{ t: 'text', v: block.text }]); return;
       case 'math': text(`${at}math`, [{ t: 'math', src: block.src }]); return;
-      case 'list':
+      case 'list': {
+        const values = listValues(block);
         block.items.forEach((item, index) => {
           // A copy states the number of the first item of each list it holds: Markdown numbers the next ones on from it, though a copy
           // may run from a list into another, so they stand for any number.
-          const marker = block.ordered ? `${block.ordered} ${item.label ?? (copied && index > 0 ? '*' : block.start + index)}` : '-';
+          const marker = block.ordered ? `${item.type ?? block.ordered} ${item.label ?? (copied && index > 0 ? '*' : values[index])}` : '-';
           walk(item.blocks, `${at}item ${marker}${item.checked === undefined ? '' : item.checked ? ' [x]' : ' [ ]'}/`);
         });
         return;
+      }
       case 'quote': walk(block.blocks, `${at}quote/`); text(`${at}quote credit`, block.credit, true); return;
       case 'pullquote': text(`${at}pullquote`, block.text); text(`${at}pullquote credit`, block.credit, true); return;
       case 'details': text(`${at}details title`, block.title); walk(block.blocks, `${at}details/`); return;

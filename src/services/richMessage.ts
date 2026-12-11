@@ -6,7 +6,8 @@
  * Markdown and HTML sources of a rich message are for bots only. The tree is versioned; the plan stores it as it is.
  *
  * Mentions, hashtags, cashtags, bot commands, card numbers and TON addresses are not written by the sender: with automatic
- * detection on, Telegram finds them in the text, as it does in a classic message. A link to an anchor is a link to "#name".
+ * detection on, Telegram finds them in the text, as it does in a classic message, and it refuses them written out as texts of their
+ * own (RICH_MESSAGE_RICH_TEXT_INVALID, each of the six seen live on layer 234). A link to an anchor is a link to "#name".
  */
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
@@ -15,8 +16,13 @@ import { GEO_TOLERANCE_METERS, metersBetween } from './geo.js';
 import { BUTTON_INSIDE, MAX_INLINE_NESTING, type ButtonStyle, type ButtonTarget, type Node } from './sendMarkup.js';
 import type { Span } from './postEntities.js';
 
-/** Version of the tree a plan stores. A plan of another version is prepared again. */
-export const RICH_VERSION = 1;
+/**
+ * The newest version of the tree a plan stores that this build sends. A document carries the lowest version that states it: 2 only
+ * when a list counts down or numbers an item on its own, which a build of version 1 would send counting up. A plan of a newer
+ * version is prepared again.
+ */
+export const RICH_VERSION = 2;
+export type RichVersion = 1 | 2;
 
 /**
  * How deep blocks may nest inside quotes, lists and directives: far beyond Telegram's own limit, which is checked later with the
@@ -102,6 +108,10 @@ export interface ListItem {
   checked?: boolean;
   /** Read only: the label Telegram stored for an item of a numbered list, when it is not the number it counts to. */
   label?: string;
+  /** In a numbered list, the number of an item that does not follow the item before it; the items after it count on from it. */
+  value?: number;
+  /** In a numbered list, the numbering of an item that is not numbered as the list is. */
+  type?: ListType;
 }
 
 export interface Cell {
@@ -122,8 +132,11 @@ export type Block =
   | { t: 'divider' }
   | { t: 'anchor'; name: string }
   | { t: 'math'; src: string }
-  /** `ordered` is null for a bulleted list. Items of a numbered list count from `start`. */
-  | { t: 'list'; ordered: ListType | null; start: number; items: ListItem[] }
+  /**
+   * `ordered` is null for a bulleted list. Items of a numbered list count from `start`, down when `reversed`; an item with a `value`
+   * takes that number, and the items after it count on from it.
+   */
+  | { t: 'list'; ordered: ListType | null; start: number; reversed?: true; items: ListItem[] }
   | { t: 'quote'; blocks: Block[]; credit: Inline[]; collapsed: boolean }
   | { t: 'pullquote'; text: Inline[]; credit: Inline[] }
   | { t: 'details'; title: Inline[]; open: boolean; blocks: Block[] }
@@ -146,7 +159,7 @@ export type Block =
   | { t: 'other'; what: string; text: Inline[]; blocks: Block[] };
 
 export interface RichDoc {
-  v: typeof RICH_VERSION;
+  v: RichVersion;
   /** The message reads from right to left. */
   rtl: boolean;
   /** Telegram finds links, mentions, hashtags and the like in the text by itself. */
@@ -616,6 +629,35 @@ export function listLabel(value: number, type: ListType): string {
   return `${listNumber(value, type)}.`;
 }
 
+const ROMAN_DIGITS: Record<string, number> = { i: 1, v: 5, x: 10, l: 50, c: 100, d: 500, m: 1000 };
+
+/** The number a label of a numbered list stands for, the inverse of listNumber; undefined when it is no number of that numbering. */
+export function listValueOf(num: unknown, type: ListType): number | undefined {
+  if (typeof num !== 'string') return undefined;
+  const label = num.endsWith('.') ? num.slice(0, -1) : num;
+  let value: number | undefined;
+  if (/^\d{1,9}$/.test(label)) {
+    value = Number(label);
+  } else if ((type === 'a' || type === 'A') && /^[a-z]{1,6}$/i.test(label)) {
+    value = [...label.toLowerCase()].reduce((n, letter) => n * 26 + letter.charCodeAt(0) - 96, 0);
+  } else if ((type === 'i' || type === 'I') && /^[ivxlcdm]{1,15}$/i.test(label)) {
+    const digits = [...label.toLowerCase()].map(letter => ROMAN_DIGITS[letter]!);
+    value = digits.reduce((sum, digit, index) => sum + (digit < (digits[index + 1] ?? 0) ? -digit : digit), 0);
+  }
+  // Only the label listNumber writes for the value stands for it: "IIII" or "b" in digits is a label, not a number.
+  return value !== undefined && listNumber(value, type) === label ? value : undefined;
+}
+
+/** The number each item of a numbered list counts to: from `start`, up or down, and on from an item with a value of its own. */
+export function listValues(list: { start: number; reversed?: true; items: Array<Pick<ListItem, 'value'>> }): number[] {
+  let next = list.start;
+  return list.items.map(item => {
+    const value = item.value ?? next;
+    next = value + (list.reversed ? -1 : 1);
+    return value;
+  });
+}
+
 export type FileBlock = Extract<Block, { t: 'file' }>;
 
 /** A file of a rich message as Telegram holds it after its upload, with what it is shown as. */
@@ -634,6 +676,13 @@ function innerBlocks(block: Block): Block[][] {
     case 'other': return [block.blocks];
     default: return [];
   }
+}
+
+/** The version a document needs: 2 when a list of it counts down or numbers an item on its own, else 1. */
+export function richVersion(blocks: Block[]): RichVersion {
+  const renumbered = (list: Block[]): boolean => list.some(block => (block.t === 'list'
+    && (block.reversed === true || block.items.some(item => item.value !== undefined || item.type !== undefined))) || innerBlocks(block).some(renumbered));
+  return renumbered(blocks) ? 2 : 1;
 }
 
 /** The files of a document in the order its request names them: the order of their blocks, read from the top, inner blocks first. */
@@ -715,9 +764,13 @@ function wireBlock(block: Block, wire: Wire): Api.TypePageBlock {
         return new Api.PageBlockList({ items: block.items.map(item => new Api.PageListItemBlocks({
           checkbox: item.checked !== undefined || undefined, checked: item.checked === true || undefined, blocks: wireBlocks(item.blocks, wire) })) });
       }
-      return new Api.PageBlockOrderedList({ start: 0, items: block.items.map((item, index) => new Api.PageListOrderedItemBlocks({
-        checkbox: item.checked !== undefined || undefined, checked: item.checked === true || undefined, num: listNumber(block.start + index, block.ordered!),
-        blocks: wireBlocks(item.blocks, wire), value: block.start + index, type: block.ordered! })) });
+      {
+        // Each item carries the number it counts to and its numbering: Telegram shows "num", and keeps the rest as it was sent.
+        const values = listValues(block);
+        return new Api.PageBlockOrderedList({ reversed: block.reversed, start: 0, items: block.items.map((item, index) => new Api.PageListOrderedItemBlocks({
+          checkbox: item.checked !== undefined || undefined, checked: item.checked === true || undefined, num: listNumber(values[index]!, item.type ?? block.ordered!),
+          blocks: wireBlocks(item.blocks, wire), value: values[index]!, type: item.type ?? block.ordered! })) });
+      }
     case 'quote': return new Api.PageBlockBlockquoteBlocks({ collapsed: block.collapsed || undefined, blocks: wireBlocks(block.blocks, wire), caption: text(block.credit) });
     case 'pullquote': return new Api.PageBlockPullquote({ text: text(block.text), caption: text(block.credit) });
     case 'details': return new Api.PageBlockDetails({ open: block.open || undefined, blocks: wireBlocks(block.blocks, wire), title: text(block.title) });
@@ -997,14 +1050,27 @@ function readBlock(raw: unknown, depth: number, voices: Voices): Block {
       return { t: 'list', ordered: null, start: 1, items: (node.items as Raw[] ?? []).map(item => ({ blocks: itemBlocks(item, depth + 1, voices), ...(item.checkbox ? { checked: item.checked === true } : {}) })) };
     case 'PageBlockOrderedList': {
       const items = node.items as Raw[] ?? [];
-      const typed = [node.type, ...items.map(item => item.type)].find(type => typeof type === 'string' && LIST_TYPES.has(type)) as ListType | undefined;
-      const ordered = typed ?? '1';
-      const first = items[0]?.value;
-      const start = typeof first === 'number' ? first : typeof node.start === 'number' && node.start > 0 ? node.start : 1;
-      return { t: 'list', ordered, start, items: items.map((item, index) => {
+      // Telegram keeps no numbering "1": an item without one is numbered in digits, unless the list names another. The list is numbered
+      // as its first item is, as the gateway writes it, and an item numbered otherwise names its own.
+      const typeOf = (value: unknown): ListType | undefined => (typeof value === 'string' && LIST_TYPES.has(value) ? value as ListType : undefined);
+      const types = items.map(item => typeOf(item.type) ?? typeOf(node.type) ?? '1');
+      const ordered = types[0] ?? typeOf(node.type) ?? '1';
+      const reversed = node.reversed === true;
+      // The number of an item is its value, or, where Telegram keeps none (a list of another client, or a value of 0 a flag leaves
+      // out), the number its label stands for. A list counting down without either starts at its number of items, as the gateway's own.
+      const valueOf = (item: Raw, type: ListType): number | undefined => (typeof item.value === 'number' ? item.value : listValueOf(item.num, type));
+      const first = items[0] ? valueOf(items[0], types[0]!) : undefined;
+      const start = first ?? (typeof node.start === 'number' && node.start > 0 ? node.start : reversed ? items.length : 1);
+      let next = start;
+      return { t: 'list', ordered, start, ...(reversed ? { reversed: true as const } : {}), items: items.map((item, index) => {
+        const expected = next;
+        const value = valueOf(item, types[index]!) ?? expected;
+        next = value + (reversed ? -1 : 1);
+        const type = types[index]!;
         // Telegram stores the number without its dot. A label that is not the number the item counts to is kept: it is what readers see.
-        const label = typeof item.num === 'string' && ![listNumber(start + index, ordered), listLabel(start + index, ordered)].includes(item.num) ? { label: item.num } : {};
-        return { blocks: itemBlocks(item, depth + 1, voices), ...(item.checkbox ? { checked: item.checked === true } : {}), ...label };
+        const label = typeof item.num === 'string' && ![listNumber(value, type), listLabel(value, type)].includes(item.num) ? { label: item.num } : {};
+        return { blocks: itemBlocks(item, depth + 1, voices), ...(item.checkbox ? { checked: item.checked === true } : {}), ...label,
+          ...(value !== expected ? { value } : {}), ...(type !== ordered ? { type } : {}) };
       }) };
     }
     case 'PageBlockBlockquote': {
@@ -1043,7 +1109,7 @@ export function readRich(raw: unknown): { doc: RichDoc; part: boolean } | null {
     if (document?.className === 'Document' && isVoice(document)) voices.add(String(document.id ?? ''));
   }
   return {
-    doc: { v: RICH_VERSION, rtl: rich.rtl === true, autolink: true, blocks: readBlocks(rich.blocks, 0, voices) },
+    doc: (() => { const blocks = readBlocks(rich.blocks, 0, voices); return { v: richVersion(blocks), rtl: rich.rtl === true, autolink: true, blocks }; })(),
     part: rich.part === true,
   };
 }
