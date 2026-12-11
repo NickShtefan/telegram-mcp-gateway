@@ -213,7 +213,8 @@ try {
   async function observe(expectedRows) {
     const current = await write.readPostEditState(userId, { accountId, chatKey: channelId, postId: id }, actor.tgUserId);
     const post = current.post;
-    const view = await call('tg_get_message', { ...request, view: 'special' });
+    // The fields of a view and of an edit come only when they are asked for; the confirmation answers as its preview was asked.
+    const view = await call('tg_get_message', { ...request, view: 'special', response_format: 'structured' });
     check(post.message === text && !(post.entities?.length) && (!post.media || post.media.className === 'MessageMediaEmpty') &&
       same(view.keyboard ?? [], expectedRows), 'Telegram read-back does not match the test post or its URL keyboard.');
     return { available: view.available, reason: view.reason, out: !!post.out, from: post.fromId?.className ?? 'absent' };
@@ -225,7 +226,7 @@ try {
   async function edit(label, before, rows) {
     receipt.stage = label;
     save(receiptPath, receipt);
-    const preview = await call('tg_edit_post', { ...request, op: 'edit_keyboard', special_options_json: JSON.stringify({ rows }) });
+    const preview = await call('tg_edit_post', { ...request, op: 'edit_keyboard', special_options_json: JSON.stringify({ rows }), response_format: 'structured' });
     check(preview.status === 'preview' && preview.op === 'edit_keyboard' && preview.account === accountId &&
       preview.chat === channelId && preview.message_id === id && preview.telegram_user_id === actor.tgUserId &&
       same(preview.before, before) && same(preview.after, rows), 'Keyboard preview differs from the approved test.');
