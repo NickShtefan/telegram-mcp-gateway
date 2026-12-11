@@ -78,7 +78,10 @@ describe('README installation commands', () => {
     expect(installation).not.toMatch(/\b[0-9a-f]{40}\b/);
     expect(readme).toContain(`/releases/tag/${RELEASE_TAG}`);
     expect(readme).toContain(`raw.githubusercontent.com/${REPOSITORY}/${RELEASE_TAG}/INSTALL.md`);
-    expect(readme).not.toMatch(/releases\/(?:download|tag)\/v0\.2\.0\b/);
+    // Every release link names the release this README targets, never an older one.
+    const releaseLinks = [...readme.matchAll(/releases\/(?:download|tag)\/(v[0-9][^/\s)"'`]*)/g)].map(m => m[1]);
+    expect(releaseLinks.length).toBeGreaterThan(0);
+    expect(new Set(releaseLinks)).toEqual(new Set([RELEASE_TAG]));
     expect(readme).toContain('after publication');
   });
 
@@ -90,6 +93,15 @@ describe('README installation commands', () => {
     const agentGuide = readFileSync('INSTALL.md', 'utf8');
     expect(agentGuide).toContain('The owner can explicitly choose the currently published release');
     expect(agentGuide).toContain(`[Latest published release](${published})`);
+  });
+
+  it('names the release in the install and release documents and in the Windows release fixture', () => {
+    for (const path of ['INSTALL.md', 'docs/install-agent.md', 'docs/install-owner.md', 'docs/owner-setup.md', 'docs/release-qualification.md', 'docs/install-artifacts.md']) {
+      const text = readFileSync(path, 'utf8');
+      expect(text, path).toContain(RELEASE_TAG);
+      for (const m of text.matchAll(/releases\/(?:download|tag)\/(v[0-9][^/\s)"'`]*)/g)) expect(m[1], path).toBe(RELEASE_TAG);
+    }
+    expect(readFileSync('scripts/checks/windows-release-fixture.ps1', 'utf8')).toContain('"version`t' + RELEASE_VERSION + '"');
   });
 });
 
