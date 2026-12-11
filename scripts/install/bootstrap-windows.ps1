@@ -1,7 +1,7 @@
 # Independently authenticated verification entry. Install requires an elevated owner terminal.
 param([string]$Bundle,[string]$Archive,[string]$SignerSha256='f6d3d70c8909d302f24c6853dfb82dad1ab7a2a2006221699002117b6a22c682',[string]$SourceSha,[switch]$Prepare,[switch]$Install)
 $ErrorActionPreference='Stop'
-$ReleaseVersion='0.3.0'
+$ReleaseVersion='0.4.0'
 function Fail { throw 'bootstrap_verification_failed' }
 function Progress([string]$Message) { if(-not [Console]::IsErrorRedirected){[Console]::Error.WriteLine($Message)} }
 function AssertSignerPin([string]$Value) { if($Value -cne 'f6d3d70c8909d302f24c6853dfb82dad1ab7a2a2006221699002117b6a22c682'){Fail} }
