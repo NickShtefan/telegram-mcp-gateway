@@ -319,7 +319,7 @@ try {
   /** A call that sends nothing. When the gateway's own queue is busy it is repeated after the stated wait, as a client would. */
   const ok = async (name, args) => {
     let r = await call(name, args);
-    for (let attempt = 0; attempt < 2 && r.error && r.text.includes('FLOOD_WAIT The gateway queue'); attempt++) {
+    for (let attempt = 0; attempt < 2 && r.error && /FLOOD_WAIT\s+The gateway queue/.test(r.text); attempt++) {
       const seconds = Number(/retry_after: (\d+)/.exec(r.text)?.[1] ?? 30);
       check(seconds <= 60, name + ' was asked to wait ' + seconds + ' seconds.');
       await new Promise(resolve => setTimeout(resolve, (seconds + 1) * 1000));
@@ -1955,10 +1955,16 @@ try {
   const queuedText = tag + ' scheduled send, removed after the check';
   const queued = await publish('scheduled', queuedText, { silent: true, schedule: { at: date } }, queuedText, 'messages.SendMessage', r => r.scheduleDate === date && r.noWebpage === true, false, true);
   check(queued.result.state === 'scheduled_verified' && queued.result.namespace === 'scheduled' && queued.result.link === null, 'scheduled was not verified as a queue entry: ' + JSON.stringify(queued.result));
-  const entry = await ok('tg_get_message', { account: accountId, chat: channel.handle, view: 'scheduled', id: queued.result.message_id, response_format: 'structured' });
-  check(entry.data.message_id === queued.result.message_id && entry.data.value === queuedText && entry.data.schedule_date === date, 'The queue view shows another entry.');
+  // The entry is read in the queue view, then removed whatever the view showed; only then is the view judged.
+  let entry = null;
+  let unread = null;
+  try {
+    entry = await ok('tg_get_message', { account: accountId, chat: channel.handle, view: 'scheduled', id: queued.result.message_id, response_format: 'structured' });
+  } catch (err) { unread = err; }
   const peer = () => toInputPeer(storage.entities.get(accountId, channel.id));
   await cancelQueued('cancel_scheduled', queued.prepared.data.intent_id, [queued.result.message_id], m => m.message === queuedText, [queuedText]);
+  if (unread) throw unread;
+  check(entry.data.message_id === queued.result.message_id && entry.data.value === queuedText && entry.data.schedule_date === date, 'The queue view shows another entry.');
 
   // Two scheduled polls, removed from the queue again. What Telegram stores for their timers is recorded: it counts the
   // longest timer from the request and shortens a later closing date without a refusal, so the gateway refuses that date itself.
