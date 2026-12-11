@@ -50,6 +50,8 @@ const OUTPUT_MAX = 16 * 1024 * 1024;
 const SETTLED = new Set(['not_sent', 'acknowledged_unverified', 'verified', 'scheduled_verified', 'partial', 'unknown', 'rejected', 'expired', 'cancelled']);
 
 function check(value, message) { if (!value) throw new Error(message); }
+/** A short JSON excerpt of any value, also of none. */
+const excerpt = (value, size) => String(JSON.stringify(value) ?? '').slice(0, size);
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 /** JSON with the keys of every object in order: a plan read back from the store may order its keys otherwise. */
 const canonical = value => JSON.stringify(value, (key, inner) => (inner && typeof inner === 'object' && !Array.isArray(inner)
@@ -448,11 +450,11 @@ try {
         return out;
       };
       const staged = await helper(['photo.png', 'first.png', 'second.png'], 3);
-      check(staged.every(asset => /^as_[0-9a-f]{12}$/.test(asset.asset_id ?? '')), 'tg-mcp upload printed no asset IDs: ' + JSON.stringify(staged).slice(0, 300));
+      check(staged.every(asset => /^as_[0-9a-f]{12}$/.test(asset.asset_id ?? '')), 'tg-mcp upload printed no asset IDs: ' + excerpt(staged, 300));
       const [photo, first, second] = staged.map(asset => asset.asset_id);
       const manifest = (await helper(['--rich', 'post.md'], 1))[0];
       check(manifest.format === 'markdown' && manifest.files?.length === 1 && manifest.files[0].path === 'chart.png' && /^as_[0-9a-f]{12}$/.test(manifest.files[0].asset_id ?? '')
-        && manifest.content === posts.rich.replace('(chart.png)', '(' + manifest.files[0].asset_id + ')'), 'tg-mcp upload --rich did not name the picture by its asset ID: ' + JSON.stringify(manifest).slice(0, 400));
+        && manifest.content === posts.rich.replace('(chart.png)', '(' + manifest.files[0].asset_id + ')'), 'tg-mcp upload --rich did not name the picture by its asset ID: ' + excerpt(manifest, 400));
       receipt.staged = { photo, album: [first, second], rich: manifest.files.map(file => ({ path: file.path, asset_id: file.asset_id })) };
       const richContent = manifest.content;
       written = richDocument({ markdown: richContent, rtl: false, autolink: true });
@@ -481,7 +483,7 @@ try {
           const init = events.find(event => event.type === 'system' && event.subtype === 'init');
           check(init && (init.tools ?? []).every(name => name.startsWith('mcp__telegram_gateway__'))
             && JSON.stringify((init.mcp_servers ?? []).map(server => [server.name, server.status])) === JSON.stringify([['telegram_gateway', 'connected']]),
-          'The client has more than the gateway: ' + JSON.stringify({ tools: init?.tools?.filter(name => !name.startsWith('mcp__telegram_gateway__')), servers: init?.mcp_servers }).slice(0, 400));
+          'The client has more than the gateway: ' + excerpt({ tools: init?.tools?.filter(name => !name.startsWith('mcp__telegram_gateway__')), servers: init?.mcp_servers }, 400));
           const final = events.find(event => event.type === 'result') ?? {};
           session = final.session_id ?? session;
           const returned = new Map(events.filter(event => event.type === 'user').flatMap(event => event.message?.content ?? []).filter(item => item.type === 'tool_result')
@@ -506,7 +508,7 @@ try {
           const thread = events.find(event => event.type === 'thread.started')?.thread_id;
           check(thread && (!session || thread === session), 'The client did not continue its own session.');
           session = thread;
-          check(!events.some(event => event.type === 'turn.failed' || event.type === 'error'), 'The client failed: ' + JSON.stringify(events.find(event => event.type === 'turn.failed' || event.type === 'error')).slice(0, 400));
+          check(!events.some(event => event.type === 'turn.failed' || event.type === 'error'), 'The client failed: ' + excerpt(events.find(event => event.type === 'turn.failed' || event.type === 'error'), 400));
           for (const event of events.filter(event => event.type === 'item.completed')) {
             const item = event.item ?? {};
             if (item.type === 'mcp_tool_call' && item.server === 'telegram_gateway' && allowed.includes(item.tool)) {
@@ -517,7 +519,7 @@ try {
         }
         receipt.calls = receipt.calls.map(call => ({ ...call, result: String(call.result).slice(0, 4000) }));
         receipt.outside.push(...outside.map(name => ({ turn: index, name })));
-        console.log(`turn ${index}: ${receipt.calls.filter(call => call.turn === index).map(call => call.tool + ' ' + JSON.stringify(call.args).slice(0, 160)).join(' ; ')}`);
+        console.log(`turn ${index}: ${receipt.calls.filter(call => call.turn === index).map(call => call.tool + ' ' + excerpt(call.args, 160)).join(' ; ')}`);
         check(outside.length === 0, 'The client used something other than the gateway tools of this step: ' + outside.join(', '));
         return text;
       };
