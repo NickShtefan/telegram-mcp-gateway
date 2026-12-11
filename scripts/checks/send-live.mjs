@@ -1955,7 +1955,7 @@ try {
   const queuedText = tag + ' scheduled send, removed after the check';
   const queued = await publish('scheduled', queuedText, { silent: true, schedule: { at: date } }, queuedText, 'messages.SendMessage', r => r.scheduleDate === date && r.noWebpage === true, false, true);
   check(queued.result.state === 'scheduled_verified' && queued.result.namespace === 'scheduled' && queued.result.link === null, 'scheduled was not verified as a queue entry: ' + JSON.stringify(queued.result));
-  const entry = await ok('tg_get_message', { account: accountId, chat: channel.handle, view: 'scheduled', id: queued.result.message_id });
+  const entry = await ok('tg_get_message', { account: accountId, chat: channel.handle, view: 'scheduled', id: queued.result.message_id, response_format: 'structured' });
   check(entry.data.message_id === queued.result.message_id && entry.data.value === queuedText && entry.data.schedule_date === date, 'The queue view shows another entry.');
   const peer = () => toInputPeer(storage.entities.get(accountId, channel.id));
   await cancelQueued('cancel_scheduled', queued.prepared.data.intent_id, [queued.result.message_id], m => m.message === queuedText, [queuedText]);
