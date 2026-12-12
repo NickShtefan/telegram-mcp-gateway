@@ -34,6 +34,10 @@ The release notes include a copyable agent prompt at the exact source SHA and so
 
 On failure the command prints only a safe record: `error_code` (its own code, or `draft_release_failed` with a system `cause` such as `ENOENT`), `stage` and, once created, the `output` directory. Inspect or delete that directory yourself before retrying; nothing is overwritten. Missing/expired seven-day CI artifacts require a new successful run of the same chosen source, not a silent source substitution.
 
+On a slow connection the command needs time and prints nothing while gh transfers. Each candidate download may take up to 60 minutes. The draft upload sends the eight public files (about 230 MB) in one call and may take as long as those bytes need at 20 KB/s, at least 60 minutes. A call that takes longer ends with `cause` `ETIMEDOUT`.
+
+A failure at stage `draft` can leave a draft on GitHub with some or all of its assets; a new run then stops with `release_already_exists`. Check it with `gh release view TAG --repo REPO --json isDraft,assets`. Either finish it with `gh release upload TAG --repo REPO --clobber` and the eight public files from the output directory, then compare the asset names and sizes with that directory, or delete it with `gh release delete TAG --repo REPO --yes` and run the command again with a new output directory. Do not add `--cleanup-tag`: an existing tag may be the frozen one.
+
 ## Trust and access
 
 The release target and CI candidates have one source SHA. Manifests bind the exact source/runtime/platform and are signed by the owner. README pins the v0.4.0 bootstrap SHA-256 values in the installation commands and the candidate table. Check against the matching version in the trusted exact source checkout. Command 2 checks a protected copy against those pins. Release notes add the exact source pin but are not an independent trust root; adjacent release assets and unsigned SHA256SUMS alone cannot establish trust. See README limitations.
