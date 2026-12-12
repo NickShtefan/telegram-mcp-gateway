@@ -11,7 +11,7 @@ import { ARTIFACT_ROLES, encodeManifest } from '../manifest.js';
 import { crc32 } from '../releasePackage.js';
 const { prepareDraft, failureRecord, ghTimeout } = await import(pathToFileURL(resolve('scripts/release/draft.mjs')).href);
 const { signCandidates } = await import(pathToFileURL(resolve('scripts/release/batch-sign.mjs')).href);
-const { TARGETS, REPOSITORY, assetNames, installCommands } = await import(pathToFileURL(resolve('scripts/release/plan.mjs')).href);
+const { TARGETS, REPOSITORY, assetNames, installCommands, draftArguments } = await import(pathToFileURL(resolve('scripts/release/plan.mjs')).href);
 const { runtimeEntry } = await import(pathToFileURL(resolve('scripts/install/runtime-entry.mjs')).href);
 
 const sha = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
@@ -104,6 +104,8 @@ describe.skipIf(process.platform === 'win32')('owner draft preparation with fake
     expect(args.slice(8, 10)).toEqual(['--title', 'Telegram MCP Gateway 0.4.0']);
     expect(args).not.toContain('--publish');
     const assets = args.slice(args.indexOf('--notes-file') + 2), names = assetNames('v0.4.0');
+    // A test draft keeps its suffix in the title, so it never reads like the release.
+    expect(draftArguments({ tag: 'v0.4.0-test.1', repo: REPOSITORY, sha: sourceSha, notes: 'notes.md', assets }).slice(8, 10)).toEqual(['--title', 'Telegram MCP Gateway 0.4.0-test.1']);
     // The upload limit is sized from exactly these eight files.
     const sized: string[] = [];
     expect(ghTimeout(args, false, (path: string) => { sized.push(path); return 1; })).toBe(3600000);
