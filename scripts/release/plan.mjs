@@ -115,4 +115,4 @@ export function releaseNotes({repo,tag,sourceSha,run,signerSha256,bootstrapSha25
   ...noteCommands({ ...options, operation: 'update' }, test),
  ].join('\n');
 }
-export function draftArguments({tag,repo,sha,notes,assets}){if(typeof tag!=='string'||!TAG.test(tag)||!REPO.test(repo)||!/^[0-9a-f]{40}$/.test(sha)||!Array.isArray(assets)||assets.length!==8)throw new Error('draft_plan_invalid');return ['release','create',tag,'--repo',repo,'--target',sha,'--draft','--title',`${tag.slice(1)} installer qualification`,'--notes-file',notes,...assets]}
+export function draftArguments({tag,repo,sha,notes,assets}){if(typeof tag!=='string'||!TAG.test(tag)||!REPO.test(repo)||!/^[0-9a-f]{40}$/.test(sha)||!Array.isArray(assets)||assets.length!==8)throw new Error('draft_plan_invalid');return ['release','create',tag,'--repo',repo,'--target',sha,'--draft','--title',`Telegram MCP Gateway ${tag.slice(1)}`,'--notes-file',notes,...assets]}

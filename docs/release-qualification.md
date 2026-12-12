@@ -38,6 +38,8 @@ On a slow connection the command needs time and prints nothing while gh transfer
 
 A failure at stage `draft` can leave a draft on GitHub with some or all of its assets; a new run then stops with `release_already_exists`. Check it with `gh release view TAG --repo REPO --json isDraft,assets`. Either finish it with `gh release upload TAG --repo REPO --clobber` and the eight public files from the output directory, then compare the asset names and sizes with that directory, or delete it with `gh release delete TAG --repo REPO --yes` and run the command again with a new output directory. Do not add `--cleanup-tag`: an existing tag may be the frozen one.
 
+The draft is titled `Telegram MCP Gateway VERSION`. To change a draft by hand, use the API with its `tag_name` and `target_commitish` sent again: an API edit without them turns the pending tag into an `untagged-…` placeholder. Then check `gh release view TAG --repo REPO --json tagName,isDraft,assets`.
+
 ## Trust and access
 
 The release target and CI candidates have one source SHA. Manifests bind the exact source/runtime/platform and are signed by the owner. README pins the v0.4.0 bootstrap SHA-256 values in the installation commands and the candidate table. Check against the matching version in the trusted exact source checkout. Command 2 checks a protected copy against those pins. Release notes add the exact source pin but are not an independent trust root; adjacent release assets and unsigned SHA256SUMS alone cannot establish trust. See README limitations.

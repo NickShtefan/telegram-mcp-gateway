@@ -101,6 +101,7 @@ describe.skipIf(process.platform === 'win32')('owner draft preparation with fake
     expect(result).toMatchObject({ phase: 'draft_release_created', source_sha: sourceSha, tag: 'v0.4.0', output, release_url: 'https://github.com/example/draft', published: false });
     expect(prompts).toBe(1);
     const args = state.created!;expect(args.slice(0, 8)).toEqual(['release', 'create', 'v0.4.0', '--repo', REPOSITORY, '--target', sourceSha, '--draft']);
+    expect(args.slice(8, 10)).toEqual(['--title', 'Telegram MCP Gateway 0.4.0']);
     expect(args).not.toContain('--publish');
     const assets = args.slice(args.indexOf('--notes-file') + 2), names = assetNames('v0.4.0');
     // The upload limit is sized from exactly these eight files.
