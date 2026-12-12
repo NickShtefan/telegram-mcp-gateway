@@ -1,6 +1,6 @@
 // Owner draft preparation core. GitHub, Git and signing access are injected: the owner
 // command passes the real tools, tests pass fakes and disposable keys. Never publishes.
-import { mkdirSync, mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parseManifest } from '../../dist/install/manifest.js';
@@ -15,6 +15,20 @@ export function failureRecord(error,state){
  return {format_version:1,error_code:CODE.test(message)?message:'draft_release_failed',...(cause?{cause}:{}),stage:state.stage,...(state.output?{output:state.output}:{}),published:false};
 }
 const notFound=error=>/\b404\b/.test(String(error?.stderr??''));
+/** The slowest transfer the limits leave room for: 20 KB/s, about 0.16 Mbit/s. */
+const SLOWEST_BYTES_PER_SECOND=20000;
+/**
+ * Time one gh call may take. A candidate download moves about 50 MB, and the draft upload sends the eight public
+ * assets in one call, so its limit follows their size; an API answer keeps a short limit, and a stalled call still ends.
+ */
+export function ghTimeout(args,binary=false,size=path=>statSync(path).size){
+ if(args[0]==='release'&&args[1]==='create'){
+  const at=args.indexOf('--notes-file'),assets=at<0?[]:args.slice(at+2);
+  const bytes=assets.reduce((sum,path)=>sum+size(path),0);
+  return Math.max(3600000,Math.ceil(bytes/SLOWEST_BYTES_PER_SECOND)*1000);
+ }
+ return binary?3600000:180000;
+}
 /**
  * gh(args, binary) returns stdout; git(args) returns stdout; sign(candidates, sourceSha) writes signatures.
  * Dry run verifies CI evidence, downloads and inspects all five candidates and writes the notes,

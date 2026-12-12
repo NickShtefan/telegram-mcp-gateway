@@ -6,8 +6,8 @@ import { parseArgs } from 'node:util';
 import { terminalIo } from '../../dist/cli/io.js';
 import { OWNER_PIN, signCandidates } from './batch-sign.mjs';
 import { REPOSITORY, RELEASE_TAG } from './plan.mjs';
-import { prepareDraft, failureRecord } from './draft.mjs';
-const gh=(args,binary=false)=>execFileSync('gh',args,{stdio:['ignore','pipe','pipe'],encoding:binary?undefined:'utf8',maxBuffer:binary?134217728:20000000,timeout:180000});
+import { prepareDraft, failureRecord, ghTimeout } from './draft.mjs';
+const gh=(args,binary=false)=>execFileSync('gh',args,{stdio:['ignore','pipe','pipe'],encoding:binary?undefined:'utf8',maxBuffer:binary?134217728:20000000,timeout:ghTimeout(args,binary)});
 const git=args=>execFileSync('git',args,{encoding:'utf8'});
 const state={stage:'plan'};
 try {

@@ -9,7 +9,7 @@ import { createHash, X509Certificate, verify, constants } from 'node:crypto';
 import { deflateRawSync } from 'node:zlib';
 import { ARTIFACT_ROLES, encodeManifest } from '../manifest.js';
 import { crc32 } from '../releasePackage.js';
-const { prepareDraft, failureRecord } = await import(pathToFileURL(resolve('scripts/release/draft.mjs')).href);
+const { prepareDraft, failureRecord, ghTimeout } = await import(pathToFileURL(resolve('scripts/release/draft.mjs')).href);
 const { signCandidates } = await import(pathToFileURL(resolve('scripts/release/batch-sign.mjs')).href);
 const { TARGETS, REPOSITORY, assetNames, installCommands } = await import(pathToFileURL(resolve('scripts/release/plan.mjs')).href);
 const { runtimeEntry } = await import(pathToFileURL(resolve('scripts/install/runtime-entry.mjs')).href);
@@ -103,6 +103,10 @@ describe.skipIf(process.platform === 'win32')('owner draft preparation with fake
     const args = state.created!;expect(args.slice(0, 8)).toEqual(['release', 'create', 'v0.4.0', '--repo', REPOSITORY, '--target', sourceSha, '--draft']);
     expect(args).not.toContain('--publish');
     const assets = args.slice(args.indexOf('--notes-file') + 2), names = assetNames('v0.4.0');
+    // The upload limit is sized from exactly these eight files.
+    const sized: string[] = [];
+    expect(ghTimeout(args, false, (path: string) => { sized.push(path); return 1; })).toBe(3600000);
+    expect(sized).toEqual(assets);
     expect(assets.map(path => basename(path))).toEqual([...TARGETS.map((t: string[]) => names.archive(t[3])), names.posixBootstrap, names.windowsBootstrap, names.checksums]);
     for (const [, platform, , label] of TARGETS) {
       const file = join(output, names.archive(label));
@@ -143,5 +147,17 @@ describe.skipIf(process.platform === 'win32')('owner draft preparation with fake
     const cli = spawnSync(process.execPath, [resolve('scripts/release/draft-release.mjs'), '--sha', sourceSha, '--run', '25', '--dry-run'], { encoding: 'utf8', timeout: 20000 });
     expect(cli.status).toBe(1);expect(JSON.parse(cli.stderr)).toEqual({ format_version: 1, error_code: 'ci_run_id_required', stage: 'plan', published: false });
     expect(readFileSync(resolve('scripts/release/draft-release.mjs'), 'utf8')).not.toMatch(/\/Users\/|KEYS/);
+  });
+
+  it('gives a candidate download and the draft upload room for a slow owner connection', () => {
+    // A 50 MB candidate at 0.3 MB/s takes about three minutes, the former limit of every call.
+    expect(ghTimeout(['api', 'repos/o/r/actions/artifacts/1/zip'], true)).toBe(3600000);
+    expect(ghTimeout(['api', 'repos/o/r/actions/runs/1'])).toBe(180000);
+    expect(ghTimeout(['api', '--paginate', 'repos/o/r/releases?per_page=100'])).toBe(180000);
+    // The upload follows the size of its assets at 20 KB/s, never less than an hour.
+    const upload = ['release', 'create', 'v1.2.3', '--draft', '--notes-file', 'notes.md', 'a.tar.gz', 'b.zip'];
+    expect(ghTimeout(upload, false, (path: string) => (path === 'a.tar.gz' ? 200_000_000 : 30_000_000))).toBe(11_500_000);
+    expect(ghTimeout(upload, false, () => 1000)).toBe(3600000);
+    expect(readFileSync(resolve('scripts/release/draft-release.mjs'), 'utf8')).toMatch(/timeout:\s*ghTimeout\(args,\s*binary\)/);
   });
 });
