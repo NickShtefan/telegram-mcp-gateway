@@ -9,7 +9,7 @@ import { createHash, X509Certificate, verify, constants } from 'node:crypto';
 import { deflateRawSync } from 'node:zlib';
 import { ARTIFACT_ROLES, encodeManifest } from '../manifest.js';
 import { crc32 } from '../releasePackage.js';
-const { prepareDraft, failureRecord } = await import(pathToFileURL(resolve('scripts/release/draft.mjs')).href);
+const { prepareDraft, failureRecord, ghTimeout } = await import(pathToFileURL(resolve('scripts/release/draft.mjs')).href);
 const { signCandidates } = await import(pathToFileURL(resolve('scripts/release/batch-sign.mjs')).href);
 const { TARGETS, REPOSITORY, assetNames, installCommands } = await import(pathToFileURL(resolve('scripts/release/plan.mjs')).href);
 const { runtimeEntry } = await import(pathToFileURL(resolve('scripts/install/runtime-entry.mjs')).href);
@@ -143,5 +143,14 @@ describe.skipIf(process.platform === 'win32')('owner draft preparation with fake
     const cli = spawnSync(process.execPath, [resolve('scripts/release/draft-release.mjs'), '--sha', sourceSha, '--run', '25', '--dry-run'], { encoding: 'utf8', timeout: 20000 });
     expect(cli.status).toBe(1);expect(JSON.parse(cli.stderr)).toEqual({ format_version: 1, error_code: 'ci_run_id_required', stage: 'plan', published: false });
     expect(readFileSync(resolve('scripts/release/draft-release.mjs'), 'utf8')).not.toMatch(/\/Users\/|KEYS/);
+  });
+
+  it('gives a candidate download and the draft upload room for a slow owner connection', () => {
+    // A 50 MB candidate at 0.3 MB/s takes about three minutes, the former limit of every call.
+    expect(ghTimeout(['api', 'repos/o/r/actions/artifacts/1/zip'], true)).toBe(1800000);
+    expect(ghTimeout(['release', 'create', 'v1.2.3', '--draft'])).toBe(3600000);
+    expect(ghTimeout(['api', 'repos/o/r/actions/runs/1'])).toBe(180000);
+    expect(ghTimeout(['api', '--paginate', 'repos/o/r/releases?per_page=100'])).toBe(180000);
+    expect(readFileSync(resolve('scripts/release/draft-release.mjs'), 'utf8')).toContain('timeout:ghTimeout(args,binary)');
   });
 });

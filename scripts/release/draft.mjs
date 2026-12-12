@@ -16,6 +16,14 @@ export function failureRecord(error,state){
 }
 const notFound=error=>/\b404\b/.test(String(error?.stderr??''));
 /**
+ * Time one gh call may take. A candidate download moves about 50 MB and the draft upload all eight public assets,
+ * so on a slow owner connection they need far longer than an API answer; a stalled call still ends.
+ */
+export function ghTimeout(args,binary=false){
+ if(args[0]==='release'&&args[1]==='create')return 3600000;
+ return binary?1800000:180000;
+}
+/**
  * gh(args, binary) returns stdout; git(args) returns stdout; sign(candidates, sourceSha) writes signatures.
  * Dry run verifies CI evidence, downloads and inspects all five candidates and writes the notes,
  * without a key, signatures, packages or a GitHub release.
