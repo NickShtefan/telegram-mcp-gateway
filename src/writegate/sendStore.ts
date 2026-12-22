@@ -240,18 +240,19 @@ export class SendStore {
 
   /**
    * The one step a queue entry of a chat names, when Telegram speaks of it: a message of a request of this account and Telegram user that
-   * Telegram answered with a queue entry although no schedule was asked for, noted at most `PROCESSING_MS` ago. An entry that names
-   * any other step of the chat as well, of any request or account, names none: queue IDs of a chat may come round again.
+   * Telegram answered with a queue entry although no schedule was asked for, noted at most `PROCESSING_MS` ago, or a scheduled rich
+   * message that did not read back as approved from the queue, due at most that long ago. An entry that names any other step of the
+   * chat as well, of any request or account, names none: queue IDs of a chat may come round again.
    */
   private processingStep(accountId: string, telegramUserId: string, chatKey: string, entry: number): Row | null {
     const live = this.live('i');
-    const rows = this.db.prepare(`SELECT s.intent_id AS intent_id, s.step AS step, s.member AS member, s.evidence AS evidence, i.account_id AS account_id, i.tg_user_id AS tg_user_id
+    const rows = this.db.prepare(`SELECT s.intent_id AS intent_id, s.step AS step, s.member AS member, s.state AS state, s.evidence AS evidence, i.account_id AS account_id, i.tg_user_id AS tg_user_id
       FROM send_steps s JOIN send_intents i ON i.id = s.intent_id WHERE i.chat_key = ? AND ${live.sql} AND s.namespace = 'scheduled' AND s.message_id = ?`).all(chatKey, ...live.params, entry) as Row[];
     if (rows.length !== 1) return null;
     const row = rows[0]!;
     const evidence = json<Record<string, unknown>>(row.evidence, {});
     const since = typeof evidence.processing_at === 'number' ? evidence.processing_at : null;
-    return str(row.account_id) === accountId && str(row.tg_user_id) === telegramUserId && evidence.processing === true && since !== null && this.now() - since <= PROCESSING_MS ? row : null;
+    return str(row.account_id) === accountId && str(row.tg_user_id) === telegramUserId && row.state !== 'verified' && evidence.processing === true && since !== null && this.now() - since <= PROCESSING_MS ? row : null;
   }
 
   /**

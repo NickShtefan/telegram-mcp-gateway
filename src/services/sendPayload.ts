@@ -1775,6 +1775,9 @@ export function namespaceOf(nowMs: number, shift = 0): string {
   return 'k' + (Math.floor(nowMs / NAMESPACE_MS) + shift).toString(36);
 }
 
+/** Private plan and preview text of a settled intent are dropped after this long. */
+export const CONTENT_RETENTION_MS = 7 * 86_400_000;
+
 /** Start of the oldest namespace that still protects against reuse. */
 export function retainedSince(nowMs: number): number {
   return (Math.floor(nowMs / NAMESPACE_MS) - 1) * NAMESPACE_MS;

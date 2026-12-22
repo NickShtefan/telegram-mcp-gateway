@@ -21,7 +21,7 @@ import { awaitsPublication, effectChat, journaledParts, offeredStars, paidPlaceP
 import { compileMarkup, MarkupError, normalizeCompiled, renderHtml, type Compiled } from './sendMarkup.js';
 import { allowsCaption, checkMediaOptions, companionSpec, defaultPresentation, describeMedia, mediaSpec, named, named as presentation, NO_LENGTH, uploadMinutes } from './sendMedia.js';
 import { albumPresentations, AUTO_DEDUPE_MS, autoKey, delaySeconds, idempotencyLookups, retiredKeyError, liveFor, labelProblem, MAX_TEXT_CONTENT, partError, partsFingerprint, planAttachments, canonicalJson, planDigest, planMessages, requestFingerprint, resolveMoment, senderSpelling,
-  pollContent, repeatSeconds, resolveSchedule, scheduleMoment, richContent, retainedSince, SEND_CONTRACT, WHEN_ONLINE, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ChecklistSpec, type ContactSpec, type EffectSpec, type ForwardPlan, type StoryPlan, type PollAttachmentRequest, type PollPlace, type PollPlaces, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec, type SuggestSpec,
+  CONTENT_RETENTION_MS, pollContent, repeatSeconds, resolveSchedule, scheduleMoment, richContent, retainedSince, SEND_CONTRACT, WHEN_ONLINE, SEND_INTENT, specialKinds, utc, type AlbumPlan, type ChecklistSpec, type ContactSpec, type EffectSpec, type ForwardPlan, type StoryPlan, type PollAttachmentRequest, type PollPlace, type PollPlaces, type LocationSpec, type MediaPlan, type MediaSpec, type PollSpec, type SuggestSpec,
   type DraftPlan, type PaidPlan, type PartPlan, type PartsPlan, type PrepareRequest, type QuoteSpec, type RichPlan, type SendPlan, type SpecialPlan, type StagedFile, type TextPlan } from './sendPayload.js';
 import { LIVE_FOREVER } from './specialPayload.js';
 import { describeCancellation, type Cancellation } from './sendCancel.js';
@@ -44,8 +44,6 @@ const PAGE_BYTES = 12 * 1024;
 const HEADER_SPARE = 2 * 1024;
 /** Most preview pages of one forward: its source messages are shown in full, and the owner has to see all of them. */
 const FORWARD_PAGES = 8;
-/** Private plan and preview text of a settled intent are dropped after this long. */
-const CONTENT_RETENTION_MS = 7 * 86_400_000;
 /** Compact intent rows one profile may hold; new preparations are refused beyond it. */
 export const INTENT_QUOTA = 5000;
 /** Bound of a rich message as written, in Markdown or as JSON blocks: its texts are bounded by Telegram, and its markup by this. */
@@ -2286,7 +2284,7 @@ export class SendPlans {
         }
         // Differences of an earlier read are replaced by what was observed now.
         const { differences: _differences, read_error: _error, reason: _reason, retry_after: _retry, processing_pending: _pending, processing_done: _done,
-          video_processing_pending: _video, gone_items: _gone, queue_ids: _entries, ...kept } = intent.result ?? {};
+          video_processing_pending: _video, gone_items: _gone, queue_ids: _entries, rich_unreadable_in_queue: _unreadable, ...kept } = intent.result ?? {};
         // Who took the rest of the request may have been recorded while the chat was read.
         const stored = store.get(intent.id)?.result;
         const result = { ...kept, ...outcome.result, ...(stored?.resumed_by !== undefined ? { resumed_by: stored.resumed_by } : {}) };
@@ -2522,7 +2520,8 @@ function describeState(state: IntentState, result: Record<string, unknown> | nul
   const link = typeof r.link === 'string' ? ` ${r.link}` : '';
   // An album is several messages: its IDs are listed in the order of its items; an item without one shows as "none".
   const ids = Array.isArray(r.message_ids) ? r.message_ids.map(item => (typeof item === 'number' ? String(item) : 'none')) : null;
-  const why = Array.isArray(r.differences) && r.differences.length ? `the read-back differs in: ${r.differences.join(', ')}`
+  const why = Array.isArray(r.differences) && r.differences.length
+    ? `the read-back differs in: ${r.differences.join(', ')}${r.rich_unreadable_in_queue === true && typeof r.reason === 'string' ? `. ${r.reason.replace(/\.$/, '')}` : ''}`
     : typeof r.read_error === 'string' ? `the read-back failed (${r.read_error})`
       : r.reason === 'receipt_only' ? 'read-back was not requested (receipt only)' : typeof r.reason === 'string' ? r.reason.replace(/\.$/, '') : '';
   // Messages Telegram published from the queue itself, a video it processed: the entries they came from, by Telegram's word.

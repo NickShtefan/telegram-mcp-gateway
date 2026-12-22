@@ -174,6 +174,8 @@ function intentOutput(operation: SendOp, intent: IntentRecord, lead: string, now
         ...(result.processing_done === true ? { processing_done: true } : {}),
         ...(result.video_processing_pending === true ? { video_processing_pending: true } : {}),
         ...(Array.isArray(result.gone_items) ? { gone_items: result.gone_items } : {}),
+        // Telegram did not return the content of a rich message that waits in the queue: it was not compared, and nothing differs for that.
+        ...(result.rich_unreadable_in_queue === true ? { rich_unreadable_in_queue: true } : {}),
         ...(Array.isArray(result.queue_ids) ? { queue_ids: result.queue_ids } : {}),
       }),
       // A plan of several parts: the state and the IDs of each part in order, and the part that stopped the ones after it.

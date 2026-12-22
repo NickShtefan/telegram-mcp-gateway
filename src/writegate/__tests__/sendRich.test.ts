@@ -232,6 +232,113 @@ describe('a rich message', () => {
     expect(changed.structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['rich_content', 'rich_part'] });
   });
 
+  /** What the queue returns of its entries, instead of the messages themselves. */
+  const queueShows = (change: (entry: Api.Message) => Record<string, unknown>) => gw.tg.on('messages.GetScheduledMessages', (req: { id: number[] }) => ({
+    messages: req.id.flatMap(id => (queue.has(id) ? [msg({ ...queue.get(id)!, ...change(queue.get(id)!) } as Record<string, unknown>)] : [])), chats: [channel()], users: [] }));
+  /** Telegram publishes the entry as post `id` and, with `tell`, says so in an update. History returns the post as its start. */
+  const publish = (entry: number, id: number, tell = true, change: (rich: Api.RichMessage) => Api.RichMessage = rich => rich) => {
+    const waiting = queue.get(entry)! as Api.Message & { richMessage: Api.RichMessage };
+    queue.delete(entry);
+    const rich = change(waiting.richMessage);
+    const post = (shown: Api.RichMessage) => msg({ ...waiting, id, date: Math.floor(clock / 1000) + 1, fromScheduled: true, richMessage: shown } as Record<string, unknown>);
+    whole.set(id, post(rich));
+    posts.set(id, post(new Api.RichMessage({ part: true, blocks: rich.blocks.slice(0, 1), photos: [], documents: [] })));
+    if (tell) announce(entry, id);
+  };
+  const announce = (entry: number, id: number) => gw.queueUpdate('agent', '1001', new Api.UpdateDeleteScheduledMessages({ peer: channelPeer(), messages: [entry], sentMessages: [id] }));
+  const status = (reply: ToolReply) => agent.call('tg_send', { op: 'status', request_json: json({ intent_id: reply.structured!.intent_id }) });
+
+  it.each([
+    ['no rich message', () => ({ richMessage: undefined, media: new Api.MessageMediaEmpty() })],
+    ['a rich message without blocks', () => ({ richMessage: new Api.RichMessage({ blocks: [], photos: [], documents: [] }) })],
+    ['blocks it does not support', () => ({ richMessage: new Api.RichMessage({ blocks: [new Api.PageBlockUnsupported()], photos: [], documents: [] }) })],
+  ])('names no difference for a queue entry that shows %s, and verifies its post once Telegram names it', async (_name, shown) => {
+    queueShows(shown);
+    const reply = await prepare({ kind: 'rich', schedule: { in: '3h' }, silent: true }, POST);
+    const done = await confirm(reply);
+    expect(done.isError, done.text).toBe(false);
+    expect(done.structured).toMatchObject({ state: 'acknowledged_unverified', namespace: 'scheduled', message_id: 100, differences: [], rich_unreadable_in_queue: true });
+    expect(done.text).toContain('acknowledged_unverified. Telegram accepted queue entry 100; Telegram did not return the content of this rich message from the schedule queue, so the content was not compared: '
+      + 'this is no sign that it differs. Once it is published, op=status reads the post and compares it, if the gateway was running at that moment. Do not send it again.');
+    expect(done.text).not.toContain('the read-back differs');
+    expect((await status(reply)).structured).toMatchObject({ state: 'acknowledged_unverified', rich_unreadable_in_queue: true });
+
+    clock += 3 * 3600_000;
+    publish(100, 205);
+    const later = await status(reply);
+    expect(later.structured, later.text).toMatchObject({ state: 'verified', message_id: 205, namespace: 'published', queue_ids: [100], differences: [], link: 'https://t.me/fixture_channel/205' });
+    expect(later.structured).not.toHaveProperty('rich_unreadable_in_queue');
+    expect(later.text).toContain('verified. Message 205 https://t.me/fixture_channel/205 was read back and matches the approved plan. Telegram published it from queue entry 100 and said so.');
+    expect(callsOf('messages.GetRichMessage')).toHaveLength(1);
+    expect(callsOf('messages.SendMessage')).toHaveLength(1);
+  });
+
+  it('still names what does differ in a queue entry whose content it cannot read, and words that stand in place of the content', async () => {
+    queueShows(entry => ({ richMessage: undefined, silent: undefined, date: entry.date + 60 }));
+    const reply = await confirm(await prepare({ kind: 'rich', schedule: { in: '3h' }, silent: true }, POST));
+    expect(reply.structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['silent', 'schedule'], rich_unreadable_in_queue: true });
+    expect(reply.text).toContain('the read-back differs in: silent, schedule. Telegram did not return the content of this rich message');
+    queueShows(() => ({ richMessage: undefined, message: 'Something else' }));
+    const words = await confirm(await prepare({ kind: 'rich', schedule: { in: '3h' } }, POST));
+    expect(words.structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['rich_content'] });
+    expect(words.structured).not.toHaveProperty('rich_unreadable_in_queue');
+  });
+
+  it('compares the post a queue entry became with the approved message and its time', async () => {
+    queueShows(() => ({ richMessage: undefined }));
+    // Someone published the entry by hand two hours early, and another came out with other words.
+    const early = await prepare({ kind: 'rich', schedule: { in: '3h' } }, '## Early\n\nWords.');
+    await confirm(early);
+    clock += 3600_000;
+    publish(100, 210);
+    expect((await status(early)).structured).toMatchObject({ state: 'acknowledged_unverified', message_id: 210, namespace: 'published', queue_ids: [100], differences: ['schedule'] });
+    const changed = await prepare({ kind: 'rich', schedule: { in: '1h' } }, '## Changed\n\nWords.');
+    await confirm(changed);
+    clock += 3600_000;
+    publish(101, 211, true, rich => new Api.RichMessage({ blocks: rich.blocks.slice(0, 1), photos: [], documents: [] }));
+    expect((await status(changed)).structured).toMatchObject({ state: 'acknowledged_unverified', message_id: 211, differences: ['rich_content'] });
+  });
+
+  it('says that an entry is gone when Telegram named no post for it, and reads the post once it does', async () => {
+    queueShows(() => ({ richMessage: undefined }));
+    const reply = await prepare({ kind: 'rich', schedule: { in: '1h' } }, POST);
+    await confirm(reply);
+    clock += 3600_000;
+    publish(100, 220, false);
+    const gone = await status(reply);
+    expect(gone.structured).toMatchObject({ state: 'acknowledged_unverified', namespace: 'scheduled', message_id: 100, processing_done: true });
+    expect(gone.structured).not.toHaveProperty('rich_unreadable_in_queue');
+    expect(gone.text).toContain('The queue entry is gone, and Telegram did not tell the gateway what it became: it may have published it while the gateway was not running, or the entry was deleted.');
+    // The post is not guessed from its content.
+    expect(callsOf('channels.GetMessages')).toHaveLength(0);
+    announce(100, 220);
+    const named = await status(reply);
+    expect(named.structured).toMatchObject({ state: 'verified', message_id: 220, queue_ids: [100] });
+    expect(named.structured).not.toHaveProperty('processing_done');
+  });
+
+  it('verifies the post of a long message the queue returned in part, and does not follow an entry that was verified, repeats or waits too long', async () => {
+    queueShows(entry => ({ richMessage: new Api.RichMessage({ part: true, blocks: (entry as Api.Message & { richMessage: Api.RichMessage }).richMessage.blocks.slice(0, 2), photos: [], documents: [] }) }));
+    const part = await prepare({ kind: 'rich', schedule: { in: '1h' } }, POST);
+    expect((await confirm(part)).structured).toMatchObject({ state: 'acknowledged_unverified', differences: ['rich_part'] });
+    queueShows(() => ({}));
+    const read = await prepare({ kind: 'rich', schedule: { in: '1h' } }, '## Read in the queue');
+    expect((await confirm(read)).structured).toMatchObject({ state: 'scheduled_verified', message_id: 101 });
+    queueShows(() => ({ richMessage: undefined }));
+    const series = await confirm(await prepare({ kind: 'rich', schedule: { in: '1h', repeat: '1d' } }, '## Every day'));
+    expect(series.structured, series.text).toMatchObject({ state: 'acknowledged_unverified', message_id: 102, rich_unreadable_in_queue: true });
+    expect(series.text).toContain('this is no sign that it differs. Read the chat once it is published. Do not send it again.');
+    // The approved text of a request is dropped after a week: by then there is nothing to compare the post with.
+    const far = await confirm(await prepare({ kind: 'rich', schedule: { in: '8d' } }, '## Next week'));
+    expect(far.text).toContain('this is no sign that it differs. Read the chat once it is published. Do not send it again.');
+
+    clock += 3600_000;
+    for (const [entry, id] of [[100, 230], [101, 231], [102, 232]] as const) publish(entry, id);
+    expect((await status(part)).structured).toMatchObject({ state: 'verified', message_id: 230, queue_ids: [100], differences: [] });
+    expect((await status(read)).structured).toMatchObject({ state: 'scheduled_verified', message_id: 101, namespace: 'scheduled' });
+    expect((await status(series)).structured).toMatchObject({ state: 'acknowledged_unverified', namespace: 'scheduled', message_id: 102 });
+  });
+
   it('sends buttons that open an address, a profile or copy a text, and verifies them as Telegram stores them', async () => {
     gw.storage.entities.putMany([{ accountId: 'agent', peerKey: '42', kind: 'user', accessHash: '127', username: 'ann', title: 'Ann', meta: {} }]);
     const content = '# Spring sale\n\nTap [the code](copy:SPRING 25){button success} to copy it.\n\n::: buttons center\n[Open the shop](https://example.org){button primary}\n[Ask Ann](tg://user?id=42){button}\n:::';
@@ -451,8 +558,55 @@ describe('reading a rich message', () => {
     const reply = await agent.call('tg_export', { chat: '@fixture_channel' });
     expect(reply.text).toContain('Export finished: 2 rows');
     const rows = readFileSync(reply.text.match(/^path: (.+)$/m)![1]!, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>);
-    expect(rows.find(row => row.id === 64)).toMatchObject({ media: 'rich', text: '# Release 1.2\n\n- [x] **Faster** sync\n- [ ] Dark theme\n\n| Platform | Size |\n| --- | ---: |\n| macOS | 41 MB |' });
-    expect(rows.find(row => row.id === 65)).toMatchObject({ media: 'rich', text: '# Release 1.2\n\n[start only: tg_get_message reads the whole message]' });
+    expect(rows.find(row => row.id === 64)).toMatchObject({ media: 'rich', rich_part: null, text: '# Release 1.2\n\n- [x] **Faster** sync\n- [ ] Dark theme\n\n| Platform | Size |\n| --- | ---: |\n| macOS | 41 MB |' });
+    expect(rows.find(row => row.id === 65)).toMatchObject({ media: 'rich', rich_part: true, text: '# Release 1.2\n\n[start only: tg_get_message reads the whole message]' });
+    expect(reply.text).toContain('rows with only the start of a long rich message: 1 (rich_part is true); whole_rich=true reads them whole');
+    expect(callsOf('messages.GetRichMessage')).toHaveLength(0);
+  });
+
+  it('exports long rich messages whole when asked to, keeping the start of one Telegram refuses', async () => {
+    const blocks = await blocksOf(`${POST}\n\nCall +7 999 123-45-67.`);
+    const now = Math.floor(clock / 1000);
+    for (const id of [66, 67, 68, 69]) {
+      stored(id, new Api.RichMessage({ part: id !== 66, blocks: blocks.slice(0, 1), photos: [], documents: [] }));
+      whole.set(id, msg({ id, peerId: channelPeer(), date: now - 60, message: '', post: true, richMessage: new Api.RichMessage({ blocks, photos: [], documents: [] }) }));
+    }
+    gw.tg.on('messages.GetHistory', () => ({ messages: [69, 68, 67, 66].map(id => posts.get(id)!), chats: [channel()], users: [] }));
+    const exported = async (args: Record<string, unknown> = {}) => {
+      const reply = await agent.call('tg_export', { chat: '@fixture_channel', whole_rich: true, ...args });
+      expect(reply.isError, reply.text).toBe(false);
+      return { text: reply.text, file: readFileSync(reply.text.match(/^path: (.+)$/m)![1]!, 'utf8').trim() };
+    };
+    const parts = (file: string) => file.split('\n').map(line => JSON.parse(line) as { id: number; rich_part: unknown; text: string });
+    const asked = () => callsOf('messages.GetRichMessage').map(call => (call.request as unknown as { id: number }).id);
+
+    // Only the messages returned in part cost a call, in the background; phones are masked in the part read later too.
+    const all = await exported();
+    expect(all.text).toContain('long rich messages read whole: 3');
+    expect(all.text).not.toContain('only the start');
+    expect(parts(all.file).map(row => [row.id, row.rich_part])).toEqual([[69, null], [68, null], [67, null], [66, null]]);
+    expect(parts(all.file)[0]!.text).toMatch(/\| macOS \| 41 MB \|\n\nCall .+$/);
+    expect(all.file).not.toContain('123-45-67');
+    expect(asked()).toEqual([69, 68, 67]);
+    expect(callsOf('messages.GetRichMessage').every(call => call.options?.priority === 'background')).toBe(true);
+
+    // One message refused keeps its start and does not stop the others.
+    gw.tg.on('messages.GetRichMessage', (req: { id: number }) => {
+      if (req.id === 69) throw new GatewayError('NOT_FOUND', 'The message is gone.');
+      return { messages: [whole.get(req.id)!], chats: [channel()], users: [] };
+    });
+    const one = await exported();
+    expect(parts(one.file).map(row => [row.id, row.rich_part])).toEqual([[69, true], [68, null], [67, null], [66, null]]);
+    expect(one.text).toContain('rows with only the start of a long rich message: 1 (rich_part is true); reading them whole failed: The message is gone.');
+
+    // A long wait keeps the rest as their starts, without asking again, and the export still finishes.
+    const before = asked().length;
+    gw.tg.on('messages.GetRichMessage', () => { throw new GatewayError('FLOOD_WAIT', 'Telegram asks to wait 900 seconds.', { retryAfter: 900 }); });
+    const waited = await exported({ format: 'csv' });
+    expect(asked()).toHaveLength(before + 1);
+    expect(waited.text).toContain('Export finished: 4 rows');
+    expect(waited.text).toContain('rows with only the start of a long rich message: 3 (rich_part is true); reading them whole failed: Telegram asks to wait 900 seconds.');
+    expect(waited.file.split('\n').filter(line => line.endsWith(',true'))).toHaveLength(3);
   });
 
   it('shows a rich message in a queue entry it cancels and in the draft it replaces', async () => {

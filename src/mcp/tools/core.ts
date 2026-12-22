@@ -1112,6 +1112,8 @@ function renderExport(job: JobRecord): string {
       r.date_from && r.date_to ? `dates: ${r.date_from.slice(0, 10)} to ${r.date_to.slice(0, 10)}` : '',
       r.photos > 0 ? `photo previews downloaded: ${r.photos} (paths are in the photo_path column)` : '',
       r.photos_refused ? `photo previews stopped: ${r.photos_refused}` : '',
+      r.rich_whole > 0 ? `long rich messages read whole: ${r.rich_whole}` : '',
+      r.rich_parts > 0 ? `rows with only the start of a long rich message: ${r.rich_parts} (rich_part is true)${r.rich_whole_error ? `; reading them whole failed: ${r.rich_whole_error}` : '; whole_rich=true reads them whole'}` : '',
       r.truncated ? `TRUNCATED at max_rows=${r.rows}: there are more messages. Narrow the window or raise max_rows (max ${EXPORT_MAX_ROWS}).` : '',
       `columns: ${r.columns.join(', ')}`,
       '',
@@ -1149,6 +1151,7 @@ const tgExport = defineTool({
     format: z.enum(['jsonl', 'csv']).optional().describe('Default jsonl.'),
     max_rows: boundedInt(1, EXPORT_MAX_ROWS).optional().describe('Default 1000.'),
     photos: z.enum(['none', 'thumb']).optional().describe('thumb also downloads small photo previews (up to 300) and writes their paths to photo_path. Default none.'),
+    whole_rich: z.boolean().optional().describe('Read each long rich message whole, one more call per message. Default false: its row holds the start, with rich_part true.'),
     include_contacts: z.boolean().optional().describe('Keep author names and phone numbers. Default false: authors are hashed and phones masked.'),
     job_id: z.string().optional().describe('Check a running export instead of starting a new one.'),
     account: accountArg,
@@ -1179,6 +1182,7 @@ const tgExport = defineTool({
       maxRows: clampLimit(aliased(args.max_rows, args.limit, 'max_rows', 'limit'), 1000, EXPORT_MAX_ROWS, ctx.note, 'max_rows'),
       photos: args.photos ?? 'none',
       includeContacts: args.include_contacts === true,
+      wholeRich: args.whole_rich === true,
     };
     const started = services.jobs.start({ userId: principal.userId, accountId, kind: 'export', params: params as unknown as Record<string, unknown> });
     const job = await services.jobs.waitFor(started.id, principal.userId, EXPORT_WAIT_MS);

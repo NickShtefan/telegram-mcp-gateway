@@ -1115,6 +1115,15 @@ export function readRich(raw: unknown): { doc: RichDoc; part: boolean } | null {
 }
 
 /**
+ * Whether a message carries no rich content that could be compared, as an entry of the schedule queue does: no rich message, one
+ * without blocks, or only blocks Telegram marks as unsupported. Words of its own in place of the rich message are content.
+ */
+export function richUnreadable(message: { message?: string; richMessage?: unknown }): boolean {
+  const read = readRich(message.richMessage);
+  return !message.message && (read === null || read.doc.blocks.every(block => block.t === 'other' && block.what === 'unsupported'));
+}
+
+/**
  * The files of a rich message Telegram returned, in the order a reading shows them: for each the photo or document to download it
  * from, or null when the message does not carry it. null when the message holds no rich message.
  */

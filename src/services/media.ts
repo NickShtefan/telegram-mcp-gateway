@@ -98,20 +98,34 @@ interface RawSize {
   h?: number;
 }
 
+/** The sizes that are pictures of their own, without the tiny placeholders sent inside the message. */
+function realSizes(sizes: unknown): RawSize[] {
+  if (!Array.isArray(sizes)) return [];
+  return (sizes as RawSize[]).filter(
+    s => s && typeof s.type === 'string' && typeof s.w === 'number' && typeof s.h === 'number' && s.className !== 'PhotoStrippedSize' && s.className !== 'PhotoPathSize',
+  );
+}
+
 /**
  * Preview size type around 320 px on the longer side. Returns the size
  * type letter (`m`, `x`, ...) accepted by teleproto's `thumb`, or null.
  */
 export function pickThumbType(sizes: unknown): string | null {
-  if (!Array.isArray(sizes)) return null;
-  const usable = (sizes as RawSize[]).filter(
-    s => s && typeof s.type === 'string' && typeof s.w === 'number' && typeof s.h === 'number' && s.className !== 'PhotoStrippedSize' && s.className !== 'PhotoPathSize',
-  );
+  const usable = realSizes(sizes);
   if (usable.length === 0) return null;
   const side = (s: RawSize): number => Math.max(s.w ?? 0, s.h ?? 0);
   const sorted = [...usable].sort((a, b) => side(a) - side(b));
   const medium = sorted.find(s => s.type === 'm') ?? sorted.find(s => side(s) >= 320) ?? sorted[sorted.length - 1]!;
   return medium.type ?? null;
+}
+
+/**
+ * The type of the largest size by its pixels, or null. teleproto left to choose takes the size of the most bytes, and
+ * messages.getRichMessage states 0 bytes for every size of a long message's photos: the placeholder of some 60 bytes would win.
+ */
+export function pickFullType(sizes: unknown): string | null {
+  const area = (s: RawSize): number => (s.w ?? 0) * (s.h ?? 0);
+  return realSizes(sizes).reduce<RawSize | null>((best, s) => (best === null || area(s) >= area(best) ? s : best), null)?.type ?? null;
 }
 
 const MIME_EXT: Record<string, string> = {
@@ -221,6 +235,8 @@ export class MediaService {
 
       const isPhoto = media.kind === 'photo';
       let thumb: string | undefined;
+      // The size a whole photo is downloaded in.
+      let full: string | undefined;
       let ext = '.jpg';
       let mime = 'image/jpeg';
       const preview = pickThumbType(sizes);
@@ -239,12 +255,12 @@ export class MediaService {
         else {
           const why = over ? this.overLimit(bytes!) : big ? `file is ${megabytes(bytes!)}, more than the ${megabytes(cap)} downloaded whole by default`
             : `the files before it took the ${megabytes(AUTO_CALL_BYTES)} one call downloads whole by default`;
-          const full = over ? '' : '; size=full downloads it whole';
+          const hint = over ? '' : '; size=full downloads it whole';
           if (!preview) {
-            skip(`${why}${full ? '' : ' and has no preview'}${full}`);
+            skip(`${why}${hint ? '' : ' and has no preview'}${hint}`);
             continue;
           }
-          note = `${why}: this is its preview${full}`;
+          note = `${why}: this is its preview${hint}`;
         }
       }
 
@@ -254,7 +270,13 @@ export class MediaService {
           continue;
         }
         thumb = preview;
-      } else if (!isPhoto) {
+      } else if (isPhoto) {
+        full = pickFullType(sizes) ?? undefined;
+        if (full === undefined && Array.isArray(sizes) && sizes.length > 0) {
+          skip('Telegram returned only a tiny placeholder of this photo');
+          continue;
+        }
+      } else {
         if (media.sizeBytes !== undefined && media.sizeBytes > this.maxFullBytes) {
           skip(this.sizeLimitReason(media.sizeBytes, preview !== null));
           continue;
@@ -267,7 +289,9 @@ export class MediaService {
 
       // A file of a rich message is named with the ID of its photo or document too: after an edit, another file can stand at its place.
       const held = file === undefined ? '' : `${String((source as { id?: unknown } | null)?.id ?? '').replace(/[^0-9]/g, '')}-`;
-      const path = join(chatDir, `${messageId}-${file === undefined ? '' : `${held}${file}-`}${thumb ? 'thumb' : 'full'}${ext}`);
+      // A whole photo of one is named with its size type as well: a placeholder saved under the plain name is not taken for it.
+      const kept = file === undefined || full === undefined ? '' : `-${full.replace(/[^a-z0-9]/gi, '')}`;
+      const path = join(chatDir, `${messageId}-${file === undefined ? '' : `${held}${file}-`}${thumb ? 'thumb' : 'full'}${kept}${ext}`);
       const found = (bytes: number, cached: boolean): MediaFile => ({ messageId, ...(file === undefined ? {} : { file }), kind: media.kind, size: thumb ? 'thumb' : 'full', path, bytes, mime, cached, ...(note ? { note } : {}) });
       // Only owned regular files count as cache hits; never follow planted symlinks.
       if ((await this.files.isOwnRegularFile(path)) && lstatSync(path).size > 0) {
@@ -282,7 +306,7 @@ export class MediaService {
 
       try {
         await (dirChecked ??= this.files.ensureDir(chatDir).catch((err: Error) => { result.refused = err.message; throw err; }));
-        const buffer = await this.fetch(accountId, messageId, source, thumb, options);
+        const buffer = await this.fetch(accountId, messageId, source, thumb ?? full, options);
         if (!buffer || buffer.length === 0) {
           skip('Telegram returned an empty file');
           continue;
@@ -309,13 +333,13 @@ export class MediaService {
     return `${this.overLimit(bytes)}${preview ? '; use size=thumb for a preview' : ' and has no preview'}`;
   }
 
-  private async fetch(accountId: string, messageId: number, source: unknown, thumb: string | undefined, options?: TgCallOptions): Promise<Buffer | null> {
+  private async fetch(accountId: string, messageId: number, source: unknown, sizeType: string | undefined, options?: TgCallOptions): Promise<Buffer | null> {
     const attempt = (): Promise<Buffer | null> =>
       this.tg.withClient(
         accountId,
         'downloadMedia',
         async client => {
-          const data = await client.downloadMedia(source as Api.Message, thumb ? { thumb: thumb as never } : {});
+          const data = await client.downloadMedia(source as Api.Message, sizeType ? { thumb: sizeType as never } : {});
           if (!data) return null;
           return Buffer.isBuffer(data) ? data : Buffer.from(data as string, 'binary');
         },

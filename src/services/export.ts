@@ -39,6 +39,8 @@ export interface ExportParams {
   photos: 'none' | 'thumb';
   /** Keep author identifiers and phone numbers only on explicit owner request. */
   includeContacts: boolean;
+  /** Read each rich message Telegram returns only in part whole, one more call per message. */
+  wholeRich?: boolean;
 }
 
 export interface ExportRow {
@@ -54,6 +56,8 @@ export interface ExportRow {
   album_id: string | null;
   link: string | null;
   photo_path: string | null;
+  /** true when the text holds only the start of a long rich message, as Telegram returned it; null for every other row. */
+  rich_part: true | null;
 }
 
 const EXPORT_COLUMNS: Array<keyof ExportRow> = [
@@ -69,6 +73,7 @@ const EXPORT_COLUMNS: Array<keyof ExportRow> = [
   'album_id',
   'link',
   'photo_path',
+  'rich_part',
 ];
 
 export const EXPORT_MAX_ROWS = 10_000;
@@ -90,6 +95,12 @@ export interface ExportResult extends Record<string, unknown> {
   samples: ExportRow[];
   /** Present when the media directory was refused; later photos were not attempted. */
   photos_refused?: string;
+  /** Rows with only the start of a long rich message: their rich_part is true. */
+  rich_parts: number;
+  /** Long rich messages read whole for this file. */
+  rich_whole: number;
+  /** Present when Telegram did not return some of them whole: the last reason. */
+  rich_whole_error?: string;
 }
 
 /** CSV cell following RFC 4180. */
@@ -163,6 +174,7 @@ export class ExportService {
       album_id: message.groupedId,
       link: messageLink({ username: chat.username, peerKey: chat.peerKey, messageId: message.id, topicId: message.topicId ?? undefined }),
       photo_path: null,
+      rich_part: message.rich?.part ? true : null,
     };
   }
 
@@ -187,6 +199,11 @@ export class ExportService {
     let photos = 0;
     // A refused media directory refuses every later photo too; checking it again per photo only repeats the refusal.
     let photosRefused: string | undefined;
+    let richParts = 0;
+    let richWhole = 0;
+    let richWholeError: string | undefined;
+    // After a FLOOD_WAIT too long to wait through, the rest of the messages keep their start; reading the pages goes on.
+    let readWhole = params.wholeRich === true;
     let truncated = false;
     let newest: number | null = null;
     let oldest: number | null = null;
@@ -226,7 +243,22 @@ export class ExportService {
             truncated = true;
             break;
           }
-          const row = this.toRow(message, chat, params.includeContacts);
+          let read = message;
+          if (message.rich?.part && readWhole && !context.stopping()) {
+            try {
+              const whole = await this.deps.history.richWhole(params.accountId, chat, message.id, call);
+              if (whole?.message.rich && !whole.message.rich.part) {
+                read = { ...message, rich: whole.message.rich };
+                richWhole++;
+              } else richWholeError = 'Telegram did not return the whole message.';
+            } catch (err) {
+              if (!(err instanceof GatewayError)) throw err;
+              richWholeError = err.message;
+              readWhole = err.retryAfter === undefined;
+            }
+          }
+          const row = this.toRow(read, chat, params.includeContacts);
+          if (row.rich_part) richParts++;
 
           if (params.photos === 'thumb' && message.media?.kind === 'photo' && photos < MAX_PHOTOS && photosRefused === undefined) {
             const raw = rawById.get(message.id);
@@ -271,6 +303,9 @@ export class ExportService {
       columns: EXPORT_COLUMNS,
       samples,
       ...(photosRefused === undefined ? {} : { photos_refused: photosRefused }),
+      rich_parts: richParts,
+      rich_whole: richWhole,
+      ...(richWholeError === undefined ? {} : { rich_whole_error: richWholeError }),
     };
   }
 }

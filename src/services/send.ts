@@ -30,8 +30,8 @@ import { readQuotePieces, richQuoteLength } from './richQuote.js';
 import { discussionRoot } from './comments.js';
 import type { DirectService } from './direct.js';
 import { answeredDigest, protectedAnswer, sameChecklistItem, samePollOption } from './sendRoute.js';
-import { inputRichMessage, quoteRichText, readRich, RICH_VERSION, richDifferences, richHint, stableJson, richLimitProblem, richLimits, richStats, withFiles, type HeldRichFile, type RichFileKind, type RichLimits } from './richMessage.js';
-import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, WHEN_ONLINE, type SuggestSpec, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, effectSpelling, type EffectSpec, type StoryPlan, type StorySpec, type DirectRoute, type ForwardItem, type ForwardPlan, type MediaPlan, type PaidPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
+import { inputRichMessage, quoteRichText, readRich, RICH_VERSION, richDifferences, richHint, stableJson, richLimitProblem, richLimits, richStats, richUnreadable, withFiles, type HeldRichFile, type RichFileKind, type RichLimits } from './richMessage.js';
+import { partError, planAttachments, planMessages, SCHEDULE_HORIZON_SECONDS, utc, WHEN_ONLINE, type SuggestSpec, type AlbumPlan, type DraftPlan, type DraftView, canonicalJson, CONTENT_RETENTION_MS, effectSpelling, type EffectSpec, type StoryPlan, type StorySpec, type DirectRoute, type ForwardItem, type ForwardPlan, type MediaPlan, type PaidPlan, type MediaSpec, type PartPlan, type PartsPlan, type SendPlan, type TextPlan } from './sendPayload.js';
 import { assertOpens, checkSpecial, listedDice, pollFilePlaces, pollFileProblem, specialDifferences, specialHint, specialMedia, storedId, uploadTimeProblem, type PollFileIds, type PollFiles, type SpecialLimits } from './sendSpecial.js';
 import { cardMedia, readCard, sameCardUrl } from './webPreview.js';
 import type { WriteService } from './write.js';
@@ -105,6 +105,16 @@ function goneReason(video: boolean, items?: number[]): string {
   const which = !items ? 'The queue entry is' : `The queue ${many ? 'entries' : 'entry'} of item${many ? 's' : ''} ${items.join(', ')} ${many ? 'are' : 'is'}`;
   return `${which} gone, and Telegram did not tell the gateway what ${many ? 'they' : 'it'} became: it may have published ${many ? 'them' : video && !items ? 'the video' : 'it'} while the gateway `
     + `was not running, or the ${many ? 'entries were' : 'entry was'} deleted. The gateway does not guess which post it is. Read the chat to see it`;
+}
+
+/** Whether the gateway follows the queue entry of a scheduled plan to its post: a rich message, which the queue may not show whole, scheduled once. */
+function followsEntry(plan: SendPlan): boolean {
+  return plan.kind === 'rich' && plan.schedule_at !== null && plan.schedule_at !== WHEN_ONLINE && plan.repeat === undefined;
+}
+/** Why a rich message in the schedule queue was not compared. `later`: whether op=status can compare its post. */
+function unreadableReason(later: boolean): string {
+  return 'Telegram did not return the content of this rich message from the schedule queue, so the content was not compared: this is no sign that it differs. '
+    + (later ? 'Once it is published, op=status reads the post and compares it, if the gateway was running at that moment' : 'Read the chat once it is published');
 }
 
 /**
@@ -403,7 +413,9 @@ function itemPlan(plan: AlbumPlan, index: number): MediaPlan {
  * What the gateway journals on a step before its message is sent, besides the progress of the upload: the photos and documents
  * Telegram stored for the files of a poll, and for the cover of a video or the moving part of a Live Photo.
  */
-interface StepNotes { poll_files?: PollFileIds; companions?: StoredCompanions; rich_files?: Array<string | null>; paid_files?: Array<string | null> }
+interface StepNotes { poll_files?: PollFileIds; companions?: StoredCompanions; rich_files?: Array<string | null>; paid_files?: Array<string | null>;
+  /** The queue entry Telegram published this message from, by its word. */
+  queue_id?: number }
 
 /** Rights a group can take from a member, as Telegram names them in the banned rights of a chat. */
 type GroupRight = 'sendPolls' | 'sendPhotos' | 'sendVideos' | 'sendGifs' | 'sendAudios' | 'sendDocs' | 'sendStickers';
@@ -416,14 +428,16 @@ export function planDifferences(plan: SinglePlan, message: Delivered, namespace:
   if (plan.kind === 'rich') {
     // A rich message is its document: the text and entities of a classic message are not part of what was approved.
     const read = readRich(message.richMessage);
+    // What the schedule queue does not show is no difference (see verify); the rest of the entry is compared.
+    const unread = namespace === 'scheduled' && richUnreadable(message);
     // A file is compared as what it was approved as, and by the photo or document Telegram stored for it before the message was sent.
     const files = plan.files ?? [];
     const approved = files.length === 0 ? plan.rich : { ...plan.rich, blocks: withFiles(plan.rich.blocks, (block, index) => ({
       ...block, media: kept?.rich_files?.[index] ?? block.media, as: files[index]!.as as RichFileKind })) };
     // The read-back holds the whole message; of a part, the blocks it holds whole are compared, and rich_part names the rest.
-    diff.push(...richDifferences(approved, read?.doc ?? null, read?.part === true));
+    if (!unread) diff.push(...richDifferences(approved, read?.doc ?? null, read?.part === true));
     if (message.media && message.media.className !== 'MessageMediaEmpty') diff.push('media');
-    diff.push(...deliveryDifferences(plan, message, namespace));
+    diff.push(...deliveryDifferences(plan, message, namespace, typeof kept?.queue_id === 'number'));
     return diff;
   }
   // The text of a poll's message is its description: a difference there is named so.
@@ -528,8 +542,11 @@ function scheduleHint(telegramCode: string | undefined, plan: SendPlan): string 
   return undefined;
 }
 
-/** Where and how a message arrived: its reply target, topic, sender, notification and date. The same for a message the gateway wrote and for a forward. */
-function deliveryDifferences(plan: Pick<SendPlan, 'chat' | 'reply_to' | 'quote' | 'topic' | 'telegram_user_id' | 'silent' | 'effect' | 'schedule_at' | 'repeat' | 'send_as'> & RouteFields, message: Delivered, namespace: 'published' | 'scheduled'): string[] {
+/**
+ * Where and how a message arrived: its reply target, topic, sender, notification and date. The same for a message the gateway wrote and
+ * for a forward. `released`: Telegram published the message from its entry of the schedule queue.
+ */
+function deliveryDifferences(plan: Pick<SendPlan, 'chat' | 'reply_to' | 'quote' | 'topic' | 'telegram_user_id' | 'silent' | 'effect' | 'schedule_at' | 'repeat' | 'send_as'> & RouteFields, message: Delivered, namespace: 'published' | 'scheduled', released = false): string[] {
   const diff: string[] = [];
   const reply = message.replyTo?.className === 'MessageReplyHeader' ? message.replyTo : undefined;
   if (plan.reply_story !== undefined) {
@@ -566,7 +583,8 @@ function deliveryDifferences(plan: Pick<SendPlan, 'chat' | 'reply_to' | 'quote' 
   if ((message.effect == null ? null : String(message.effect)) !== (plan.effect?.id ?? null)) diff.push('effect');
   if (namespace === 'scheduled' && message.date !== plan.schedule_at) diff.push('schedule');
   // A message for when the recipient is next online is delivered at once to a recipient who is online then.
-  if (namespace === 'published' && plan.schedule_at !== null && plan.schedule_at !== WHEN_ONLINE) diff.push('schedule');
+  // One published from its queue entry is there because its time came, unless it appeared well before that.
+  if (namespace === 'published' && plan.schedule_at !== null && plan.schedule_at !== WHEN_ONLINE && !(released && message.date >= plan.schedule_at - 60)) diff.push('schedule');
   if (namespace === 'scheduled' && (message.scheduleRepeatPeriod ?? 0) !== (plan.repeat ?? 0)) diff.push('repeat');
   diff.push(...suggestionDifferences(plan, message));
   return diff;
@@ -1750,6 +1768,12 @@ export class SendService {
       const links = ids.map(id => (id === null ? null : this.link(current, { messageId: id, namespace })));
       const first = links.find(link => link !== null);
       const linked = first ? { link: first, ...(album ? { links } : {}) } : {};
+      if (messages.length === 0 && namespace === 'scheduled' && members.some(member => member.evidence?.processing === true)) {
+        // The entry the gateway follows left the queue: Telegram may have named its post while the queue was read.
+        const now = this.journaled(members);
+        if (now.some((member, index) => member.namespace !== members[index]!.namespace)) return this.verify(userId, plan, now);
+        return unverified({ reason: goneReason(false), processing_done: true });
+      }
       if (messages.length === 0) return unverified({ read_error: 'MESSAGE_NOT_FOUND', ...linked });
       const differences: string[] = [];
       const found: Delivered[] = [];
@@ -1793,6 +1817,10 @@ export class SendService {
         if (!grouped) differences.push('grouping');
       }
       if (album && delivered.some((id, index) => index > 0 && id <= delivered[index - 1]!)) differences.push('order');
+      if (plan.kind === 'rich' && namespace === 'scheduled' && found.some(richUnreadable)) {
+        const later = followsEntry(plan) && plan.schedule_at! * 1000 - this.deps.now() < CONTENT_RETENTION_MS;
+        return unverified({ differences, ...linked, rich_unreadable_in_queue: true, reason: unreadableReason(later) });
+      }
       // A message that did not come back as the approved suggestion is not told as one that waits for an answer.
       if (differences.length) return unverified({ differences, ...linked, ...(suggest && differences.includes('suggestion') ? { suggestion: { state: 'differs' } } : {}) });
       // What Telegram decided at delivery is part of the result: the value a dice rolled.
@@ -2032,12 +2060,14 @@ export class SendService {
     // Telegram gave, so that its word of the post it became moves the step there.
     const queued = evidence.map(item => plan.schedule_at === null && item.namespace === 'scheduled' && item.messageId !== null);
     steps.forEach((step, index) => {
+      // So is the entry of a scheduled rich message, from the time it is due: only its post can be compared whole.
+      if (followsEntry(plan) && evidence[index]!.namespace === 'scheduled' && evidence[index]!.messageId !== null) step.evidence = { ...(step.evidence ?? {}), processing: true, processing_at: plan.schedule_at! * 1000 };
       if (queued[index]) step.evidence = { ...(step.evidence ?? {}), processing: true, processing_at: sentAt, ...(evidence[index]!.videoProcessing ? { video_processing_pending: true } : {}) };
     });
     try {
       // Persist the acknowledgement before the next network call: recovery then verifies instead of guessing.
       store.updateSteps(intent.id, steps.map((step, index) => ({ step: step.step, member: step.member,
-        patch: { state: 'acknowledged' as const, messageId: evidence[index]!.messageId, namespace: evidence[index]!.namespace, ...(queued[index] ? { evidence: step.evidence } : {}) } })));
+        patch: { state: 'acknowledged' as const, messageId: evidence[index]!.messageId, namespace: evidence[index]!.namespace, ...(queued[index] || followsEntry(plan) ? { evidence: step.evidence } : {}) } })));
     } catch (err) {
       this.deps.log.error('could not journal an acknowledged send', { intent: intent.id, error: (err as Error).message });
       const ids = evidence.flatMap(item => item.messageId ?? []);
