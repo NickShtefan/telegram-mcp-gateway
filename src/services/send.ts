@@ -15,7 +15,7 @@ import { safeLabel, unquotable } from '../policy/envelope.js';
 import type { Tg, TgCallOptions } from '../core/tg.js';
 import type { ScopeAction } from '../policy/scopes.js';
 import type { EntityRecord } from '../storage/port.js';
-import { OFFER_STEP, type IntentRecord, type IntentState, type SendStore, type StepRecord, type StepState } from '../writegate/sendStore.js';
+import { OFFER_STEP, PROCESSING_MS, type IntentRecord, type IntentState, type SendStore, type StepRecord, type StepState } from '../writegate/sendStore.js';
 import type { WriteStore } from '../writegate/store.js';
 import { PAGE_MAX, type HistoryPage, type HistoryService } from './history.js';
 import { entityFingerprints } from './linkEdit.js';
@@ -111,11 +111,18 @@ function goneReason(video: boolean, items?: number[]): string {
 function followsEntry(plan: SendPlan): boolean {
   return plan.kind === 'rich' && plan.schedule_at !== null && plan.schedule_at !== WHEN_ONLINE && plan.repeat === undefined;
 }
-/** The entry of a rich message left the schedule queue. `removed`: Telegram said that it removed the entry and named no post for it. */
-export function goneRich(removed: boolean): string {
-  return `The queue entry is gone${removed ? ': Telegram said that it removed the entry and named no post for it, as when an entry is deleted'
-    : ', and the gateway does not know what became of it: Telegram may have published it while the gateway was not running or not connected, or more than a day after the date the gateway knew, or the entry was deleted'}. `
-    + 'The gateway does not guess which post it is. Read the chat to see it';
+/**
+ * The entry of a rich message left the schedule queue. `removed`: Telegram said that it removed the entry and named no post for it;
+ * `unfollowed`: the gateway had stopped following it; `lost`: it followed the entry and has no word that names the post.
+ */
+export function goneRich(cause: 'removed' | 'unfollowed' | 'lost'): string {
+  const what = {
+    removed: ': Telegram said that it removed the entry and named no post for it, as when an entry is deleted',
+    unfollowed: ', and the gateway did not follow it: it had been changed to repeat, or to wait until the recipient is online. Telegram may have published it',
+    lost: ', and the gateway does not know what became of it: Telegram may have published it while the gateway was not running or not connected, more than a day after the date the gateway knew, '
+      + 'or under a queue ID that another request holds as well, or the entry was deleted',
+  }[cause];
+  return `The queue entry is gone${what}. The gateway does not guess which post it is. Read the chat to see it`;
 }
 /** What becomes of the comparison of a rich message that waits in the schedule queue. `later`: whether the gateway follows it to its post. */
 function comparedLater(later: boolean): string {
@@ -1760,8 +1767,10 @@ export class SendService {
     // An unscheduled message that came back as a queue entry: Telegram publishes it itself, later, as it does with a video it processes.
     if (plan.schedule_at === null && spaces.has('scheduled')) return this.verifyQueued(userId, plan, members, fetched, base, settled);
     if (namespace === null) return unverified({ reason: `Telegram returned the ${plan.kind === 'forward' ? 'messages' : 'items of the album'} in different ID spaces.` });
-    // Telegram said it removed the entry: another message may hold its queue ID by now, so the queue is not read for it.
-    if (namespace === 'scheduled' && members.some(member => member.evidence?.queue_removed === true)) return unverified({ reason: goneRich(true), processing_done: true });
+    // The entry is known to have left the queue: another message may hold its queue ID by now, so the queue is not read for it.
+    const left = namespace === 'scheduled' ? members[0]?.evidence : null;
+    if (left?.queue_removed === true) return unverified({ reason: goneRich('removed'), processing_done: true });
+    if (left?.queue_gone !== undefined) return unverified({ reason: goneRich(left.processing === false ? 'unfollowed' : 'lost'), processing_done: true });
     if (plan.verify === 'receipt_only') return unverified({ reason: 'receipt_only' });
     try {
       const chat = this.deps.chat(userId, plan.account, plan.chat, 'read');
@@ -1791,7 +1800,9 @@ export class SendService {
         // The entry left the queue: Telegram may have named its post, or said that it removed it, while the queue was read.
         const now = this.journaled(members);
         if (now.some((member, index) => member.namespace !== members[index]!.namespace || member.evidence?.queue_removed === true)) return this.verify(userId, plan, now);
-        return unverified({ reason: goneRich(false), processing_done: true });
+        const { intentId, step, member, evidence } = members[0]!;
+        if (intentId !== undefined && step !== undefined) this.deps.store.noteGone(intentId, step, member ?? 0);
+        return unverified({ reason: goneRich(evidence?.processing === false ? 'unfollowed' : 'lost'), processing_done: true });
       }
       if (messages.length === 0) return unverified({ read_error: 'MESSAGE_NOT_FOUND', ...linked });
       const differences: string[] = [];
@@ -1909,13 +1920,15 @@ export class SendService {
   /**
    * Whether the gateway follows this entry of a scheduled rich message, read from the queue just now, to its post. An entry that was moved
    * is followed to its new date, one a request of an earlier version put there from now on, and one that became a series no longer. An
-   * entry with other content may be another message that got the same queue ID: nothing is changed by it.
+   * entry with other content, or one that waits long after the date it was due, may be another message that got the same queue ID: nothing
+   * is changed by it.
    */
   private follows(plan: SendPlan, member: Member, entry: Delivered, differences: string[]): boolean {
     if (!followsEntry(plan)) return false;
-    const noted = member.evidence?.processing === true;
-    if (member.intentId === undefined || member.step === undefined || differences.includes('rich_content') || (!noted && differences.length > 0)) return noted;
-    return this.deps.store.follow(member.intentId, member.step, member.member ?? 0, entry.scheduleRepeatPeriod ? null : entry.date * 1000);
+    const { processing, processing_at: before } = member.evidence ?? {};
+    if (typeof before === 'number' && this.deps.now() - before > PROCESSING_MS) return false;
+    if (member.intentId === undefined || member.step === undefined || differences.includes('rich_content') || (processing === undefined && differences.length > 0)) return processing === true;
+    return this.deps.store.follow(member.intentId, member.step, member.member ?? 0, entry.scheduleRepeatPeriod ? null : entry.date * 1000, before);
   }
 
   /** The members of a request as its journal holds them now: Telegram may have named a post since they were read. */

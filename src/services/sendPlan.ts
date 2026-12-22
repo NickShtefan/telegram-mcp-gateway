@@ -2317,7 +2317,7 @@ export class SendPlans {
     this.deps.store.transition(intent.id, [intent.state], intent.state, { ...kept, ...(named
       ? { message_id: posts[0], ...(Array.isArray(result.message_ids) ? { message_ids: posts } : {}), namespace: 'published', queue_ids: steps.map(step => step.evidence!.queue_id),
         reason: 'the approved content is no longer kept, so it was not compared' }
-      : { reason: goneRich(true), processing_done: true }) });
+      : { reason: goneRich('removed'), processing_done: true }) });
     return this.deps.store.get(intent.id)!;
   }
 

@@ -77,8 +77,8 @@ const EXPORT_COLUMNS: Array<keyof ExportRow> = [
 ];
 
 export const EXPORT_MAX_ROWS = 10_000;
-/** So many whole reads refused in a row end the whole reads of an export: one message may be gone, a cause that lasts refuses them all. */
-const WHOLE_REFUSALS = 5;
+/** So many messages in a row that Telegram does not return whole end the whole reads of an export: one may be gone, a cause that lasts holds for them all. */
+const NOT_WHOLE_MAX = 5;
 const MAX_PHOTOS = 300;
 const SAMPLE_ROWS = 5;
 const SAMPLE_TEXT_CHARS = 200;
@@ -204,10 +204,10 @@ export class ExportService {
     let richParts = 0;
     let richWhole = 0;
     let richWholeError: string | undefined;
-    // After a FLOOD_WAIT too long to wait through, or several refusals in a row, the rest of the messages keep their start; reading the
+    // After a FLOOD_WAIT too long to wait through, or several messages in a row not returned whole, the rest of the messages keep their start; reading the
     // pages goes on.
     let readWhole = params.wholeRich === true;
-    let refusedInRow = 0;
+    let notWhole = 0;
     let truncated = false;
     let newest: number | null = null;
     let oldest: number | null = null;
@@ -254,12 +254,15 @@ export class ExportService {
               if (whole?.message.rich && !whole.message.rich.part) {
                 read = { ...message, rich: whole.message.rich };
                 richWhole++;
-                refusedInRow = 0;
-              } else richWholeError = 'Telegram did not return the whole message.';
+                notWhole = 0;
+              } else {
+                richWholeError = 'Telegram did not return the whole message.';
+                readWhole = ++notWhole < NOT_WHOLE_MAX;
+              }
             } catch (err) {
               if (!(err instanceof GatewayError)) throw err;
               richWholeError = err.message;
-              readWhole = err.retryAfter === undefined && ++refusedInRow < WHOLE_REFUSALS;
+              readWhole = err.retryAfter === undefined && ++notWhole < NOT_WHOLE_MAX;
             }
           }
           const row = this.toRow(read, chat, params.includeContacts);

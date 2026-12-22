@@ -37,6 +37,8 @@ interface Dependencies {
   /** A queue entry is about to be moved or made to repeat: a record of the request that scheduled it is kept until `until`. */
   /** A queue entry was moved or made to repeat: `telegramUserId` is whose queue it is, null for a queue every admin shares. */
   queueEntryMoves(telegramUserId:string|null,chatKey:string,entry:number,until:number):void;
+  /** Telegram moved the entry to `due`, or made it repeat (null); not `certain` when the outcome of the edit is unknown. */
+  queueEntryMoved(telegramUserId:string|null,chatKey:string,entry:number,due:number|null,certain:boolean):void;
 }
 
 function snapshot(state:PostEditState, editedContent = false, fields = state.fields) {
@@ -396,7 +398,8 @@ export class SpecialPostService {
       if (pending) {
         this.deps.store.updateApproval(approvalId,{result:{rpc_evidence:'unknown'}});
         // Kept longer than needed when the edit fails, which costs nothing; nothing says when a repeating entry ends.
-        if (plan.op==='edit_scheduled') this.deps.queueEntryMoves(isBroadcast(this.chat(user,plan))?null:plan.actor,plan.chatKey,plan.postId,plan.schedule.repeat!==null?2_147_483_647_000:plan.schedule.date*1000);
+        const queueOf=plan.op==='edit_scheduled'&&!isBroadcast(this.chat(user,plan))?plan.actor:null;
+        if (plan.op==='edit_scheduled') this.deps.queueEntryMoves(queueOf,plan.chatKey,plan.postId,plan.schedule.repeat!==null?2_147_483_647_000:plan.schedule.date*1000);
         try {
           await this.deps.tg.invoke(plan.accountId,new Api.messages.EditMessage({peer,id:plan.postId,...change}),
             {expectedTelegramUserId:plan.actor,beforeInvoke:access,write:true,singleAttempt:true});
@@ -406,6 +409,7 @@ export class SpecialPostService {
           else if (isGatewayError(err) && err.outcomeUnknown) evidence='unknown';
           else { this.deps.store.updateApproval(approvalId,{result:null});throw err; }
         }
+        if (plan.op==='edit_scheduled') this.deps.queueEntryMoved(queueOf,plan.chatKey,plan.postId,plan.schedule.repeat!==null?null:plan.schedule.date*1000,evidence!=='unknown');
       }
       this.deps.store.updateApproval(approvalId,{result:{rpc_evidence:evidence}});
       const observed=await this.observe(user,plan,evidence);

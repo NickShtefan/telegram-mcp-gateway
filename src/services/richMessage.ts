@@ -1121,8 +1121,10 @@ export function readRich(raw: unknown): { doc: RichDoc; part: boolean } | null {
  */
 export function queuedRichDifferences(approved: RichDoc, message: { message?: string; richMessage?: unknown }): { shown: 'whole' | 'some' | 'nothing'; differences: string[] } {
   const read = readRich(message.richMessage);
-  const hidden = (block: Block | undefined): boolean => block?.t === 'other' && block.what === 'unsupported';
-  if (!message.message && (read === null || read.doc.blocks.every(hidden))) return { shown: 'nothing', differences: [] };
+  const unsupported = (block: Block): boolean => block.t === 'other' && block.what === 'unsupported';
+  // A block that holds one it does not show is not compared either.
+  const hidden = (block: Block): boolean => unsupported(block) || innerBlocks(block).some(list => list.some(hidden));
+  if (!message.message && (read === null || read.doc.blocks.every(unsupported))) return { shown: 'nothing', differences: [] };
   if (read === null) return { shown: 'whole', differences: ['rich_content'] };
   const blocks = read.doc.blocks.map((block, index) => (hidden(block) ? approved.blocks[index] ?? block : block));
   const some = read.part || read.doc.blocks.some(hidden);
