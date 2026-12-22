@@ -267,9 +267,9 @@ export class SendCancel {
     });
   }
 
-  /** The entry of each message of an intent. An ID of a published message is not one. */
+  /** The entry of each message of an intent. An ID of a published message is not one, nor is that of an entry Telegram said it removed. */
   private entryIds(steps: StepRecord[]): Array<number | null> {
-    return steps.map(step => (step.namespace === 'scheduled' ? step.messageId : null));
+    return steps.map(step => (step.namespace === 'scheduled' && step.evidence?.queue_removed !== true ? step.messageId : null));
   }
 
   /**
@@ -384,6 +384,9 @@ export class SendCancel {
     const moved = series !== null && ids.length === 0 && record?.entries.find(item => item.entry === series.after)?.outcome === 'published';
     if (record && ids.length === 0 && !moved) throw new GatewayError('INVALID_ARGUMENT', `Nothing is left to cancel. ${describeCancellation(record)}${SendCancel.seriesHint(intent, series)}`);
     if (!record && (!QUEUED.includes(intent.state) || !dated || ids.length === 0)) {
+      if (QUEUED.includes(intent.state) && dated && steps.some(step => step.evidence?.queue_removed === true)) {
+        throw new GatewayError('MESSAGE_NOT_FOUND', `Telegram said that it removed the queue entry of intent ${intentId} and named no post for it. Nothing can be cancelled. Read the chat before scheduling it again.`);
+      }
       if (QUEUED.includes(intent.state) && dated && !steps.some(step => step.namespace === 'published')) {
         throw new GatewayError('MESSAGE_NOT_FOUND', `Telegram returned no queue entry ID for intent ${intentId}, so it cannot be cancelled here. Look for the message in the schedule queue of the chat.`);
       }
