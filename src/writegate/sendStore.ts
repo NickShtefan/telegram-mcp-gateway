@@ -3,7 +3,7 @@
  * `prepare`: its plan and digest never change. Runtime observations (state, IDs,
  * evidence) live in separate columns and in `send_steps`.
  */
-import { retainedSince } from '../services/sendPayload.js';
+import { CONTENT_RETENTION_MS, retainedSince, WHEN_ONLINE } from '../services/sendPayload.js';
 import type { SqliteStorage } from '../storage/sqlite.js';
 
 type Row = Record<string, unknown>;
@@ -102,6 +102,11 @@ export interface StarsUse {
   offered: number;
 }
 
+/** How long Telegram's word of an entry, and the entry itself, may take to arrive where they are looked for. */
+const WORD_MS = 120_000;
+/** SQL that holds for a step (`s`) whose queue entry is not known to have left the queue: one that left it holds its queue ID no more. */
+const STILL_QUEUED = "json_extract(s.evidence, '$.queue_removed') IS NULL AND json_extract(s.evidence, '$.queue_gone') IS NULL";
+
 export class SendStore {
   constructor(private readonly db: SqliteStorage, private readonly now: () => number = () => Date.now()) {}
 
@@ -113,6 +118,13 @@ export class SendStore {
     const now = this.now();
     return { sql: `(${alias}.created_at >= ? OR ${alias}.keep_until >= ? OR ${alias}.state IN ('prepared', 'executing'))`, params: [retainedSince(now), now] };
   }
+
+  /**
+   * SQL that holds for a request (`send_intents`) whose scheduled rich message the gateway follows to its post, and that was published, or
+   * is due, at or after the moment bound to it: what is needed to compare the post is kept that much longer.
+   */
+  private static readonly FOLLOWED = `(kind = 'rich' AND state = 'acknowledged_unverified' AND id IN (SELECT s.intent_id FROM send_steps s WHERE ${STILL_QUEUED}
+    AND json_extract(s.evidence, '$.processing') = 1 AND CASE WHEN s.namespace = 'published' THEN s.updated_at ELSE json_extract(s.evidence, '$.processing_at') END >= ?))`;
 
   private mapIntent(r: Row): IntentRecord {
     return {
@@ -212,18 +224,70 @@ export class SendStore {
   keepEntryUntil(telegramUserId: string | null, chatKey: string, entry: number, ts: number): void {
     const live = this.live('send_intents');
     this.db.prepare(`UPDATE send_intents SET keep_until = MAX(COALESCE(keep_until, 0), ?) WHERE (? IS NULL OR tg_user_id = ?) AND chat_key = ? AND state != 'cancelled'
-      AND ${live.sql} AND id IN (SELECT intent_id FROM send_steps WHERE message_id = ? AND namespace = 'scheduled')`).run(ts, telegramUserId, telegramUserId, chatKey, ...live.params, entry);
+      AND ${live.sql} AND id IN (SELECT s.intent_id FROM send_steps s WHERE s.message_id = ? AND s.namespace = 'scheduled' AND ${STILL_QUEUED})`).run(ts, telegramUserId, telegramUserId, chatKey, ...live.params, entry);
   }
 
   /**
-   * Which requests of this profile put these entries into the schedule queue of the chat, by entry. A cancelled request holds none.
+   * Telegram moved a queue entry to `due`, or made it repeat (null), at the request of the gateway: a rich message the gateway follows is
+   * followed to its new date, and as a series no longer. When it is not `certain` that it did, the later date is waited for, and nothing
+   * is followed less.
+   */
+  entryMoved(telegramUserId: string | null, chatKey: string, entry: number, due: number | null, certain: boolean): void {
+    const live = this.live('i');
+    this.db.transaction(() => {
+      const rows = this.db.prepare(`SELECT s.intent_id AS id, s.step AS step, s.member AS member, s.evidence AS evidence FROM send_steps s JOIN send_intents i ON i.id = s.intent_id
+        WHERE i.kind = 'rich' AND (? IS NULL OR i.tg_user_id = ?) AND i.chat_key = ? AND i.state != 'cancelled' AND ${live.sql} AND s.namespace = 'scheduled' AND s.message_id = ?
+        AND ${STILL_QUEUED} AND json_extract(s.evidence, '$.processing') IS NOT NULL`).all(telegramUserId, telegramUserId, chatKey, ...live.params, entry) as Row[];
+      for (const row of rows) {
+        const known = json<Record<string, unknown>>(row.evidence, {}).processing_at;
+        if (certain) this.follow(str(row.id), num(row.step), num(row.member), due);
+        else if (due !== null) this.follow(str(row.id), num(row.step), num(row.member), Math.max(due, typeof known === 'number' ? known : 0));
+      }
+    });
+  }
+
+  /**
+   * Follow the queue entry of a scheduled rich message to its post (see `processingStep`), due at `due`. null stops following it, and so
+   * does the date of a message for when its recipient is next online. `before` is the date known when the entry was read: when another
+   * was noted since, the later one holds. An entry that left the queue, or whose step is a post or verified, is not followed. Returns
+   * whether the entry is followed now.
+   */
+  follow(intentId: string, step: number, member: number, due: number | null, before?: unknown): boolean {
+    const current = this.steps(intentId).find(s => s.step === step && s.member === member);
+    if (!current || current.namespace !== 'scheduled' || current.messageId === null || current.state === 'verified'
+      || current.evidence?.queue_removed === true || current.evidence?.queue_gone !== undefined) return false;
+    const known = typeof current.evidence?.processing_at === 'number' ? current.evidence.processing_at : null;
+    const followed = current.evidence?.processing === true;
+    if (due === null || due >= WHEN_ONLINE * 1000) {
+      if (current.evidence?.processing !== false) this.updateStep(intentId, step, member, { evidence: { ...current.evidence, processing: false } });
+      return false;
+    }
+    const next = before !== undefined && known !== null && known !== before ? Math.max(known, due) : due;
+    if (!followed || next !== known) this.updateStep(intentId, step, member, { evidence: { ...current.evidence, processing: true, processing_at: next } });
+    return true;
+  }
+
+  /**
+   * The queue was read, and the entry of this scheduled message was not there: it is not looked for again, because another message may get
+   * its queue ID. Telegram's word of its post may still be on its way (see `processingStep`). An entry noted a moment ago may not show in
+   * the queue yet: nothing is noted then.
+   */
+  noteGone(intentId: string, step: number, member: number): void {
+    const current = this.steps(intentId).find(s => s.step === step && s.member === member);
+    if (!current || current.namespace !== 'scheduled' || current.evidence?.queue_gone !== undefined || this.now() - current.updatedAt < WORD_MS) return;
+    this.updateStep(intentId, step, member, { evidence: { ...current.evidence, queue_gone: this.now() } });
+  }
+
+  /**
+   * Which requests of this profile put these entries into the schedule queue of the chat, by entry. A cancelled request holds none, and
+   * neither does one whose entry is known to have left the queue.
    * `telegramUserId` names the Telegram user whose queue it is; null looks under every user, for a queue the chat shares between them.
    */
   intentsWithEntries(userId: string, telegramUserId: string | null, chatKey: string, entries: number[]): Array<{ intentId: string; accountId: string; entry: number }> {
     if (entries.length === 0) return [];
     const live = this.live('i');
     const rows = this.db.prepare(`SELECT s.intent_id AS intent_id, i.account_id AS account_id, s.message_id AS entry FROM send_steps s JOIN send_intents i ON i.id = s.intent_id
-      WHERE i.user_id = ? AND (? IS NULL OR i.tg_user_id = ?) AND i.chat_key = ? AND i.state != 'cancelled' AND ${live.sql} AND s.namespace = 'scheduled'
+      WHERE i.user_id = ? AND (? IS NULL OR i.tg_user_id = ?) AND i.chat_key = ? AND i.state != 'cancelled' AND ${live.sql} AND s.namespace = 'scheduled' AND ${STILL_QUEUED}
       AND s.message_id IN (${entries.map(() => '?').join(', ')}) ORDER BY s.message_id, i.created_at`)
       .all(userId, telegramUserId, telegramUserId, chatKey, ...live.params, ...entries) as Array<{ intent_id: string; account_id: string; entry: number | bigint }>;
     return rows.map(row => ({ intentId: row.intent_id, accountId: row.account_id, entry: Number(row.entry) }));
@@ -240,18 +304,27 @@ export class SendStore {
 
   /**
    * The one step a queue entry of a chat names, when Telegram speaks of it: a message of a request of this account and Telegram user that
-   * Telegram answered with a queue entry although no schedule was asked for, noted at most `PROCESSING_MS` ago. An entry that names
-   * any other step of the chat as well, of any request or account, names none: queue IDs of a chat may come round again.
+   * Telegram answered with a queue entry although no schedule was asked for, noted at most `PROCESSING_MS` ago, or a scheduled rich
+   * message that did not read back as approved from the queue, due at most that long ago. An entry that names any other step of the
+   * chat as well, of any request or account, names none: queue IDs of a chat may come round again. A step whose request was cancelled,
+   * whose entry Telegram said it removed or the gateway found gone a while ago, or whose entry was due before the request in question was
+   * made, holds the entry no more.
    */
   private processingStep(accountId: string, telegramUserId: string, chatKey: string, entry: number): Row | null {
     const live = this.live('i');
-    const rows = this.db.prepare(`SELECT s.intent_id AS intent_id, s.step AS step, s.member AS member, s.evidence AS evidence, i.account_id AS account_id, i.tg_user_id AS tg_user_id
-      FROM send_steps s JOIN send_intents i ON i.id = s.intent_id WHERE i.chat_key = ? AND ${live.sql} AND s.namespace = 'scheduled' AND s.message_id = ?`).all(chatKey, ...live.params, entry) as Row[];
-    if (rows.length !== 1) return null;
-    const row = rows[0]!;
-    const evidence = json<Record<string, unknown>>(row.evidence, {});
-    const since = typeof evidence.processing_at === 'number' ? evidence.processing_at : null;
-    return str(row.account_id) === accountId && str(row.tg_user_id) === telegramUserId && evidence.processing === true && since !== null && this.now() - since <= PROCESSING_MS ? row : null;
+    const since = this.now() - PROCESSING_MS;
+    const rows = (this.db.prepare(`SELECT s.intent_id AS intent_id, s.step AS step, s.member AS member, s.state AS state, s.evidence AS evidence, i.account_id AS account_id, i.tg_user_id AS tg_user_id,
+      i.created_at AS created_at, i.keep_until AS keep_until FROM send_steps s JOIN send_intents i ON i.id = s.intent_id
+      WHERE i.chat_key = ? AND i.state != 'cancelled' AND (${live.sql} OR (json_extract(s.evidence, '$.processing') = 1 AND json_extract(s.evidence, '$.processing_at') >= ?))
+      AND s.namespace = 'scheduled' AND s.message_id = ? AND json_extract(s.evidence, '$.queue_removed') IS NULL
+      AND COALESCE(json_extract(s.evidence, '$.queue_gone'), ?) >= ?`).all(chatKey, ...live.params, since, entry, this.now(), this.now() - WORD_MS) as Row[]).map(row => {
+      const evidence = json<Record<string, unknown>>(row.evidence, {});
+      const noted = evidence.processing === true && typeof evidence.processing_at === 'number' ? evidence.processing_at : null;
+      return { row, noted, due: noted ?? numOrNull(row.keep_until) };
+    });
+    const named = rows.filter(({ row, noted }) => str(row.account_id) === accountId && str(row.tg_user_id) === telegramUserId && row.state !== 'verified' && noted !== null && noted >= since
+      && rows.every(other => other.row === row || (other.due !== null && other.due < num(row.created_at))));
+    return named.length === 1 ? named[0]!.row : null;
   }
 
   /**
@@ -352,16 +425,22 @@ export class SendStore {
       .run(this.now(), this.now()).changes);
   }
 
-  /** Drop private bodies of settled intents; keep digest, key, state and result. */
+  /**
+   * Drop private bodies of settled intents; keep digest, key, state and result. The plan of a scheduled rich message the gateway follows
+   * is settled only with its post, so it is kept as long after that was published, or after the date it is due.
+   */
   pruneContent(olderThanTs: number): number {
-    return num(this.db.prepare(
-      "UPDATE send_intents SET plan = NULL, preview = NULL WHERE plan IS NOT NULL AND state NOT IN ('prepared', 'executing') AND updated_at < ?",
-    ).run(olderThanTs).changes);
+    const settled = "state NOT IN ('prepared', 'executing') AND updated_at < ?";
+    return this.db.transaction(() => {
+      this.db.prepare(`UPDATE send_intents SET preview = NULL WHERE preview IS NOT NULL AND ${settled}`).run(olderThanTs);
+      return num(this.db.prepare(`UPDATE send_intents SET plan = NULL WHERE plan IS NOT NULL AND ${settled} AND NOT ${SendStore.FOLLOWED}`).run(olderThanTs, olderThanTs).changes);
+    });
   }
 
   /**
    * Delete settled rows past the duplicate-protection horizon. A row that describes a schedule queue
-   * entry stays until that entry's date has passed. A row whose outcome is unknown or partial stays:
+   * entry stays until that entry's date has passed, that of a rich message the gateway follows as long
+   * as its plan. A row whose outcome is unknown or partial stays:
    * what it sent may be in the chat, so it keeps answering a repeat of its request. The owner sends that
    * content again on purpose under a new client key, and the record quota bounds what is kept. A draft
    * is not kept for that: it duplicates nothing in a chat.
@@ -369,8 +448,8 @@ export class SendStore {
   pruneTombstones(olderThanTs: number): number {
     return num(this.db.prepare(
       `DELETE FROM send_intents WHERE state NOT IN ('prepared', 'executing') AND NOT (state IN ('unknown', 'partial') AND kind != 'draft')
-         AND created_at < ? AND (keep_until IS NULL OR keep_until < ?)`,
-    ).run(olderThanTs, this.now()).changes);
+         AND created_at < ? AND (keep_until IS NULL OR keep_until < ?) AND NOT ${SendStore.FOLLOWED}`,
+    ).run(olderThanTs, this.now(), this.now() - CONTENT_RETENTION_MS).changes);
   }
 
   /** Runs `fn` in one transaction of the store: what it writes is written whole or not at all. */

@@ -1,7 +1,10 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import bigInt from 'big-integer';
+import { Api, TelegramClient } from 'teleproto';
 import { RPCMessageToError } from 'teleproto/errors';
+import { StringSession } from 'teleproto/sessions';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { FakeTg } from '../../__tests__/helpers/fakeTg.js';
 import { GatewayError } from '../../core/errors.js';
@@ -14,7 +17,7 @@ import { csvCell, slugify } from '../export.js';
 import { JobManager } from '../jobs.js';
 import { SharedFiles, type SharedFilesOptions } from '../../core/safeFs.js';
 import type { DirectoryAttestor } from '../../core/windowsAcl.js';
-import { AUTO_WHOLE_BYTES, chatDirName, isDcRedirectError, MediaService, pickThumbType } from '../media.js';
+import { AUTO_WHOLE_BYTES, chatDirName, isDcRedirectError, MediaService, pickFullType, pickThumbType } from '../media.js';
 
 const silent = createLogger('test', { level: 'silent' });
 // POSIX proves the shared files directory with owner/mode bits. Windows proves it with an ACL attestation, replaced
@@ -65,6 +68,17 @@ describe('pickThumbType', () => {
   });
 });
 
+describe('pickFullType', () => {
+  it('selects the most pixels whatever byte counts say, and never a placeholder', () => {
+    expect(pickFullType(photoSizes)).toBe('y');
+    expect(pickFullType([...photoSizes].reverse())).toBe('y');
+    expect(pickFullType([{ className: 'PhotoSize', type: 'w', w: 2400, h: 1350, size: 0 }, { className: 'PhotoSize', type: 'x', w: 800, h: 450, size: 90_000 }])).toBe('w');
+    expect(pickFullType([{ className: 'PhotoStrippedSize', type: 'i' }])).toBeNull();
+    expect(pickFullType([])).toBeNull();
+    expect(pickFullType(undefined)).toBeNull();
+  });
+});
+
 describe('MediaService', () => {
   function setup(downloadMedia = vi.fn(async (_message: unknown, _params?: unknown) => Buffer.from('JPEGDATA')), options: SharedFilesOptions = {}) {
     const tg = new FakeTg();
@@ -94,11 +108,57 @@ describe('MediaService', () => {
     expect(downloadMedia).toHaveBeenCalledTimes(1);
   });
 
-  it('downloads full-size photos without a thumb argument', async () => {
+  it('names the largest size of a photo downloaded whole, and calls a placeholder no photo', async () => {
     const { media, downloadMedia } = setup();
     const result = await media.download('agent', '42', [photoMessage(7)], 'full');
-    expect(result.files[0]!.path).toBe(join(dir, 'media', 'agent', 'u42', '7-full.jpg'));
-    expect(downloadMedia.mock.calls[0]![1]).toEqual({});
+    expect(result.files[0]).toMatchObject({ size: 'full', path: join(dir, 'media', 'agent', 'u42', '7-full.jpg') });
+    expect(downloadMedia.mock.calls[0]![1]).toEqual({ thumb: 'y' });
+    const bare = photoMessage(8);
+    bare.media.photo.sizes = photoSizes.slice(0, 1);
+    expect(await media.download('agent', '42', [bare], 'full')).toEqual({ files: [], skipped: [{ messageId: 8, reason: 'Telegram returned only a tiny placeholder of this photo' }] });
+    expect(downloadMedia).toHaveBeenCalledTimes(1);
+  });
+
+  it('downloads the largest size of a long rich message photo through teleproto itself, not the placeholder', async () => {
+    // As messages.getRichMessage returns the photos of a long message: every size states 0 bytes, the placeholder holds its own.
+    const stripped = Buffer.concat([Buffer.from([1, 22, 40]), Buffer.alloc(56, 7)]);
+    const size = (type: string, w: number, h: number) => new Api.PhotoSize({ type, w, h, size: 0 });
+    const photo = new Api.Photo({
+      id: bigInt(31), accessHash: bigInt(7), fileReference: Buffer.from('ref'), date: 1, dcId: 2,
+      sizes: [new Api.PhotoStrippedSize({ type: 'i', bytes: stripped }), size('m', 320, 180), size('x', 800, 450), size('y', 1280, 720), size('w', 2400, 1350)],
+    });
+    const caption = new Api.PageCaption({ text: new Api.TextEmpty(), credit: new Api.TextEmpty() });
+    const raw = { className: 'Message', id: 60, message: '', richMessage: new Api.RichMessage({ photos: [photo], documents: [], blocks: [new Api.PageBlockPhoto({ photoId: photo.id, caption })] }) };
+
+    const bytes: Record<string, number> = { m: 9_000, x: 40_000, y: 90_000, w: 300_000 };
+    const client = new TelegramClient(new StringSession(''), 1, 'hash', {});
+    const asked: string[] = [];
+    // The network boundary of teleproto: the choice of the size, the file location and the parts stay its own.
+    (client as unknown as { _files: { run: unknown } })._files.run = async (_kind: string, _dc: number, build: () => Api.upload.GetFile) => {
+      const request = build();
+      const type = (request.location as Api.InputPhotoFileLocation).thumbSize;
+      const offset = request.offset.toJSNumber();
+      asked.push(type);
+      return new Api.upload.File({ type: new Api.storage.FileJpeg(), mtime: 0, bytes: Buffer.alloc(Math.max(0, Math.min(request.limit, bytes[type]! - offset)), type) });
+    };
+    const tg = new FakeTg();
+    tg.client = client as never;
+    const media = new MediaService({ tg, files: new SharedFiles(dir, { attest }), log: silent });
+    const chatDir = join(dir, 'media', 'agent', 'u42');
+    // A placeholder saved under the plain name of the file is not served as the whole photo.
+    mkdirSync(chatDir, { recursive: true, mode: 0o755 });
+    writeFileSync(join(chatDir, '60-31-1-full.jpg'), Buffer.alloc(681));
+
+    const full = await media.download('agent', '42', [raw], 'full', undefined, {});
+    expect(full).toEqual({ skipped: [], files: [{ messageId: 60, file: 1, kind: 'photo', size: 'full', path: join(chatDir, '60-31-1-full-w.jpg'), bytes: 300_000, mime: 'image/jpeg', cached: false }] });
+    expect(readFileSync(full.files[0]!.path).equals(Buffer.alloc(300_000, 'w'))).toBe(true);
+    expect(new Set(asked)).toEqual(new Set(['w']));
+    const thumb = await media.download('agent', '42', [raw], 'thumb', undefined, { file: 1 });
+    expect(thumb.files[0]).toMatchObject({ size: 'thumb', bytes: 9_000, path: join(chatDir, '60-31-1-thumb.jpg') });
+    const parts = asked.length;
+    expect((await media.download('agent', '42', [raw], 'full', undefined, {})).files[0]).toMatchObject({ bytes: 300_000, cached: true });
+    expect(asked).toHaveLength(parts);
+    await client.destroy();
   });
 
   it('downloads video previews and skips oversized full files', async () => {

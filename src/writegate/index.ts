@@ -109,7 +109,8 @@ export function buildWriteGate(deps: WriteGateDeps): WriteGate {
     chat:(userId, target) => chatOf({userId},target.accountId,target.chatKey,'read') });
   const special = new SpecialPostService({write,tg:runtime.tg,store,now,
     chat:(userId,target)=>chatOf({userId},target.accountId,target.chatKey,'read'),
-    queueEntryMoves:(telegramUserId,chatKey,entry,until)=>new SendStore(storage, now).keepEntryUntil(telegramUserId,chatKey,entry,until)});
+    queueEntryMoves:(telegramUserId,chatKey,entry,until)=>new SendStore(storage, now).keepEntryUntil(telegramUserId,chatKey,entry,until),
+    queueEntryMoved:(telegramUserId,chatKey,entry,due,certain)=>new SendStore(storage, now).entryMoved(telegramUserId,chatKey,entry,due,certain)});
   approvals.register(SPECIAL_EDIT,approval=>special.execute(approval.userId,approval.payload as unknown as SpecialPlan,approval.id));
   approvals.register(MEDIA_EDIT, approval => media.execute(approval.userId,approval.payload as unknown as MediaPlan,approval.id));
 

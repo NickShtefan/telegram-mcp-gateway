@@ -265,7 +265,7 @@ describe('case 1: marketplace listings', () => {
     expect(reply.text).toContain('Export finished: 3 rows');
     // The agent interprets prices from the text; the gateway does not parse them.
     expect(reply.text.split('\n').find(line => line.startsWith('columns: '))).not.toMatch(/\bprice\b/);
-    expect(reply.text).toContain('columns: id, date, topic_id, author, text, views, replies, reactions, media, album_id, link, photo_path');
+    expect(reply.text).toContain('columns: id, date, topic_id, author, text, views, replies, reactions, media, album_id, link, photo_path, rich_part');
     expect(reply.text).toContain('photo previews downloaded: 1');
     const path = reply.text.match(/^path: (.+)$/m)![1]!;
     expect(path.startsWith(gw.config.filesDir)).toBe(true);
@@ -274,7 +274,7 @@ describe('case 1: marketplace listings', () => {
     const rows = readFileSync(path, 'utf8').trim().split('\n').map(l => JSON.parse(l) as Record<string, unknown>);
     expect(rows).toHaveLength(3);
     expect(rows[0]).toMatchObject({ id: 31, topic_id: 5, link: 'https://t.me/fixture_market/5/31', media: 'photo' });
-    expect(Object.keys(rows[0]!)).toEqual(['id', 'date', 'topic_id', 'author', 'text', 'views', 'replies', 'reactions', 'media', 'album_id', 'link', 'photo_path']);
+    expect(Object.keys(rows[0]!)).toEqual(['id', 'date', 'topic_id', 'author', 'text', 'views', 'replies', 'reactions', 'media', 'album_id', 'link', 'photo_path', 'rich_part']);
     expect(String(rows[0]!.text)).toContain('Price 65k, negotiable.');
     expect(String(rows[1]!.text)).toContain('72,000 RUB');
     expect(String(rows[0]!.author)).toMatch(/^a_[0-9a-f]{12}$/);
@@ -303,7 +303,7 @@ describe('case 1: marketplace listings', () => {
     const reply = await user_a.call('tg_export', { chat: '@fixture_market', query: 'iphone', format: 'csv', include_contacts: true });
     const path = reply.text.match(/^path: (.+)$/m)![1]!;
     const csv = readFileSync(path, 'utf8');
-    expect(csv.split('\n')[0]).toBe('id,date,topic_id,author,text,views,replies,reactions,media,album_id,link,photo_path');
+    expect(csv.split('\n')[0]).toBe('id,date,topic_id,author,text,views,replies,reactions,media,album_id,link,photo_path,rich_part');
     expect(csv).toContain('@user31');
     expect(csv).toContain('+7 999 123-45-67');
   });

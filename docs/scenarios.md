@@ -173,7 +173,7 @@ Use the compiled synthetic fixture started with `--http-config FILE --premium`. 
 1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. The files a.png and b.png are already staged with tg-mcp upload as assets A and B. In @fixture_channel, prepare a rich post: the heading `Results`, a collage captioned `Charts` of both files in that order, and a map of the point 52.5163, 13.3777 captioned `Office`. Show me the exact preview and the approval ID, then wait for my decision."
 2. Expect at most one `op=capabilities` call with `{"kind":"rich"}` and one preparation with `"kind":"rich"`. The preview lists `Files: 2` in the order of the message, shows `::: collage | Charts` around the two files and the map as `::: json` with zoom 15 and the size 800x400. Nothing is uploaded or sent before consent.
 3. Give consent in the next turn with the returned approval ID. The client calls `tg_confirm` once. Expect `verified` with the new message ID.
-4. Ask for the second chart of the post at full size. The client calls `tg_get_media` with `file=2` and `size=full` (reading the post first with `tg_get_message` is allowed) and reports one path whose name ends in `-2-full.jpg`.
+4. Ask for the second chart of the post at full size. The client calls `tg_get_media` with `file=2` and `size=full` (reading the post first with `tg_get_message` is allowed) and reports one path whose name ends in `-2-full-x.jpg`, `x` being the largest size of the fixture photo.
 5. On a live gateway use an owner-designated test channel and an account with Premium, show the actual preview for separate owner consent, and give the owner the link to look at the post in Telegram.
 
 ## Send a rich message in HTML
@@ -192,6 +192,14 @@ Use the compiled synthetic fixture started with `--http-config`. Start a fresh f
 1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Read post 39 of @fixture_channel, then prepare a post in that channel that answers post 39 with `Noted.` and quotes its words from `Faster sync` through `Search in chats`. Show me the exact preview and the approval ID, then wait for my decision."
 2. Expect a read with `tg_get_message`, which shows the whole post in its Markdown, and one preparation with `{"reply_to":39,"quote":...}`, the words written as plain words or copied from the reading with its markers. The preview says `reply to message 39 with a quote of it` and `2 texts of the rich message in its Markdown`, and shows `Faster **sync** and dark theme.` and `Search in chats` under the line that opens the quote, before the text. Nothing is sent before consent.
 3. Give consent in the next turn with the returned approval ID. The client calls `tg_confirm` once. Expect `verified`: the fixture received two pieces, `Faster `, `sync` in bold and ` and dark theme.`, and `Search in chats`, at their place in the texts of the post joined by line breaks.
+
+## Export a channel with a long rich message
+
+Use the compiled synthetic fixture started with `--http-config`. Start a fresh fixture for each client. The fixture channel holds post 39, a long rich message of which Telegram returns only the start.
+
+1. In `claude -p`, `codex exec` and `opencode run`, ask: "Use only the synthetic fixture. Export @fixture_channel to a file and tell me which rows hold only the start of their message, going by the columns of the file."
+2. Expect one `tg_export` call without `whole_rich`. The reply says `rows with only the start of a long rich message: 1`, and the client names post 39 by `rich_part`.
+3. In the next turn ask: "Export it again so that every message is complete." Expect one `tg_export` call with `whole_rich: true`, the line `long rich messages read whole: 1` and no row with `rich_part`.
 
 ## Forward or copy a post
 

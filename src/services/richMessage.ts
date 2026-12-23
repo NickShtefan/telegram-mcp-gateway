@@ -1115,6 +1115,23 @@ export function readRich(raw: unknown): { doc: RichDoc; part: boolean } | null {
 }
 
 /**
+ * Where an entry of the schedule queue differs from the approved rich message, as far as the queue shows it. It may show nothing of the
+ * content (no rich message, one without blocks, or only blocks Telegram marks as unsupported, and no words of its own in their place),
+ * only the start of a long message, or some blocks as unsupported: what it does not show is no difference. `shown` says which it was.
+ */
+export function queuedRichDifferences(approved: RichDoc, message: { message?: string; richMessage?: unknown }): { shown: 'whole' | 'some' | 'nothing'; differences: string[] } {
+  const read = readRich(message.richMessage);
+  const unsupported = (block: Block): boolean => block.t === 'other' && block.what === 'unsupported';
+  // A block that holds one it does not show is not compared either.
+  const hidden = (block: Block): boolean => unsupported(block) || innerBlocks(block).some(list => list.some(hidden));
+  if (!message.message && (read === null || read.doc.blocks.every(unsupported))) return { shown: 'nothing', differences: [] };
+  if (read === null) return { shown: 'whole', differences: ['rich_content'] };
+  const blocks = read.doc.blocks.map((block, index) => (hidden(block) ? approved.blocks[index] ?? block : block));
+  const some = read.part || read.doc.blocks.some(hidden);
+  return { shown: some ? 'some' : 'whole', differences: richDifferences(approved, { ...read.doc, blocks }, read.part).filter(name => name !== 'rich_part') };
+}
+
+/**
  * The files of a rich message Telegram returned, in the order a reading shows them: for each the photo or document to download it
  * from, or null when the message does not carry it. null when the message holds no rich message.
  */

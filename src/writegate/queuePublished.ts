@@ -1,8 +1,8 @@
 /**
  * What Telegram says, unasked, about entries of a schedule queue that left it: `updateDeleteScheduledMessages` names the entries, and with
  * `sent_messages` the message each one became when Telegram published it. The gateway keeps only what concerns its own messages that
- * Telegram answered with a queue entry although no schedule was asked for, and asks Telegram nothing for it: an update it did not receive,
- * while it was not running, is not looked for.
+ * Telegram answered with a queue entry although no schedule was asked for, and its scheduled rich messages that did not read back as
+ * approved from the queue. It asks Telegram nothing for it: an update it did not receive, while it was not running, is not looked for.
  */
 import type { Logger } from '../core/log.js';
 import type { SendStore } from './sendStore.js';

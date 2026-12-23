@@ -71,7 +71,7 @@ const KINDS: Record<SendKind, string> = {
     'Blocks as JSON in request_json rich.blocks: {"kind":"rich_json"}. Rich HTML with "format":"html": {"kind":"rich_html"}.',
     'Telegram takes a rich message from an account with Premium, within the limits of the account: characters of all texts, blocks (each list item and table row counts), nesting, table columns and files. With chat they are given here.',
     'The preview shows the message in this Markdown, also one in HTML, a block it cannot state exactly as ::: json, and lists the files. They reach Telegram only after tg_confirm, as in kind=media. tg_confirm reads the message back and compares every block and file.',
-    'reply_to, quote, topic, comment_on, direct, silent, clear_draft, schedule, verify, idempotency_key and send_as work as in kind=text. A rich message takes no entities, link_preview or request_json media.',
+    'reply_to, quote, topic, comment_on, direct, silent, clear_draft, schedule, verify, idempotency_key and send_as work as in kind=text. A rich message takes no entities, link_preview or request_json media. rich_unreadable_in_queue is no difference: the queue hid some; op=status compares its post (no series).',
     'Example: {"op":"prepare","chat":"@channel","content":"# Release 1.2\\n\\n- [x] Faster sync\\n- [ ] Dark theme\\n\\n| Platform | Size |\\n|---|--:|\\n| macOS | 41 MB |","request_json":"{\\"kind\\":\\"rich\\"}"}',
   ].join('\n'),
   media: [

@@ -307,8 +307,8 @@ export class SendCancel {
   }
 
   /**
-   * Record what is known but could not be recorded when it was found out: from this process, or from the approval that was
-   * executed. Only fills in what is unclear, and contacts nobody.
+   * Record what is known but could not be recorded when it was found out: from this process, from the approval that was
+   * executed, or from what Telegram said of an entry the gateway follows. Only fills in what is unclear, and contacts nobody.
    */
   heal(userId: string, intentId: string): void {
     try {
@@ -321,6 +321,12 @@ export class SendCancel {
         .flatMap(approval => ((approval.result?.outcomes ?? []) as EntryOutcome[]).filter(definite));
       const found = proven.filter(item => open().has(item.entry));
       if (found.length) this.merge(intentId, found);
+      if (open().size === 0) return;
+      // Telegram may have said since what became of an entry the gateway follows.
+      const said = this.deps.store.steps(intentId).flatMap((step): EntryOutcome[] => (step.messageId === null ? []
+        : step.namespace === 'published' && typeof step.evidence?.queue_id === 'number' ? [{ entry: step.evidence.queue_id, outcome: 'published', message_id: step.messageId }]
+          : step.evidence?.queue_removed === true ? [{ entry: step.messageId, outcome: 'cancelled' }] : [])).filter(item => open().has(item.entry));
+      if (said.length) this.merge(intentId, said);
     } catch (err) {
       this.deps.log.error('could not complete the record of a cancellation', { intent: intentId, error: (err as Error).message });
     }
@@ -378,12 +384,19 @@ export class SendCancel {
     // The record names the entry a series was moved to, once a cancellation of it was attempted.
     const queued = record?.queue ?? this.entryIds(steps);
     const series = SendCancel.seriesOf(intent, queued);
-    const ids = queued.filter((id): id is number => id !== null && !definite(record?.entries.find(item => item.entry === id)));
+    // An entry known to have left the queue is not looked for: another message may hold its queue ID by now.
+    const left = record ? [] : steps.filter(step => step.evidence?.queue_removed === true || step.evidence?.queue_gone !== undefined);
+    const ids = queued.filter((id): id is number => id !== null && !left.some(step => step.messageId === id) && !definite(record?.entries.find(item => item.entry === id)));
     const dated = typeof intent.result?.schedule_date === 'number';
     // Telegram published an entry of a series as it was being removed: the series waits under a new queue ID.
     const moved = series !== null && ids.length === 0 && record?.entries.find(item => item.entry === series.after)?.outcome === 'published';
     if (record && ids.length === 0 && !moved) throw new GatewayError('INVALID_ARGUMENT', `Nothing is left to cancel. ${describeCancellation(record)}${SendCancel.seriesHint(intent, series)}`);
     if (!record && (!QUEUED.includes(intent.state) || !dated || ids.length === 0)) {
+      if (QUEUED.includes(intent.state) && dated && left.length) {
+        throw new GatewayError('MESSAGE_NOT_FOUND', left[0]!.evidence?.queue_removed === true
+          ? `Telegram said that it removed the queue entry of intent ${intentId} and named no post for it. Nothing can be cancelled. Read the chat before scheduling it again.`
+          : `Queue entry ${left[0]!.messageId} of intent ${intentId} is not in the queue any more: removed, or published under an ID Telegram did not give. Nothing can be cancelled. Read the chat before scheduling it again.`);
+      }
       if (QUEUED.includes(intent.state) && dated && !steps.some(step => step.namespace === 'published')) {
         throw new GatewayError('MESSAGE_NOT_FOUND', `Telegram returned no queue entry ID for intent ${intentId}, so it cannot be cancelled here. Look for the message in the schedule queue of the chat.`);
       }
