@@ -129,9 +129,11 @@ function comparedLater(later: boolean): string {
   return later ? 'Once it is published, op=status reads the post and compares it, if the gateway was running and connected at that moment' : 'Read the chat once it is published';
 }
 /** Why a rich message in the schedule queue was not compared, or not whole. */
-function unreadableReason({ shown, blocks }: Pick<ReturnType<typeof queuedRichDifferences>, 'shown' | 'blocks'>, later: boolean): string {
-  return `${shown === 'nothing' ? 'Telegram did not return the content of this rich message from the schedule queue, so the content was not compared'
-    : `Telegram returned only ${blocks ? `the first ${blocks.returned} of the ${blocks.approved} blocks` : 'a part'} of this rich message from the schedule queue${blocks ? ', as it does with a long one' : ''}, and the rest was not compared`}: this is no sign that it differs. ${comparedLater(later)}`;
+function unreadableReason({ shown, blocks, differences }: ReturnType<typeof queuedRichDifferences>, later: boolean): string {
+  const why = shown === 'nothing' ? 'Telegram did not return the content of this rich message from the schedule queue, so the content was not compared: this is no sign that it differs'
+    : differences.includes('rich_content') ? 'Telegram returned only a part of this rich message from the schedule queue: that part is not as approved, and the rest was not compared'
+      : `Telegram returned only ${blocks ? `the first ${blocks.returned} of the ${blocks.approved} blocks` : 'a part'} of this rich message from the schedule queue${blocks ? ', as it does with a long one' : ''}, and the rest was not compared: this is no sign that it differs`;
+  return `${why}. ${comparedLater(later)}`;
 }
 /** How far from its time a post published from its queue entry may stand: earlier, someone published it by hand; later, someone moved it. */
 const EARLY_SECONDS = 60;

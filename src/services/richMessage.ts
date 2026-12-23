@@ -1115,25 +1115,32 @@ export function readRich(raw: unknown): { doc: RichDoc; part: boolean } | null {
 }
 
 /**
+ * The characters a rich message holds before Telegram may return only its start. It returns whole blocks of up to about 8,192 characters
+ * together, and returned messages of 5,500 characters whole: below this bound a missing block is a difference.
+ */
+const CUT_LENGTH = 6_000;
+
+/**
  * Where an entry of the schedule queue differs from the approved rich message, as far as the queue shows it. It may show nothing of the
  * content (no rich message, one without blocks, or only blocks Telegram marks as unsupported, and no words of its own in their place),
- * only the start of a long message, or some blocks as unsupported: what it does not show is no difference. `shown` says which it was, and
- * `blocks` how many it returned when they are fewer than approved. Telegram cuts a long message between two blocks, and in the queue,
- * unlike in the chat, it does not mark what it returns as a part: fewer blocks than approved are taken for the start, and each is compared.
+ * only the start of a long message, or some blocks as unsupported: what it does not show is no difference. `shown` says which it was.
+ * In the queue, unlike in the chat, Telegram does not mark the start of a long message as a part: fewer blocks than approved are taken
+ * for the start when they match the first ones approved and the next one passes CUT_LENGTH. `blocks` then counts them.
  */
 export function queuedRichDifferences(approved: RichDoc, message: { message?: string; richMessage?: unknown }): { shown: 'whole' | 'some' | 'nothing'; differences: string[]; blocks?: { returned: number; approved: number } } {
   const read = readRich(message.richMessage);
   const unsupported = (block: Block): boolean => block.t === 'other' && block.what === 'unsupported';
   // A block that holds one it does not show is not compared either.
   const hidden = (block: Block): boolean => unsupported(block) || innerBlocks(block).some(list => list.some(hidden));
-  if (!message.message && (read === null || read.doc.blocks.every(unsupported))) return { shown: 'nothing', differences: [] };
-  if (read === null) return { shown: 'whole', differences: ['rich_content'] };
-  const blocks = read.doc.blocks.map((block, index) => (hidden(block) ? approved.blocks[index] ?? block : block));
-  const fewer = blocks.length < approved.blocks.length;
-  const some = read.part || fewer || read.doc.blocks.some(hidden);
-  const start = fewer && !read.part ? { ...approved, blocks: approved.blocks.slice(0, blocks.length) } : approved;
-  return { shown: some ? 'some' : 'whole', differences: richDifferences(start, { ...read.doc, blocks }, read.part).filter(name => name !== 'rich_part'),
-    ...(fewer ? { blocks: { returned: blocks.length, approved: approved.blocks.length } } : {}) };
+  if (read === null || read.doc.blocks.every(unsupported)) return message.message ? { shown: 'whole', differences: ['rich_content'] } : { shown: 'nothing', differences: [] };
+  const doc = { ...read.doc, blocks: read.doc.blocks.map((block, index) => (hidden(block) ? approved.blocks[index] ?? block : block)) };
+  const hides = read.doc.blocks.some(hidden);
+  const returned = doc.blocks.length;
+  if (!read.part && returned < approved.blocks.length && richStats(approved.blocks.slice(0, returned + 1)).length > CUT_LENGTH) {
+    const differences = richDifferences({ ...approved, blocks: approved.blocks.slice(0, returned) }, doc);
+    if (!differences.includes('rich_content')) return { shown: 'some', differences, ...(hides ? {} : { blocks: { returned, approved: approved.blocks.length } }) };
+  }
+  return { shown: read.part || hides ? 'some' : 'whole', differences: richDifferences(approved, doc, read.part).filter(name => name !== 'rich_part') };
 }
 
 /**
