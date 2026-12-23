@@ -225,7 +225,7 @@ describe('a rich message', () => {
     server = rich => new Api.RichMessage({ part: true, blocks: rich.blocks.slice(0, 2), photos: [], documents: [] });
     const long = await confirm(await prepare({ kind: 'rich', schedule: { in: '3h' } }, '## Later\n\nThe rest.\n\nMore.'));
     expect(long.structured).toMatchObject({ state: 'acknowledged_unverified', namespace: 'scheduled', differences: [], rich_unreadable_in_queue: true });
-    expect(long.text).toContain('Telegram accepted queue entry 101; Telegram returned only a part of this rich message from the schedule queue, and the rest was not compared: this is no sign that it differs. '
+    expect(long.text).toContain('Telegram accepted queue entry 101; Telegram returned only the first 2 of the 3 blocks of this rich message from the schedule queue, as it does with a long one, and the rest was not compared: this is no sign that it differs. '
       + 'Once it is published, op=status reads the post and compares it, if the gateway was running and connected at that moment. Do not send it again.');
     expect(long.text).not.toContain('the read-back differs');
     expect(callsOf('messages.GetRichMessage')).toHaveLength(0);
@@ -306,6 +306,38 @@ describe('a rich message', () => {
       ? new Api.PageBlockDetails({ ...block, blocks: [new Api.PageBlockUnsupported()] }) : block)), photos: [], documents: [] }) }));
     const nested = await confirm(await prepare({ kind: 'rich', schedule: { in: '3h' } }, '# Title\n\n::: details | More\nInner text\n:::'));
     expect(nested.structured).toMatchObject({ state: 'acknowledged_unverified', differences: [], rich_unreadable_in_queue: true });
+  });
+
+  it('takes fewer blocks in the queue for the start of a long message, compares each of them, and the whole post once it is published', async () => {
+    const paragraph = (text: string) => new Api.PageBlockParagraph({ text: new Api.TextPlain({ text }) });
+    const shows = (pick: (blocks: Api.TypePageBlock[]) => Api.TypePageBlock[]) => queueShows(entry => ({
+      richMessage: new Api.RichMessage({ blocks: pick((entry as Api.Message & { richMessage: Api.RichMessage }).richMessage.blocks), photos: [], documents: [] }) }));
+    // As Telegram returns a post of 49 blocks and 9,000 characters: whole blocks from its beginning, not marked as a part.
+    shows(blocks => blocks.slice(0, 2));
+    const long = await prepare({ kind: 'rich', schedule: { in: '3h' } }, '## Later\n\nThe rest.\n\nMore.');
+    const done = await confirm(long);
+    expect(done.structured).toMatchObject({ state: 'acknowledged_unverified', namespace: 'scheduled', differences: [], rich_unreadable_in_queue: true });
+    expect(done.text).toContain('Telegram returned only the first 2 of the 3 blocks of this rich message from the schedule queue, as it does with a long one, and the rest was not compared');
+    expect(done.text).not.toContain('the read-back differs');
+    const cancel = await agent.call('tg_send', { op: 'cancel_scheduled', request_json: json({ intent_id: long.structured!.intent_id }) });
+    expect(cancel.text).toContain('(of a long message the queue may show only the start)');
+    clock += 3 * 3600_000;
+    publish(100, 260);
+    expect((await status(long)).structured).toMatchObject({ state: 'verified', message_id: 260, queue_ids: [100], differences: [] });
+
+    // Every block shown is compared, the last one too, and a message of one other block is not taken for the start.
+    const sent = async (pick: (blocks: Api.TypePageBlock[]) => Api.TypePageBlock[]) => {
+      shows(pick);
+      return (await confirm(await prepare({ kind: 'rich', schedule: { in: '3h' } }, `## Later\n\nThe rest.\n\nMore ${++round}.`))).structured;
+    };
+    let round = 0;
+    expect(await sent(blocks => [blocks[0]!, paragraph('Changed')])).toMatchObject({ differences: ['rich_content'], rich_unreadable_in_queue: true });
+    expect(await sent(() => [paragraph('Another message')])).toMatchObject({ differences: ['rich_content'] });
+    // Blocks missing before the end are no start, and one more than approved is no part.
+    expect(await sent(blocks => blocks.slice(1))).toMatchObject({ differences: ['rich_content'] });
+    const more = await sent(blocks => [...blocks, paragraph('Added')]);
+    expect(more).toMatchObject({ differences: ['rich_content'] });
+    expect(more).not.toHaveProperty('rich_unreadable_in_queue');
   });
 
   it('compares the post a queue entry became with the approved message and its time', async () => {

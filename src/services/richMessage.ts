@@ -1117,9 +1117,11 @@ export function readRich(raw: unknown): { doc: RichDoc; part: boolean } | null {
 /**
  * Where an entry of the schedule queue differs from the approved rich message, as far as the queue shows it. It may show nothing of the
  * content (no rich message, one without blocks, or only blocks Telegram marks as unsupported, and no words of its own in their place),
- * only the start of a long message, or some blocks as unsupported: what it does not show is no difference. `shown` says which it was.
+ * only the start of a long message, or some blocks as unsupported: what it does not show is no difference. `shown` says which it was, and
+ * `blocks` how many it returned when they are fewer than approved. Telegram cuts a long message between two blocks, and in the queue,
+ * unlike in the chat, it does not mark what it returns as a part: fewer blocks than approved are taken for the start, and each is compared.
  */
-export function queuedRichDifferences(approved: RichDoc, message: { message?: string; richMessage?: unknown }): { shown: 'whole' | 'some' | 'nothing'; differences: string[] } {
+export function queuedRichDifferences(approved: RichDoc, message: { message?: string; richMessage?: unknown }): { shown: 'whole' | 'some' | 'nothing'; differences: string[]; blocks?: { returned: number; approved: number } } {
   const read = readRich(message.richMessage);
   const unsupported = (block: Block): boolean => block.t === 'other' && block.what === 'unsupported';
   // A block that holds one it does not show is not compared either.
@@ -1127,8 +1129,11 @@ export function queuedRichDifferences(approved: RichDoc, message: { message?: st
   if (!message.message && (read === null || read.doc.blocks.every(unsupported))) return { shown: 'nothing', differences: [] };
   if (read === null) return { shown: 'whole', differences: ['rich_content'] };
   const blocks = read.doc.blocks.map((block, index) => (hidden(block) ? approved.blocks[index] ?? block : block));
-  const some = read.part || read.doc.blocks.some(hidden);
-  return { shown: some ? 'some' : 'whole', differences: richDifferences(approved, { ...read.doc, blocks }, read.part).filter(name => name !== 'rich_part') };
+  const fewer = blocks.length < approved.blocks.length;
+  const some = read.part || fewer || read.doc.blocks.some(hidden);
+  const start = fewer && !read.part ? { ...approved, blocks: approved.blocks.slice(0, blocks.length) } : approved;
+  return { shown: some ? 'some' : 'whole', differences: richDifferences(start, { ...read.doc, blocks }, read.part).filter(name => name !== 'rich_part'),
+    ...(fewer ? { blocks: { returned: blocks.length, approved: approved.blocks.length } } : {}) };
 }
 
 /**
