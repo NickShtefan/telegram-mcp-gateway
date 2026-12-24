@@ -115,8 +115,11 @@ function attached(message: QueueMessage): { word: string | null; facts: string[]
   return 'unshown' in bare ? { word: read.unshown, facts: [files] } : { word: bare.word, facts: [...bare.facts, files] };
 }
 
-/** An entry as it waits in the queue now. `differs` names what is not as it was approved, when that is known. */
-export function queueEntry(message: QueueMessage, differs: string[] = []): QueueEntry {
+/**
+ * An entry as it waits in the queue now. `differs` names what is not as it was approved, when that is known. `queued` is false for a message
+ * read from a chat: there Telegram marks the start of a long rich message as a part, in the queue it does not.
+ */
+export function queueEntry(message: QueueMessage, differs: string[] = [], queued = true): QueueEntry {
   const { word, facts } = attached(message);
   // A rich message is shown as its blocks, in the Markdown of tg_send kind=rich.
   const rich = readRich(message.richMessage);
@@ -145,7 +148,7 @@ export function queueEntry(message: QueueMessage, differs: string[] = []): Queue
     ...(message.silent === true ? ['silent'] : []), ...(message.invertMedia === true ? [word ? 'caption above' : 'link card above the text'] : []),
     ...(buttons.length ? [`buttons ${buttons.join(', ')}`] : []),
     ...(differs.length ? [`not as it was approved: ${differs.join(', ')}`] : []),
-    markdown !== null ? `its blocks in the Markdown of tg_send kind=rich, ${[...markdown].length} characters${rich!.doc.rtl ? ', right to left' : ''}${rich!.part ? ', of which Telegram returned only the start' : ''}`
+    markdown !== null ? `its blocks in the Markdown of tg_send kind=rich, ${[...markdown].length} characters${rich!.doc.rtl ? ', right to left' : ''}${rich!.part ? ', of which Telegram returned only the start' : queued ? ' (of a long message the queue may show only the start)' : ''}`
       : raw === '' ? `no ${what}` : `${what} of ${[...raw].length} characters, ${spans.length === 0 ? 'no formatting' : tags ? `${spans.length} formatted ranges shown as HTML tags`
       : `${spans.length} formatted ranges that cannot be shown as tags${links.length ? `, with hidden links ${links.join(', ')}` : ''}`}${unknown ? `, ${unknown} more of a kind this build cannot show` : ''}`,
   ].join(', ');

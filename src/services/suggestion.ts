@@ -75,7 +75,7 @@ export function suggestionState(raw: unknown): SuggestionState | null {
   const s = m?.suggestedPost;
   if (s?.className !== 'SuggestedPost') return null;
   // The post is shown, and bound, as an entry of the queue is: its file, its formatting with the target of every link, its buttons.
-  const entry = queueEntry(raw as QueueMessage);
+  const entry = queueEntry(raw as QueueMessage, [], false);
   return {
     stars: !s.price ? 0 : starsAmount(s.price),
     at: typeof s.scheduleDate === 'number' ? s.scheduleDate : null,

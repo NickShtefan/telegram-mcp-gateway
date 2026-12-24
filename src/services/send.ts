@@ -129,9 +129,11 @@ function comparedLater(later: boolean): string {
   return later ? 'Once it is published, op=status reads the post and compares it, if the gateway was running and connected at that moment' : 'Read the chat once it is published';
 }
 /** Why a rich message in the schedule queue was not compared, or not whole. */
-function unreadableReason(shown: 'some' | 'nothing', later: boolean): string {
-  return `${shown === 'nothing' ? 'Telegram did not return the content of this rich message from the schedule queue, so the content was not compared'
-    : 'Telegram returned only a part of this rich message from the schedule queue, and the rest was not compared'}: this is no sign that it differs. ${comparedLater(later)}`;
+function unreadableReason({ shown, blocks, differences }: ReturnType<typeof queuedRichDifferences>, later: boolean): string {
+  const why = shown === 'nothing' ? 'Telegram did not return the content of this rich message from the schedule queue, so the content was not compared: this is no sign that it differs'
+    : differences.includes('rich_content') ? 'Telegram returned only a part of this rich message from the schedule queue: that part is not as approved, and the rest was not compared'
+      : `Telegram returned only ${blocks ? `the first ${blocks.returned} of the ${blocks.approved} blocks` : 'a part'} of this rich message from the schedule queue${blocks ? ', as it does with a long one' : ''}, and the rest was not compared: this is no sign that it differs`;
+  return `${why}. ${comparedLater(later)}`;
 }
 /** How far from its time a post published from its queue entry may stand: earlier, someone published it by hand; later, someone moved it. */
 const EARLY_SECONDS = 60;
@@ -1848,9 +1850,9 @@ export class SendService {
       }
       if (album && delivered.some((id, index) => index > 0 && id <= delivered[index - 1]!)) differences.push('order');
       if (plan.kind === 'rich' && namespace === 'scheduled') {
-        const { shown } = queuedRichDifferences(approvedRich(plan, noted(0)), found[0]!);
-        const later = (shown !== 'whole' || differences.length > 0) && this.follows(plan, members[0]!, found[0]!, differences);
-        if (shown !== 'whole') return unverified({ differences, ...linked, rich_unreadable_in_queue: true, reason: unreadableReason(shown, later) });
+        const queued = queuedRichDifferences(approvedRich(plan, noted(0)), found[0]!);
+        const later = (queued.shown !== 'whole' || differences.length > 0) && this.follows(plan, members[0]!, found[0]!, differences);
+        if (queued.shown !== 'whole') return unverified({ differences, ...linked, rich_unreadable_in_queue: true, reason: unreadableReason(queued, later) });
         if (differences.length && later) return unverified({ differences, ...linked, reason: comparedLater(true) });
       }
       // A message that did not come back as the approved suggestion is not told as one that waits for an answer.
