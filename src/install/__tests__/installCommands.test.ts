@@ -101,6 +101,15 @@ describe('README installation commands', () => {
       expect(text, path).toContain(RELEASE_TAG);
       for (const m of text.matchAll(/releases\/(?:download|tag)\/(v[0-9][^/\s)"'`]*)/g)) expect(m[1], path).toBe(RELEASE_TAG);
     }
+    // Text outside links counts as well: INSTALL.md lets the prompt of the README choose the release. Only the update check names the release before.
+    const previous = readFileSync('scripts/checks/macos-update.mjs', 'utf8').match(/^const oldVersion = '([\d.]+)';\r?$/m)![1]!;
+    const versions = (text: string) => new Set([...text.matchAll(/(?<![\d.])\d+\.\d+\.\d+(?!\.?\d)/g)].map(m => m[0]));
+    for (const path of ['README.md', 'INSTALL.md', 'docs/install-agent.md', 'docs/install-owner.md', 'docs/owner-setup.md', 'docs/install-artifacts.md']) {
+      expect(versions(readFileSync(path, 'utf8')), path).toEqual(new Set([RELEASE_VERSION]));
+    }
+    const qualification = readFileSync('docs/release-qualification.md', 'utf8').split(`the exact published v${previous} source`);
+    expect(qualification).toHaveLength(2);
+    expect(versions(qualification.join(''))).toEqual(new Set([RELEASE_VERSION]));
     expect(readFileSync('scripts/checks/windows-release-fixture.ps1', 'utf8')).toContain('"version`t' + RELEASE_VERSION + '"');
   });
 });

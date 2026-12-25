@@ -12,6 +12,16 @@ const TAG = new RegExp('^' + RELEASE_TAG.replaceAll('.', '[.]') + '(?:-[0-9A-Za-
 export function requireReleaseTag(tag) {
  if(typeof tag!=='string'||!TAG.test(tag))throw new Error('invalid_release_tag');
 }
+/** The newest published release before `version` in the output of `git ls-remote --tags`: its version and commit. */
+export function previousRelease(tags, version) {
+ const order = v => v.split('.').reduce((sum, part) => sum * 1000 + Number(part), 0);
+ const found = new Map();
+ // The commit of an annotated tag stands on its own line, marked ^{}, after the tag.
+ for (const [, sha, tag] of tags.matchAll(/^([0-9a-f]{40})\trefs\/tags\/v(\d{1,3}\.\d{1,3}\.\d{1,3})(?:\^\{\})?\r?$/gm)) if (order(tag) < order(version)) found.set(tag, sha);
+ const newest = [...found.keys()].sort((a, b) => order(b) - order(a))[0];
+ if (!newest) throw new Error('previous_release_missing');
+ return { version: newest, sha: found.get(newest) };
+}
 const REPO=/^[-A-Za-z0-9_.]+\/[-A-Za-z0-9_.]+$/;
 export function requireRun(ci,sha){if(!/^[0-9a-f]{40}$/.test(sha)||ci.head_sha!==sha||ci.status!=='completed'||ci.conclusion!=='success'||ci.path!=='.github/workflows/platform-checks.yml')throw new Error('successful_exact_source_ci_required')}
 // The API needs the run ID from .../actions/runs/<id>, not the short per-workflow run number.

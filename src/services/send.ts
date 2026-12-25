@@ -120,7 +120,7 @@ export function goneRich(cause: 'removed' | 'unfollowed' | 'lost'): string {
     removed: ': Telegram said that it removed the entry and named no post for it, as when an entry is deleted',
     unfollowed: ', and the gateway did not follow it: it had been changed to repeat, or to wait until the recipient is online. Telegram may have published it',
     lost: ', and the gateway does not know what became of it: Telegram may have published it while the gateway was not running or not connected, more than a day after the date the gateway knew, '
-      + 'or under a queue ID that another request holds as well, or the entry was deleted',
+      + 'under a queue ID that another request holds as well, or before op=status was asked about an entry that version 0.4.0 or an earlier one queued, or the entry was deleted',
   }[cause];
   return `The queue entry is gone${what}. The gateway does not guess which post it is. Read the chat to see it`;
 }

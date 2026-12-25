@@ -7,13 +7,16 @@ import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { previousRelease } from '../release/plan.mjs';
 
 const prefix = '/Library/Application Support/TelegramMCPGateway';
 const plist = '/Library/LaunchDaemons/io.telegram-mcp-gateway.plist';
 if (process.env.GITHUB_ACTIONS !== 'true' || process.env.RUNNER_ENVIRONMENT !== 'github-hosted' ||
     process.platform !== 'darwin' || process.getuid() === 0 ||
     [prefix, plist, '/opt/telegram-gateway-mcp'].some(existsSync)) throw new Error('A fresh hosted macOS runner is required.');
-const oldSha = 'bd3097aa680ab698a9f77777fdbd6ab664747737'; // Published v0.4.0 source
+// The published release that the check updates from.
+const oldVersion = '0.4.0';
+const oldSha = 'bd3097aa680ab698a9f77777fdbd6ab664747737';
 const run = (file, args, options = {}) => execFileSync(file, args, { stdio: 'inherit', ...options });
 const output = (file, args, options = {}) => execFileSync(file, args, { encoding: 'utf8', ...options }).trim();
 const root = mkdtempSync(join(process.env.RUNNER_TEMP, 'gateway-update-'));
@@ -21,7 +24,7 @@ const checkout = resolve('.');
 const oldCheckout = join(root, 'previous');
 const newSha = output('git', ['rev-parse', 'HEAD']);
 const newVersion = JSON.parse(readFileSync(join(checkout, 'package.json'), 'utf8')).version;
-assert.notEqual(newVersion, '0.4.0');
+assert.deepEqual({ version: oldVersion, sha: oldSha }, previousRelease(output('git', ['ls-remote', '--tags', 'origin']), newVersion));
 const npmCli = realpathSync(output('/usr/bin/which', ['npm']));
 const key = join(root, 'fixture.key');
 const cert = join(root, 'fixture.pem');
@@ -32,7 +35,7 @@ const pin = createHash('sha256').update(new X509Certificate(readFileSync(cert)).
 
 run('git', ['fetch', '--depth=1', 'origin', oldSha]);
 run('git', ['worktree', 'add', '--detach', oldCheckout, oldSha]);
-assert.equal(JSON.parse(readFileSync(join(oldCheckout, 'package.json'), 'utf8')).version, '0.4.0');
+assert.equal(JSON.parse(readFileSync(join(oldCheckout, 'package.json'), 'utf8')).version, oldVersion);
 run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: oldCheckout });
 run('npm', ['run', 'build'], { cwd: oldCheckout });
 function candidate(source, sha) {
@@ -126,7 +129,7 @@ const label = 'system/io.telegram-mcp-gateway';
 run('sudo', ['-n', '/bin/launchctl', 'enable', label]);
 run('sudo', ['-n', '/bin/launchctl', 'bootstrap', 'system', plist]);
 run('sudo', ['-n', '/bin/launchctl', 'kickstart', label]);
-await status('0.4.0');
+await status(oldVersion);
 next('update');
 await status(newVersion);
 assert.ok(readFileSync(plist, 'utf8').includes(newSha));
@@ -134,5 +137,5 @@ assert.deepEqual(stateCheck(newSha, 'check'), initialState);
 next('update');
 await status(newVersion);
 assert.deepEqual(stateCheck(newSha, 'check'), initialState);
-console.log('Managed launchd update verified from the published v0.4.0 source to v' + newVersion +
+console.log('Managed launchd update verified from the published v' + oldVersion + ' source to v' + newVersion +
   ' with the same fixture Telegram session, credentials, MCP profile, and access settings.');
