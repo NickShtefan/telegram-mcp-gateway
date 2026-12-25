@@ -389,7 +389,7 @@ describe('a rich message', () => {
     expect(gone.structured).toMatchObject({ state: 'acknowledged_unverified', namespace: 'scheduled', message_id: 100, processing_done: true });
     expect(gone.structured).not.toHaveProperty('rich_unreadable_in_queue');
     expect(gone.text).toContain('The queue entry is gone, and the gateway does not know what became of it: Telegram may have published it while the gateway was not running or not connected, '
-      + 'more than a day after the date the gateway knew, or under a queue ID that another request holds as well, or the entry was deleted. The gateway does not guess which post it is.');
+      + 'more than a day after the date the gateway knew, under a queue ID that another request holds as well, or before op=status was asked about an entry that version 0.4.0 or an earlier one queued, or the entry was deleted. The gateway does not guess which post it is.');
     // The post is not guessed from its content.
     expect(callsOf('channels.GetMessages')).toHaveLength(0);
     announce(100, 220);
